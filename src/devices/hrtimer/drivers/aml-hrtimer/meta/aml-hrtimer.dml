@@ -1,0 +1,24 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-hrtimer",
+    capabilities: [
+        { devfs_class: "hrtimer" },
+    ],
+    use: [
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "enable_suspend",
+            type: "bool",
+        },
+        { protocol: "fuchsia.power.broker.Topology" },
+        { protocol: "fuchsia.power.system.ActivityGovernor" },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,hrtimer" },
+        },
+    ],
+}

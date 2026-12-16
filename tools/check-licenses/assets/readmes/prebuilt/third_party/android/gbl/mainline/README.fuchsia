@@ -1,0 +1,10 @@
+Name: GBL mainline
+URL: https://android.googlesource.com/platform/bootable/libbootloader/
+Version: bid:16675970
+Security Critical: yes
+
+License: 0BSD, Apache-2.0, BSD-2-Clause, BSD-2-Clause-NetBSD, BSD-3-Clause, BSD-4-Clause, BSD-4-Clause-UC, ISC, MIT, Unicode-DFS-2016, Zlib
+License File: LICENSE
+
+Description:
+  Generic Bootloader (GBL) mainline prebuilt binaries from Android Artifacts.

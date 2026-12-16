@@ -1,0 +1,18 @@
+Name: Scudo, GWP-ASan
+URL: https://github.com/llvm/llvm-project
+Original URL: https://llvm.org/docs/ScudoHardenedAllocator.html
+Revision: 49f3ac17d9c5487200c98738b2c746e949cb1a76
+Security Critical: yes
+
+License: Apache-2.0-with-LLVM-Exception, MIT, NCSA
+License File: gwp_asan/LICENSE.TXT
+License File: src/LICENSE.TXT
+
+Description:
+  Toolkit for compilers, optimizers. Revision found via GitOrigin-RevId from commits.
+  Scudo is a user-mode memory allocator which aims at providing additional
+  mitigations against heap based vulnerabilities, while maintaining good
+  performance.
+
+  GWP-ASan is a statistical-sampling based bug-finding memory allocator.
+  It is integrated directly into the Scudo memory allocator.

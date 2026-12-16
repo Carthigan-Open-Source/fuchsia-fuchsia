@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(":fuchsia_clang_repository_test.bzl", "fuchsia_clang_repository_test_suite")
+load(":fuchsia_sdk_subpackages_test.bzl", "fuchsia_sdk_subpackages_test_suite")
+
+fuchsia_clang_repository_test_suite(
+    name = "clang_repository_tests",
+    visibility = ["//visibility:private"],
+)
+
+fuchsia_sdk_subpackages_test_suite(
+    name = "sdk_subpackages_tests",
+    visibility = ["//visibility:private"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":clang_repository_tests",
+        ":sdk_subpackages_tests",
+    ],
+    visibility = ["//visibility:public"],
+)

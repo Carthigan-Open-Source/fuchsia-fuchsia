@@ -1,0 +1,20 @@
+Name: cmake
+URL: https://fuchsia.googlesource.com/third_party/github.com/Kitware/CMake
+Revision: 4485e0f507896a3edea955d94e7cf06d75740a07
+Security Critical: no
+
+License: 0BSD, BSD-2-Clause, BSD-3-Clause, MIT, curl
+License File: doc/cmake-4.3/LICENSE.rst
+License File: doc/cmake-4.3/cmcurl/COPYING
+License File: doc/cmake-4.3/cmlibarchive/COPYING
+License File: doc/cmake-4.3/cmliblzma/COPYING
+License File: doc/cmake-4.3/cmlibrhash/COPYING
+License File: doc/cmake-4.3/cmlibuv/LICENSE
+License File: doc/cmake-4.3/cmnghttp2/COPYING
+License File: doc/cmake-4.3/cmzstd/LICENSE
+Non-License File: doc/cmake-4.3/cmcppdap/NOTICE
+Non-License File: share/cmake-4.3/Help/prop_tgt/SPDX_LICENSE.rst
+Non-License File: share/cmake-4.3/Help/variable/CMAKE_PROJECT_SPDX_LICENSE.rst
+Non-License File: share/cmake-4.3/Help/variable/PROJECT-NAME_SPDX_LICENSE.rst
+Non-License File: share/cmake-4.3/Help/variable/PROJECT_SPDX_LICENSE.rst
+Non-License File: share/cmake-4.3/Templates/CPack.GenericLicense.txt

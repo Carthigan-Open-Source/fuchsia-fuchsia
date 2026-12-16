@@ -1,0 +1,8 @@
+Name: third_party bazel linux-x64 install_base embedded_tools third_party grpc
+URL: https://github.com/bazelbuild/bazel
+CPEPrefix: cpe:/a:google:bazel
+Version: 8.5.1
+Security Critical: no
+
+Description:
+  gRPC build definitions bundled in Bazel embedded_tools.

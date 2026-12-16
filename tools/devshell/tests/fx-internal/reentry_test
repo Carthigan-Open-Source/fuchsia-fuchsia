@@ -1,0 +1,205 @@
+#!/bin/bash
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### Test the fx-reentry script and vars.sh fx-command-run/exec routing
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
+BT_FILE_DEPS=(
+  "scripts/fx"
+  "scripts/fx-reentry"
+  "tools/devshell/lib/fx-cmd-locator.sh"
+  "tools/devshell/lib/fx-optional-features.sh"
+  "tools/devshell/lib/generate-ssh-config.sh"
+  "tools/devshell/lib/vars.sh"
+  "tools/devshell/lib/is_invoked_by_agent.sh"
+  "tools/devshell/lib/agent_session_ids.txt"
+  "tools/devshell/lib/agents.txt"
+  "tools/devshell/lib/platform.sh"
+)
+btf::add_fx_cli_deps || exit $?
+
+BT_SET_UP() {
+  base_dir="${BT_TEMP_DIR}"
+  source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
+  fx="$(btf::setup_fx)"
+  btf::link_host_python3 >/dev/null || return $?
+}
+
+TEST_fx-reentry() {
+  local d="${base_dir}/tools/devshell"
+  mkdir -p "$d"
+  cat >"${d}/run_reentry" <<'EOF'
+#!/bin/bash
+${FUCHSIA_DIR}/scripts/fx-reentry "$@"
+EOF
+  cat >"${d}/simple_echo" <<'EOF'
+#!/bin/bash
+echo "args=$*|entry=${FX_ENTRY_CMD:-}|caller=${FX_CALLER:-}"
+EOF
+  chmod u+x "${d}/run_reentry" "${d}/simple_echo"
+
+  local mode
+  for mode in 1 0; do
+    BT_EXPECT env FX_PYTHON_CLI="${mode}" "${fx}" run_reentry simple_echo "here" >/dev/null
+    BT_EXPECT_EQ \
+      "$(FX_PYTHON_CLI="${mode}" "${fx}" run_reentry simple_echo "here")" \
+      "args=here|entry=run_reentry|caller=${base_dir}/scripts/fx-reentry"
+    BT_EXPECT_EQ \
+      "$(FX_PYTHON_CLI="${mode}" "${fx}" run_reentry -f fx-get-build-dir-name 2>/dev/null || true)" \
+      ""
+    BT_EXPECT_EQ \
+      "$(FX_PYTHON_CLI="${mode}" FX_ENTRY_CMD=outer "${fx}" fx-reentry simple_echo "direct")" \
+      "args=direct|entry=outer|caller="
+    BT_EXPECT_EQ \
+      "$(FX_PYTHON_CLI="${mode}" FX_ENTRY_CMD=outer "${fx}" --dir out/default fx-reentry simple_echo "with_dir")" \
+      "args=with_dir|entry=outer|caller="
+    BT_EXPECT_EQ \
+      "$(FX_PYTHON_CLI="${mode}" FX_ENTRY_CMD=outer "${fx}" fx-reentry -f _fx-normalize-build-dir //out/default///)" \
+      "${base_dir}/out/default"
+    BT_EXPECT_FAIL env FX_PYTHON_CLI="${mode}" "${fx}" fx-reentry simple_echo "no_entry" >/dev/null 2>&1
+  done
+
+  BT_EXPECT_FAIL "${base_dir}/scripts/fx-reentry" simple_echo "here" > /dev/null 2>&1
+}
+
+TEST_vars-command-run-exec-via-fx-reentry() {
+  local d="${base_dir}/tools/devshell"
+  mkdir -p "$d"
+  cat >"${d}/target_cmd" <<'EOF'
+#!/bin/bash
+echo "args=$*|entry=${FX_ENTRY_CMD:-}|caller=${FX_CALLER:-}|cwd=$(pwd)"
+EOF
+  cat >"${d}/caller_run" <<EOF
+#!/bin/bash
+source "${base_dir}/tools/devshell/lib/vars.sh" || exit \$?
+fx-command-run target_cmd "\$@"
+EOF
+  cat >"${d}/caller_exec" <<EOF
+#!/bin/bash
+source "${base_dir}/tools/devshell/lib/vars.sh" || exit \$?
+fx-command-exec target_cmd "\$@"
+EOF
+  chmod u+x "${d}/target_cmd" "${d}/caller_run" "${d}/caller_exec"
+
+  local ext_cwd="${BT_TEMP_DIR}_outside"
+  mkdir -p "${ext_cwd}"
+  local link_root="${BT_TEMP_DIR}_symlink"
+  ln -sfn "${base_dir}" "${link_root}"
+
+  cat >"${d}/env_and_fd_cmd" <<'EOF'
+#!/bin/bash
+printf 'pid=%s|fdir=%s|argv=%s|quiet=%s|fd3=%s|sub=%s\n' \
+  "$$" \
+  "${FUCHSIA_DIR-<unset>}" \
+  "${FX_ARGV-<unset>}" \
+  "${FX_BUILD_QUIET-<unset>}" \
+  "$(cat <&3)" \
+  "$(cat "$1")"
+EOF
+  cat >"${d}/caller_fd_exec" <<'EOF'
+#!/bin/bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/lib/vars.sh" || exit $?
+echo "caller_pid=$$"
+fx-command-exec env_and_fd_cmd <(echo "sub-val") 3<<<"fd3-val"
+EOF
+  cat >"${d}/caller_fd_run" <<'EOF'
+#!/bin/bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/lib/vars.sh" || exit $?
+fx-command-run env_and_fd_cmd <(echo "sub-val") 3<<<"fd3-val"
+EOF
+  chmod u+x "${d}/env_and_fd_cmd" "${d}/caller_fd_exec" "${d}/caller_fd_run"
+
+  local mode
+  for mode in 1 0; do
+    # 1. Standard fx-command-run and fx-command-exec preserve FX_CALLER and FX_ENTRY_CMD.
+    BT_EXPECT_EQ \
+      "$(FX_PYTHON_CLI="${mode}" "${fx}" caller_run from_run)" \
+      "args=from_run|entry=caller_run|caller=${d}/caller_run|cwd=$(pwd)"
+    BT_EXPECT_EQ \
+      "$(FX_PYTHON_CLI="${mode}" "${fx}" caller_exec from_exec)" \
+      "args=from_exec|entry=caller_exec|caller=${d}/caller_exec|cwd=$(pwd)"
+
+    # 2. Works even when caller cwd is outside FUCHSIA_DIR.
+    BT_EXPECT_EQ \
+      "$(cd "${ext_cwd}" && FX_PYTHON_CLI="${mode}" "${d}/caller_run" ext_arg)" \
+      "args=ext_arg|entry=caller_run|caller=${d}/caller_run|cwd=${ext_cwd}"
+
+    # 3. Works via a symlinked checkout path.
+    BT_EXPECT_EQ \
+      "$(cd "${link_root}" && FX_PYTHON_CLI="${mode}" "${link_root}/tools/devshell/caller_exec" sym_arg)" \
+      "args=sym_arg|entry=caller_exec|caller=${link_root}/tools/devshell/caller_exec|cwd=$(cd "${link_root}" && pwd)"
+
+    # 4. Preserves symlinked FUCHSIA_DIR, outer FX_ARGV, cleared FX_BUILD_QUIET
+    #    in agent envs, inherited FD > 2 (/dev/fd/N + FD 3), and exec PID identity.
+    local run_out
+    run_out="$(
+      cd "${link_root}" &&
+        env -u FX_BUILD_QUIET \
+          FX_PYTHON_CLI="${mode}" \
+          FX_ENTRY_CMD="outer-entry" \
+          FX_ARGV="outer-entry --orig" \
+          ANTIGRAVITY_AGENT=1 \
+          _FX_PROC_STATUS="${base_dir}/nonexistent" \
+          "${link_root}/tools/devshell/caller_fd_run"
+    )"
+    BT_EXPECT_EQ $? 0
+    BT_EXPECT_STRING_CONTAINS_SUBSTRING "${run_out}" "|fdir=${link_root}|argv=outer-entry --orig|quiet=<unset>|fd3=fd3-val|sub=sub-val"
+
+    local exec_out caller_pid child_line
+    exec_out="$(
+      cd "${link_root}" &&
+        env -u FX_BUILD_QUIET \
+          FX_PYTHON_CLI="${mode}" \
+          FX_ENTRY_CMD="outer-entry" \
+          FX_ARGV="outer-entry --orig" \
+          ANTIGRAVITY_AGENT=1 \
+          _FX_PROC_STATUS="${base_dir}/nonexistent" \
+          "${link_root}/tools/devshell/caller_fd_exec"
+    )"
+    BT_EXPECT_EQ $? 0
+    caller_pid="$(printf '%s\n' "${exec_out}" | sed -n '1s/^caller_pid=//p')"
+    child_line="$(printf '%s\n' "${exec_out}" | sed -n '2p')"
+    BT_EXPECT_EQ \
+      "${child_line}" \
+      "pid=${caller_pid}|fdir=${link_root}|argv=outer-entry --orig|quiet=<unset>|fd3=fd3-val|sub=sub-val"
+  done
+
+  rm -rf "${ext_cwd}" "${link_root}"
+}
+
+TEST_vars-command-run-exec-resets-sigpipe() {
+  local d="${base_dir}/tools/devshell"
+  mkdir -p "$d"
+  cat >"${d}/sigpipe_cmd" <<'EOF'
+#!/bin/bash
+bash -c 'yes | head -1'
+EOF
+  cat >"${d}/caller_sigpipe_run" <<EOF
+#!/bin/bash
+source "${base_dir}/tools/devshell/lib/vars.sh" || exit \$?
+fx-command-run sigpipe_cmd
+EOF
+  cat >"${d}/caller_sigpipe_exec" <<EOF
+#!/bin/bash
+source "${base_dir}/tools/devshell/lib/vars.sh" || exit \$?
+fx-command-exec sigpipe_cmd
+EOF
+  chmod u+x "${d}/sigpipe_cmd" "${d}/caller_sigpipe_run" "${d}/caller_sigpipe_exec"
+
+  local mode caller out_file err_file rc
+  for mode in 1 0; do
+    for caller in caller_sigpipe_run caller_sigpipe_exec; do
+      out_file="${BT_TEMP_DIR}/sigpipe_${mode}_${caller}.out"
+      err_file="${BT_TEMP_DIR}/sigpipe_${mode}_${caller}.err"
+      rc=0
+      FX_PYTHON_CLI="${mode}" "${fx}" "${caller}" >"${out_file}" 2>"${err_file}" || rc=$?
+      BT_EXPECT_EQ "${rc}" 0 "mode=${mode} caller=${caller}"
+      BT_EXPECT_EQ "$(cat "${out_file}")" "y" "mode=${mode} caller=${caller}"
+      BT_EXPECT_EQ "$(cat "${err_file}")" "" "mode=${mode} caller=${caller} stderr"
+    done
+  done
+}
+
+BT_RUN_TESTS "$@"

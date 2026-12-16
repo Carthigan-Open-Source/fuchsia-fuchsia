@@ -1,0 +1,1161 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use fidl_fuchsia_wlan_common as fidl_common;
+use fidl_fuchsia_wlan_sme as fidl_sme;
+use fuchsia_async as fasync;
+use fuchsia_sync::Mutex;
+use futures::StreamExt;
+use log::{error, info, warn};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use wlan_common::channel::primary_channel_from_freq;
+
+use crate::ifaces::{self, ClientIface};
+use anyhow::{Error, format_err};
+use futures::channel::mpsc;
+use wlan_common::bss::BssDescription;
+use wlan_power_manager::{PowerManager, WakeLease};
+use wlan_telemetry::{TelemetryEvent, TelemetrySender};
+
+type IfaceId = u32;
+
+const PROCESS_SCHED_SCAN_WAKE_LEASE: &str = "wlanix-process-sched-scan";
+
+/// Events to be reported to the wlanix main loop, for netlink serialization.
+#[derive(Debug)]
+pub(crate) enum ScheduledScanEvent {
+    ResultsAvailable { iface_id: IfaceId, wake_lease: Option<WakeLease> },
+    Stopped { iface_id: IfaceId, wake_lease: Option<WakeLease> },
+}
+
+use std::collections::HashMap;
+
+pub(crate) enum ScheduledScanState {
+    Starting,
+    #[expect(dead_code)]
+    FirmwareScansActive {
+        transaction_proxy: fidl_sme::ScheduledScanTransactionProxy,
+        task: fasync::Task<()>,
+    },
+    SoftwareScansActive {
+        request: fidl_common::ScheduledScanRequest,
+        iface: Arc<dyn ClientIface>,
+        task: fasync::Task<()>,
+    },
+    SoftwareScansPaused {
+        request: fidl_common::ScheduledScanRequest,
+        iface: Arc<dyn ClientIface>,
+    },
+}
+
+/// Controls the lifecycle and state of scheduled scans across interfaces.
+///
+/// Coordinates inputs from power state (charging vs. discharging),
+/// connection state, and incoming requests to update scheduled scanning
+/// state.
+pub(crate) struct ScheduledScanController {
+    pub(crate) states: Mutex<HashMap<IfaceId, ScheduledScanState>>,
+    event_sender: mpsc::UnboundedSender<ScheduledScanEvent>,
+    telemetry_sender: TelemetrySender,
+    power_manager: Arc<dyn PowerManager>,
+    is_charging: AtomicBool,
+}
+
+impl ScheduledScanController {
+    pub(crate) fn new(
+        telemetry_sender: TelemetrySender,
+        event_sender: mpsc::UnboundedSender<ScheduledScanEvent>,
+        power_manager: Arc<dyn PowerManager>,
+    ) -> Self {
+        Self {
+            states: Mutex::new(HashMap::new()),
+            event_sender,
+            telemetry_sender,
+            power_manager,
+            is_charging: AtomicBool::new(false),
+        }
+    }
+
+    /// Helper methods for atomic booleans
+    pub(crate) fn is_charging(&self) -> bool {
+        self.is_charging.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_charging_state(self: &Arc<Self>, is_charging: bool) {
+        let prev_charging_state = self.is_charging.swap(is_charging, Ordering::SeqCst);
+        if prev_charging_state != is_charging {
+            self.process_charging_state_change();
+        }
+    }
+
+    /// Updates state when a new start request is received.
+    pub(crate) async fn on_start_sched_scan(
+        self: &Arc<Self>,
+        request: fidl_common::ScheduledScanRequest,
+        iface_id: u32,
+        iface: Arc<dyn ClientIface>,
+    ) -> Result<(), Error> {
+        // Clean up existing scheduled scan for this interface, if applicable.
+        let replaced_existing = {
+            let mut states = self.states.lock();
+            let replaced = states.remove(&iface_id).is_some();
+            states.insert(iface_id, ScheduledScanState::Starting);
+            replaced
+        };
+        if replaced_existing {
+            warn!(
+                "Received scheduled scan request for iface {} while one is already enabled. Stopping previous.",
+                iface_id
+            );
+            self.telemetry_sender.send(TelemetryEvent::PnoScanDisabled {
+                reason: wlan_telemetry::PnoScanDisabledReason::Internal,
+            });
+            // Don't report the replaced scan as stopped. SchedScanStopped does not identify which
+            // scan stopped, so emitting it during replacement can arrive after the new start
+            // succeeds, clearing a client's active scheduled-scan flag and needlessly waking
+            // multicast listeners.
+        }
+
+        // Attempt to start firmware scheduled scan.
+        self.telemetry_sender.send(TelemetryEvent::PnoScanEnabled);
+        match iface.start_sched_scan(request.clone()).await {
+            Ok(tx_proxy) => {
+                info!("Firmware scheduled scan started successfully for iface {}", iface_id);
+                self.telemetry_sender.send(TelemetryEvent::ScanStart);
+
+                let mut states = self.states.lock();
+                // Check if we were cancelled by a StopSchedScan request while awaiting
+                if let Some(ScheduledScanState::Starting) = states.get(&iface_id) {
+                    // Start task to manage transactions
+                    let txn_proxy = tx_proxy.into_proxy();
+                    let event_stream = txn_proxy.take_event_stream();
+                    let controller_weak = Arc::downgrade(self);
+                    let telemetry_sender = self.telemetry_sender.clone();
+                    let event_sender = self.event_sender.clone();
+                    let iface_clone = Arc::clone(&iface);
+                    let power_manager = Arc::clone(&self.power_manager);
+                    let task = fasync::Task::spawn(async move {
+                        let res = handle_scheduled_scan_transactions(
+                            telemetry_sender,
+                            event_sender,
+                            power_manager,
+                            event_stream,
+                            iface_id,
+                            iface_clone,
+                        )
+                        .await;
+                        if let Some(controller) = controller_weak.upgrade() {
+                            controller.on_firmware_scan_ended(iface_id, res).await;
+                        }
+                    });
+
+                    // Update state to active
+                    states.insert(
+                        iface_id,
+                        ScheduledScanState::FirmwareScansActive {
+                            transaction_proxy: txn_proxy,
+                            task,
+                        },
+                    );
+                } else {
+                    // Scheduled scanning was cancelled while processing the start request.
+                    info!(
+                        "Firmware scheduled scan start for iface {} was cancelled while starting. Aborting.",
+                        iface_id
+                    );
+                }
+            }
+            Err(e) => {
+                info!(
+                    "Failed to start firmware scheduled scan for iface {}: {:?}, falling back to software.",
+                    iface_id, e
+                );
+                let mut states = self.states.lock();
+                if let Some(ScheduledScanState::Starting) = states.get(&iface_id) {
+                    if self.is_charging() {
+                        let iface_clone = Arc::clone(&iface);
+                        let scan_primary_channels = get_scan_primary_channels(&request);
+                        let match_sets = request.match_sets.clone();
+                        // Start task to run software scan loop
+                        let controller_weak = Arc::downgrade(self);
+                        let telemetry_sender = self.telemetry_sender.clone();
+                        let event_sender = self.event_sender.clone();
+                        let power_manager = Arc::clone(&self.power_manager);
+                        let task = fasync::Task::spawn(async move {
+                            let wake_lease = software_scheduled_scan_loop(
+                                telemetry_sender,
+                                event_sender,
+                                power_manager,
+                                iface_id,
+                                iface_clone,
+                                scan_primary_channels,
+                                match_sets,
+                            )
+                            .await;
+                            if let Some(controller) = controller_weak.upgrade() {
+                                controller.on_software_scan_ended(iface_id, wake_lease).await;
+                            }
+                        });
+                        // Update state to active
+                        states.insert(
+                            iface_id,
+                            ScheduledScanState::SoftwareScansActive { request, iface, task },
+                        );
+                    } else {
+                        info!(
+                            "Software scheduled scan pending for iface {} (not charging).",
+                            iface_id
+                        );
+                        // Update state to paused
+                        states.insert(
+                            iface_id,
+                            ScheduledScanState::SoftwareScansPaused { request, iface },
+                        );
+                    }
+                } else {
+                    info!(
+                        "Software scheduled scan fallback for iface {} was cancelled while starting. Aborting.",
+                        iface_id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates state when scheduled scanning is stopped via the API request
+    pub(crate) async fn on_stop_sched_scan(&self, iface_id: u32) {
+        self.telemetry_sender.send(TelemetryEvent::PnoScanDisabled {
+            reason: wlan_telemetry::PnoScanDisabledReason::ApiRequest,
+        });
+        // Dropping the state drops the channel to the SME for this scheduled scan, causing it to be
+        // stopped.
+        let stopped = self.states.lock().remove(&iface_id).is_some();
+        if stopped {
+            let wake_lease = self.power_manager.take_wake_lease("wlanix-sched-scan-stopped").await;
+            if let Err(e) = self
+                .event_sender
+                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease })
+            {
+                warn!("Failed to send scheduled scan event: {}", e);
+            }
+        }
+    }
+
+    /// Updates state when firmware scheduled scanning is stopped by the driver or firmware
+    async fn on_firmware_scan_ended(&self, iface_id: u32, res: Result<(), Error>) {
+        if !matches!(
+            self.states.lock().get(&iface_id),
+            Some(ScheduledScanState::FirmwareScansActive { .. })
+        ) {
+            return;
+        }
+        let wake_lease = self.power_manager.take_wake_lease("wlanix-sched-scan-stopped").await;
+        let mut states = self.states.lock();
+        if let Some(ScheduledScanState::FirmwareScansActive { .. }) = states.get(&iface_id) {
+            match res {
+                Ok(()) => {
+                    info!("Firmware scheduled scan stopped cleanly for iface {}.", iface_id);
+                    self.telemetry_sender.send(TelemetryEvent::PnoScanDisabled {
+                        reason: wlan_telemetry::PnoScanDisabledReason::Firmware,
+                    });
+                }
+                Err(e) => {
+                    error!(
+                        "Firmware scheduled scan failed for iface {} with error: {}.",
+                        iface_id, e
+                    );
+                    self.telemetry_sender.send(TelemetryEvent::PnoScanFailure);
+                }
+            }
+            if let Err(e) = self
+                .event_sender
+                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease })
+            {
+                warn!("Failed to send scheduled scan event: {}", e);
+            }
+            states.remove(&iface_id);
+        }
+    }
+
+    /// Updates state when software scheduled scanning terminates.
+    async fn on_software_scan_ended(&self, iface_id: u32, wake_lease: Option<WakeLease>) {
+        let mut states = self.states.lock();
+        if let Some(ScheduledScanState::SoftwareScansActive { .. }) = states.remove(&iface_id)
+            && let Err(e) = self
+                .event_sender
+                .unbounded_send(ScheduledScanEvent::Stopped { iface_id, wake_lease })
+        {
+            warn!("Failed to send scheduled scan event: {}", e);
+        }
+    }
+
+    /// Idempotently update state based on the current state and charging status.
+    fn process_charging_state_change(self: &Arc<Self>) {
+        let mut states = self.states.lock();
+        let is_charging = self.is_charging();
+
+        let prev_charging_states = std::mem::take(&mut *states);
+        for (iface_id, current_state) in prev_charging_states {
+            let new_state = match current_state {
+                current @ ScheduledScanState::FirmwareScansActive { .. } => current,
+                current @ ScheduledScanState::Starting => current,
+                ScheduledScanState::SoftwareScansActive { request, iface, task } => {
+                    if !is_charging {
+                        info!(
+                            "Pausing software scheduled scan for iface {} because device is not charging.",
+                            iface_id
+                        );
+                        ScheduledScanState::SoftwareScansPaused { request, iface }
+                    } else {
+                        ScheduledScanState::SoftwareScansActive { request, iface, task }
+                    }
+                }
+                ScheduledScanState::SoftwareScansPaused { request, iface } => {
+                    if is_charging {
+                        info!(
+                            "Resuming software scheduled scan for iface {} because device is charging.",
+                            iface_id
+                        );
+                        let iface_clone = Arc::clone(&iface);
+                        let scan_primary_channels = get_scan_primary_channels(&request);
+                        let match_sets = request.match_sets.clone();
+                        let controller_weak = Arc::downgrade(self);
+                        let telemetry_sender = self.telemetry_sender.clone();
+                        let event_sender = self.event_sender.clone();
+                        let power_manager = Arc::clone(&self.power_manager);
+                        let new_task = fasync::Task::spawn(async move {
+                            let wake_lease = software_scheduled_scan_loop(
+                                telemetry_sender,
+                                event_sender,
+                                power_manager,
+                                iface_id,
+                                iface_clone,
+                                scan_primary_channels,
+                                match_sets,
+                            )
+                            .await;
+                            if let Some(controller) = controller_weak.upgrade() {
+                                controller.on_software_scan_ended(iface_id, wake_lease).await;
+                            }
+                        });
+                        ScheduledScanState::SoftwareScansActive { request, iface, task: new_task }
+                    } else {
+                        ScheduledScanState::SoftwareScansPaused { request, iface }
+                    }
+                }
+            };
+            states.insert(iface_id, new_state);
+        }
+    }
+}
+
+/// Runs a periodic active scan loop to emulate scheduled scanning in software.
+///
+/// Used as a fallback when the driver or firmware does not support hardware-offloaded scheduled
+/// scans. To save battery, it only runs when the device is charging.
+///
+/// TODO(498247761): Remove once firmware scheduled scans are supported.
+async fn software_scheduled_scan_loop(
+    telemetry_sender: TelemetrySender,
+    event_sender: mpsc::UnboundedSender<ScheduledScanEvent>,
+    power_manager: Arc<dyn PowerManager>,
+    iface_id: u32,
+    iface: Arc<dyn ClientIface>,
+    scan_primary_channels: Vec<u8>,
+    match_sets: Option<Vec<fidl_common::ScheduledScanMatchSet>>,
+) -> Option<WakeLease> {
+    info!("Starting software scheduled scan loop for iface {}", iface_id);
+
+    loop {
+        // Trigger scan
+        info!("Triggering software scheduled scan for iface {}", iface_id);
+        // It's safe to take and hold this lease indefinitely because we only run this software
+        // scan while charging.
+        let wake_lease = power_manager.take_wake_lease("wlanix-software-sched-scan").await;
+        match iface.trigger_scan(vec![], scan_primary_channels.clone()).await {
+            Ok(ifaces::ScanEnd::Complete) => {
+                let results = iface.get_last_scan_results();
+                telemetry_sender.send(TelemetryEvent::ScanResult {
+                    result: wlan_telemetry::ScanResult::Complete { num_results: results.len() },
+                });
+                let matching_results = get_matching_scan_results(&match_sets, results);
+                if !matching_results.is_empty() {
+                    info!(
+                        "Matching scheduled scan results found for iface {}, notifying caller",
+                        iface_id
+                    );
+                    telemetry_sender.send(TelemetryEvent::PnoScanResultsReceived);
+                    if let Err(e) =
+                        event_sender.unbounded_send(ScheduledScanEvent::ResultsAvailable {
+                            iface_id,
+                            wake_lease,
+                        })
+                    {
+                        warn!("Failed to send scheduled scan event: {}", e);
+                    }
+                }
+            }
+            Ok(ifaces::ScanEnd::Cancelled) => {
+                info!("Software scheduled scan cancelled for iface {}", iface_id);
+                telemetry_sender.send(TelemetryEvent::ScanResult {
+                    result: wlan_telemetry::ScanResult::Cancelled,
+                });
+            }
+            Err(e) => {
+                warn!("Software scheduled scan failed for iface {}: {:?}", iface_id, e);
+                telemetry_sender.send(TelemetryEvent::PnoScanFailure);
+                telemetry_sender.send(TelemetryEvent::ScanResult {
+                    result: wlan_telemetry::ScanResult::Failed,
+                });
+                return wake_lease;
+            }
+        }
+
+        fasync::Timer::new(fasync::MonotonicDuration::from_minutes(5)).await;
+    }
+}
+
+/// Handles matching scan results, and stoppages initiated by dropping the transaction stream.
+async fn handle_scheduled_scan_transactions(
+    telemetry_sender: TelemetrySender,
+    event_sender: mpsc::UnboundedSender<ScheduledScanEvent>,
+    power_manager: Arc<dyn PowerManager>,
+    mut stream: fidl_sme::ScheduledScanTransactionEventStream,
+    iface_id: u32,
+    iface: Arc<dyn ClientIface>,
+) -> Result<(), Error> {
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(fidl_sme::ScheduledScanTransactionEvent::OnScheduledScanMatchesAvailable {
+                scan_results,
+                wake_lease: sme_wake_lease,
+            }) => {
+                let wake_lease = power_manager.take_wake_lease(PROCESS_SCHED_SCAN_WAKE_LEASE).await;
+                drop(sme_wake_lease);
+                info!("Received scheduled scan results from SME for iface {}", iface_id);
+                let results = match wlan_common::scan::read_vmo(scan_results) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        warn!("Failed to read scan VMO for iface {}: {}", iface_id, e);
+                        continue;
+                    }
+                };
+
+                // Update the scan results cache. The results are retrieved using the standard
+                // nl80211 GetScan message, so we can't distinguish which set of results the caller
+                // is requesting.
+                iface.update_last_scan_results(results);
+
+                telemetry_sender.send(TelemetryEvent::PnoScanResultsReceived);
+                if let Err(e) = event_sender
+                    .unbounded_send(ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease })
+                {
+                    warn!("Failed to send scheduled scan event: {}", e);
+                }
+            }
+            Err(fidl::Error::ClientChannelClosed { .. }) => {
+                info!("Scheduled scan transaction channel closed by SME for iface {}", iface_id);
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(format_err!(
+                    "Error on scheduled scan transaction event stream for iface {}: {}",
+                    iface_id,
+                    e
+                ));
+            }
+        }
+    }
+    info!("Scheduled scan transaction channel closed by SME for iface {}", iface_id);
+    Ok(())
+}
+
+fn get_scan_primary_channels(req: &fidl_common::ScheduledScanRequest) -> Vec<u8> {
+    let mut scan_primary_channels = vec![];
+    let mut invalid_frequencies = vec![];
+    if let Some(freqs) = &req.frequencies {
+        for &f in freqs {
+            match primary_channel_from_freq(f) {
+                Some(chan) => scan_primary_channels.push(chan),
+                None => invalid_frequencies.push(f),
+            }
+        }
+    }
+    if !invalid_frequencies.is_empty() {
+        warn!("Failed to convert some frequencies to channels: {:?}", invalid_frequencies);
+    }
+    scan_primary_channels
+}
+
+// TODO(498247761): Remove once firmware scheduled scans are supported.
+fn get_matching_scan_results(
+    match_sets: &Option<Vec<fidl_common::ScheduledScanMatchSet>>,
+    results: Vec<fidl_sme::ScanResult>,
+) -> Vec<fidl_sme::ScanResult> {
+    if let Some(match_sets) = match_sets {
+        // If no target networks are specified, return scan results, which will be sent up if non-empty.
+        if match_sets.is_empty() {
+            results
+        } else {
+            results
+                .into_iter()
+                .filter(|r| {
+                    BssDescription::try_from(r.bss_description.clone())
+                        .map(|bss| {
+                            let bss_band = bss.channel.band;
+                            match_sets.iter().any(|match_set| {
+                                let is_ssid_match = match_set
+                                    .ssid
+                                    .as_ref()
+                                    .is_some_and(|match_ssid| *match_ssid == bss.ssid);
+
+                                let adjusted_rssi = match_set
+                                    .band_rssi_adjustments
+                                    .as_ref()
+                                    .and_then(|adjustments| {
+                                        adjustments.iter().find(|a| a.band == bss_band)
+                                    })
+                                    .map_or(r.bss_description.rssi_dbm, |adj| {
+                                        r.bss_description
+                                            .rssi_dbm
+                                            .saturating_add(adj.rssi_adjustment)
+                                    });
+
+                                let is_rssi_match = match_set
+                                    .min_rssi_threshold
+                                    .is_none_or(|threshold| adjusted_rssi > threshold);
+                                is_ssid_match && is_rssi_match
+                            })
+                        })
+                        .unwrap_or(false)
+                })
+                .collect()
+        }
+    } else {
+        // If match_sets weren't provided, return scan results, which will be sent up if non-empty.
+        results
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use assert_matches::assert_matches;
+    use fidl::endpoints::ControlHandle as _;
+    use futures::SinkExt;
+    use futures::channel::mpsc;
+    use futures::task::Poll;
+    use std::pin::pin;
+
+    use crate::ifaces::test_utils::{ClientIfaceCall, TestClientIface, fake_scan_result};
+    use wlan_power_manager_testing::TestPowerManager;
+
+    impl std::fmt::Debug for ScheduledScanState {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ScheduledScanState::Starting => write!(f, "Starting"),
+                ScheduledScanState::FirmwareScansActive { .. } => write!(f, "FirmwareScansActive"),
+                ScheduledScanState::SoftwareScansActive { .. } => write!(f, "SoftwareScansActive"),
+                ScheduledScanState::SoftwareScansPaused { .. } => write!(f, "SoftwareScansPaused"),
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_get_matching_scan_results() {
+        use ieee80211::Ssid;
+        use wlan_common::bss::BssDescription;
+        use wlan_common::fake_fidl_bss_description;
+        use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
+
+        let scan_results = vec![
+            fidl_sme::ScanResult {
+                bss_description: fake_fidl_bss_description!(protection => FakeProtectionCfg::Open,
+                    ssid: Ssid::try_from(b"SSID1".to_vec()).unwrap(),
+                    bssid: [1, 2, 3, 4, 5, 6],
+                    rssi_dbm: -30,
+                ),
+                compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                    mutual_security_protocols: vec![],
+                }),
+                timestamp_nanos: 0,
+            },
+            fidl_sme::ScanResult {
+                bss_description: fake_fidl_bss_description!(protection => FakeProtectionCfg::Open,
+                    ssid: Ssid::try_from(b"SSID2".to_vec()).unwrap(),
+                    bssid: [7, 8, 9, 10, 11, 12],
+                    rssi_dbm: -30,
+                ),
+                compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                    mutual_security_protocols: vec![],
+                }),
+                timestamp_nanos: 0,
+            },
+        ];
+
+        let match_sets = Some(vec![fidl_common::ScheduledScanMatchSet {
+            ssid: Some(b"SSID1".to_vec()),
+            ..Default::default()
+        }]);
+
+        let matching = get_matching_scan_results(&match_sets, scan_results.clone());
+        assert_eq!(matching.len(), 1);
+        let bss = BssDescription::try_from(matching[0].bss_description.clone()).unwrap();
+        assert_eq!(bss.ssid, Ssid::try_from(b"SSID1".to_vec()).unwrap());
+
+        let match_sets_none = None;
+        let matching_none = get_matching_scan_results(&match_sets_none, scan_results.clone());
+        assert_eq!(matching_none.len(), 2);
+
+        let match_sets_no_match = Some(vec![fidl_common::ScheduledScanMatchSet {
+            ssid: Some(b"SSID3".to_vec()),
+            ..Default::default()
+        }]);
+        let matching_no_match = get_matching_scan_results(&match_sets_no_match, scan_results);
+        assert_eq!(matching_no_match.len(), 0);
+    }
+
+    fn setup_controller_test() -> (
+        fasync::TestExecutor,
+        Arc<ScheduledScanController>,
+        Arc<TestClientIface>,
+        TelemetrySender,
+        mpsc::Receiver<TelemetryEvent>,
+    ) {
+        let exec = fasync::TestExecutor::new();
+        let (telemetry_sender, telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
+        let telemetry_sender = TelemetrySender::new(telemetry_sender);
+        let (event_sender, _event_receiver) = mpsc::unbounded();
+        let power_manager = Arc::new(wlan_power_manager_testing::TestPowerManager::new());
+        let controller = Arc::new(ScheduledScanController::new(
+            telemetry_sender.clone(),
+            event_sender,
+            power_manager,
+        ));
+        let iface = Arc::new(TestClientIface::new());
+        (exec, controller, iface, telemetry_sender, telemetry_receiver)
+    }
+
+    #[fuchsia::test]
+    fn test_controller_start_firmware_scan() {
+        let (mut exec, controller, iface, _telemetry_sender, _telemetry_receiver) =
+            setup_controller_test();
+
+        let request = fidl_common::ScheduledScanRequest {
+            ssids: Some(vec![b"TestSSID".to_vec()]),
+            scan_plans: Some(vec![fidl_common::ScheduledScanPlan { interval: 40, iterations: 0 }]),
+            ..Default::default()
+        };
+
+        let mut fut = pin!(controller.on_start_sched_scan(request.clone(), 1, iface.clone(),));
+
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+
+        // Verify firmware scan started
+        let calls = iface.calls.lock();
+        assert_eq!(calls.len(), 1);
+        let recorded_request =
+            assert_matches!(&calls[0], ClientIfaceCall::StartSchedScan { _request } => _request);
+        assert_eq!(recorded_request.ssids, request.ssids);
+
+        assert_matches!(
+            controller.states.lock().get(&1),
+            Some(ScheduledScanState::FirmwareScansActive { .. })
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_controller_start_software_scan_charging() {
+        let (mut exec, controller, iface, _telemetry_sender, _telemetry_receiver) =
+            setup_controller_test();
+
+        // Force firmware scan failure
+        *iface.fail_start_sched_scan.lock() = true;
+        controller.set_charging_state(true);
+
+        let request = fidl_common::ScheduledScanRequest {
+            ssids: Some(vec![b"TestSSID".to_vec()]),
+            scan_plans: Some(vec![fidl_common::ScheduledScanPlan { interval: 40, iterations: 0 }]),
+            ..Default::default()
+        };
+
+        let mut fut = pin!(controller.on_start_sched_scan(request.clone(), 1, iface.clone(),));
+
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+
+        // Verify software fallback active and task spawned because charging
+        assert_matches!(
+            controller.states.lock().get(&1),
+            Some(ScheduledScanState::SoftwareScansActive { .. })
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_controller_start_software_scan_not_charging() {
+        let (mut exec, controller, iface, _telemetry_sender, _telemetry_receiver) =
+            setup_controller_test();
+
+        // Force firmware scan failure
+        *iface.fail_start_sched_scan.lock() = true;
+        controller.set_charging_state(false);
+
+        let request = fidl_common::ScheduledScanRequest {
+            ssids: Some(vec![b"TestSSID".to_vec()]),
+            scan_plans: Some(vec![fidl_common::ScheduledScanPlan { interval: 40, iterations: 0 }]),
+            ..Default::default()
+        };
+
+        let mut fut = pin!(controller.on_start_sched_scan(request.clone(), 1, iface.clone(),));
+
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
+
+        // Verify software fallback active but task NOT spawned because not charging
+        assert_matches!(
+            controller.states.lock().get(&1),
+            Some(ScheduledScanState::SoftwareScansPaused { .. })
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_controller_charging_state_change() {
+        let (_exec, controller, iface, _telemetry_sender, _telemetry_receiver) =
+            setup_controller_test();
+
+        // Setup software fallback active but not charging
+        controller.set_charging_state(false);
+        {
+            let mut states = controller.states.lock();
+            states.insert(
+                1,
+                ScheduledScanState::SoftwareScansPaused {
+                    request: fidl_common::ScheduledScanRequest::default(),
+                    iface: Arc::clone(&iface) as Arc<dyn ClientIface>,
+                },
+            );
+        }
+
+        // Transition to charging -> should spawn task
+        controller.set_charging_state(true);
+        assert_matches!(
+            controller.states.lock().get(&1),
+            Some(ScheduledScanState::SoftwareScansActive { .. })
+        );
+
+        // Transition to discharging -> should pause task
+        controller.set_charging_state(false);
+        assert_matches!(
+            controller.states.lock().get(&1),
+            Some(ScheduledScanState::SoftwareScansPaused { .. })
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_controller_stop_scan() {
+        let (mut exec, controller, _iface, _telemetry_sender, _telemetry_receiver) =
+            setup_controller_test();
+
+        // Setup active firmware scan
+        {
+            let mut states = controller.states.lock();
+            let (proxy, _server) =
+                fidl::endpoints::create_proxy::<fidl_sme::ScheduledScanTransactionMarker>();
+            states.insert(
+                1,
+                ScheduledScanState::FirmwareScansActive {
+                    transaction_proxy: proxy,
+                    task: fasync::Task::spawn(async {}),
+                },
+            );
+        }
+
+        let mut fut = pin!(controller.on_stop_sched_scan(1));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(()));
+
+        // Verify stopped and cleaned up
+        assert!(controller.states.lock().is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_controller_multiple_interfaces_independent_scans() {
+        let (mut exec, controller, iface_1, _telemetry_sender, _telemetry_receiver) =
+            setup_controller_test();
+        let iface_2 = Arc::new(TestClientIface::new());
+
+        // Force software scheduled scan fallback (PNO not supported)
+        *iface_1.fail_start_sched_scan.lock() = true;
+        *iface_2.fail_start_sched_scan.lock() = true;
+
+        // Start not charging
+        controller.set_charging_state(false);
+
+        let request = fidl_common::ScheduledScanRequest {
+            ssids: Some(vec![b"TestSSID".to_vec()]),
+            scan_plans: Some(vec![fidl_common::ScheduledScanPlan { interval: 40, iterations: 0 }]),
+            ..Default::default()
+        };
+
+        // 1. Start scan on interface 1
+        let mut fut_1 = pin!(controller.on_start_sched_scan(request.clone(), 1, iface_1.clone()));
+        assert_matches!(exec.run_until_stalled(&mut fut_1), Poll::Ready(Ok(())));
+
+        // Verify only interface 1 is active (paused because not charging)
+        {
+            let states = controller.states.lock();
+            assert_matches!(states.get(&1), Some(ScheduledScanState::SoftwareScansPaused { .. }));
+            assert_matches!(states.get(&2), None);
+        }
+
+        // 2. Start scan on interface 2
+        let mut fut_2 = pin!(controller.on_start_sched_scan(request.clone(), 2, iface_2.clone()));
+        assert_matches!(exec.run_until_stalled(&mut fut_2), Poll::Ready(Ok(())));
+
+        // Verify both interfaces are now active (paused because not charging)
+        {
+            let states = controller.states.lock();
+            assert_matches!(states.get(&1), Some(ScheduledScanState::SoftwareScansPaused { .. }));
+            assert_matches!(states.get(&2), Some(ScheduledScanState::SoftwareScansPaused { .. }));
+        }
+
+        // 3. Transition to charging -> both should spawn tasks and become Active independently
+        controller.set_charging_state(true);
+        {
+            let states = controller.states.lock();
+            assert_matches!(states.get(&1), Some(ScheduledScanState::SoftwareScansActive { .. }));
+            assert_matches!(states.get(&2), Some(ScheduledScanState::SoftwareScansActive { .. }));
+        }
+
+        // 4. Stop scan on interface 1
+        let mut stop_fut_1 = pin!(controller.on_stop_sched_scan(1));
+        assert_matches!(exec.run_until_stalled(&mut stop_fut_1), Poll::Ready(()));
+
+        // Verify interface 1 is cleaned up, but interface 2 remains untouched!
+        {
+            let states = controller.states.lock();
+            assert_matches!(states.get(&1), None);
+            assert_matches!(states.get(&2), Some(ScheduledScanState::SoftwareScansActive { .. }));
+        }
+
+        // 5. Stop scan on interface 2
+        let mut stop_fut_2 = pin!(controller.on_stop_sched_scan(2));
+        assert_matches!(exec.run_until_stalled(&mut stop_fut_2), Poll::Ready(()));
+
+        // Verify both are now stopped and map is empty
+        assert!(controller.states.lock().is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_controller_start_scan_cancelled_while_starting() {
+        let (mut exec, controller, iface, _telemetry_sender, _telemetry_receiver) =
+            setup_controller_test();
+
+        // Setup yielding start_sched_scan
+        let (mut yield_sender, yielding_rx) = mpsc::channel(1);
+        *iface.start_sched_scan_yielding_rx.lock() = Some(yielding_rx);
+
+        let request = fidl_common::ScheduledScanRequest {
+            ssids: Some(vec![b"TestSSID".to_vec()]),
+            scan_plans: Some(vec![fidl_common::ScheduledScanPlan { interval: 40, iterations: 0 }]),
+            ..Default::default()
+        };
+
+        // 1. Initiate StartScan
+        let mut start_fut = pin!(controller.on_start_sched_scan(request, 1, iface.clone()));
+
+        // Poll it -> should yield inside start_sched_scan, leaving placeholder Starting state
+        assert_matches!(exec.run_until_stalled(&mut start_fut), Poll::Pending);
+        assert_matches!(controller.states.lock().get(&1), Some(ScheduledScanState::Starting));
+
+        // 2. Intercept with StopScan request while StartScan is still pending
+        let mut stop_fut = pin!(controller.on_stop_sched_scan(1));
+        assert_matches!(exec.run_until_stalled(&mut stop_fut), Poll::Ready(()));
+
+        // StopScan should have cleared the Starting placeholder
+        assert_matches!(controller.states.lock().get(&1), None);
+
+        // 3. Resume/unblock the StartScan call
+        assert_matches!(exec.run_until_stalled(&mut yield_sender.send(())), Poll::Ready(Ok(())));
+
+        // Poll StartScan again to finish execution
+        assert_matches!(exec.run_until_stalled(&mut start_fut), Poll::Ready(Ok(())));
+
+        // Verify that the state remained cleaned up (we did NOT insert FirmwareScansActive)
+        assert_matches!(controller.states.lock().get(&1), None);
+    }
+
+    #[fuchsia::test]
+    fn test_software_scheduled_scan_loop_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
+        let telemetry_sender = TelemetrySender::new(telemetry_sender);
+        let (event_sender, mut event_receiver) = mpsc::unbounded();
+        let power_manager = Arc::new(TestPowerManager::new());
+        let iface = Arc::new(TestClientIface::new());
+
+        let mut loop_fut = pin!(software_scheduled_scan_loop(
+            telemetry_sender,
+            event_sender,
+            power_manager.clone(),
+            1,
+            iface,
+            vec![],
+            None,
+        ));
+
+        // Poll software scan loop for one iteration. It will execute the scan, send ResultsAvailable, and await a 5-min timer.
+        assert_matches!(exec.run_until_stalled(&mut loop_fut), Poll::Pending);
+
+        // Receive the event from event_receiver.
+        let event = event_receiver.try_recv().unwrap();
+        let (iface_id, wake_lease) = assert_matches!(
+            event,
+            ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease } => (iface_id, wake_lease)
+        );
+        assert_eq!(iface_id, 1);
+        assert!(wake_lease.is_some());
+
+        // Verify that wlanix-software-sched-scan lease was taken and is active while held.
+        let calls = power_manager.calls.lock();
+        assert!(calls.contains(&"wlanix-software-sched-scan".to_string()));
+        drop(calls);
+        assert!(!power_manager.is_lease_dropped("wlanix-software-sched-scan"));
+
+        // Dropping the wake lease releases it.
+        drop(wake_lease);
+        assert!(power_manager.is_lease_dropped("wlanix-software-sched-scan"));
+    }
+
+    #[fuchsia::test]
+    fn test_handle_scheduled_scan_transactions_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
+        let telemetry_sender = TelemetrySender::new(telemetry_sender);
+        let (event_sender, mut event_receiver) = mpsc::unbounded();
+        let power_manager = Arc::new(TestPowerManager::new());
+        let iface = Arc::new(TestClientIface::new());
+
+        let (proxy, server) =
+            fidl::endpoints::create_proxy::<fidl_sme::ScheduledScanTransactionMarker>();
+        let (_, control_handle) = server.into_stream_and_control_handle();
+        let event_stream = proxy.take_event_stream();
+
+        let mut txn_fut = pin!(handle_scheduled_scan_transactions(
+            telemetry_sender,
+            event_sender,
+            power_manager.clone(),
+            event_stream,
+            1,
+            iface,
+        ));
+
+        assert_matches!(exec.run_until_stalled(&mut txn_fut), Poll::Pending);
+
+        // Send scheduled scan matches from SME with a wake lease baton
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        power_manager.watch_driver_lease(
+            sme_wake_lease_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        );
+        let vmo = wlan_common::scan::write_vmo(vec![fake_scan_result()]).unwrap();
+        control_handle
+            .send_on_scheduled_scan_matches_available(vmo, Some(sme_wake_lease))
+            .expect("failed to send event");
+
+        assert_matches!(exec.run_until_stalled(&mut txn_fut), Poll::Pending);
+
+        assert!(power_manager.was_driver_lease_alive_at_take(PROCESS_SCHED_SCAN_WAKE_LEASE));
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+
+        // Receive the event from event_receiver.
+        let event = event_receiver.try_recv().unwrap();
+        let (iface_id, wake_lease) = assert_matches!(
+            event,
+            ScheduledScanEvent::ResultsAvailable { iface_id, wake_lease } => (iface_id, wake_lease)
+        );
+        assert_eq!(iface_id, 1);
+        assert!(wake_lease.is_some());
+
+        // Verify that wlanix-process-sched-scan lease was taken and is active while held.
+        let calls = power_manager.calls.lock();
+        assert!(calls.contains(&PROCESS_SCHED_SCAN_WAKE_LEASE.to_string()));
+        drop(calls);
+        assert!(!power_manager.is_lease_dropped(PROCESS_SCHED_SCAN_WAKE_LEASE));
+
+        // Dropping the wake lease releases it.
+        drop(wake_lease);
+        assert!(power_manager.is_lease_dropped(PROCESS_SCHED_SCAN_WAKE_LEASE));
+    }
+
+    // Verifies that when a firmware-offloaded scheduled scan is stopped by the driver/firmware
+    // (closing the SME `ScheduledScanTransaction` stream), `on_firmware_scan_ended` acquires a
+    // `"wlanix-sched-scan-stopped"` wake lease and attaches it to `ScheduledScanEvent::Stopped`.
+    #[fuchsia::test]
+    fn test_firmware_scan_ended_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
+        let telemetry_sender = TelemetrySender::new(telemetry_sender);
+        let (event_sender, mut event_receiver) = mpsc::unbounded();
+        let power_manager = Arc::new(TestPowerManager::new());
+        let controller = Arc::new(ScheduledScanController::new(
+            telemetry_sender,
+            event_sender,
+            power_manager.clone(),
+        ));
+        let iface = Arc::new(TestClientIface::new());
+
+        let request = fidl_common::ScheduledScanRequest {
+            ssids: Some(vec![b"TestSSID".to_vec()]),
+            scan_plans: Some(vec![fidl_common::ScheduledScanPlan { interval: 40, iterations: 0 }]),
+            ..Default::default()
+        };
+
+        // Start a firmware scheduled scan so the transaction handler task is spawned.
+        let mut start_fut = pin!(controller.on_start_sched_scan(request, 1, iface.clone()));
+        assert_matches!(exec.run_until_stalled(&mut start_fut), Poll::Ready(Ok(())));
+
+        // Simulate firmware/driver stopping the scheduled scan by closing the SME transaction stream,
+        // then drive the executor so the spawned task runs `on_firmware_scan_ended`.
+        drop(iface.pno_transaction_handle.lock().take());
+        let _ = exec.run_until_stalled(&mut std::future::pending::<()>());
+
+        // Verify that `ScheduledScanEvent::Stopped` is emitted with a wake lease.
+        let event = event_receiver.try_recv().expect("Expected ScheduledScanEvent::Stopped");
+        let (iface_id, wake_lease) = assert_matches!(
+            event,
+            ScheduledScanEvent::Stopped { iface_id, wake_lease } => (iface_id, wake_lease)
+        );
+        assert_eq!(iface_id, 1);
+        assert!(wake_lease.is_some());
+
+        // Verify that the `"wlanix-sched-scan-stopped"` lease was taken and remains active until
+        // the event's `wake_lease` is dropped.
+        let calls = power_manager.calls.lock();
+        assert!(calls.contains(&"wlanix-sched-scan-stopped".to_string()));
+        drop(calls);
+        assert!(!power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
+
+        drop(wake_lease);
+        assert!(power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
+    }
+
+    // Verifies that when a software fallback scheduled scan terminates on error, the active
+    // `"wlanix-software-sched-scan"` wake lease is forwarded on `ScheduledScanEvent::Stopped`.
+    #[fuchsia::test]
+    fn test_software_scan_ended_forwards_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
+        let telemetry_sender = TelemetrySender::new(telemetry_sender);
+        let (event_sender, mut event_receiver) = mpsc::unbounded();
+        let power_manager = Arc::new(TestPowerManager::new());
+        let controller = Arc::new(ScheduledScanController::new(
+            telemetry_sender,
+            event_sender,
+            power_manager.clone(),
+        ));
+        let iface = Arc::new(TestClientIface::new());
+
+        // Seed the controller with an active software scheduled scan state for iface 1.
+        controller.states.lock().insert(
+            1,
+            ScheduledScanState::SoftwareScansActive {
+                request: fidl_common::ScheduledScanRequest::default(),
+                iface: iface as Arc<dyn ClientIface>,
+                task: fasync::Task::spawn(async {}),
+            },
+        );
+
+        // Pass a `"wlanix-software-sched-scan"` wake lease into `on_software_scan_ended` (as
+        // returned when `software_scheduled_scan_loop` exits on a `trigger_scan` error).
+        let lease =
+            exec.run_singlethreaded(power_manager.take_wake_lease("wlanix-software-sched-scan"));
+        let mut ended_fut = pin!(controller.on_software_scan_ended(1, lease));
+        assert_matches!(exec.run_until_stalled(&mut ended_fut), Poll::Ready(()));
+
+        // Verify that `ScheduledScanEvent::Stopped` carries the wake lease and keeps it alive
+        // until dropped.
+        let event = event_receiver.try_recv().expect("Expected ScheduledScanEvent::Stopped");
+        let (iface_id, wake_lease) = assert_matches!(
+            event,
+            ScheduledScanEvent::Stopped { iface_id, wake_lease } => (iface_id, wake_lease)
+        );
+        assert_eq!(iface_id, 1);
+        assert!(wake_lease.is_some());
+        assert!(!power_manager.is_lease_dropped("wlanix-software-sched-scan"));
+
+        drop(wake_lease);
+        assert!(power_manager.is_lease_dropped("wlanix-software-sched-scan"));
+    }
+
+    // Verifies that replacing an existing scheduled scan via `on_start_sched_scan` closes the old
+    // transaction without emitting `ScheduledScanEvent::Stopped`, and that stopping an active scan
+    // via `on_stop_sched_scan` acquires a `"wlanix-sched-scan-stopped"` wake lease and attaches it
+    // to `ScheduledScanEvent::Stopped`.
+    #[fuchsia::test]
+    fn test_client_stop_and_replace_sched_scan_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let (telemetry_sender, _telemetry_receiver) = mpsc::channel::<TelemetryEvent>(100);
+        let telemetry_sender = TelemetrySender::new(telemetry_sender);
+        let (event_sender, mut event_receiver) = mpsc::unbounded();
+        let power_manager = Arc::new(TestPowerManager::new());
+        let controller = Arc::new(ScheduledScanController::new(
+            telemetry_sender,
+            event_sender,
+            power_manager.clone(),
+        ));
+        let iface = Arc::new(TestClientIface::new());
+
+        let request = fidl_common::ScheduledScanRequest {
+            ssids: Some(vec![b"TestSSID".to_vec()]),
+            scan_plans: Some(vec![fidl_common::ScheduledScanPlan { interval: 40, iterations: 0 }]),
+            ..Default::default()
+        };
+
+        // 1. Start an initial firmware scheduled scan.
+        let mut start_fut_1 =
+            pin!(controller.on_start_sched_scan(request.clone(), 1, iface.clone()));
+        assert_matches!(exec.run_until_stalled(&mut start_fut_1), Poll::Ready(Ok(())));
+        assert!(event_receiver.try_recv().is_err());
+        let first_transaction =
+            iface.pno_transaction_handle.lock().take().expect("Expected first transaction");
+
+        // 2. Starting another scheduled scan on the same interface stops the previous one without
+        //    reporting `ScheduledScanEvent::Stopped` or acquiring a wake lease.
+        let mut start_fut_2 = pin!(controller.on_start_sched_scan(request, 1, iface));
+        assert_matches!(exec.run_until_stalled(&mut start_fut_2), Poll::Ready(Ok(())));
+        let mut first_transaction_closed = pin!(first_transaction.on_closed());
+        assert_matches!(exec.run_until_stalled(&mut first_transaction_closed), Poll::Ready(Ok(_)));
+        assert_matches!(
+            controller.states.lock().get(&1),
+            Some(ScheduledScanState::FirmwareScansActive { .. })
+        );
+        assert!(event_receiver.try_recv().is_err());
+        assert!(!power_manager.calls.lock().contains(&"wlanix-sched-scan-stopped".to_string()));
+
+        // 3. Explicitly stopping the active scan via `on_stop_sched_scan` emits
+        //    `ScheduledScanEvent::Stopped` with a wake lease.
+        let mut stop_fut = pin!(controller.on_stop_sched_scan(1));
+        assert_matches!(exec.run_until_stalled(&mut stop_fut), Poll::Ready(()));
+
+        let event = event_receiver.try_recv().expect("Expected Stopped event on stop request");
+        let (iface_id, wake_lease) = assert_matches!(
+            event,
+            ScheduledScanEvent::Stopped { iface_id, wake_lease } => (iface_id, wake_lease)
+        );
+        assert_eq!(iface_id, 1);
+        assert!(wake_lease.is_some());
+        assert!(!power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
+        drop(wake_lease);
+        assert!(power_manager.is_lease_dropped("wlanix-sched-scan-stopped"));
+
+        // 4. Stopping again when no scan is active emits no event.
+        let mut idle_stop_fut = pin!(controller.on_stop_sched_scan(1));
+        assert_matches!(exec.run_until_stalled(&mut idle_stop_fut), Poll::Ready(()));
+        assert!(event_receiver.try_recv().is_err());
+    }
+}

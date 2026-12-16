@@ -1,0 +1,37 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "bus-pci",
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { service: "fuchsia.hardware.pci.root.RootService" },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.pci.Service" },
+        { service: "fuchsia.hardware.pci.DebugService" },
+    ],
+    use: [
+        {
+            service: "fuchsia.hardware.pci.BoardConfiguration",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.pci.root.RootService" },
+        {
+            service: "fuchsia.hardware.pci.root.ConfigService",
+            availability: "optional",
+        },
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.pci.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.pci.DebugService",
+            from: "self",
+        },
+    ],
+}

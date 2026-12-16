@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "skill_linter_test",
+    srcs = [
+        "skill_linter.py",
+        "skill_linter_test.py",
+    ],
+    imports = ["."],
+    deps = ["//third_party/pyyaml:yaml"],
+)

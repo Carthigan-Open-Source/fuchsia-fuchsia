@@ -1,0 +1,146 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_library(
+    name = "headers",
+    hdrs = [
+        "cfi_unwinder.h",
+        "elf_module_cache.h",
+        "error.h",
+        "fp_unwinder.h",
+        "frame.h",
+        "loaded_elf_module.h",
+        "memory.h",
+        "module.h",
+        "platform.h",
+        "plt_unwinder.h",
+        "registers.h",
+        "scs_unwinder.h",
+        "sigreturn_unwinder.h",
+        "unwind.h",
+        "unwinder_base.h",
+    ] + select({
+        "@platforms//os:fuchsia": ["fuchsia.h"],
+        "@platforms//os:linux": ["linux.h"],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//src/developer/debug/debug_agent:__pkg__",
+        "//src/developer/debug/zxdb/client:__pkg__",
+    ],
+    deps = ["//sdk/lib/fit"],
+)
+
+# These headers are included from unit-tests and must be
+# exposed as a separate library for GN include checks.
+cc_library(
+    name = "internal_headers",
+    hdrs = [
+        "dwarf_expr.h",
+    ],
+    visibility = [":__pkg__"],
+    deps = [":headers"],
+)
+
+cc_library(
+    name = "unwinder",
+    srcs = [
+        "cfi_module.cc",
+        "cfi_module.h",
+        "cfi_parser.cc",
+        "cfi_parser.h",
+        "cfi_unwinder.cc",
+        "dwarf_expr.cc",
+        "elf_module_cache.cc",
+        "elf_utils.cc",
+        "elf_utils.h",
+        "error.cc",
+        "fp_unwinder.cc",
+        "loaded_elf_module.cc",
+        "memory.cc",
+        "module.cc",
+        "plt_unwinder.cc",
+        "registers.cc",
+        "scs_unwinder.cc",
+        "sigreturn_unwinder.cc",
+        "unwind.cc",
+        "unwinder_base.cc",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "fuchsia.cc",
+        ],
+        "@platforms//os:linux": [
+            "linux.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        ":internal_headers",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":headers",
+        "//zircon/third_party/ulib/safemath",
+        "@com_google_googletest//:gtest_prod",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "unwinder_tests_bin",
+    srcs = [
+        "dwarf_expr_unittest.cc",
+        "elf_module_cache_unittest.cc",
+        "loaded_elf_module_unittest.cc",
+        "memory_unittest.cc",
+        "unwinder_base_unittest.cc",
+    ],
+    # GN enables //build/config:default_frame_pointers by default.
+    # @bazel2gn:skip
+    copts = [
+        "-fno-omit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+    ],
+    gn_output_name = "unwinder_tests",
+    linkopts = ["-Wl,-z,stack-size=0x1000000"],
+    deps = [
+        ":internal_headers",
+        ":unwinder",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/unwinder/testing",
+        "//src/lib/unwinder/tests",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+host_test(
+    name = "unwinder_tests_host_test",
+    binary = ":unwinder_tests_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_unittest_component(
+    name = "unwinder_tests_component",
+    binary = ":unwinder_tests_bin",
+    component_name = "unwinder_tests",
+)
+
+fx_package(
+    name = "unwinder_tests",
+    test_components = [":unwinder_tests_component"],
+)
+
+fx_test(
+    name = "unwinder_tests_test",
+    package = ":unwinder_tests",
+)

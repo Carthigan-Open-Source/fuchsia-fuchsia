@@ -1,0 +1,13 @@
+Name: rules_python+
+URL: https://github.com/bazel-contrib/rules_python
+Version: 2.0.3
+Revision: sha256-JhD1e5NNxV0d8nKCkBmVGbEcxTUI3sNP1e8EJLy1AkI=
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+Non-License File: addlicense.sh
+Non-License File: examples/wheel/NOTICE
+
+Description:
+  Python rules for Bazel.

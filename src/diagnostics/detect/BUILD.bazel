@@ -1,0 +1,122 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/detect.core_shard.cml",
+        "meta/detect_user.root_shard.cml",
+        "meta/detect_userdebug.root_shard.cml",
+        "meta/detect.realm_shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+exports_files(
+    ["meta/detect.common_shard.cml"],
+    visibility = ["//src/diagnostics/detect/integration/target:__pkg__"],
+)
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/delay_tracker.rs",
+        "src/diagnostics.rs",
+        "src/lib.rs",
+        "src/snapshot.rs",
+        "src/test_invoker.rs",
+        "src/triage_shim.rs",
+    ],
+    crate_name = "detect",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:serde_derive",
+    ],
+    visibility = [
+        "//src/diagnostics/detect:__subpackages__",
+        "//src/diagnostics/launcher:__subpackages__",
+    ],
+    deps = [
+        ":triage-detect-config",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/rust/zx",
+        "//src/diagnostics/detect/fidl:fuchsia.diagnostics.test_rust",
+        "//src/diagnostics/lib/inspect-fetcher",
+        "//src/diagnostics/lib/triage",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/derive",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/injectable-time",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:glob",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json5",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Preserves the GN test binary name from `rustc_library(name = "detect", with_unit_tests = true)`.
+    crate_name = "detect_lib_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    # Fuchsia-only: `lib` depends on `//sdk/rust/zx` and FIDL bindings.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:maplit",
+        "//third_party/rust_crates/vendor:static_assertions",
+    ],
+)
+
+fx_component_manifest(
+    name = "triage-detect-manifest",
+    component_name = "triage-detect",
+    includes = [
+        "meta/detect.common_shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/triage_detect.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "triage-detect-config",
+    cm_label = ":triage-detect-manifest",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":triage-detect-manifest",
+    deps = [
+        "//src/diagnostics/launcher:bin_packaged",  # @bazel2gn:path_overwrite://src/diagnostics/launcher:bin
+    ],
+)
+
+fx_unittest_package(
+    name = "triage-detect-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":lib_test"],
+)

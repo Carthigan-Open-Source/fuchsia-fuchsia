@@ -1,0 +1,13 @@
+Name: vendor
+URL: https://go.googlesource.com/go
+Revision: b9ea6c23b8f3ebfc56c3525991b976b8681f6219
+Security Critical: no
+
+License: BSD-3-Clause
+License File: golang.org/x/crypto/LICENSE
+License File: golang.org/x/net/LICENSE
+License File: golang.org/x/sys/LICENSE
+License File: golang.org/x/text/LICENSE
+
+Description:
+  Go standard library and toolchain vendored dependencies.

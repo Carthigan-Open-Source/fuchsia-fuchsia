@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "devicetree",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = [
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/kernel/runner:__pkg__",
+    ],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/mapped-vmo",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "devicetree_test",
+    crate = ":devicetree",
+    # Sets only the GN output_name, which meta/devicetree_tests.cml runs.
+    crate_name = "devicetree_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "devicetree_test_packaged_bin",
+    testonly = True,
+    binary = ":devicetree_test",
+    binary_name = "devicetree_lib_test",
+)
+
+fx_component_manifest(
+    name = "devicetree-tests-manifest",
+    testonly = True,
+    component_name = "devicetree-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/devicetree_tests.cml",
+)
+
+fx_test_component(
+    name = "devicetree-tests-component",
+    compiled_manifest = ":devicetree-tests-manifest",
+    deps = [":devicetree_test_packaged_bin"],
+)
+
+fx_package(
+    name = "devicetree-tests-package",
+    package_name = "devicetree-tests",
+    test_components = [":devicetree-tests-component"],
+)
+
+fx_test(
+    name = "devicetree-tests",
+    package = ":devicetree-tests-package",
+)

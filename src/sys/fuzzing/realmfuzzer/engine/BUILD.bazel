@@ -1,0 +1,179 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "default.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    shard = "default.shard.cml",
+    visibility = ["//src/sys/fuzzing/realmfuzzer/tests:__pkg__"],
+)
+
+# Both the "real" and "test" engines used in fuzzers and fuzzer tests,
+# respectively, use the adapter-client code to connect to the fuzz target
+# adapter component.
+# Note: Fuchsia-only target matching platform-only deps and Zircon/FIDL headers.
+fx_cc_library(
+    name = "adapter-client",
+    testonly = True,
+    srcs = [
+        "adapter-client.cc",
+        "corpus.cc",
+    ],
+    hdrs = [
+        "adapter-client.h",
+        "corpus.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__subpackages__"],
+    deps = [
+        "//src/lib/fxl",
+        "//src/sys/fuzzing/common",
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+        "//zircon/system/ulib/sync",
+    ],
+    alwayslink = True,
+)
+
+# This source set is the core of the "real" engine and includes the coverage
+# processing and input mutation.
+# Note: Fuchsia-only target matching platform-only deps and Zircon/FIDL headers.
+fx_cc_library(
+    name = "engine-lib",
+    testonly = True,
+    srcs = [
+        "coverage-data.cc",
+        "coverage-data-provider-client.cc",
+        "module-pool.cc",
+        "module-proxy.cc",
+        "mutagen.cc",
+        "process-proxy.cc",
+        "runner.cc",
+    ],
+    hdrs = [
+        "coverage-data.h",
+        "coverage-data-provider-client.h",
+        "module-pool.h",
+        "module-proxy.h",
+        "mutagen.h",
+        "process-proxy.h",
+        "runner.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//third_party/github.com/simdutf/simdutf",
+        "//zircon/system/ulib/inspector",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__subpackages__"],
+    deps = [
+        ":adapter-client",
+        "//sdk/lib/fit",
+        "//src/lib/fxl",
+        "//src/sys/fuzzing/common",
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+        "//src/sys/fuzzing/libfuzzer:stats-lib",
+        "//src/sys/fuzzing/realmfuzzer/target:no_hooks",
+        "//zircon/system/ulib/sync",
+    ],
+    alwayslink = True,
+)
+
+# Note: Fuchsia-only target matching platform-only :engine-lib dependency.
+fx_cc_binary(
+    name = "engine-bin",
+    testonly = True,
+    srcs = ["engine-main.cc"],
+    gn_output_name = "realmfuzzer_engine",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer/tests:__pkg__"],
+    deps = [":engine-lib"],
+)
+
+# Tests and test support.
+
+# Note: Fuchsia-only target matching platform-only deps and Zircon/FIDL headers.
+fx_cc_library(
+    name = "testing",
+    testonly = True,
+    srcs = [
+        "process-proxy-test.cc",
+        "runner-test.cc",
+    ],
+    hdrs = [
+        "process-proxy-test.h",
+        "runner-test.h",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":engine-lib",
+        "//src/sys/fuzzing/common:runner-unittests",
+        "//src/sys/fuzzing/common/testing",
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+        "//src/sys/fuzzing/realmfuzzer/target:no_hooks",
+        "//src/sys/fuzzing/realmfuzzer/testing",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+# Note: Fuchsia-only target matching platform-only deps.
+fx_cc_library(
+    name = "unittests",
+    testonly = True,
+    srcs = [
+        "adapter-client-unittest.cc",
+        "corpus-unittest.cc",
+        "coverage-data-provider-client-unittest.cc",
+        "coverage-data-unittest.cc",
+        "module-pool-unittest.cc",
+        "module-proxy-unittest.cc",
+        "mutagen-unittest.cc",
+        "process-proxy-unittest.cc",
+        "runner-unittest.cc",
+    ],
+    # Launched at runtime as bin/realmfuzzer_test_target by testing/target.cc.
+    data = ["//src/sys/fuzzing/realmfuzzer/testing:test-target"],
+    implementation_deps = [
+        ":testing",
+        "//src/lib/files",
+        "//src/sys/fuzzing/common:runner-unittests",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__subpackages__"],
+    alwayslink = True,
+)
+
+# These unit tests emit fatal logs.
+# Note: Fuchsia-only target matching platform-only deps.
+fx_cc_library(
+    name = "fatal-unittests",
+    testonly = True,
+    srcs = [
+        "process-proxy-fatal-unittest.cc",
+        "runner-fatal-unittest.cc",
+    ],
+    # Launched at runtime as bin/realmfuzzer_test_target by testing/target.cc.
+    data = ["//src/sys/fuzzing/realmfuzzer/testing:test-target"],
+    implementation_deps = [
+        ":testing",
+        "//src/sys/fuzzing/common:runner-fatal-unittests",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__subpackages__"],
+    alwayslink = True,
+)

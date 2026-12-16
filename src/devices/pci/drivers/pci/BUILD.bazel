@@ -1,0 +1,123 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The userspace PCI bus driver uses this set, as well as the
+# automated tests.
+fx_cc_library(
+    name = "user_pci",
+    srcs = [
+        "allocation.cc",
+        "bridge.cc",
+        "bus.cc",
+        "bus_device_interface.cc",
+        "capabilities/msix.cc",
+        "composite.cc",
+        "config.cc",
+        "device.cc",
+        "device_caps.cc",
+        "device_irqs.cc",
+        "device_service.cc",
+        "upstream_node.cc",
+    ],
+    hdrs = [
+        "allocation.h",
+        "bar_info.h",
+        "bridge.h",
+        "bus.h",
+        "bus_device_interface.h",
+        "capabilities/msi.h",
+        "capabilities/msix.h",
+        "composite.h",
+        "config.h",
+        "device.h",
+        "ref_counted.h",
+        "root.h",
+        "upstream_node.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    implementation_deps = [
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
+        "//src/zircon/lib/zircon",
+    ],
+    visibility = ["//src/devices/pci/drivers/pci/test:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci.root:fuchsia.hardware.pci.root_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        # TODO(https://fxbug.dev/42109087): This shouldn't be here if the mmio code is actually
+        # used in the test too.  Anything using that needs to be separately
+        # compiled for the test using the mock version.
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/region-alloc",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+dml_outputs(
+    name = "pci-dml",
+    dml = "meta/pci.dml",
+    driver_name = "bus-pci",
+)
+
+driver_bind_bytecode(
+    name = "pci_bind",
+    bind_output = "bus-pci.bindbc",
+    dml = ":pci-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# bus-pci is used on boards that enable user space PCI support.
+cc_driver(
+    name = "bus-pci-driver",
+    srcs = [
+        # The driver needs bind glue, unlike tests.
+        "bind.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "bus-pci",
+    deps = [
+        ":user_pci",
+        "//sdk/lib/driver/component/cpp",
+    ],
+)
+
+driver_component(
+    name = "bus-pci",
+    component_name = "bus-pci",
+    dml = ":pci-dml",
+    deps = [
+        ":bus-pci-driver",
+        ":pci_bind",
+    ],
+)

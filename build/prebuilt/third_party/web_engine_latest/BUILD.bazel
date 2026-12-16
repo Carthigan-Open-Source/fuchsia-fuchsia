@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The 'canary' flavor of WebEngine, taken directly from CIPD.
+# See //manifests/third_party/chromium/chromium.
+cipd_prebuilt_file(
+    name = "arm64",
+    path = "//prebuilt/third_party/web_engine_latest/arch/arm64/web_engine.far",
+    visibility = ["//src/chromium:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "x64",
+    path = "//prebuilt/third_party/web_engine_latest/arch/x64/web_engine.far",
+    visibility = ["//src/chromium:__pkg__"],
+)

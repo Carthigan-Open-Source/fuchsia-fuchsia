@@ -1,0 +1,40 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "bin_bin",
+    srcs = ["hello_debian.cc"],
+    disable_instrumentation = True,
+    disable_syslog_backend = True,
+    gn_output_name = "hello_debian_cpp",
+    tags = ["manual"],
+)
+
+linux_resource(
+    name = "bin",
+    src = ":bin_bin",
+    dest = "data/tests/hello_debian_cpp",
+)
+
+fx_component_manifest(
+    name = "hello_debian_cpp_manifest",
+    component_name = "hello_debian_cpp",
+    manifest = "meta/hello_debian_cpp.cml",
+)
+
+fx_component(
+    name = "hello_debian_cpp",
+    compiled_manifest = ":hello_debian_cpp_manifest",
+    deps = [":bin"],
+)

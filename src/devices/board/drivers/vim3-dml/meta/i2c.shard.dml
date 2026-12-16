@@ -1,0 +1,121 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+    ],
+    children: [
+        {
+            name: "i2c-5000",
+            id: 0,
+            compatible: "amlogic,meson-axg-i2c",
+        },
+        {
+            name: "i2c-1c000",
+            id: 1,
+            compatible: "amlogic,meson-axg-i2c",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#i2c-5000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "i2c",
+                        address: "a311d_hw.I2C_AOBUS_BASE",
+                        size: 0x20,
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "primary",
+                        number: "a311d_hw.I2C_AO_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                ],
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#i2c-1c000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "i2c",
+                        address: "a311d_hw.EE_I2C_M3_BASE",
+                        size: 0x20,
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "primary",
+                        number: "a311d_hw.I2C_M3_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                ],
+            },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#i2c-5000",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOAO_2",
+                                call: {
+                                    pin_config: { function: "a311d_gpio.GPIOAO_2_M0_SCL_FN" },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOAO_3",
+                                call: {
+                                    pin_config: { function: "a311d_gpio.GPIOAO_3_M0_SDA_FN" },
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#i2c-1c000",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOA_15",
+                                call: {
+                                    pin_config: { function: "a311d_gpio.GPIOA_15_I2C_EE_M3_SCL_FN" },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOA_14",
+                                call: {
+                                    pin_config: { function: "a311d_gpio.GPIOA_14_I2C_EE_M3_SDA_FN" },
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    ],
+}

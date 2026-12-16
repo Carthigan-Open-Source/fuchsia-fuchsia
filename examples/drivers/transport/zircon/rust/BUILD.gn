@@ -1,0 +1,12 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Bridged in GN because //examples/drivers/transport/zircon:zircon still
+# consumes this package.
+bazel_fuchsia_package("pkg") {
+  bazel_config = "fuchsia_platform"
+  package_name = "zircon_transport_rust"
+}

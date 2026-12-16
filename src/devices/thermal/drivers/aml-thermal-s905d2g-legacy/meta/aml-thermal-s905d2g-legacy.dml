@@ -1,0 +1,79 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-thermal-s905d2g-legacy",
+    composite_name: "aml_thermal_pll",
+    program: {
+        compat: "driver/aml-thermal-s905d2g-legacy.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.thermal.Service" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,t931-thermal-pll" },
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            availability: "optional",
+        },
+        {
+            name: "pwm-big-cluster",
+            service: "fuchsia.hardware.pwm.Service",
+        },
+        {
+            name: "pwm-little-cluster",
+            service: "fuchsia.hardware.pwm.Service",
+            availability: "optional",
+        },
+        {
+            name: "sys-pll-div16",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "sys-cpu-div16",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "sys-pllb-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "sys-cpub-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "sys-cpu-big-clk",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "sys-cpu-little-clk",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.thermal.Service",
+            from: "self",
+        },
+    ],
+}

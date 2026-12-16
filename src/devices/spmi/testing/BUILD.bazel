@@ -1,0 +1,27 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_library(
+    name = "mock-spmi",
+    testonly = True,
+    hdrs = [
+        "include/lib/mock-spmi/mock-spmi.h",
+    ],
+    includes = [
+        "include",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/spmi/lib/hwreg-spmi/cpp:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.spmi:fuchsia.hardware.spmi_cpp",
+    ],
+)

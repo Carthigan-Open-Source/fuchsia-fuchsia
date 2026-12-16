@@ -1,0 +1,680 @@
+#!/usr/bin/env fuchsia-vendored-python
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Unit tests for top_build_wrap.py."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import pathlib
+import sys
+import tempfile
+import unittest
+from typing import Any, Mapping, Sequence
+from unittest import mock
+
+from build.resultstore import rsclient
+from build.scripts import python_subprocess, top_build_wrap
+from build.tui import build_tui_wrap
+
+
+class TopBuildWrapTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.tmp_path = pathlib.Path(self.temp_dir.name)
+        self.build_dir = self.tmp_path / "out" / "default"
+        self.build_dir.mkdir(parents=True)
+        self.log_dir = self.tmp_path / "logs"
+        self.log_dir.mkdir(parents=True)
+
+        self.profile_wrapper = str(
+            self.tmp_path / top_build_wrap._PROFILE_WRAPPER
+        )
+        self.profile_cmd = python_subprocess.cmd(
+            self.tmp_path, self.tmp_path / top_build_wrap._PROFILE_WRAPPER
+        )
+        self.reproxy_wrapper = str(
+            self.tmp_path / top_build_wrap._REPROXY_WRAPPER
+        )
+        self.reproxy_cmd = python_subprocess.cmd(
+            self.tmp_path, self.tmp_path / top_build_wrap._REPROXY_WRAPPER
+        )
+        self.rsproxy_wrapper = str(
+            self.tmp_path / top_build_wrap._RSPROXY_WRAPPER
+        )
+        self.rsproxy_cmd = python_subprocess.cmd(
+            self.tmp_path, self.tmp_path / top_build_wrap._RSPROXY_WRAPPER
+        )
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def tui_prefix(
+        self,
+        log_dir: pathlib.Path,
+        options: Sequence[str] = (),
+        verbose: bool = False,
+    ) -> list[str]:
+        """Helper to generate expected TUI prefix via build_tui_wrap."""
+        return list(
+            build_tui_wrap.generate_buildminder_prefix(
+                fuchsia_dir=self.tmp_path,
+                log_dir=log_dir,
+                buildminder_options=options,
+                verbose=verbose,
+            )
+        )
+
+    def make_context(
+        self, environ: Mapping[str, str] | None = None, **kwargs: Any
+    ) -> top_build_wrap.WrapContext:
+        """Helper to create a WrapContext with test defaults."""
+        defaults: dict[str, Any] = {
+            "build_dir": self.build_dir,
+            "log_dir": self.log_dir,
+        }
+        defaults.update(kwargs)
+        return top_build_wrap.WrapContext(
+            top_build_wrap.Config(**defaults),
+            environ=environ if environ is not None else {},
+            source_dir=self.tmp_path,
+        )
+
+    def run_dry_run(
+        self,
+        executable: Sequence[str],
+        source_dir: pathlib.Path,
+    ) -> str:
+        """Runs a dry-run invocation and returns stdout."""
+        cmd = list(executable) + [
+            "--dry-run",
+            "--build-dir",
+            str(self.build_dir),
+            "--log-dir",
+            str(self.log_dir),
+            "--",
+            "ninja",
+            "target",
+        ]
+        return python_subprocess.check_output(cmd, source_dir=source_dir)
+
+    def test_execution_env_returns_copy_of_environ(self) -> None:
+        base_env = {"FOO": "bar", "PATH": "/bin"}
+        context = self.make_context(environ=base_env)
+        env = context.execution_env()
+        self.assertEqual(env, base_env)
+        self.assertIsNot(env, base_env)
+
+    def test_execution_env_merges_layer_env(self) -> None:
+        base_env = {"FOO": "bar", "SHARED": "orig"}
+        context = self.make_context(environ=base_env)
+        mock_layer = top_build_wrap.FeatureLayer(
+            name="mock",
+            prefix=["mock-wrap"],
+            log_dir=self.log_dir,
+            env={"BAZ": "qux", "SHARED": "override"},
+        )
+        with mock.patch.object(
+            top_build_wrap.WrapContext,
+            "active_layers",
+            new_callable=mock.PropertyMock,
+            return_value=[mock_layer],
+        ):
+            env = context.execution_env()
+            self.assertEqual(
+                env,
+                {
+                    "FOO": "bar",
+                    "SHARED": "override",
+                    "BAZ": "qux",
+                },
+            )
+
+    def test_execution_env_inner_layer_overrides_outer_layer(self) -> None:
+        base_env = {"VAR": "base"}
+        context = self.make_context(environ=base_env)
+        outer_layer = top_build_wrap.FeatureLayer(
+            name="outer",
+            prefix=[],
+            log_dir=self.log_dir,
+            env={"VAR": "outer_val", "OUTER": "1"},
+        )
+        inner_layer = top_build_wrap.FeatureLayer(
+            name="inner",
+            prefix=[],
+            log_dir=self.log_dir,
+            env={"VAR": "inner_val", "INNER": "1"},
+        )
+        with mock.patch.object(
+            top_build_wrap.WrapContext,
+            "active_layers",
+            new_callable=mock.PropertyMock,
+            return_value=[outer_layer, inner_layer],
+        ):
+            env = context.execution_env()
+            self.assertEqual(env["VAR"], "inner_val")
+            self.assertEqual(env["OUTER"], "1")
+            self.assertEqual(env["INNER"], "1")
+
+    def test_all_layers_disabled_by_default(self) -> None:
+        context = self.make_context()
+        self.assertEqual(context.command_prefix(), [])
+        self.assertIsNone(context.tui)
+        self.assertIsNone(context.profile)
+        self.assertIsNone(context.rbe)
+        self.assertIsNone(context.resultstore)
+        self.assertIsNone(context.python_forkserver)
+        self.assertEqual(context.log_dir, self.log_dir)
+
+    def test_tui_enabled(self) -> None:
+        context = self.make_context(tui=True)
+        assert context.tui is not None
+        assert context.resultstore is not None
+        self.assertEqual(
+            context.command_prefix(),
+            self.tui_prefix(context.tui.log_dir, ["--print_failed_actions"])
+            + self.rsproxy_cmd
+            + [
+                "--auth-type",
+                "none",
+                "--log-dir",
+                str(context.resultstore.log_dir),
+                "--",
+            ],
+        )
+        self.assertEqual(context.tui.log_dir.name, top_build_wrap._TUI_LOGS_DIR)
+        self.assertEqual(
+            context.tui.artifacts, {"log_dir": context.tui.log_dir}
+        )
+
+    def test_tui_verbose(self) -> None:
+        context = self.make_context(tui=True, verbose=True)
+        assert context.tui is not None
+        self.assertEqual(
+            context.tui.prefix,
+            self.tui_prefix(
+                context.tui.log_dir,
+                ["--print_failed_actions"],
+                verbose=True,
+            ),
+        )
+
+    def test_tui_execution_env(self) -> None:
+        context = self.make_context(
+            tui=True, environ={"FOO": "bar", "PATH": "/bin"}
+        )
+        env = context.execution_env()
+        self.assertEqual(env["FOO"], "bar")
+        self.assertEqual(env[rsclient.ENV_FX_INTERNAL_BAZEL_BESPROXY], "1")
+        self.assertIn(str(self.tmp_path), env["PYTHONPATH"])
+        self.assertIn(str(pathlib.Path(sys.executable).parent), env["PATH"])
+
+    def test_summarize_failures_headless(self) -> None:
+        context = self.make_context(summarize_failures=True)
+        assert context.tui is not None
+        assert context.resultstore is not None
+        expected_report = (
+            context.log_dir / top_build_wrap.UNSUCCESSFUL_ACTIONS_REPORT_RELPATH
+        )
+        expected_summary = (
+            context.log_dir / top_build_wrap.FAILURE_SUMMARY_RELPATH
+        )
+        self.assertEqual(
+            context.command_prefix(),
+            self.tui_prefix(
+                context.tui.log_dir,
+                [
+                    "--print_failed_actions",
+                    "--headless",
+                    "--unsuccessful_actions_report",
+                    str(expected_report),
+                    "--write_failed_actions",
+                    str(expected_summary),
+                ],
+            )
+            + self.rsproxy_cmd
+            + [
+                "--auth-type",
+                "none",
+                "--log-dir",
+                str(context.resultstore.log_dir),
+                "--",
+            ],
+        )
+        self.assertEqual(
+            context.tui.artifacts,
+            {
+                "log_dir": context.tui.log_dir,
+                "unsuccessful_actions": expected_report,
+                "failure_summary": expected_summary,
+            },
+        )
+
+    def test_summarize_failures_interactive(self) -> None:
+        context = self.make_context(tui=True, summarize_failures=True)
+        assert context.tui is not None
+        expected_report = (
+            context.log_dir / top_build_wrap.UNSUCCESSFUL_ACTIONS_REPORT_RELPATH
+        )
+        expected_summary = (
+            context.log_dir / top_build_wrap.FAILURE_SUMMARY_RELPATH
+        )
+        prefix = context.command_prefix()
+        self.assertEqual(prefix[: len(context.tui.prefix)], context.tui.prefix)
+        self.assertIn("--print_failed_actions", prefix)
+        self.assertIn("--unsuccessful_actions_report", prefix)
+        self.assertIn(str(expected_report), prefix)
+        self.assertIn("--write_failed_actions", prefix)
+        self.assertIn(str(expected_summary), prefix)
+        self.assertNotIn("--headless", prefix)
+        self.assertEqual(
+            context.tui.artifacts["unsuccessful_actions"], expected_report
+        )
+        self.assertEqual(
+            context.tui.artifacts["failure_summary"],
+            expected_summary,
+        )
+
+    def test_profile_enabled(self) -> None:
+        cache_file = self.build_dir / "hardware_profile.cache.json"
+        cache_file.write_text('{"cpu": "x64"}\n', encoding="utf-8")
+
+        context = self.make_context(
+            collect_system_profile=True, enable_resultstore=True
+        )
+        assert context.profile is not None
+        prefix = context.command_prefix()
+
+        expected_profile_log = context.profile.artifacts["system_profile"]
+        expected_hw_log = context.profile.artifacts["hardware_profile"]
+        self.assertTrue(expected_hw_log.exists())
+        self.assertEqual(
+            expected_hw_log.read_text(encoding="utf-8"), '{"cpu": "x64"}\n'
+        )
+
+        self.assertIn(self.profile_wrapper, prefix)
+        self.assertIn(str(expected_profile_log), prefix)
+        self.assertIn(str(expected_hw_log), prefix)
+
+    def test_profile_artifacts(self) -> None:
+        cache_file = self.build_dir / "hardware_profile.cache.json"
+        cache_file.write_text("{}", encoding="utf-8")
+
+        context = self.make_context(collect_system_profile=True)
+        layer = context.profile
+        assert layer is not None
+        assert layer.log_dir is not None
+        self.assertEqual(layer.log_dir.name, top_build_wrap._BUILD_PROFILE_DIR)
+        expected_sys_log = layer.artifacts["system_profile"]
+        expected_hw_log = layer.artifacts["hardware_profile"]
+        self.assertEqual(expected_sys_log.name, "system_profile.json")
+        self.assertEqual(expected_hw_log.name, "hardware_profile.json")
+        self.assertEqual(
+            layer.prefix,
+            self.profile_cmd
+            + [
+                "--system-log",
+                str(expected_sys_log),
+                "--",
+            ],
+        )
+        self.assertEqual(
+            layer.post_build_uploads, [expected_sys_log, expected_hw_log]
+        )
+
+    def test_python_forkserver_enabled(self) -> None:
+        context = self.make_context(python_forkserver=True, verbose=True)
+        layer = context.python_forkserver
+        assert layer is not None
+        self.assertEqual(
+            layer.log_dir,
+            self.log_dir / top_build_wrap._PYTHON_FORKSERVER_LOGS_DIR,
+        )
+        self.assertEqual(
+            context.command_prefix(),
+            python_subprocess.cmd(
+                self.tmp_path,
+                self.tmp_path / top_build_wrap._PYTHON_FORKSERVER_WRAPPER,
+                "--build-dir",
+                str(self.build_dir),
+                "--logdir",
+                str(layer.log_dir),
+                "--verbose",
+                "--",
+            ),
+        )
+        self.assertEqual(
+            layer.artifacts["stats"].name, "python_forkserver.stats.json"
+        )
+        self.assertSequenceEqual(
+            layer.post_build_uploads,
+            (layer.artifacts["log"], layer.artifacts["stats"]),
+        )
+
+    def test_python_forkserver_with_resultstore(self) -> None:
+        context = self.make_context(
+            python_forkserver=True,
+            enable_resultstore=True,
+        )
+        assert context.python_forkserver is not None
+        assert context.resultstore is not None
+        prefix = context.command_prefix()
+
+        self.assertIn(str(context.python_forkserver.artifacts["log"]), prefix)
+        self.assertIn(str(context.python_forkserver.artifacts["stats"]), prefix)
+        self.assertIn(
+            context.python_forkserver.artifacts["log"],
+            context.resultstore.post_build_uploads,
+        )
+        self.assertIn(
+            context.python_forkserver.artifacts["stats"],
+            context.resultstore.post_build_uploads,
+        )
+
+    def test_python_forkserver_is_innermost(self) -> None:
+        context = self.make_context(
+            python_forkserver=True, needs_reproxy_rbe=True
+        )
+        names = [layer.name for layer in context.active_layers]
+        self.assertEqual(names[-2:], ["rbe", "python_forkserver"])
+
+    def test_rbe_enabled_without_resultstore(self) -> None:
+        context = self.make_context(
+            needs_reproxy_rbe=True,
+            enable_resultstore=False,
+            rbe_auth_type="oauth",
+            reproxy_cfgs=[pathlib.Path("/path/to/reproxy.cfg")],
+        )
+        prefix = context.command_prefix()
+
+        self.assertIn(self.reproxy_wrapper, prefix)
+        self.assertIn("--logdir", prefix)
+        assert context.rbe is not None
+        self.assertIn(str(context.rbe.log_dir), prefix)
+        self.assertIn("--tmpdir", prefix)
+        self.assertIn(
+            top_build_wrap._REPROXY_TMPDIRS_DIR,
+            prefix[prefix.index("--tmpdir") + 1],
+        )
+        self.assertIn("--auth-type", prefix)
+        self.assertIn("oauth", prefix)
+        self.assertIn("--cfg", prefix)
+        self.assertIn("/path/to/reproxy.cfg", prefix)
+        self.assertIn("--async_reproxy_termination", prefix)
+        self.assertNotIn(self.rsproxy_wrapper, prefix)
+
+    def test_rbe_enabled_with_resultstore(self) -> None:
+        context = self.make_context(
+            needs_reproxy_rbe=True,
+            enable_resultstore=True,
+        )
+        assert context.rbe is not None
+        prefix = context.command_prefix()
+
+        self.assertIn(self.reproxy_wrapper, prefix)
+        self.assertIn(self.rsproxy_wrapper, prefix)
+        self.assertNotIn("--async_reproxy_termination", prefix)
+
+        self.assertIn(str(context.rbe.artifacts["metrics"]), prefix)
+        self.assertIn(str(context.rbe.artifacts["rrpl"]), prefix)
+
+    def test_rbe_artifacts(self) -> None:
+        context = self.make_context(
+            needs_reproxy_rbe=True,
+            rbe_auth_type="machine",
+            use_machine_credentials=True,
+            enable_resultstore=False,
+        )
+        layer = context.rbe
+        self.assertIsNotNone(layer)
+        assert layer is not None
+        self.assertEqual(layer.log_dir.name, top_build_wrap._REPROXY_LOGS_DIR)
+        metrics_file = layer.artifacts["metrics"]
+        rrpl_file = layer.artifacts["rrpl"]
+        self.assertEqual(metrics_file.name, "rbe_metrics.txt")
+        self.assertEqual(rrpl_file.name, "reproxy.rrpl")
+        reproxy_tmpdir = (
+            self.build_dir
+            / top_build_wrap._REPROXY_TMPDIRS_DIR
+            / self.log_dir.name
+        )
+        self.assertEqual(
+            layer.prefix,
+            self.reproxy_cmd
+            + [
+                "--logdir",
+                str(layer.log_dir),
+                "--tmpdir",
+                str(reproxy_tmpdir),
+                "--auth-type",
+                "machine",
+                "--use-machine-credentials",
+                "--async_reproxy_termination",
+                "--",
+            ],
+        )
+        self.assertEqual(
+            layer.post_build_uploads,
+            [metrics_file, rrpl_file],
+        )
+
+    def test_resultstore_uploads(self) -> None:
+        context = self.make_context(
+            enable_resultstore=True,
+            resultstore_auth_type="auto",
+            pre_build_uploads=[pathlib.Path("/path/pre.txt")],
+            post_build_uploads=[pathlib.Path("/path/post.txt")],
+        )
+        layer = context.resultstore
+        self.assertIsNotNone(layer)
+        assert layer is not None
+        self.assertEqual(
+            layer.log_dir.name,
+            top_build_wrap._RSPROXY_LOGS_DIR,
+        )
+        self.assertEqual(layer.artifacts, {"log_dir": layer.log_dir})
+        self.assertEqual(
+            layer.prefix,
+            self.rsproxy_cmd
+            + [
+                "--auth-type",
+                "auto",
+                "--log-dir",
+                str(layer.log_dir),
+                "--pre_build_uploads",
+                "/path/pre.txt",
+                "--post_build_uploads",
+                "/path/post.txt",
+                "--",
+            ],
+        )
+
+    def test_wrapper_stack_order(self) -> None:
+        cache_file = self.build_dir / "hardware_profile.cache.json"
+        cache_file.write_text("{}", encoding="utf-8")
+
+        context = self.make_context(
+            tui=True,
+            enable_resultstore=True,
+            collect_system_profile=True,
+            needs_reproxy_rbe=True,
+        )
+        assert context.tui is not None
+        prefix = context.command_prefix()
+
+        tui_idx = prefix.index(context.tui.prefix[0])
+        rsproxy_idx = prefix.index(self.rsproxy_wrapper)
+        profile_idx = prefix.index(self.profile_wrapper)
+        reproxy_idx = prefix.index(self.reproxy_wrapper)
+
+        self.assertLess(tui_idx, rsproxy_idx)
+        self.assertLess(rsproxy_idx, profile_idx)
+        self.assertLess(profile_idx, reproxy_idx)
+
+    def test_resolve_log_dir_explicit(self) -> None:
+        config = top_build_wrap.Config(
+            build_dir=self.build_dir,
+            log_dir=self.log_dir,
+        )
+        resolved = top_build_wrap.resolve_log_dir(config, self.tmp_path)
+        self.assertEqual(resolved, self.log_dir)
+
+    def test_resolve_log_dir_generates_default(self) -> None:
+        config = top_build_wrap.Config(build_dir=self.build_dir)
+        resolved = top_build_wrap.resolve_log_dir(config, self.tmp_path)
+        self.assertTrue(resolved.exists())
+        self.assertEqual(resolved.parent.name, self.build_dir.name)
+        self.assertEqual(resolved.parent.parent.name, "_build_logs")
+
+    def test_parse_args(self) -> None:
+        argv = [
+            "--build-dir",
+            str(self.build_dir),
+            "--log-dir",
+            str(self.log_dir),
+            "--rbe=1",
+            "--resultstore=all",
+            "--summarize-failures",
+            "--tui=0",
+            "--verbose",
+            "--dry-run",
+            "--",
+            "ninja",
+            "-j",
+            "32",
+        ]
+        config, command = top_build_wrap.parse_args(argv)
+        self.assertIsNotNone(config)
+        assert config is not None
+        self.assertEqual(config.build_dir, self.build_dir)
+        self.assertEqual(config.log_dir, self.log_dir)
+        self.assertTrue(config.needs_reproxy_rbe)
+        self.assertTrue(config.enable_resultstore)
+        self.assertTrue(config.summarize_failures)
+        self.assertFalse(config.tui)
+        self.assertTrue(config.verbose)
+        self.assertTrue(config.dry_run)
+        self.assertEqual(command, ["ninja", "-j", "32"])
+
+    def test_parse_args_no_summarize_failures(self) -> None:
+        argv = [
+            "--build-dir",
+            str(self.build_dir),
+            "--no-summarize-failures",
+            "--",
+            "ninja",
+        ]
+        config, command = top_build_wrap.parse_args(argv)
+        self.assertIsNotNone(config)
+        assert config is not None
+        self.assertFalse(config.summarize_failures)
+
+    def test_property_access_is_side_effect_free(self) -> None:
+        context = self.make_context(
+            collect_system_profile=True,
+            needs_reproxy_rbe=True,
+        )
+        # Inspecting properties before setup() or command_prefix() should not create directories
+        self.assertFalse(
+            (self.log_dir / top_build_wrap._BUILD_PROFILE_DIR).exists()
+        )
+        self.assertFalse(
+            (self.log_dir / top_build_wrap._REPROXY_LOGS_DIR).exists()
+        )
+        assert context.profile is not None
+        assert context.rbe is not None
+        _ = context.profile.artifacts
+        _ = context.rbe.log_dir
+        self.assertFalse(
+            (self.log_dir / top_build_wrap._BUILD_PROFILE_DIR).exists()
+        )
+        self.assertFalse(
+            (self.log_dir / top_build_wrap._REPROXY_LOGS_DIR).exists()
+        )
+
+    def test_parse_args_auth_types(self) -> None:
+        argv = [
+            "--build-dir",
+            str(self.build_dir),
+            "--rbe-auth-type",
+            "machine",
+            "--resultstore-auth-type",
+            "oauth",
+            "--",
+            "ninja",
+        ]
+        config, command = top_build_wrap.parse_args(argv)
+        assert config is not None
+        self.assertEqual(config.rbe_auth_type, "machine")
+        self.assertEqual(config.resultstore_auth_type, "oauth")
+
+    def test_parse_args_invalid_argument_raises_argument_error(self) -> None:
+        with self.assertRaises(argparse.ArgumentError):
+            top_build_wrap.parse_args(["--profile=invalid", "--", "ninja"])
+
+    def test_parse_args_missing_build_dir(self) -> None:
+        with self.assertRaises(ValueError):
+            top_build_wrap.parse_args(["--", "ninja"])
+
+    def test_parse_args_missing_command(self) -> None:
+        with self.assertRaises(ValueError):
+            top_build_wrap.parse_args(["--build-dir", str(self.build_dir)])
+
+    def test_parse_args_help_returns_none(self) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            config, command = top_build_wrap.parse_args(["--help"])
+        self.assertIsNone(config)
+        self.assertEqual(command, [])
+
+    def test_str_to_bool(self) -> None:
+        self.assertTrue(top_build_wrap._str_to_bool("1"))
+        self.assertTrue(top_build_wrap._str_to_bool("true"))
+        self.assertTrue(top_build_wrap._str_to_bool("yes"))
+        self.assertFalse(top_build_wrap._str_to_bool("0"))
+        self.assertFalse(top_build_wrap._str_to_bool("false"))
+        self.assertFalse(top_build_wrap._str_to_bool("no"))
+        self.assertFalse(top_build_wrap._str_to_bool(""))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            top_build_wrap._str_to_bool("ninja")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            top_build_wrap._str_to_bool("invalid")
+
+    def test_parse_resultstore_mode(self) -> None:
+        for val in ("all", "ninja", "bazel", "1", "true", "yes"):
+            self.assertTrue(top_build_wrap._parse_resultstore_mode(val))
+        for val in ("none", "0", "false", "no", ""):
+            self.assertFalse(top_build_wrap._parse_resultstore_mode(val))
+        with self.assertRaises(argparse.ArgumentTypeError):
+            top_build_wrap._parse_resultstore_mode("invalid")
+
+    def test_standalone_cli_dry_run(self) -> None:
+        script_path = pathlib.Path(top_build_wrap.__file__).absolute()
+        stdout = self.run_dry_run(
+            [sys.executable, "-S", str(script_path)],
+            source_dir=script_path.parent.parent.parent,
+        )
+        self.assertEqual(stdout, "ninja target")
+
+    @mock.patch("os.execvpe")
+    def test_main_delegates_to_execvpe(self, mock_execvpe: mock.Mock) -> None:
+        argv = [
+            "--build-dir",
+            str(self.build_dir),
+            "--log-dir",
+            str(self.log_dir),
+            "--",
+            "ninja",
+            "target",
+        ]
+        top_build_wrap.main(argv, {})
+        mock_execvpe.assert_called_once_with(
+            "ninja", ["ninja", "target"], mock.ANY
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

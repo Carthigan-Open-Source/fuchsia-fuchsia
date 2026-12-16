@@ -1,0 +1,13 @@
+Name: rapidjson
+URL: https://fuchsia.googlesource.com/third_party/rapidjson
+Version: 1.1.0
+Revision: a8bf9c8352dc5791585438a2909624489eaf981c
+Security Critical: yes
+
+License: BSD-3-Clause, MIT
+License File: LICENSE
+License File: contrib/natvis/LICENSE
+License File: license.txt
+
+Description:
+  A fast JSON parser/generator for C++ with both SAX/DOM style API.

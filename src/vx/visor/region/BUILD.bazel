@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Runtime-page-size-aware guarded Zircon VMO/VMAR region allocator."""
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "visor_region",
+    srcs = ["src/lib.rs"],
+    crate_name = "visor_region",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = ["//src/vx:__subpackages__"],
+    deps = [
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+alias(
+    name = "region",
+    actual = ":visor_region",
+    visibility = ["//src/vx:__subpackages__"],
+)
+
+host_rustc_test(
+    name = "visor_region_test",
+    srcs = ["tests/host_unit_test.rs"],
+    crate_root = "tests/host_unit_test.rs",
+    edition = "2024",
+    deps = [
+        ":visor_region",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
+)

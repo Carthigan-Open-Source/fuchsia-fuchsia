@@ -1,0 +1,185 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Testing Metadata Input",
+    "description": "Schema for TESTING.json5 files used for testing metadata collection.",
+    "type": "object",
+    "definitions": {
+        "noDotPathComponent": {
+            "description": "Rejects any string containing a '.' or '..' path component.",
+            "not": {
+                "pattern": "(^|/)\\.{1,2}(/|$)"
+            }
+        },
+        "noReservedLabelSegment": {
+            "description": "Rejects any label containing a '.', '..', or '...' path or target segment.",
+            "not": {
+                "pattern": "(^|/|:)\\.{1,3}(/|:|$)"
+            }
+        },
+        "noReservedPatternPrefixSegment": {
+            "description": "Rejects any recursive pattern containing a '.', '..', or '...' segment before the trailing '...'.",
+            "not": {
+                "pattern": "(^|/)\\.{1,3}/"
+            }
+        },
+        "relativeGlob": {
+            "description": "A glob relative to the directory containing the TESTING.json5 file.",
+            "type": "string",
+            "pattern": "^([^/]+/)*[^/]+$",
+            "allOf": [
+                {
+                    "$ref": "#/definitions/noDotPathComponent"
+                }
+            ]
+        },
+        "absoluteGlob": {
+            "description": "A glob relative to the source root, starting with '//'.",
+            "type": "string",
+            "pattern": "^//([^/]+/)*[^/]+$",
+            "allOf": [
+                {
+                    "$ref": "#/definitions/noDotPathComponent"
+                }
+            ]
+        },
+        "targetLabel": {
+            "description": "A GN or Bazel test label without a toolchain suffix or repository prefix. Relative labels must contain ':'.",
+            "type": "string",
+            "pattern": "^(//(:[^/:()\\s]+(/[^/:()\\s]+)*|[^/@:()\\s][^/:()\\s]*(/[^/:()\\s]+)*(:[^/:()\\s]+(/[^/:()\\s]+)*)?)|([^/@:()\\s][^/:()\\s]*(/[^/:()\\s]+)*)?:[^/:()\\s]+(/[^/:()\\s]+)*)$",
+            "allOf": [
+                {
+                    "$ref": "#/definitions/noReservedLabelSegment"
+                }
+            ]
+        },
+        "recursiveTargetPattern": {
+            "description": "A recursive Bazel target pattern ending in '...' (e.g. '//src/foo/...', '...', 'subdir/...').",
+            "type": "string",
+            "pattern": "^(//)?([^/@:()\\s][^/:()\\s]*(/[^/:()\\s]+)*/)?\\.\\.\\.$",
+            "allOf": [
+                {
+                    "$ref": "#/definitions/noReservedPatternPrefixSegment"
+                }
+            ]
+        },
+        "presubmitTest": {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/relativeGlob"
+                    },
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "default": [
+                        "**"
+                    ],
+                    "description": "Globs, relative to the directory containing this TESTING.json5 file, of changed files that trigger these tests."
+                },
+                "external_paths": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/absoluteGlob"
+                    },
+                    "uniqueItems": true,
+                    "default": [],
+                    "description": "Globs, relative to the source root and starting with '//', of changed files outside this directory that trigger these tests."
+                },
+                "exclude_paths": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/definitions/relativeGlob"
+                            },
+                            {
+                                "$ref": "#/definitions/absoluteGlob"
+                            }
+                        ]
+                    },
+                    "uniqueItems": true,
+                    "default": [
+                        "**/*.md",
+                        "**/OWNERS",
+                        "**/TESTING.json5"
+                    ],
+                    "description": "Globs of changed files that never trigger these tests, even if matched by paths or external_paths. Setting this field replaces the default list."
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/definitions/targetLabel"
+                            },
+                            {
+                                "$ref": "#/definitions/recursiveTargetPattern"
+                            }
+                        ]
+                    },
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "description": "GN or Bazel test labels without a toolchain suffix, or recursive Bazel patterns ('//path/...', '...', 'subdir/...'). Labels may be absolute ('//path:name', '//path') or relative with a colon (':name', 'subdir:name') relative to the directory of the TESTING.json5 file that declares them, including when the entry is inherited by a subdirectory. Matched against the source_label of entries in tests.json. Labels naming a GN group() and recursive Bazel patterns are expanded to all matching tests. Each test runs in all the environments declared for it in the build."
+                }
+            },
+            "required": [
+                "targets"
+            ],
+            "additionalProperties": false
+        }
+    },
+    "properties": {
+        "coverage": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "The high-level category of coverage."
+                },
+                "subcategory": {
+                    "type": "string",
+                    "description": "The specific subcategory of coverage."
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Tags associated with the coverage."
+                },
+                "inherit_tags": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether to inherit tags from parent directories. If true, tags from parent directories are prepended to the tags listed. Default is true."
+                }
+            },
+            "additionalProperties": false
+        },
+        "presubmit": {
+            "type": "object",
+            "properties": {
+                "team": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Name of the team that owns these tests. Team names are mapped to their configuration out of band. Inherited from the nearest ancestor if unset."
+                },
+                "inherit_tests": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether to inherit presubmit tests from parent directories. If true, tests from parent directories are added to the tests listed. Default is true."
+                },
+                "tests": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/presubmitTest"
+                    },
+                    "description": "Tests to run in presubmit when matching files change."
+                }
+            },
+            "additionalProperties": false,
+            "description": "Presubmit test declarations. Experimental: the format, defaults and validation rules are subject to change until this section is stabilized."
+        }
+    },
+    "additionalProperties": false
+}

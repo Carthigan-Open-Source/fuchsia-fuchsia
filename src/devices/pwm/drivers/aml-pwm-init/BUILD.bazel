@@ -1,0 +1,119 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-pwm-init-dml",
+    dml = "meta/aml-pwm-init.dml",
+    driver_name = "aml-pwm-init",
+)
+
+driver_bind_bytecode(
+    name = "aml-pwm-init-bind",
+    bind_output = "aml-pwm-init.bindbc",
+    dml = ":aml-pwm-init-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+# aml-pwm-init.h is private to the driver loadable module; clear `public` so
+# private `deps` do not fail strict include checking.
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "aml-pwm-init-driver",
+    srcs = [
+        "aml-pwm-init.cc",
+        "aml-pwm-init.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "aml-pwm-init",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+)
+
+driver_component(
+    name = "aml-pwm-init-component",
+    component_name = "aml-pwm-init",
+    dml = ":aml-pwm-init-dml",
+    deps = [
+        ":aml-pwm-init-bind",
+        ":aml-pwm-init-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-pwm-init",
+    archive = "@gn_targets//src/devices/pwm/drivers/aml-pwm-init:package",
+    drivers = [
+        "meta/aml-pwm-init.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# aml-pwm-init.h is private to the unit-test executable; clear `public` so
+# private `deps` do not fail strict include checking.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "aml-pwm-init-test-bin",
+    srcs = [
+        "aml-pwm-init.cc",
+        "aml-pwm-init.h",
+        "aml-pwm-init-test.cc",
+    ],
+    gn_output_name = "aml-pwm-init-test",
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/lib/amlogic",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/mock-function",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-pwm-init-test",
+    unit_tests = [":aml-pwm-init-test-bin"],
+)

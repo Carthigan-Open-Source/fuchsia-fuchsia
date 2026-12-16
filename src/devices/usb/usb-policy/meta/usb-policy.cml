@@ -1,0 +1,60 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/usb-policy",
+    },
+    capabilities: [
+        {
+            protocol: [
+                "fuchsia.usb.policy.Configuration",
+                "fuchsia.usb.policy.Health",
+                "fuchsia.usb.policy.PolicyProvider",
+            ],
+        },
+    ],
+    use: [
+        {
+            service: [
+                "fuchsia.hardware.usb.peripheral.Service",
+                "fuchsia.hardware.usb.policy.Service",
+            ],
+        },
+        {
+            service: [
+                "fuchsia.hardware.power.charger.DebugService",
+                "fuchsia.hardware.power.usb.DebugService",
+                "fuchsia.hardware.usb.policy.RoleService",
+            ],
+            availability: "optional",
+        },
+        {
+            protocol: [
+                "fuchsia.diagnostics.ArchiveAccessor",
+                "fuchsia.hwinfo.Device",
+                "fuchsia.power.system.ActivityGovernor",
+                "fuchsia.time.alarms.WakeAlarms",
+            ],
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            protocol: [
+                "fuchsia.usb.policy.Configuration",
+                "fuchsia.usb.policy.Health",
+                "fuchsia.usb.policy.PolicyProvider",
+            ],
+            from: "self",
+        },
+    ],
+    facets: {
+        "fuchsia.dash.launcher-tool-urls": [ "fuchsia-pkg://fuchsia.com/usb-cli" ],
+    },
+}

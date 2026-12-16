@@ -1,0 +1,80 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This must not be testonly so that we can include it into non-testonly product
+# and board definitions.
+#
+# In this example we include this test as both a regular fuchsia test inside a
+# core based test realm, as well as through a bootfs packaged test to run under
+# a bootstrap test realm.
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    gn_output_name = "power-system-integration-example-test",
+    deps = [
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async_patterns/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl/test:gtest_main_no_testonly",
+        "//src/power/testing/system-integration/util",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "test_packaged",
+    testonly = True,
+    binary = ":test",
+    binary_name = "power-system-integration-example-test",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "power_system_integration_example_test",
+    includes = [
+        "//src/power/testing/system-integration/meta:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    test_type = "driver_system",
+    deps = [":test_packaged"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "power_system_integration_example_test_pkg",
+    testonly = True,
+    components = ["//src/power/testing/system-integration/example/test-driver:component"],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "pkg_test",
+    package = ":pkg",
+)

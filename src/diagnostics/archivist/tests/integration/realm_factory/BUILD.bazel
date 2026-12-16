@@ -1,0 +1,148 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = [
+        "src/main.rs",
+        "src/realm_factory.rs",
+    ],
+    crate_name = "archivist_realm_factory",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/fidl/fuchsia.diagnostics.host:fuchsia.diagnostics.host_rust",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+        "//src/diagnostics/archivist/tests/integration/realm_factory/fidl:fuchsia.archivist.test_rust",
+        "//src/lib/diagnostics/data/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/cm_rust",
+        "//src/testing/realm_proxy",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "archivist_realm_factory",
+)
+
+fx_component_manifest(
+    name = "archivist_realm_factory_manifest",
+    testonly = True,
+    component_name = "realm_factory",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/realm_factory.cml",
+)
+
+fx_component(
+    name = "archivist_realm_factory_component",
+    testonly = True,
+    compiled_manifest = ":archivist_realm_factory_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "archivist_manifest",
+    testonly = True,
+    component_name = "archivist",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/diagnostics/archivist:meta/common.shard",
+        "//src/diagnostics/archivist:meta/embedded_config_capabilities.shard",
+    ],
+    manifest = "meta/archivist.cml",
+    restricted_features = ["dynamic_dictionaries"],
+)
+
+fx_component(
+    name = "archivist_component",
+    testonly = True,
+    compiled_manifest = ":archivist_manifest",
+    deps = ["//src/diagnostics/archivist:bin_packaged"],
+)
+
+resource(
+    name = "default_pipelines",
+    src = "configs/pipelines/noop",
+    dest = "data/config/pipelines/default/feedback/noop",
+)
+
+resource(
+    name = "filter_feedback",
+    src = "configs/pipelines/static_selectors.cfg",
+    dest = "data/config/pipelines/feedback_filtered/feedback/static_selectors.cfg",
+)
+
+resource(
+    name = "do_not_filter_feedback",
+    src = "configs/pipelines/DISABLE_FILTERING.txt",
+    dest = "data/config/pipelines/feedback_filtering_disabled/feedback/DISABLE_FILTERING.txt",
+)
+
+resource(
+    name = "filter_lowpan",
+    src = "configs/pipelines/static_selectors.cfg",
+    dest = "data/config/pipelines/lowpan_filtered/lowpan/static_selectors.cfg",
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "archivist_realm_factory",
+    testonly = True,
+    components = [
+        ":archivist_component",
+        ":archivist_realm_factory_component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        ":default_pipelines",
+        ":do_not_filter_feedback",
+        ":filter_feedback",
+        ":filter_lowpan",
+    ],
+    subpackages = [
+        # The puppet is subpackaged instead of included locally because the inspect
+        # data for a package-local child component contains an unstable
+        # `metadata.component_url` property that gets overwritten by realm builder,
+        # whereas the inspect data for a subpackaged component uses a stable,
+        # relative URL for this property.
+        "//src/diagnostics/archivist/tests/integration/realm_factory/puppet",
+        "//src/diagnostics/archivist/tests/integration/realm_factory/stop_watcher",
+    ],
+    visibility = ["//src/diagnostics/archivist/tests/integration:__pkg__"],
+)

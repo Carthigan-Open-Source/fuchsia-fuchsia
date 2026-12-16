@@ -1,0 +1,15 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be found
+# in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+group("benchmark") {
+  public_deps = [ ":camera_benchmark" ]
+}
+
+# LINT.IfChange
+bazel_fuchsia_package("camera_benchmark") {
+  bazel_config = "fuchsia_platform"
+}
+# LINT.ThenChange(BUILD.bazel)

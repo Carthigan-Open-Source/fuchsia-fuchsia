@@ -1,0 +1,252 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "compression-interfaces",
+    hdrs = [
+        "compressor.h",
+        "decompressor.h",
+    ],
+    visibility = ["//src/storage/volume_image/fvm:__pkg__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "guid",
+    srcs = ["guid.cc"],
+    hdrs = ["guid.h"],
+    visibility = ["//src/storage/volume_image:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/fbl",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "guid-test",
+    testonly = True,
+    srcs = [
+        "guid_test.cc",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            # This double checks that the resulting guids are compatible with our existing
+            # guids. Because gpt is fuchsia only, this is required.
+            "guid_test_fuchsia.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        ":guid",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/storage/gpt"],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "path",
+    srcs = ["path.cc"],
+    hdrs = ["path.h"],
+    visibility = ["//src/storage/volume_image/serialization:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "io-interfaces",
+    hdrs = [
+        "bounded_writer.h",
+        "reader.h",
+        "writer.h",
+    ],
+    visibility = ["//src/storage/volume_image:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "io-interfaces-test",
+    testonly = True,
+    srcs = ["bounded_writer_test.cc"],
+    implementation_deps = [
+        ":io-interfaces",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fd-io",
+    srcs = [
+        "fd_reader.cc",
+        "fd_writer.cc",
+    ],
+    hdrs = [
+        "fd_reader.h",
+        "fd_writer.h",
+    ],
+    visibility = [
+        "//src/storage/bin/fvm:__pkg__",
+        "//src/storage/volume_image/adapter:__pkg__",
+        "//src/storage/volume_image/ftl:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = [
+        ":io-interfaces",
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/fbl",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "block-io",
+    srcs = ["block_writer.cc"],
+    hdrs = ["block_writer.h"],
+    implementation_deps = [":block-utils"],
+    visibility = ["//src/storage/volume_image/adapter:__pkg__"],
+    deps = [
+        ":io-interfaces",
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "block-io-test",
+    testonly = True,
+    srcs = ["block_writer_test.cc"],
+    implementation_deps = [
+        ":block-io",
+        ":block-utils",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fd-test-helper",
+    srcs = ["fd_test_helper.cc"],
+    hdrs = ["fd_test_helper.h"],
+    implementation_deps = ["//zircon/system/ulib/fbl"],
+    visibility = ["//src/storage/volume_image/adapter:__pkg__"],
+    deps = ["//sdk/lib/fit-promise"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fd-io-test",
+    testonly = True,
+    srcs = [
+        "fd_reader_test.cc",
+        "fd_writer_test.cc",
+    ],
+    implementation_deps = [
+        ":fd-io",
+        ":fd-test-helper",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "block-utils",
+    hdrs = ["block_utils.h"],
+    visibility = [
+        "//src/storage/volume_image/adapter:__pkg__",
+        "//src/storage/volume_image/ftl:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = ["//zircon/third_party/ulib/safemath"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "block-utils-test",
+    testonly = True,
+    srcs = ["block_utils_test.cc"],
+    implementation_deps = [
+        ":block-utils",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4-compression",
+    srcs = [
+        "lz4_compressor.cc",
+        "lz4_decompressor.cc",
+    ],
+    hdrs = [
+        "lz4_compressor.h",
+        "lz4_decompressor.h",
+        "lz4_result.h",
+    ],
+    visibility = [
+        "//src/storage/volume_image/adapter:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = [
+        ":compression-interfaces",
+        "//sdk/lib/fit-promise",
+        "//src/storage/volume_image:options",
+        "//third_party/lz4",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4-compression-test",
+    testonly = True,
+    srcs = [
+        "lz4_compressor_test.cc",
+        "lz4_decompressor_test.cc",
+    ],
+    implementation_deps = [
+        ":lz4-compression",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4-decompress-reader",
+    srcs = ["lz4_decompress_reader.cc"],
+    hdrs = ["lz4_decompress_reader.h"],
+    visibility = [
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = [
+        ":io-interfaces",
+        ":lz4-compression",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)

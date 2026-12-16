@@ -1,0 +1,7 @@
+Name: inih
+URL: https://fuchsia.googlesource.com/third_party/inih
+Revision: 88d38365a92e9226497dde3a16705399876fe54c
+Security Critical: no
+
+License: BSD-3-Clause
+License File: LICENSE.txt

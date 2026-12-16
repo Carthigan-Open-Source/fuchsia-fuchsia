@@ -1,0 +1,35 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "vx_async",
+    srcs = [
+        "src/lib.rs",
+        "src/timer.rs",
+    ],
+    crate_name = "vx_async",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+host_rustc_test(
+    name = "vx_async_test",
+    srcs = ["tests/vx_async_test.rs"],
+    crate_root = "tests/vx_async_test.rs",
+    edition = "2024",
+    deps = [":vx_async"],
+)

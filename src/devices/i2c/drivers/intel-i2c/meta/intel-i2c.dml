@@ -1,0 +1,55 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "intel-i2c",
+    include: [
+        "driver/dml/pci.constants.dml",
+        "intel-i2c-pci.constants.dml",
+    ],
+    program: {
+        compat: "driver/intel-i2c.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.i2cimpl.Service" },
+        { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    vid: "pci.VID.INTEL",
+                    did: [
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C0",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C1",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C2",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C3",
+                        "intel_i2c_pci.SUNRISE_POINT_SERIALIO_I2C4",
+                        "intel_i2c_pci.WILDCAT_POINT_SERIALIO_I2C0",
+                        "intel_i2c_pci.WILDCAT_POINT_SERIALIO_I2C1",
+                    ],
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.i2cimpl.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
+            from: "self",
+        },
+    ],
+}

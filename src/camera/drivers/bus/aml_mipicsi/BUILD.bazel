@@ -1,0 +1,111 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml_mipicsi-dml",
+    dml = "meta/aml_mipicsi.dml",
+    driver_name = "aml_mipicsi",
+)
+
+driver_bind_bytecode(
+    name = "aml_mipi_bind",
+    bind_output = "aml_mipicsi.bindbc",
+    dml = ":aml_mipicsi-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "aml_mipi_driver_source",
+    srcs = [
+        "aml_mipi.cc",
+        "aml_mipi_adap.cc",
+        "aml_mipi_debug.cc",
+    ],
+    hdrs = [
+        "aml_mipi.h",
+        "aml_mipi_regs.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/async-default",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.mipicsi:fuchsia.hardware.mipicsi_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml_mipicsi_driver-driver",
+    output_name = "aml_mipicsi",
+    deps = [":aml_mipi_driver_source"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml_mipicsi_driver",
+    dml = ":aml_mipicsi-dml",
+    visibility = ["//src/camera:__pkg__"],
+    deps = [
+        ":aml_mipi_bind",
+        ":aml_mipicsi_driver-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml_mipicsi",
+    archive = "@gn_targets//src/camera/drivers/bus/aml_mipicsi:driver_package",
+    drivers = [
+        "meta/aml_mipicsi.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml_mipi_test",
+    srcs = ["aml_mipi_test.cc"],
+    deps = [
+        ":aml_mipi_driver_source",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//src/devices/testing/fake-mmio-reg",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml_mipi_test_package",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml_mipi_test"],
+)

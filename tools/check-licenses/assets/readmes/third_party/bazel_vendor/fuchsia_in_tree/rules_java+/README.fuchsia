@@ -1,0 +1,10 @@
+Name: rules_java+
+URL: https://github.com/bazelbuild/rules_java
+Version: 8.14.0
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+
+Description:
+  Java rules for Bazel.

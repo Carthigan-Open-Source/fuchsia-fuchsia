@@ -1,0 +1,92 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load(
+    "//build/bazel/rules/icu:third_party_icu_headers.bzl",
+    "third_party_icu_headers",
+)
+load("//build/bazel/rules/intl:intl_strings.bzl", "intl_strings")
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "fuchsia_package_resource_collection",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+third_party_icu_headers(
+    name = "icu_headers",
+    headers = [
+        "third_party/icu/source/common/unicode/ucnv.h",
+        "third_party/icu/source/i18n/unicode/msgfmt.h",
+    ],
+    icu_assembly = True,
+)
+
+fuchsia_package_resource_collection(
+    name = "resources",
+    resources = [
+        ":l10n",
+        ":l10n_l10n_assets",
+    ],
+    visibility = [
+        "//src/ui/a11y/bin/a11y_manager:__pkg__",
+        "//src/ui/a11y/lib:__pkg__",
+        "//src/ui/a11y/lib/screen_reader:__pkg__",
+        "//src/ui/a11y/lib/screen_reader/i18n/tests:__pkg__",
+        "//src/ui/a11y/lib/screen_reader/tests:__pkg__",
+    ],
+)
+
+icu_source_set(
+    name = "i18n",
+    srcs = [
+        "message_formatter.cc",
+        "message_formatter.h",
+        "messages.h",
+    ],
+    icu_public_deps = [
+        ":icu_headers",
+        "//src/lib/intl/lookup/cpp:lib",
+    ],
+    implementation_deps = [
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+    visibility = [
+        "//src/ui/a11y/lib/screen_reader:__pkg__",
+        "//src/ui/a11y/lib/screen_reader/i18n/tests:__pkg__",
+        "//src/ui/a11y/lib/screen_reader/i18n/tests/mocks:__pkg__",
+    ],
+    deps = [":fuchsia.intl.l10n_hlcpp"],
+)
+
+intl_strings(
+    name = "l10n",
+    library = "fuchsia.intl.l10n",
+    output_locales = [
+        "ar-XB",
+        "da",
+        "de",
+        "de-CH",
+        "en",
+        "en-GB",
+        "en-XA",
+        "en-XC",
+        "es",
+        "es-419",
+        "fr",
+        "fr-CA",
+        "it",
+        "ja",
+        "ko",
+        "nb",
+        "nl",
+        "no",
+        "sv",
+    ],
+    source = "strings.xml",
+    source_locale = "en",
+    visibility = ["//src/ui/a11y/bin/a11y_manager/tests:__pkg__"],
+)

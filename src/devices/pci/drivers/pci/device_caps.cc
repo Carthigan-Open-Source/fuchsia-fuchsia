@@ -1,0 +1,274 @@
+// Copyright 2018 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+#include <lib/driver/logging/cpp/logger.h>
+#include <lib/pci/constants.h>
+#include <lib/pci/hw.h>
+#include <zircon/errors.h>
+
+#include <span>
+
+#include <fbl/string_buffer.h>
+
+#include "src/devices/pci/drivers/pci/capabilities/msi.h"
+#include "src/devices/pci/drivers/pci/capabilities/msix.h"
+#include "src/devices/pci/drivers/pci/device.h"
+#include "src/devices/pci/lib/cpp/capabilities.h"
+#include "src/devices/pci/lib/cpp/capabilities/pci_express.h"
+#include "src/devices/pci/lib/cpp/capabilities/power_management.h"
+
+namespace pci {
+
+namespace {
+// The methods here provide common helper functions that are useful to both
+// Capability and Extended Capability parsing since they work the same but
+// differ by the widths of their register space and the valid range of their
+// addresses.
+
+// |CapabilityBaseType| one of Capability, or ExtendedCapability
+template <class CapabilityBaseType>
+bool CapabilityCycleExists(const Config& cfg,
+                           const std::vector<std::unique_ptr<CapabilityBaseType>>& list,
+                           typename CapabilityBaseType::RegType offset) {
+  auto found = std::find_if(list.begin(), list.end(),
+                            [offset](const auto& c) { return c->base() == offset; });
+  if (found != list.end()) {
+    fbl::StringBuffer<256> log;
+    log.AppendPrintf("%s found cycle in capabilities, disabling device: ", cfg.addr());
+    bool first = true;
+    for (auto cap = found; cap != list.end(); ++cap) {
+      if (!first) {
+        log.AppendPrintf(" -> ");
+      } else {
+        first = false;
+      }
+      log.AppendPrintf("%#x", (*cap)->base());
+    }
+    log.AppendPrintf(" -> %#x", offset);
+    fdf::error("{}", log.c_str());
+    return true;
+  }
+
+  return false;
+}
+
+// |CapabilityType| one of the values in Capability::Ids or ExtendedCapability::Ids
+template <class CapabilityType>
+zx_status_t AllocateCapability(
+    uint16_t offset, const Config& cfg, CapabilityType** out,
+    std::vector<std::unique_ptr<typename CapabilityType::BaseClass>>* list) {
+  // If we find a duplicate of a singleton capability then either we've parsed incorrectly,
+  // or the device configuration space is suspect.
+  if (*out != nullptr) {
+    return ZX_ERR_BAD_STATE;
+  }
+
+  auto new_cap =
+      std::make_unique<CapabilityType>(cfg, static_cast<typename CapabilityType::RegType>(offset));
+  *out = new_cap.get();
+  list->push_back(std::move(new_cap));
+  return ZX_OK;
+}
+
+}  // namespace
+
+zx::result<> Device::ConfigureCapabilities() {
+  const fbl::AutoLock dev_lock(&dev_lock_);
+  if (!caps_.msix || disabled_) {
+    return zx::ok();
+  }
+
+  const zx_status_t status = caps_.msix->Init(std::span(bars().data(), bar_count()));
+  if (status != ZX_OK) {
+    fdf::error("Failed to initialize MSI-X: {}", zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  return zx::ok();
+}
+
+zx_status_t Device::ParseCapabilities() {
+  // Our starting point comes from the Capability Pointer in the config header.
+  uint8_t cap_offset = config::CapabilitiesPtr.ReadFrom(cfg_.get()).reg_value();
+  if (!cap_offset) {
+    return ZX_OK;
+  }
+
+  // Walk the pointer list for the standard capabilities table. Check for
+  // cycles and invalid pointers.
+  while (auto hdr = ReadCapability(*cfg_, cap_offset)) {
+    if (CapabilityCycleExists<Capability>(*cfg_, caps_.list, cap_offset)) {
+      fdf::error("{} capability cycle detected", cfg_->addr());
+      return ZX_ERR_BAD_STATE;
+    }
+
+    // Depending on the capability found we allocate a structure of the
+    // appropriate type and add it to the bookkeeping tree. For important
+    // things like MSI & PCIE we'll cache a raw pointer to it for fast
+    // access, but otherwise everything is found via the capability list.
+    zx_status_t st;
+    switch (static_cast<Capability::Id>(hdr->id)) {
+      case Capability::Id::kPciPowerManagement:
+        st = AllocateCapability<PowerManagementCapability>(cap_offset, *cfg_, &caps_.power,
+                                                           &caps_.list);
+        if (st != ZX_OK) {
+          fdf::error("{} Error allocating PowerManagement capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.power));
+          return st;
+        }
+        break;
+      case Capability::Id::kPciExpress:
+        st = AllocateCapability<PciExpressCapability>(cap_offset, *cfg_, &caps_.pcie, &caps_.list);
+        if (st != ZX_OK) {
+          fdf::error("{} Error allocating PCIe capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.pcie));
+          return st;
+        }
+        is_pcie_ = true;
+        break;
+      case Capability::Id::kMsi:
+        st = AllocateCapability<MsiCapability>(cap_offset, *cfg_, &caps_.msi, &caps_.list);
+        if (st != ZX_OK) {
+          fdf::error("{} Error allocating MSI capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.msi));
+          return st;
+        }
+        break;
+      case Capability::Id::kMsiX:
+        st = AllocateCapability<MsixCapability>(cap_offset, *cfg_, &caps_.msix, &caps_.list);
+        if (st != ZX_OK) {
+          fdf::error("{} Error allocating MSI-X capability: {}, {:p}", cfg_->addr(),
+                     zx_status_get_string(st), static_cast<void*>(caps_.msix));
+          return st;
+        }
+        break;
+      case Capability::Id::kNull:
+      case Capability::Id::kAgp:
+      case Capability::Id::kVitalProductData:
+      case Capability::Id::kSlotIdentification:
+      case Capability::Id::kCompactPciHotSwap:
+      case Capability::Id::kPciX:
+      case Capability::Id::kHyperTransport:
+      case Capability::Id::kVendor:
+      case Capability::Id::kDebugPort:
+      case Capability::Id::kCompactPciCrc:
+      case Capability::Id::kPciHotplug:
+      case Capability::Id::kPciBridgeSubsystemVendorId:
+      case Capability::Id::kAgp8x:
+      case Capability::Id::kSecureDevice:
+      case Capability::Id::kSataDataNdxCfg:
+      case Capability::Id::kAdvancedFeatures:
+      case Capability::Id::kEnhancedAllocation:
+      case Capability::Id::kFlatteningPortalBridge:
+        caps_.list.push_back(std::make_unique<Capability>(hdr->id, cap_offset));
+        break;
+    }
+
+    cap_offset = hdr->ptr;
+    if (cap_offset && (cap_offset < kCapPtrMinValid || cap_offset > kCapPtrMaxValid)) {
+      fdf::error("{} capability pointer out of range: {:#02x}, disabling device", cfg_->addr(),
+                 cap_offset);
+      return ZX_ERR_OUT_OF_RANGE;
+    }
+  }
+
+  return ZX_OK;
+}
+
+zx_status_t Device::ParseExtendedCapabilities() {
+  // Extended capabilities always start at offset 256, the first byte in extended
+  // configuration space.
+  uint16_t cap_offset = kPcieExtCapBasePtr;
+
+  // Walk the pointer list for the standard capabilities table. Check for
+  // cycles and invalid pointers.
+  while (auto hdr = ReadExtCapability(*cfg_, cap_offset)) {
+    if (CapabilityCycleExists<ExtCapability>(*cfg_, caps_.ext_list, cap_offset)) {
+      fdf::trace("{} ext_capability cycle detected", cfg_->addr());
+      return ZX_ERR_BAD_STATE;
+    }
+
+    // Depending on the capability found we allocate a structure of the
+    // appropriate type and add it to the bookkeeping tree. For important
+    // things like MSI & PCIE we'll cache a raw pointer to it for fast
+    // access, but otherwise everything is found via the capability list.
+    switch (static_cast<ExtCapability::Id>(hdr->id)) {
+      case ExtCapability::Id::kNull:
+      case ExtCapability::Id::kAdvancedErrorReporting:
+      case ExtCapability::Id::kVirtualChannelNoMFVC:
+      case ExtCapability::Id::kDeviceSerialNumber:
+      case ExtCapability::Id::kPowerBudgeting:
+      case ExtCapability::Id::kRootComplexLinkDeclaration:
+      case ExtCapability::Id::kRootComplexInternalLinkControl:
+      case ExtCapability::Id::kRootComplexEventCollectorEndpointAssociation:
+      case ExtCapability::Id::kMultiFunctionVirtualChannel:
+      case ExtCapability::Id::kVirtualChannel:
+      case ExtCapability::Id::kRCRB:
+      case ExtCapability::Id::kVendor:
+      case ExtCapability::Id::kCAC:
+      case ExtCapability::Id::kACS:
+      case ExtCapability::Id::kARI:
+      case ExtCapability::Id::kATS:
+      case ExtCapability::Id::kSR_IOV:
+      case ExtCapability::Id::kMR_IOV:
+      case ExtCapability::Id::kMulticast:
+      case ExtCapability::Id::kPRI:
+      case ExtCapability::Id::kEnhancedAllocation:
+      case ExtCapability::Id::kResizableBAR:
+      case ExtCapability::Id::kDynamicPowerAllocation:
+      case ExtCapability::Id::kTPHRequester:
+      case ExtCapability::Id::kLatencyToleranceReporting:
+      case ExtCapability::Id::kSecondaryPCIExpress:
+      case ExtCapability::Id::kPMUX:
+      case ExtCapability::Id::kPASID:
+      case ExtCapability::Id::kLNR:
+      case ExtCapability::Id::kDPC:
+      case ExtCapability::Id::kL1PMSubstates:
+      case ExtCapability::Id::kPrecisionTimeMeasurement:
+      case ExtCapability::Id::kMPCIe:
+      case ExtCapability::Id::kFRSQueueing:
+      case ExtCapability::Id::kReadinessTimeReporting:
+      case ExtCapability::Id::kDesignatedVendor:
+      case ExtCapability::Id::kVFResizableBAR:
+      case ExtCapability::Id::kDataLinkFeature:
+      case ExtCapability::Id::kPhysicalLayer16:
+      case ExtCapability::Id::kLaneMarginingAtReceiver:
+      case ExtCapability::Id::kHierarchyId:
+      case ExtCapability::Id::kNativePCIeEnclosure:
+      case ExtCapability::Id::kPhysicalLayer32:
+      case ExtCapability::Id::kAlternateProtocol:
+      case ExtCapability::Id::kSystemFirmwareIntermediary:
+        caps_.ext_list.push_back(
+            std::make_unique<ExtCapability>(hdr->id, hdr->version, cap_offset));
+        break;
+    }
+
+    cap_offset = hdr->ptr;
+    if (cap_offset &&
+        (cap_offset < kPcieExtCapPtrMinValid || cap_offset > kPcieExtCapPtrMaxValid)) {
+      fdf::error("{} ext_capability pointer out of range: {:#02x}, disabling device", cfg_->addr(),
+                 cap_offset);
+      return ZX_ERR_OUT_OF_RANGE;
+    }
+  }
+
+  return ZX_OK;
+}
+
+// Parse PCI Standard Capabilities starting with the pointer in the PCI
+// config header.
+zx_status_t Device::ProbeCapabilities() {
+  zx_status_t st = ParseCapabilities();
+  if (st != ZX_OK) {
+    return st;
+  }
+
+  // Only attempt to parse extended capabilities if a device is identified as a
+  // PCIe device.
+  if (is_pcie()) {
+    st = ParseExtendedCapabilities();
+  }
+  return st;
+}
+
+}  // namespace pci

@@ -1,0 +1,91 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+    ],
+    children: [
+        {
+            name: "bt-uart-ffd24000",
+            url: "fuchsia-pkg://fuchsia.com/aml-uart#meta/aml-uart.cm",
+            compatible: "amlogic,bt-uart",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#bt-uart-ffd24000",
+            constraints: {
+                mmio: [
+                    {
+                        address: "a311d_hw.UART_EE_A_BASE",
+                        size: "a311d_hw.UART_EE_A_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "primary",
+                        number: "a311d_hw.UART_EE_A_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                ],
+                boot_metadata: [
+                    {
+                        zbi_type: 0x43414d6d,
+                        zbi_extra: 0,
+                    },
+                ],
+            },
+        },
+        {
+            name: "pwm",
+            service: "fuchsia.pwm.Init",
+            from: "#pwm-init",
+            to: "#bt-uart-ffd24000",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#bt-uart-ffd24000",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOX_12",
+                                call: {
+                                    pin_config: { function: "a311d_hw.UART_EE_A_TX_FN" },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOX_13",
+                                call: {
+                                    pin_config: { function: "a311d_hw.UART_EE_A_RX_FN" },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOX_14",
+                                call: {
+                                    pin_config: { function: "a311d_hw.UART_EE_A_CTS_FN" },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOX_15",
+                                call: {
+                                    pin_config: { function: "a311d_hw.UART_EE_A_RTS_FN" },
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    ],
+}

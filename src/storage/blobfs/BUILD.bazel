@@ -1,0 +1,312 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.blobfs.internal",
+    srcs = ["compression/decompressor_sandbox/decompressor.fidl"],
+    visibility = [
+        "//src/storage/blobfs/test:__pkg__",
+    ],
+    deps = ["//zircon/vdso/zx"],
+)
+
+fx_cc_library(
+    name = "delivery_blob",
+    srcs = ["delivery_blob.cc"],
+    hdrs = [
+        "delivery_blob.h",
+        "delivery_blob_private.h",
+    ],
+    implementation_deps = [
+        "//zircon/third_party/ulib/cksum",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    visibility = [
+        "//src/storage/blobfs/test:__subpackages__",
+        "//src/storage/tools/blobfs-compression:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/chunked-compression",
+        "//src/lib/digest",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "blobfs",
+    srcs = [
+        "allocator/base_allocator.cc",
+        "allocator/base_allocator.h",
+        "allocator/extent_reserver.cc",
+        "allocator/extent_reserver.h",
+        "allocator/node_reserver.cc",
+        "allocator/node_reserver.h",
+        "blob_layout.cc",
+        "blobfs_checker.cc",
+        "blobfs_checker.h",
+        "common.cc",
+        "compression/chunked.cc",
+        "compression/chunked.h",
+        "compression/compressor.h",
+        "compression/decompressor.cc",
+        "compression/decompressor.h",
+        "compression/seekable_decompressor.h",
+        "compression_settings.cc",
+        "format.cc",
+        "iterator/allocated_extent_iterator.cc",
+        "iterator/allocated_extent_iterator.h",
+        "iterator/allocated_node_iterator.cc",
+        "iterator/allocated_node_iterator.h",
+        "iterator/block_iterator.cc",
+        "iterator/block_iterator.h",
+        "iterator/block_iterator_provider.h",
+        "iterator/extent_iterator.h",
+        "iterator/node_populator.cc",
+        "iterator/vector_extent_iterator.cc",
+        "iterator/vector_extent_iterator.h",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "allocator/allocator.cc",
+            "allocator/allocator.h",
+            "blob.cc",
+            "blob.h",
+            "blob_cache.cc",
+            "blob_cache.h",
+            "blob_creator.cc",
+            "blob_creator.h",
+            "blob_data_producer.cc",
+            "blob_data_producer.h",
+            "blob_loader.cc",
+            "blob_loader.h",
+            "blob_reader.cc",
+            "blob_reader.h",
+            "blob_verifier.cc",
+            "blob_verifier.h",
+            "blob_writer.cc",
+            "blob_writer.h",
+            "blobfs.cc",
+            "blobfs.h",
+            "blobfs_inspect_tree.cc",
+            "blobfs_inspect_tree.h",
+            "blobfs_metrics.cc",
+            "blobfs_metrics.h",
+            "cache_node.cc",
+            "cache_node.h",
+            "component_runner.cc",
+            "component_runner.h",
+            "compression/blob_compressor.cc",
+            "compression/blob_compressor.h",
+            "compression/external_decompressor.cc",
+            "compression/external_decompressor.h",
+            "compression/streaming_chunked_decompressor.cc",
+            "compression/streaming_chunked_decompressor.h",
+            "directory.cc",
+            "directory.h",
+            "fsck.cc",
+            "fsck.h",
+            "loader_info.h",
+            "metrics/compression_metrics.cc",
+            "metrics/compression_metrics.h",
+            "metrics/fragmentation_metrics.cc",
+            "metrics/fragmentation_metrics.h",
+            "metrics/read_metrics.cc",
+            "metrics/read_metrics.h",
+            "metrics/verification_metrics.cc",
+            "metrics/verification_metrics.h",
+            "mkfs.cc",
+            "mount.cc",
+            "page_loader.cc",
+            "page_loader.h",
+            "service/lifecycle.cc",
+            "service/lifecycle.h",
+            "service/overwrite_configuration.cc",
+            "service/overwrite_configuration.h",
+            "service/startup.cc",
+            "service/startup.h",
+            "transaction.cc",
+            "transaction.h",
+            "transaction_manager.h",
+            "transfer_buffer.cc",
+            "transfer_buffer.h",
+        ],
+        "//conditions:default": [
+            "allocator/host_allocator.cc",
+            "allocator/host_allocator.h",
+            "fsck_host.cc",
+            "host.cc",
+        ],
+    }),
+    hdrs = [
+        "blob_layout.h",
+        "common.h",
+        "compression_settings.h",
+        "format.h",
+        "iterator/node_populator.h",
+        "node_finder.h",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "mkfs.h",
+            "mount.h",
+        ],
+        "//conditions:default": [
+            "fsck_host.h",
+            "host.h",
+        ],
+    }),
+    friend = [
+        ":decompressor_impl",
+        "test:*",
+        "test/integration:*",
+    ],
+    implementation_deps = [
+        ":delivery_blob",
+        "//sdk/lib/syslog/cpp",
+        "//src/storage/lib/trace:cpp",
+        "//zircon/third_party/ulib/cksum",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+            "//sdk/lib/component/incoming/cpp",
+            "//sdk/lib/fdio",
+            "//sdk/lib/fdio:constants",
+            "//sdk/lib/scheduler/cpp",
+            "//src/storage/fvm:client",
+            "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_cpp",
+            "//src/storage/lib/background_loop",
+            "//src/storage/lib/block_client/cpp",
+            "//zircon/system/ulib/sync",
+            "//zircon/system/ulib/trace-provider",
+        ],
+        "//conditions:default": [
+            "//src/storage/lib/vfs/cpp/transaction",
+            "//zircon/third_party/ulib/safemath",
+        ],
+    }),
+    visibility = [
+        "//src/security/lib/scrutiny/utils:__subpackages__",
+        "//src/storage:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//src/lib/chunked-compression",
+        "//src/lib/digest",
+        "//src/storage/lib/vfs/cpp/journal",
+        "//zircon/system/ulib/bitmap",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/id_allocator",
+        "//zircon/system/ulib/zx",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            ":fuchsia.blobfs.internal_cpp",
+            "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+            "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+            "//sdk/fidl/fuchsia.storage.blobfs:fuchsia.storage.blobfs_cpp",
+            "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+            "//sdk/lib/async",
+            "//sdk/lib/fidl/cpp/wire",
+            "//sdk/lib/inspect/component/cpp",
+            "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_cpp",
+            "//src/storage/lib/block_client/cpp:interface",
+            "//src/storage/lib/buffer",
+            "//src/storage/lib/operation",
+            "//src/storage/lib/vfs/cpp",
+            "//src/storage/lib/vfs/cpp/inspect",
+            "//src/storage/lib/vfs/cpp/transaction",
+            "//src/storage/lib/watchdog",
+            "//src/sys/pkg/fidl/fuchsia.update.verify:fuchsia.update.verify_cpp",
+            "//zircon/system/ulib/fzl",
+            "//zircon/system/ulib/inspect",
+            "//zircon/third_party/ulib/safemath",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_library(
+    name = "decompressor_impl",
+    srcs = ["compression/decompressor_sandbox/decompressor_impl.cc"],
+    hdrs = ["compression/decompressor_sandbox/decompressor_impl.h"],
+    implementation_deps = [
+        ":blobfs",
+        "//sdk/lib/scheduler/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/chunked-compression",
+        "//src/storage/lib/trace:cpp",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    visibility = [":__subpackages__"],
+    deps = [
+        # Used by decompressor_impl.h
+        ":fuchsia.blobfs.internal_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "decompressor",
+    srcs = ["compression/decompressor_sandbox/main.cc"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":decompressor_impl",
+        ":fuchsia.blobfs.internal_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/storage/lib/background_loop",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "decompressor_packaged_bin",
+    binary = ":decompressor",
+    binary_name = "decompressor",
+)
+
+fx_component_manifest(
+    name = "decompressor_sandbox_manifest",
+    component_name = "decompressor-sandbox",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/decompressor_sandbox.cml",
+)
+
+fx_component(
+    name = "decompressor-sandbox",
+    compiled_manifest = ":decompressor_sandbox_manifest",
+    visibility = [
+        "//src/storage/blobfs/bin:__pkg__",
+        "//src/storage/blobfs/test/integration:__pkg__",
+        "//src/storage/fshost:__pkg__",
+    ],
+    deps = [":decompressor_packaged_bin"],
+)

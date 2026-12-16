@@ -1,0 +1,146 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fake-lib",
+    srcs = [
+        "fake-display.cc",
+        "image-info.cc",
+    ],
+    hdrs = [
+        "fake-display.h",
+        "fake-display-device-config.h",
+        "image-info.h",
+    ],
+    # Fuchsia-only: depends on Fuchsia-only //src/graphics/display/lib/api-protocols/cpp
+    # and Zircon/FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/graphics/display/lib/api-protocols/cpp",
+        "//src/graphics/display/lib/api-types/cpp",
+        "//src/graphics/display/testing/software-compositor",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sysmem-version",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "sysmem-service-provider",
+    hdrs = ["sysmem-service-provider.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "sysmem-service-forwarder",
+    srcs = ["sysmem-service-forwarder.cc"],
+    hdrs = ["sysmem-service-forwarder.h"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+    # Fuchsia-only: depends on Fuchsia-only :sysmem-service-provider and component/FIDL libraries.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/display/testing/fake-display-stack-host:__pkg__",
+    ],
+    deps = [
+        ":sysmem-service-provider",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "sysmem-service-forwarder-unittest",
+    srcs = ["sysmem-service-forwarder-unittest.cc"],
+    # Fuchsia-only: depends on Fuchsia-only :sysmem-service-forwarder.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":sysmem-service-forwarder",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_packaged_binary(
+    name = "sysmem-service-forwarder-unittest-packaged-bin",
+    testonly = True,
+    binary = ":sysmem-service-forwarder-unittest",
+    binary_name = "sysmem-service-forwarder-unittest",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "sysmem-service-forwarder-tests-manifest",
+    testonly = True,
+    component_name = "sysmem-service-forwarder-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/sysmem-service-forwarder-tests.cml",
+)
+
+fx_test_component(
+    name = "sysmem-service-forwarder-tests-component",
+    compiled_manifest = ":sysmem-service-forwarder-tests-manifest",
+    deps = [":sysmem-service-forwarder-unittest-packaged-bin"],
+)
+
+fx_package(
+    name = "sysmem-service-forwarder-tests",
+    testonly = True,
+    test_components = [":sysmem-service-forwarder-tests-component"],
+)
+
+fx_test(
+    name = "sysmem-service-forwarder-tests-test",
+    package = ":sysmem-service-forwarder-tests",
+    # The test type must be "vulkan" in order to use the system-provided
+    # sysmem allocators.
+    test_type = "vulkan",
+)

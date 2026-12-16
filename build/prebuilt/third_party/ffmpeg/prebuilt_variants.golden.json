@@ -1,0 +1,1 @@
+{"prebuilt_variants": ["asan", "asan-ubsan", "lto", "profile", "thinlto", "ubsan"]}

@@ -1,0 +1,436 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:transformer=file_paths
+_ESCHER_COMMON_SRCS = [
+    "debug/debug_font.cc",
+    "defaults/default_shader_program_factory.cc",
+    "escher.cc",
+    "escher_process_init.cc",
+    "flatland/rectangle_compositor.cc",
+    "impl/command_buffer.cc",
+    "impl/command_buffer_pool.cc",
+    "impl/command_buffer_sequencer.cc",
+    "impl/debug_print.cc",
+    "impl/descriptor_set_pool.cc",
+    "impl/frame_manager.cc",
+    "impl/gpu_mem_slab.cc",
+    "impl/gpu_mem_suballocation.cc",
+    "impl/naive_buffer.cc",
+    "impl/naive_image.cc",
+    "impl/uniform_buffer_pool.cc",
+    "impl/vulkan_utils.cc",
+    "renderer/batch_gpu_uploader.cc",
+    "renderer/buffer_cache.cc",
+    "renderer/frame.cc",
+    "renderer/render_funcs.cc",
+    "renderer/sampler_cache.cc",
+    "renderer/semaphore.cc",
+    "renderer/uniform_block_allocator.cc",
+    "resources/resource.cc",
+    "resources/resource_manager.cc",
+    "resources/resource_recycler.cc",
+    "third_party/granite/vk/command_buffer.cc",
+    "third_party/granite/vk/command_buffer_pipeline_state.cc",
+    "third_party/granite/vk/descriptor_set_layout.cc",
+    "third_party/granite/vk/pipeline_layout.cc",
+    "third_party/granite/vk/render_pass.cc",
+    "third_party/granite/vk/render_pass_info.cc",
+    "third_party/granite/vk/shader_utils.cc",
+    "//src/ui/lib/escher/util:block_allocator.cc",
+    "//src/ui/lib/escher/util:epsilon_compare.cc",
+    "//src/ui/lib/escher/util:image_utils.cc",
+    "vk/buffer.cc",
+    "vk/color_space.cc",
+    "vk/framebuffer.cc",
+    "vk/gpu_mem.cc",
+    "vk/image.cc",
+    "vk/image_layout_updater.cc",
+    "vk/image_view.cc",
+    "vk/impl/descriptor_set_allocator.cc",
+    "vk/impl/descriptor_set_allocator_cache.cc",
+    "vk/impl/framebuffer.cc",
+    "vk/impl/pipeline_layout_cache.cc",
+    "vk/impl/render_pass_cache.cc",
+    "vk/naive_gpu_allocator.cc",
+    "vk/pipeline_builder.cc",
+    "vk/render_pass.cc",
+    "vk/sampler.cc",
+    "vk/shader_module.cc",
+    "vk/shader_module_template.cc",
+    "vk/shader_program.cc",
+    "vk/shader_program_factory.cc",
+    "vk/texture.cc",
+    "vk/vma_gpu_allocator.cc",
+    "vk/vulkan_device_queues.cc",
+    "vk/vulkan_instance.cc",
+    "vk/vulkan_swapchain.cc",
+    "vk/vulkan_swapchain_helper.cc",
+]
+
+# @bazel2gn:transformer=file_paths
+_ESCHER_FUCHSIA_SRCS = [
+    "flib/fence_listener.cc",
+    "flib/fence_queue.cc",
+    "flib/fence_set_listener.cc",
+    "impl/semaphore_pool.cc",
+    "//src/ui/lib/escher/util:fuchsia_utils.cc",
+]
+
+# @bazel2gn:transformer=file_paths
+_ESCHER_COMMON_HDRS = [
+    "debug/debug_font.h",
+    "defaults/default_shader_program_factory.h",
+    "escher.h",
+    "escher_process_init.h",
+    "flatland/rectangle_compositor.h",
+    "forward_declarations.h",
+    "impl/command_buffer.h",
+    "impl/command_buffer_pool.h",
+    "impl/command_buffer_sequencer.h",
+    "impl/descriptor_set_pool.h",
+    "impl/frame_manager.h",
+    "impl/gpu_mem_slab.h",
+    "impl/gpu_mem_suballocation.h",
+    "impl/naive_buffer.h",
+    "impl/naive_image.h",
+    "impl/uniform_buffer_pool.h",
+    "impl/vulkan_utils.h",
+    "renderer/batch_gpu_uploader.h",
+    "renderer/buffer_cache.h",
+    "renderer/frame.h",
+    "renderer/render_funcs.h",
+    "renderer/sampler_cache.h",
+    "renderer/semaphore.h",
+    "renderer/uniform_allocation.h",
+    "renderer/uniform_block_allocator.h",
+    "resources/resource.h",
+    "resources/resource_manager.h",
+    "resources/resource_recycler.h",
+    "resources/resource_type_info.h",
+    "third_party/granite/vk/command_buffer.h",
+    "third_party/granite/vk/command_buffer_pipeline_state.h",
+    "third_party/granite/vk/descriptor_set_layout.h",
+    "third_party/granite/vk/pipeline_layout.h",
+    "third_party/granite/vk/render_pass.h",
+    "third_party/granite/vk/render_pass_info.h",
+    "third_party/granite/vk/shader_module_resource_layout.h",
+    "third_party/granite/vk/shader_utils.h",
+    "//src/ui/lib/escher/util:align.h",
+    "//src/ui/lib/escher/util:alloca.h",
+    "//src/ui/lib/escher/util:bit_ops.h",
+    "//src/ui/lib/escher/util:bitmap.h",
+    "//src/ui/lib/escher/util:block_allocator.h",
+    "//src/ui/lib/escher/util:debug_print.h",
+    "//src/ui/lib/escher/util:enum_flags.h",
+    "//src/ui/lib/escher/util:enum_utils.h",
+    "//src/ui/lib/escher/util:enum_utils_internal.h",
+    "//src/ui/lib/escher/util:epsilon_compare.h",
+    "//src/ui/lib/escher/util:hash.h",
+    "//src/ui/lib/escher/util:hash_cache.h",
+    "//src/ui/lib/escher/util:hash_fnv_1a.h",
+    "//src/ui/lib/escher/util:hash_map.h",
+    "//src/ui/lib/escher/util:hashable.h",
+    "//src/ui/lib/escher/util:hasher.h",
+    "//src/ui/lib/escher/util:image_utils.h",
+    "//src/ui/lib/escher/util:intrusive_list.h",
+    "//src/ui/lib/escher/util:object_pool.h",
+    "//src/ui/lib/escher/util:pair_hasher.h",
+    "//src/ui/lib/escher/util:stack_allocator.h",
+    "//src/ui/lib/escher/util:string_utils.h",
+    "//src/ui/lib/escher/util:system_values.h",
+    "//src/ui/lib/escher/util:trace_macros.h",
+    "vk/buffer.h",
+    "vk/buffer_factory.h",
+    "vk/color_space.h",
+    "vk/command_buffer.h",
+    "vk/framebuffer.h",
+    "vk/gpu_allocator.h",
+    "vk/gpu_mem.h",
+    "vk/image.h",
+    "vk/image_factory.h",
+    "vk/image_layout_updater.h",
+    "vk/image_view.h",
+    "vk/impl/descriptor_set_allocator.h",
+    "vk/impl/descriptor_set_allocator_cache.h",
+    "vk/impl/framebuffer.h",
+    "vk/impl/pipeline_layout_cache.h",
+    "vk/impl/render_pass_cache.h",
+    "vk/naive_gpu_allocator.h",
+    "vk/pipeline_builder.h",
+    "vk/render_pass.h",
+    "vk/render_pass_info.h",
+    "vk/sampler.h",
+    "vk/shader_module.h",
+    "vk/shader_module_template.h",
+    "vk/shader_program.h",
+    "vk/shader_program_factory.h",
+    "vk/texture.h",
+    "vk/vma_gpu_allocator.h",
+    "vk/vulkan_context.h",
+    "vk/vulkan_device_queues.h",
+    "vk/vulkan_instance.h",
+    "vk/vulkan_limits.h",
+    "vk/vulkan_swapchain.h",
+    "vk/vulkan_swapchain_helper.h",
+]
+
+# @bazel2gn:transformer=file_paths
+_ESCHER_FUCHSIA_HDRS = [
+    "flib/fence.h",
+    "flib/fence_listener.h",
+    "flib/fence_queue.h",
+    "flib/fence_set_listener.h",
+    "impl/semaphore_pool.h",
+    "//src/ui/lib/escher/util:fuchsia_utils.h",
+]
+
+_ESCHER_COMMON_DEPS = [
+    ":hack_filesystem",
+    ":shader_variant_args",
+    ":static_config",
+    ":vk_mem_alloc",
+    "//src/lib/fxl",
+    "//src/lib/vulkan",
+    "//src/ui/lib/escher/base:escher_base",
+    "//src/ui/lib/escher/geometry:escher_geometry",
+    "//src/ui/lib/escher/types:escher_types",
+    "//src/ui/lib/escher/util:tracer",
+]
+
+_ESCHER_FUCHSIA_DEPS = [
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/fit",
+    "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//zircon/system/public",
+    "//zircon/system/ulib/trace-vthread",
+]
+
+# @bazel2gn:transformer=deps
+_ESCHER_COMMON_IMPLEMENTATION_DEPS = [
+    "//third_party/spirv-cross:spirv_cross_sources",
+    "@spirv_tools//:spirv_tools_opt",
+]
+
+# @bazel2gn:skip
+_ESCHER_COPTS = [
+    "-Wno-deprecated-copy",
+    "-Wno-deprecated-declarations",
+    "-Wno-extra-semi",
+    "-Wno-missing-field-initializers",
+    "-Wno-newline-eof",
+    "-Wno-redundant-parens",
+    "-Wno-unused-variable",
+    "-Wthread-safety",
+    "-fcolor-diagnostics",
+]
+
+fx_cc_library(
+    name = "vk_mem_alloc",
+    srcs = ["vk/vk_mem_alloc.cc"],
+    hdrs = ["third_party/VulkanMemoryAllocator/vk_mem_alloc.h"],
+    # TODO(https://fxbug.dev/570694755): In GN, these flags and defines are
+    # provided by :vk_mem_alloc_error_suppression, :vk_mem_alloc_small_heap_max_size,
+    # and //third_party/Vulkan-Headers/src:vulkan_headers_config in public_configs.
+    # @bazel2gn:skip
+    copts = [
+        "-Wno-c++98-compat-extra-semi",
+        "-Wno-deprecated-copy",
+        "-Wno-extra-semi",
+        "-Wno-missing-field-initializers",
+        "-Wno-unused-variable",
+    ],
+    # @bazel2gn:skip
+    defines = ["VMA_SMALL_HEAP_MAX_SIZE=(256ull*1024*1024)"],
+    public_configs = [
+        ":vk_mem_alloc_error_suppression",
+        ":vk_mem_alloc_small_heap_max_size",
+    ],
+    deps = [
+        "//src/lib/fxl",
+        "//src/lib/vulkan",
+        "//zircon/system/public",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "hack_filesystem",
+    srcs = ["fs/hack_filesystem.cc"],
+    hdrs = ["fs/hack_filesystem.h"],
+    visibility = [
+        "//src/ui/bin/system_monitor:__pkg__",
+        "//src/ui/examples/escher/common:__pkg__",
+        "//src/ui/lib/escher:__subpackages__",
+        "//src/ui/tools/paper_shader_compiler:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+        "//src/lib/fxl",
+    ] + select({
+        "@platforms//os:fuchsia": ["//sdk/fidl/fuchsia.io:fuchsia.io_cpp"],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "shader_variant_args",
+    srcs = ["vk/shader_variant_args.cc"],
+    # @bazel2gn:transformer=file_paths
+    hdrs = [
+        "vk/shader_stage.h",
+        "vk/shader_variant_args.h",
+        "//src/ui/lib/escher/util:debug_print.h",
+        "//src/ui/lib/escher/util:hash.h",
+        "//src/ui/lib/escher/util:hash_fnv_1a.h",
+        "//src/ui/lib/escher/util:hashable.h",
+        "//src/ui/lib/escher/util:hasher.h",
+    ],
+    visibility = ["//src/ui/lib/escher:__subpackages__"],
+    deps = ["//sdk/lib/syslog/cpp"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "static_config",
+    srcs = [
+        "flatland/flatland_static_config.cc",
+        "paper/paper_renderer_static_config.cc",
+    ],
+    hdrs = [
+        "flatland/flatland_static_config.h",
+        "paper/paper_renderer_static_config.h",
+    ],
+    visibility = [
+        "//src/ui/examples/escher/rainfall:__pkg__",
+        "//src/ui/lib/escher:__subpackages__",
+        "//src/ui/tools/paper_shader_compiler:__pkg__",
+    ],
+    deps = [
+        ":shader_variant_args",
+        "//:glm",
+    ],
+    alwayslink = True,
+)
+
+# Escher library variant with runtime GLSL compilation enabled.
+# TODO(https://fxbug.dev/570694755): Preserve GN configs += [ ":allow_deprecated_vulkan_hpp_constructors" ]
+# and target-local defines until bazel2gn maps local_defines to GN defines.
+# @bazel2gn:raw_attribute:configs += [ ":allow_deprecated_vulkan_hpp_constructors" ]
+# @bazel2gn:raw_attribute:defines = [ "ESCHER_DISABLE_BACKGROUND_GLSL_COMPILATION" ]
+fx_cc_library(
+    name = "escher_with_glslang",
+    srcs = _ESCHER_COMMON_SRCS + select({
+        "@platforms//os:fuchsia": _ESCHER_FUCHSIA_SRCS,
+        "//conditions:default": [],
+    }),
+    hdrs = _ESCHER_COMMON_HDRS + select({
+        "@platforms//os:fuchsia": _ESCHER_FUCHSIA_HDRS,
+        "//conditions:default": [],
+    }),
+    # @bazel2gn:skip
+    copts = _ESCHER_COPTS,
+    # TODO(https://fxbug.dev/570694755): In GN, ESCHER_USE_RUNTIME_GLSL=1 is
+    # provided by :use_runtime_glsl_config in public_configs.
+    # @bazel2gn:skip
+    defines = ["ESCHER_USE_RUNTIME_GLSL=1"],
+    implementation_deps = _ESCHER_COMMON_IMPLEMENTATION_DEPS + [
+        "//third_party/glslang:glslang_default_resource_limits_sources",
+        "//third_party/glslang:glslang_sources",
+        "//third_party/shaderc:libshaderc",
+    ] + select({
+        "@platforms//os:fuchsia": ["//zircon/system/ulib/trace"],
+        "//conditions:default": [],
+    }),
+    # @bazel2gn:skip
+    local_defines = [
+        # Currently necessary on Fuchsia, but not Linux.
+        "ESCHER_DISABLE_BACKGROUND_GLSL_COMPILATION",
+    ],
+    public_configs = [
+        ":thread_safety_warning",
+        ":use_runtime_glsl_config",
+    ],
+    visibility = [
+        "//src/ui/examples/escher:__subpackages__",
+        "//src/ui/lib/escher:__subpackages__",
+    ],
+    deps = _ESCHER_COMMON_DEPS + [
+        "//src/ui/lib/escher/shaders/util:shader_utils_with_glslang",
+    ] + select({
+        "@platforms//os:fuchsia": _ESCHER_FUCHSIA_DEPS,
+        "@platforms//os:linux": ["//src/ui/lib/escher/util:trace_macros_impl"],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+# Escher library variant using precompiled SPIR-V shaders (no runtime GLSL).
+# TODO(https://fxbug.dev/570694755): Preserve GN configs += [ ":allow_deprecated_vulkan_hpp_constructors" ]
+# and target-local defines until bazel2gn maps local_defines to GN defines.
+# @bazel2gn:raw_attribute:configs += [ ":allow_deprecated_vulkan_hpp_constructors" ]
+# @bazel2gn:raw_attribute:defines = [ "ESCHER_DISABLE_BACKGROUND_GLSL_COMPILATION" ]
+fx_cc_library(
+    name = "escher_no_glslang",
+    srcs = _ESCHER_COMMON_SRCS + select({
+        "@platforms//os:fuchsia": _ESCHER_FUCHSIA_SRCS,
+        "//conditions:default": [],
+    }),
+    hdrs = _ESCHER_COMMON_HDRS + select({
+        "@platforms//os:fuchsia": _ESCHER_FUCHSIA_HDRS,
+        "//conditions:default": [],
+    }),
+    # @bazel2gn:skip
+    copts = _ESCHER_COPTS,
+    implementation_deps = _ESCHER_COMMON_IMPLEMENTATION_DEPS + select({
+        "@platforms//os:fuchsia": ["//zircon/system/ulib/trace"],
+        "//conditions:default": [],
+    }),
+    # @bazel2gn:skip
+    local_defines = [
+        # Currently necessary on Fuchsia, but not Linux.
+        "ESCHER_DISABLE_BACKGROUND_GLSL_COMPILATION",
+    ],
+    public_configs = [":thread_safety_warning"],
+    # TODO(https://fxbug.dev/570694755): Without ESCHER_USE_RUNTIME_GLSL,
+    # shader_module_template.cc calls Fuchsia-only HackFilesystem::base_dir(),
+    # so host wildcard Bazel builds must skip this target; skip in bazel2gn so
+    # GN host evaluation of test/common:gtest_escher_no_runtime_glsl still resolves.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/lib/escher:__subpackages__"],
+    deps = _ESCHER_COMMON_DEPS + [
+        "//src/ui/lib/escher/shaders/util:shader_utils_no_glslang",
+    ] + select({
+        "@platforms//os:fuchsia": _ESCHER_FUCHSIA_DEPS,
+        "@platforms//os:linux": ["//src/ui/lib/escher/util:trace_macros_impl"],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "escher",
+    # TODO(https://fxbug.dev/570694755): Depends on Fuchsia-only :escher_no_glslang;
+    # skip in bazel2gn to match unconditional GN target definition.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui:__subpackages__",
+        "//vendor/google/products:__subpackages__",
+    ],
+    deps = [":escher_no_glslang"],
+    alwayslink = True,
+)

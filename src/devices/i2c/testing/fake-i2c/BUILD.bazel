@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fake-i2c",
+    testonly = True,
+    hdrs = [
+        "include/lib/fake-i2c/fake-i2c.h",
+    ],
+    includes = ["include"],
+    public_configs = [":include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    # TODO(https://fxbug.dev/563548659): Find a permanent solution for handling the correct dependencies.
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/async-default",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/async-default",
+        ],
+        "//conditions:default": [],
+    }),
+)

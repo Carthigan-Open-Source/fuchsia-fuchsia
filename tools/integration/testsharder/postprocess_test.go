@@ -1,0 +1,2044 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package testsharder
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+	"go.fuchsia.dev/fuchsia/tools/build"
+	"go.fuchsia.dev/fuchsia/tools/integration/testsharder/metadata"
+	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
+)
+
+func affectedShard(env build.Environment, os string, ids ...int) *Shard {
+	var tests []Test
+	for _, id := range ids {
+		test := makeTest(id, os)
+		test.Affected = true
+		tests = append(tests, test)
+	}
+	return &Shard{
+		Name:       AffectedShardPrefix + environmentName(env),
+		Tests:      tests,
+		Env:        populateEnvDefaults(env, "x64", false),
+		ExpectsSSH: true,
+		HostCPU:    GetHostCPU(env, false),
+		EnvName:    makeEnvName(env.Dimensions.DeviceType(), env.Dimensions.OS(), "x64"),
+	}
+}
+
+func isolatedShard(env build.Environment, os string, id int) *Shard {
+	test := makeTest(id, os)
+	test.Isolated = true
+	return &Shard{
+		Name:       fmt.Sprintf("%s-%s", environmentName(env), test.Name),
+		Tests:      []Test{test},
+		Env:        populateEnvDefaults(env, "x64", false),
+		ExpectsSSH: true,
+		HostCPU:    GetHostCPU(env, false),
+		EnvName:    makeEnvName(env.Dimensions.DeviceType(), env.Dimensions.OS(), "x64"),
+	}
+}
+
+func TestSplitOutMultipliers(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "QEMU", "cpu": "x64"},
+		Tags:       []string{},
+	}
+	env2 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "NUC", "cpu": "x64"},
+		Tags:       []string{},
+	}
+	env3 := build.Environment{
+		Dimensions: build.DimensionSet{"os": "linux", "cpu": "x64"},
+		Tags:       []string{},
+	}
+
+	makeModifierMatch := func(id int, env build.Environment, runs int) ModifierMatch {
+		os := "fuchsia"
+		if !envsEqual(env, build.Environment{}) && env.Dimensions.OS() != "" {
+			os = env.Dimensions.OS()
+		}
+		return ModifierMatch{
+			Test: fullTestName(id, os),
+			Env:  env,
+			Modifier: TestModifier{
+				TotalRuns: runs,
+			},
+		}
+	}
+
+	multShard := func(env build.Environment, os string, runs, timeoutSecs int, ids ...int) *Shard {
+		tests := []Test{}
+		for _, id := range ids {
+			test := makeTest(id, os)
+			test.Runs = runs
+			test.RunAlgorithm = StopOnFailure
+			test.StopRepeatingAfterSecs = int(timeoutSecs / len(ids))
+			tests = append(tests, test)
+		}
+		return &Shard{
+			Name:        MultipliedShardPrefix + environmentName(env),
+			Tests:       tests,
+			Env:         populateEnvDefaults(env, "x64", false),
+			ExpectsSSH:  true,
+			TimeoutSecs: int(computeShardTimeout(subshard{duration: time.Duration(timeoutSecs) * time.Second, tests: tests, targetStartupDuration: getTargetStartupDuration(env)}).Seconds()),
+			HostCPU:     GetHostCPU(env, false),
+			EnvName:     makeEnvName(env.Dimensions.DeviceType(), env.Dimensions.OS(), "x64"),
+		}
+	}
+
+	multShardWithIndex := func(env build.Environment, os string, runs, timeoutSecs, shardIndex int, ids ...int) *Shard {
+		shard := multShard(env, os, runs, timeoutSecs, ids...)
+		shard.Name = fmt.Sprintf("%s-(%d)", shard.Name, shardIndex)
+		return shard
+	}
+
+	isolatedMultShard := func(env build.Environment, os string, timeoutSecs, shardIndex, id int) *Shard {
+		shard := isolatedShard(env, os, id)
+		shard.Tests[0].Runs = 1
+		shard.Tests[0].RunAlgorithm = StopOnFailure
+		shard.Name = fmt.Sprintf("%s-(%d)", shard.Name, shardIndex)
+		shard.TimeoutSecs = int(computeShardTimeout(subshard{duration: time.Duration(timeoutSecs) * time.Second, tests: shard.Tests, targetStartupDuration: getTargetStartupDuration(env)}).Seconds())
+		return shard
+	}
+
+	withStopRepeatingAfterSecs := func(shard *Shard, indexToStopRepeatingAfterSecs map[int]int) *Shard {
+		for i, stopRepeatingAfterSecs := range indexToStopRepeatingAfterSecs {
+			shard.Tests[i].StopRepeatingAfterSecs = stopRepeatingAfterSecs
+		}
+		return shard
+	}
+
+	affectedMultShard := func(env build.Environment, os string, runs, timeoutSecs int, ids ...int) *Shard {
+		shard := multShard(env, os, runs, timeoutSecs, ids...)
+		shard.Name = MultipliedShardPrefix + AffectedShardPrefix + strings.TrimPrefix(shard.Name, MultipliedShardPrefix)
+		for i := range shard.Tests {
+			shard.Tests[i].Affected = true
+		}
+		return shard
+	}
+
+	testCases := []struct {
+		name                string
+		shards              []*Shard
+		multipliers         []ModifierMatch
+		testDurations       TestDurationsMap
+		targetDuration      time.Duration
+		targetTestCount     int
+		expected            []*Shard
+		ignoreMultiplyLimit bool
+	}{
+		{
+			name: "empty env matches any env",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1),
+				shard(env2, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, build.Environment{}, 5),
+			},
+			expected: []*Shard{
+				multShard(env2, "fuchsia", 5, 0, 1),
+				multShard(env1, "fuchsia", 5, 0, 1),
+			},
+		},
+		{
+			name: "checks every shard",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1),
+				shard(env2, "fuchsia", 1, 2, 4),
+				shard(env3, "linux", 3),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 5),
+				makeModifierMatch(1, env2, 5),
+				makeModifierMatch(3, env3, 3),
+			},
+			expected: []*Shard{
+				shard(env2, "fuchsia", 2, 4),
+				// We multiplied the test with id 1 five times from the first two shards.
+				multShard(env3, "linux", 3, 0, 3),
+				multShard(env2, "fuchsia", 5, 0, 1),
+				multShard(env1, "fuchsia", 5, 0, 1),
+			},
+		},
+		{
+			name: "fills up a shard of targetDuration if totalRuns is unset",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: time.Second},
+			},
+			targetDuration: 3 * time.Second,
+			expected: []*Shard{
+				// The expected duration for this test is 1 second and our
+				// target duration is three seconds.
+				multShard(env1, "fuchsia", 3, 3, 1),
+			},
+		},
+		{
+			name: "fills up a shard of targetTestCount if totalRuns is unset",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+			},
+			targetTestCount: 4,
+			expected: []*Shard{
+				multShard(env1, "fuchsia", 4, 0, 1),
+			},
+		},
+		{
+			name: "runs defaults to 1 if no configuration values are set",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+			},
+			expected: []*Shard{
+				multShard(env1, "fuchsia", 1, 0, 1),
+			},
+		},
+		{
+			name: "does not exceed max runs if totalRuns is unset",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: time.Second},
+			},
+			targetDuration: (multipliedTestMaxRuns + 10) * time.Second,
+			expected: []*Shard{
+				multShard(env1, "fuchsia", multipliedTestMaxRuns, multipliedTestMaxRuns+10, 1),
+			},
+		},
+		{
+			name: "creates new shards for multiplied isolated tests",
+			shards: []*Shard{
+				isolatedShard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: time.Second},
+			},
+			targetDuration: time.Minute,
+			expected: []*Shard{
+				isolatedMultShard(env1, "fuchsia", 60, 1, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 2, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 3, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 4, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 5, 1),
+			},
+		},
+		{
+			name: "does not exceed max shards for multiplied isolated tests",
+			shards: []*Shard{
+				isolatedShard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 7),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: time.Second},
+			},
+			targetDuration: time.Minute,
+			expected: []*Shard{
+				isolatedMultShard(env1, "fuchsia", 60, 1, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 2, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 3, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 4, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 5, 1),
+			},
+		},
+		{
+			name: "ignores multiply limit for multiplied isolated tests",
+			shards: []*Shard{
+				isolatedShard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 7),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: time.Second},
+			},
+			targetDuration: time.Minute,
+			expected: []*Shard{
+				isolatedMultShard(env1, "fuchsia", 60, 1, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 2, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 3, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 4, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 5, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 6, 1),
+				isolatedMultShard(env1, "fuchsia", 60, 7, 1),
+			},
+			ignoreMultiplyLimit: true,
+		},
+		{
+			name: "runs at least once even if duration is longer than target duration",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: 10 * time.Second},
+			},
+			targetDuration: 2 * time.Second,
+			expected: []*Shard{
+				withStopRepeatingAfterSecs(
+					multShard(env1, "fuchsia", 1, 10, 1),
+					map[int]int{0: 2},
+				),
+			},
+		},
+		{
+			name: "doesn't include affected prefix in multiplied shard names",
+			shards: []*Shard{
+				affectedShard(env1, "fuchsia", 1),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, build.Environment{}, 5),
+			},
+			expected: []*Shard{
+				affectedMultShard(env1, "fuchsia", 5, 0, 1),
+			},
+		},
+		{
+			name: "removes multiplied test from shard",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 2),
+			},
+			expected: []*Shard{
+				shard(env1, "fuchsia", 2),
+				multShard(env1, "fuchsia", 2, 0, 1),
+			},
+		},
+		{
+			name: "fill up multiple tests in max shards",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3, 4, 5, 6),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+				makeModifierMatch(2, env1, 0),
+				makeModifierMatch(3, env1, 0),
+				makeModifierMatch(4, env1, 0),
+				makeModifierMatch(5, env1, 0),
+				makeModifierMatch(6, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: 1 * time.Second},
+			},
+			targetDuration: 10 * time.Second,
+			expected: []*Shard{
+				multShardWithIndex(env1, "fuchsia", 10, 10, 1, 1),
+				multShardWithIndex(env1, "fuchsia", 10, 10, 2, 2),
+				multShardWithIndex(env1, "fuchsia", 10, 10, 3, 3),
+				multShardWithIndex(env1, "fuchsia", 5, 10, 4, 4, 6),
+				multShardWithIndex(env1, "fuchsia", 10, 10, 5, 5),
+			},
+		},
+		{
+			name: "max tests in fewer shards",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3, 4, 5, 6),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+				makeModifierMatch(2, env1, 0),
+				makeModifierMatch(3, env1, 0),
+				makeModifierMatch(4, env1, 0),
+				makeModifierMatch(5, env1, 0),
+				makeModifierMatch(6, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: 1 * time.Millisecond},
+			},
+			targetDuration: 10 * time.Second,
+			expected: []*Shard{
+				withStopRepeatingAfterSecs(
+					multShard(env1, "fuchsia", 334, 10, 4, 5, 6, 1, 2, 3),
+					// Tests are processed in reverse order (since they all
+					// have the same duration), so the earlier tests are given
+					// more time to repeat.
+					map[int]int{0: 8, 1: 4, 2: 2, 3: 2, 4: 1, 5: 1},
+				),
+			},
+		},
+		{
+			name: "more duration for longer tests",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3, 4, 5),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+				makeModifierMatch(2, env1, 0),
+				makeModifierMatch(3, env1, 0),
+				makeModifierMatch(4, env1, 0),
+				makeModifierMatch(5, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*":                        {MedianDuration: 1 * time.Millisecond},
+				fullTestName(5, "fuchsia"): {MedianDuration: 5 * time.Millisecond},
+			},
+			targetDuration: 10 * time.Second,
+			expected: []*Shard{
+				withStopRepeatingAfterSecs(
+					// test 5 normally would've only been able to run 400 times
+					// if the duration was split evenly but since the shorter
+					// tests complete in half the time they were given, the
+					// remaining time was given to test 5 so that it could
+					// run the max times.
+					multShard(env1, "fuchsia", 400, 10, 4, 5, 1, 2, 3),
+					map[int]int{0: 4, 1: 8, 2: 3, 3: 2, 4: 2},
+				),
+			},
+		},
+		{
+			name: "max tests split evenly",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3, 4, 5, 6),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+				makeModifierMatch(2, env1, 0),
+				makeModifierMatch(3, env1, 0),
+				makeModifierMatch(4, env1, 0),
+				makeModifierMatch(5, env1, 0),
+				makeModifierMatch(6, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: 5 * time.Millisecond},
+			},
+			targetDuration: 10 * time.Second,
+			expected: []*Shard{
+				multShardWithIndex(env1, "fuchsia", 1000, 10, 1, 6, 1),
+				multShardWithIndex(env1, "fuchsia", 1000, 10, 2, 4, 2),
+				multShardWithIndex(env1, "fuchsia", 1000, 10, 3, 5, 3),
+			},
+		},
+		{
+			name: "max tests split unevenly",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3, 4),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 0),
+				makeModifierMatch(2, env1, 0),
+				makeModifierMatch(3, env1, 0),
+				makeModifierMatch(4, env1, 0),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: 7 * time.Millisecond},
+			},
+			targetDuration: 10 * time.Second,
+			expected: []*Shard{
+				multShardWithIndex(env1, "fuchsia", 1000, 10, 1, 1),
+				multShardWithIndex(env1, "fuchsia", 715, 10, 2, 4, 2),
+				multShardWithIndex(env1, "fuchsia", 1000, 10, 3, 3),
+			},
+		},
+		{
+			name: "run all total runs regardless of target duration",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 500),
+				makeModifierMatch(2, env1, 500),
+				makeModifierMatch(3, env1, 500),
+				makeModifierMatch(4, env1, 500),
+				makeModifierMatch(5, env1, 500),
+				makeModifierMatch(6, env1, 500),
+				makeModifierMatch(7, env1, 500),
+				makeModifierMatch(8, env1, 500),
+				makeModifierMatch(9, env1, 500),
+				makeModifierMatch(10, env1, 500),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: 1 * time.Second},
+			},
+			targetDuration: 10 * time.Second,
+			expected: []*Shard{
+				withStopRepeatingAfterSecs(
+					multShardWithIndex(env1, "fuchsia", 500, 1000, 1, 8, 1),
+					map[int]int{0: 0, 1: 0},
+				),
+				withStopRepeatingAfterSecs(
+					multShardWithIndex(env1, "fuchsia", 500, 1000, 2, 10, 7),
+					map[int]int{0: 0, 1: 0},
+				),
+				withStopRepeatingAfterSecs(
+					multShardWithIndex(env1, "fuchsia", 500, 1000, 3, 9, 2),
+					map[int]int{0: 0, 1: 0},
+				),
+				withStopRepeatingAfterSecs(
+					multShardWithIndex(env1, "fuchsia", 500, 1000, 4, 5, 3),
+					map[int]int{0: 0, 1: 0},
+				),
+				withStopRepeatingAfterSecs(
+					multShardWithIndex(env1, "fuchsia", 500, 1000, 5, 4, 6),
+					map[int]int{0: 0, 1: 0},
+				),
+			},
+		},
+		{
+			name: "only run each multiplier test in one shard",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 50),
+				makeModifierMatch(2, env1, 50),
+			},
+			testDurations: TestDurationsMap{
+				"*": {MedianDuration: 1 * time.Second},
+			},
+			targetDuration: 10 * time.Second,
+			expected: []*Shard{
+				withStopRepeatingAfterSecs(
+					multShardWithIndex(env1, "fuchsia", 50, 50, 1, 1),
+					map[int]int{0: 0},
+				),
+				withStopRepeatingAfterSecs(
+					multShardWithIndex(env1, "fuchsia", 50, 50, 2, 2),
+					map[int]int{0: 0},
+				),
+			},
+		},
+		{
+			name: "choose less runs if multiple multipliers for same test",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2),
+			},
+			multipliers: []ModifierMatch{
+				makeModifierMatch(1, env1, 3),
+				makeModifierMatch(1, env1, 2),
+				makeModifierMatch(1, env1, 5),
+			},
+			expected: []*Shard{
+				shard(env1, "fuchsia", 2),
+				multShard(env1, "fuchsia", 2, 0, 1),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			shards, err := ApplyModifiers(tc.shards, tc.multipliers)
+			if err != nil {
+				t.Fatalf("got unexpected error: %s", err)
+			}
+			actual := SplitOutMultipliers(
+				context.Background(),
+				shards,
+				tc.testDurations,
+				tc.targetDuration,
+				tc.targetTestCount,
+				// Override the default max multiplied runs per shard
+				// so test data doesn't need to be updated when changing the
+				// production value.
+				2000,
+				MultipliedShardPrefix,
+				tc.ignoreMultiplyLimit,
+			)
+			assertEqual(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestAddExpectedDurationTags(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "QEMU"},
+		Tags:       []string{},
+	}
+	env2 := build.Environment{
+		Dimensions: build.DimensionSet{"os": "linux"},
+		Tags:       []string{},
+	}
+	shardWithDurations := func(s *Shard, durations ...time.Duration) *Shard {
+		var newTests []Test
+		for i, test := range s.Tests {
+			test.Tags = append(test.Tags, build.TestTag{
+				Key:   expectedDurationTagKey,
+				Value: strconv.FormatInt(durations[i].Milliseconds(), 10),
+			})
+			newTests = append(newTests, test)
+		}
+		s.Tests = newTests
+		return s
+	}
+	durations := TestDurationsMap{
+		fullTestName(1, "fuchsia"): build.TestDuration{
+			Name:           fullTestName(1, "fuchsia"),
+			MedianDuration: 1 * time.Second,
+		},
+		fullTestName(2, "fuchsia"): build.TestDuration{
+			Name:           fullTestName(1, "fuchsia"),
+			MedianDuration: 2 * time.Second,
+		},
+		fullTestName(3, "fuchsia"): build.TestDuration{
+			Name:           fullTestName(1, "fuchsia"),
+			MedianDuration: 3 * time.Second,
+		},
+		fullTestName(1, "linux"): build.TestDuration{
+			Name:           fullTestName(1, "linux"),
+			MedianDuration: 4 * time.Second,
+		},
+		fullTestName(2, "linux"): build.TestDuration{
+			Name:           fullTestName(1, "linux"),
+			MedianDuration: 5 * time.Second,
+		},
+		fullTestName(3, "linux"): build.TestDuration{
+			Name:           fullTestName(1, "linux"),
+			MedianDuration: 6 * time.Second,
+		},
+	}
+	want := []*Shard{
+		shardWithDurations(shard(env1, "fuchsia", 1, 2, 3), 1*time.Second, 2*time.Second, 3*time.Second),
+		shardWithDurations(shard(env2, "linux", 1, 2, 3), 4*time.Second, 5*time.Second, 6*time.Second),
+	}
+	got := AddExpectedDurationTags(
+		[]*Shard{
+			shard(env1, "fuchsia", 1, 2, 3),
+			shard(env2, "linux", 1, 2, 3),
+		},
+		durations,
+	)
+	assertEqual(t, want, got)
+}
+
+func TestPreserveOrder(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "QEMU"},
+		Tags:       []string{},
+	}
+	env2 := build.Environment{
+		Dimensions: build.DimensionSet{"os": "linux"},
+		Tags:       []string{},
+	}
+	env3 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "AEMU"},
+		Tags:       []string{},
+	}
+	makeModifierMatch := func(id int, env build.Environment) ModifierMatch {
+		os := "fuchsia"
+		if env.Dimensions.OS() != "" {
+			os = env.Dimensions.OS()
+		}
+		return ModifierMatch{
+			Test:     fullTestName(id, os),
+			Env:      env,
+			Modifier: TestModifier{},
+		}
+	}
+
+	testCases := []struct {
+		name      string
+		shards    []*Shard
+		modifiers []ModifierMatch
+		expected  []*Shard
+		err       error
+	}{
+		{
+			name: "no modifiers provided",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			expected: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name: "modifier order determines test order",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+				shard(env3, "fuchsia", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(2, env1),
+				makeModifierMatch(3, env2),
+				makeModifierMatch(1, env3),
+				makeModifierMatch(1, env2),
+				makeModifierMatch(3, env3),
+				makeModifierMatch(3, env1),
+				makeModifierMatch(1, env1),
+				makeModifierMatch(2, env2),
+				makeModifierMatch(2, env3),
+			},
+			expected: []*Shard{
+				shard(env1, "fuchsia", 2, 3, 1),
+				shard(env2, "linux", 3, 1, 2),
+				shard(env3, "fuchsia", 1, 3, 2),
+			},
+		},
+		{
+			name: "modifier tests come first",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3, 4, 5),
+				shard(env3, "fuchsia", 1, 2, 3, 4),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(2, env1),
+				makeModifierMatch(3, env3),
+				// A modifier with a default environment will apply
+				// to all envs where the test is run.
+				makeModifierMatch(5, build.Environment{}),
+				makeModifierMatch(4, build.Environment{}),
+			},
+			expected: []*Shard{
+				shard(env1, "fuchsia", 2, 5, 4, 1, 3),
+				shard(env3, "fuchsia", 3, 4, 1, 2),
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := PreserveOrder(
+				tc.shards,
+				tc.modifiers,
+			)
+			assertEqual(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestApplyModifiers(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "QEMU"},
+		Tags:       []string{},
+	}
+	env2 := build.Environment{
+		Dimensions: build.DimensionSet{"os": "linux"},
+		Tags:       []string{},
+	}
+
+	makeModifierMatch := func(id int, env build.Environment, affected bool, maxAttempts, totalRuns int) ModifierMatch {
+		os := "fuchsia"
+		if env.Dimensions.OS() != "" {
+			os = env.Dimensions.OS()
+		}
+		return ModifierMatch{
+			Test: fullTestName(id, os),
+			Env:  env,
+			Modifier: TestModifier{
+				Affected:    affected,
+				TotalRuns:   totalRuns,
+				MaxAttempts: maxAttempts,
+			},
+		}
+	}
+
+	type modifyDetails struct {
+		index        int
+		affected     bool
+		runs         int
+		runAlgorithm RunAlgorithm
+	}
+
+	makeModifyDetails := func(runs int, runAlgorithm RunAlgorithm, affected bool, ids ...int) []modifyDetails {
+		var details []modifyDetails
+		for _, id := range ids {
+			details = append(details, modifyDetails{id, affected, runs, runAlgorithm})
+		}
+		return details
+	}
+
+	shardWithModify := func(s *Shard, md []modifyDetails) *Shard {
+		for _, m := range md {
+			i := m.index
+			s.Tests[i].Runs = m.runs
+			s.Tests[i].RunAlgorithm = m.runAlgorithm
+			if m.affected {
+				s.Tests[i].Affected = true
+			}
+		}
+		return s
+	}
+
+	bootTestShard := func(s *Shard) *Shard {
+		s.IsBootTest = true
+		return s
+	}
+
+	perfShard := func(s *Shard) *Shard {
+		s.IsPerf = true
+		return s
+	}
+
+	testCases := []struct {
+		name      string
+		shards    []*Shard
+		modifiers []ModifierMatch
+		expected  []*Shard
+		err       error
+	}{
+		{
+			name: "no modifiers provided",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			expected: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name: "default modifier for specific env",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				{Env: env1, Modifier: TestModifier{Name: "*", OS: "fuchsia", TotalRuns: -1, MaxAttempts: 2}},
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(2, StopOnSuccess, false, 0, 1, 2)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name: "default modifier for all envs",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				{Modifier: TestModifier{Name: "*", TotalRuns: -1, MaxAttempts: 2}},
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(2, StopOnSuccess, false, 0, 1, 2)),
+				shardWithModify(shard(env2, "linux", 1, 2, 3), makeModifyDetails(2, StopOnSuccess, false, 0, 1, 2)),
+			},
+		},
+		{
+			name: "default max attempts doesn't affect boot test",
+			shards: []*Shard{
+				bootTestShard(shard(env1, "fuchsia", 1, 2, 3)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				{Modifier: TestModifier{Name: "*", TotalRuns: -1, MaxAttempts: 2}},
+			},
+			expected: []*Shard{
+				bootTestShard(
+					shardWithModify(
+						shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(1, StopOnSuccess, false, 0, 1, 2),
+					),
+				),
+				shardWithModify(shard(env2, "linux", 1, 2, 3), makeModifyDetails(2, StopOnSuccess, false, 0, 1, 2)),
+			},
+		},
+		{
+			name: "default max attempts doesn't affect perf shard",
+			shards: []*Shard{
+				perfShard(shard(env1, "fuchsia", 1, 2, 3)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				{Modifier: TestModifier{Name: "*", TotalRuns: -1, MaxAttempts: 2}},
+			},
+			expected: []*Shard{
+				perfShard(
+					shardWithModify(
+						shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(1, StopOnSuccess, false, 0, 1, 2),
+					),
+				),
+				shardWithModify(shard(env2, "linux", 1, 2, 3), makeModifyDetails(2, StopOnSuccess, false, 0, 1, 2)),
+			},
+		},
+		{
+			name: "explicit max attempts doesn't affect perf shard but total runs does",
+			shards: []*Shard{
+				perfShard(shard(env1, "fuchsia", 1, 2, 3)),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, false, 3, -1),
+				makeModifierMatch(2, env1, false, 0, 5),
+			},
+			expected: []*Shard{
+				perfShard(
+					shardWithModify(
+						shard(env1, "fuchsia", 1, 2, 3),
+						append(
+							makeModifyDetails(1, StopOnSuccess, false, 0),
+							makeModifyDetails(5, StopOnFailure, false, 1)...,
+						),
+					),
+				),
+			},
+		},
+		{
+			name: "multiple default modifiers",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				{Modifier: TestModifier{Name: "*", TotalRuns: -1, Affected: true}},
+				{Modifier: TestModifier{Name: "*", TotalRuns: -1, Affected: true}},
+			},
+			err: errMultipleDefaultModifiers,
+		},
+		{
+			name: "single modifier for a single test",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, true, 0, -1),
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(1, "", true, 0)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name: "multiple modifiers for a single test",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, true, 0, -1),
+				makeModifierMatch(1, env1, false, 5, -1),
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(5, StopOnSuccess, true, 0)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name: "multiple modifiers for multiple tests",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, true, 0, -1),
+				makeModifierMatch(2, env1, true, 0, -1),
+				makeModifierMatch(1, env2, false, 5, -1),
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(1, "", true, 0, 1)),
+				shardWithModify(shard(env2, "linux", 1, 2, 3), makeModifyDetails(5, StopOnSuccess, false, 0)),
+			},
+		},
+		{
+			name: "total runs takes precedence over max attempts",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, true, 0, 10),
+				makeModifierMatch(1, env1, false, 5, -1),
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(10, StopOnFailure, true, 0)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name: "choose specified total runs over unspecified",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, true, 0, 10),
+				makeModifierMatch(1, env1, false, 0, 0),
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(10, StopOnFailure, true, 0)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name: "choose less runs",
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			modifiers: []ModifierMatch{
+				makeModifierMatch(1, env1, true, 0, 10),
+				makeModifierMatch(1, env1, false, 0, 5),
+			},
+			expected: []*Shard{
+				shardWithModify(shard(env1, "fuchsia", 1, 2, 3), makeModifyDetails(5, StopOnFailure, true, 0)),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			actual, err := ApplyModifiers(
+				tc.shards,
+				tc.modifiers,
+			)
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("got unexpected error %v, expected: %v", err, tc.err)
+			}
+			if err != nil {
+				return
+			}
+			assertEqual(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestPartitionShards(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "QEMU"},
+		Tags:       []string{},
+	}
+	env2 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "NUC"},
+		Tags:       []string{},
+	}
+	shardWithAffected := func(s *Shard, affectedIndices ...int) *Shard {
+		for _, i := range affectedIndices {
+			s.Tests[i].Affected = true
+		}
+		return s
+	}
+
+	testCases := []struct {
+		name               string
+		shards             []*Shard
+		partitionFunc      func(Test) bool
+		prefix             string
+		expectedPartition1 []*Shard
+		expectedPartition2 []*Shard
+	}{
+		{
+			name:   "partitions correctly",
+			prefix: AffectedShardPrefix,
+			shards: []*Shard{
+				shardWithAffected(shard(env1, "fuchsia", 1, 2, 3), 2),
+				shardWithAffected(shard(env2, "linux", 1, 2, 3), 0),
+			},
+			partitionFunc: func(t Test) bool {
+				return t.Affected
+			},
+			expectedPartition1: []*Shard{
+				affectedShard(env1, "fuchsia", 3),
+				affectedShard(env2, "linux", 1),
+			},
+			expectedPartition2: []*Shard{
+				shard(env1, "fuchsia", 1, 2),
+				shard(env2, "linux", 2, 3),
+			},
+		},
+		{
+			name:   "shards with no matching tests return only nonmatching shards",
+			prefix: AffectedShardPrefix,
+			shards: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+			partitionFunc: func(t Test) bool {
+				return t.Affected
+			},
+			expectedPartition1: nil,
+			expectedPartition2: []*Shard{
+				shard(env1, "fuchsia", 1, 2, 3),
+				shard(env2, "linux", 1, 2, 3),
+			},
+		},
+		{
+			name:   "shards with only matching tests return only matching shards",
+			prefix: AffectedShardPrefix,
+			shards: []*Shard{
+				shardWithAffected(shard(env1, "fuchsia", 1, 2, 3), 0, 1, 2),
+				shardWithAffected(shard(env2, "linux", 1, 2, 3), 0, 1, 2),
+			},
+			partitionFunc: func(t Test) bool {
+				return t.Affected
+			},
+			expectedPartition1: []*Shard{
+				affectedShard(env1, "fuchsia", 1, 2, 3),
+				affectedShard(env2, "linux", 1, 2, 3),
+			},
+			expectedPartition2: nil,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			partition1, partition2 := PartitionShards(
+				tc.shards,
+				tc.partitionFunc,
+				tc.prefix,
+			)
+			assertEqual(t, tc.expectedPartition1, partition1)
+			assertEqual(t, tc.expectedPartition2, partition2)
+		})
+	}
+}
+
+func TestMarkShardsSkipped(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "QEMU"},
+	}
+	env2 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "NUC"},
+	}
+	testMeta := metadata.TestMetadata{
+		Owners:      []string{"owner@google.com"},
+		ComponentID: 1478143,
+	}
+
+	shardForSkip := func(env build.Environment, os string, ids ...int) *Shard {
+		s := shardWithMetadata(env, os, testMeta, ids...)
+		for i := range s.Tests {
+			s.Tests[i].SourceLabel = "//src/sys:foo_test"
+		}
+		return s
+	}
+
+	summary := func(os string, ids ...int) runtests.TestSummary {
+		var s runtests.TestSummary
+		for _, id := range ids {
+			test := makeTestWithMetadata(id, os, testMeta)
+			s.Tests = append(s.Tests, runtests.TestDetails{
+				Name:        test.Name,
+				GNLabel:     test.Label,
+				SourceLabel: "//src/sys:foo_test",
+				Status:      runtests.TestSkipped,
+				Tags:        test.Tags,
+				Metadata:    testMeta,
+			})
+		}
+		return s
+	}
+
+	skippedShard := func(s *Shard, summary runtests.TestSummary) *Shard {
+		s.Summary = summary
+		s.Skippable = true
+		return s
+	}
+
+	shardWithAffected := func(s *Shard, affectedIndices ...int) *Shard {
+		for _, i := range affectedIndices {
+			s.Tests[i].Affected = true
+		}
+		return s
+	}
+
+	testCases := []struct {
+		name     string
+		shards   []*Shard
+		expected []*Shard
+		err      error
+	}{
+		{
+			name: "shards are skipped correctly",
+			shards: []*Shard{
+				shardForSkip(env1, "fuchsia", 1, 2, 3),
+				shardForSkip(env2, "linux", 1, 2, 3),
+			},
+			expected: []*Shard{
+				skippedShard(shardForSkip(env1, "fuchsia", 1, 2, 3), summary("fuchsia", 1, 2, 3)),
+				skippedShard(shardForSkip(env2, "linux", 1, 2, 3), summary("linux", 1, 2, 3)),
+			},
+		},
+		{
+			name: "skipping an affected test throws an error",
+			shards: []*Shard{
+				shardWithAffected(shardForSkip(env1, "fuchsia", 1, 2, 3), 0),
+				shardForSkip(env2, "linux", 1, 2, 3),
+			},
+			err: errSkippedAffectedTest,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := MarkShardsSkipped(tc.shards)
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("got unexpected error %v, expected: %v", err, tc.err)
+			}
+			if err != nil {
+				return
+			}
+			assertEqual(t, tc.expected, got)
+		})
+	}
+}
+
+func TestAddSummariesToShards(t *testing.T) {
+	env := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "QEMU"},
+	}
+	testMeta := metadata.TestMetadata{
+		Owners:      []string{"owner@google.com"},
+		ComponentID: 1478143,
+	}
+	tags := []build.TestTag{{Key: "os", Value: "fuchsia"}}
+	makeInput := func() *Shard {
+		s := shardWithMetadata(env, "fuchsia", testMeta, 1, 2)
+		for i := range s.Tests {
+			s.Tests[i].SourceLabel = "//src/sys:foo_test"
+			s.Tests[i].Tags = tags
+		}
+		return s
+	}
+
+	wantShard := makeInput()
+	wantShard.SummaryIfSkipped = runtests.TestSummary{
+		Tests: []runtests.TestDetails{
+			{
+				Name:        "fuchsia-pkg://fuchsia.com/test1",
+				GNLabel:     "//src/sys:foo_test(//build/toolchain/fuchsia:x64)",
+				SourceLabel: "//src/sys:foo_test",
+				Status:      runtests.TestSkipped,
+				Tags:        tags,
+				Metadata:    testMeta,
+			},
+			{
+				Name:        "fuchsia-pkg://fuchsia.com/test2",
+				GNLabel:     "//src/sys:foo_test(//build/toolchain/fuchsia:x64)",
+				SourceLabel: "//src/sys:foo_test",
+				Status:      runtests.TestSkipped,
+				Tags:        tags,
+				Metadata:    testMeta,
+			},
+		},
+	}
+
+	got := AddSummariesToShards([]*Shard{makeInput()})
+	assertEqual(t, []*Shard{wantShard}, got)
+}
+
+// assertShardsContainTests checks that the input shards are the same as
+// expectedShards, ignoring the relative ordering of the shards and the ordering
+// of tests within each shard.
+func assertShardsContainTests(t *testing.T, shards []*Shard, expectedShards [][]string) {
+	if len(shards) != len(expectedShards) {
+		t.Fatalf("shard count (%d) != expected shard count (%d)\ngot: %v\nexpected: %v", len(shards), len(expectedShards), shards, expectedShards)
+	}
+	for _, shard := range shards {
+		actualTestNames := []string{}
+		for _, test := range shard.Tests {
+			for i := 0; i < test.minRequiredRuns(); i++ {
+				actualTestNames = append(actualTestNames, test.Test.Name)
+			}
+		}
+
+		// Check that we're expecting a shard that contains this exact set of
+		// tests.
+		foundMatch := false
+		for i, expectedTestNames := range expectedShards {
+			if stringSlicesEq(actualTestNames, expectedTestNames) {
+				// Remove this expected shard so other actual shards don't get
+				// matched with it.
+				expectedShards = append(expectedShards[:i], expectedShards[i+1:]...)
+				foundMatch = true
+				break
+			}
+		}
+		if !foundMatch {
+			t.Fatalf("unexpected shard with tests %v", actualTestNames)
+		}
+	}
+}
+
+type runConfig struct {
+	runs         int
+	runAlgorithm RunAlgorithm
+}
+
+func runConfigSlicesEq(s []runConfig, t []runConfig) bool {
+	if len(s) != len(t) {
+		return false
+	}
+	seen := make(map[runConfig]int)
+	for i := range s {
+		seen[s[i]]++
+		seen[t[i]]--
+	}
+	for _, v := range seen {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func assertShardsContainRunConfigs(t *testing.T, shards []*Shard, expectedShards [][]runConfig) {
+	if len(shards) != len(expectedShards) {
+		t.Fatalf("shard count (%d) != expected shard count (%d)", len(shards), len(expectedShards))
+	}
+	for _, shard := range shards {
+		actual := []runConfig{}
+		for _, test := range shard.Tests {
+			actual = append(actual, runConfig{test.Runs, test.RunAlgorithm})
+		}
+
+		// Check that we're expecting a shard that contains this exact set of
+		// run configs.
+		foundMatch := false
+		for i, expected := range expectedShards {
+			if runConfigSlicesEq(actual, expected) {
+				// Remove this expected shard so other actual shards don't get
+				// matched with it.
+				expectedShards = append(expectedShards[:i], expectedShards[i+1:]...)
+				foundMatch = true
+				break
+			}
+		}
+		if !foundMatch {
+			t.Fatalf("unexpected shard with run config %v, expected: %v", actual, expectedShards)
+		}
+	}
+}
+
+func TestWithTargetDuration(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "env1"},
+		Tags:       []string{"env1"},
+	}
+	env2 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "env2"},
+		Tags:       []string{"env2"},
+	}
+	defaultInput := []*Shard{shard(env1, "fuchsia", 1, 2, 3, 4, 5, 6)}
+	defaultDurations := TestDurationsMap{
+		"*": {MedianDuration: 1},
+	}
+
+	test := func(id int) string {
+		return fullTestName(id, "fuchsia")
+	}
+
+	t.Run("does nothing if test count and duration are 0", func(t *testing.T) {
+		actual, _ := WithTargetDuration(defaultInput, 0, 0, 0, 0, defaultDurations, 0, 0)
+		assertEqual(t, defaultInput, actual)
+	})
+
+	t.Run("does nothing if test count and duration are < 0", func(t *testing.T) {
+		actual, _ := WithTargetDuration(defaultInput, -5, -7, 0, 0, defaultDurations, 0, 0)
+		assertEqual(t, defaultInput, actual)
+	})
+
+	t.Run("returns one shard if target test count is greater than test count", func(t *testing.T) {
+		actual, _ := WithTargetDuration(defaultInput, 0, 20, 0, 0, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(2), test(3), test(4), test(5), test(6)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("returns one shard if target duration is greater than total duration", func(t *testing.T) {
+		expectedTests := [][]string{
+			{test(1), test(2), test(3), test(4), test(5), test(6)},
+		}
+		targetDuration := time.Duration(len(expectedTests[0]) + 1)
+		actual, _ := WithTargetDuration(defaultInput, targetDuration, 0, 0, 0, defaultDurations, 0, 0)
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("obeys max-shards-per-env", func(t *testing.T) {
+		input := []*Shard{shard(env1, "fuchsia", 1, 2, 3)}
+		maxShardsPerEnvironment := 1
+		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(2), test(3)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("evenly distributes equal-duration tests", func(t *testing.T) {
+		actual, _ := WithTargetDuration(defaultInput, 4, 0, 0, 0, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(3), test(5)},
+			{test(2), test(4), test(6)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("prioritizes max-shard-size over target duration", func(t *testing.T) {
+		actual, _ := WithTargetDuration(defaultInput, 4, 0, 2, 0, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(6)},
+			{test(2), test(4)},
+			{test(3), test(5)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("prioritizes max-shards-per-env over max-shard-size", func(t *testing.T) {
+		actual, _ := WithTargetDuration(defaultInput, 4, 0, 2, 2, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(3), test(5)},
+			{test(2), test(4), test(6)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("puts long tests on their own shards", func(t *testing.T) {
+		durations := TestDurationsMap{
+			"*":     {MedianDuration: 1},
+			test(1): {MedianDuration: 10},
+		}
+		actual, _ := WithTargetDuration(defaultInput, 5, 0, 2, 0, durations, 0, 0)
+		expectedTests := [][]string{
+			{test(1)},
+			{test(2), test(3), test(4), test(5), test(6)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("uses longest test as target duration, if longer than target duration", func(t *testing.T) {
+		durations := TestDurationsMap{
+			"*":     {MedianDuration: 1},
+			test(1): {MedianDuration: 10},
+		}
+		// targetDuration is 2, but the longest test's duration is 10 and we
+		// can't split a single test across shards. So we must have at least one
+		// shard of duration >= 10. Therefore, we won't gain anything from
+		// splitting the other tests into shards of duration < 10, so they
+		// should all go in the same shard, even if its duration is greater than
+		// the given target.
+		actual, _ := WithTargetDuration(defaultInput, 2, 0, 0, 0, durations, 0, 0)
+		expectedTests := [][]string{
+			{test(1)},
+			{test(2), test(3), test(4), test(5), test(6)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("produces shards of similar expected durations", func(t *testing.T) {
+		input := []*Shard{shard(env1, "fuchsia", 1, 2, 3, 4, 5)}
+		durations := TestDurationsMap{
+			test(1): {MedianDuration: 1},
+			test(2): {MedianDuration: 2},
+			test(3): {MedianDuration: 2},
+			test(4): {MedianDuration: 2},
+			test(5): {MedianDuration: 5},
+		}
+		actual, _ := WithTargetDuration(input, 7, 0, 0, 0, durations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(5)},          // total duration: 1 + 5 = 6
+			{test(2), test(3), test(4)}, // total duration: 2 + 2 + 2 = 6
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("keeps different environments separate", func(t *testing.T) {
+		input := []*Shard{
+			shard(env1, "fuchsia", 1),
+			shard(env2, "fuchsia", 2, 3, 4, 5, 6, 7),
+		}
+		actual, _ := WithTargetDuration(input, 4, 0, 0, 0, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1)},
+			{test(2), test(4), test(6)},
+			{test(3), test(5), test(7)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("evenly divides tests even if all durations are zero", func(t *testing.T) {
+		input := []*Shard{
+			shard(env1, "fuchsia", 1, 2, 3, 4, 5, 6),
+		}
+		durations := TestDurationsMap{
+			"*": {MedianDuration: 0},
+		}
+		actual, _ := WithTargetDuration(input, 4, 0, 0, 2, durations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(3), test(5)},
+			{test(2), test(4), test(6)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("assigns one shard per test if all durations are zero and test count < max-shards-per-env", func(t *testing.T) {
+		input := []*Shard{shard(env1, "fuchsia", 1, 2, 3)}
+		maxShardsPerEnvironment := 4
+		durations := TestDurationsMap{
+			"*": {MedianDuration: 0},
+		}
+		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, durations, 0, 0)
+		expectedTests := [][]string{
+			{test(1)}, {test(2)}, {test(3)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("adjusts other envs if one env exceeds max shard count", func(t *testing.T) {
+		var env2Tests []int
+		maxShardsPerEnvironment := 8
+		for i := 3; i <= 2+(maxShardsPerEnvironment*2); i++ {
+			env2Tests = append(env2Tests, i)
+		}
+		input := []*Shard{
+			shard(env1, "fuchsia", 1, 2),
+			shard(env2, "fuchsia", env2Tests...),
+		}
+		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, defaultDurations, 0, 0)
+		// The subshards created for env2 must each have two tests and take
+		// twice the target duration, since there are 2 *
+		// maxShardsPerEnvironment tests that each take 1ns (which is the target
+		// duration). So even though env1's two tests could be put on separate
+		// shards without exceeding maxShardsPerEnvironment, we put them in a
+		// single shard because the expected maximum duration of all shards is
+		// two times the target duration anyway.
+		expectedEnvs := make([]build.Environment, maxShardsPerEnvironment+1)
+		expectedEnvs[0] = env1
+		for i := 1; i < maxShardsPerEnvironment+1; i++ {
+			expectedEnvs[i] = env2
+		}
+		actualEnvs := make([]build.Environment, len(actual))
+		for i, shard := range actual {
+			if len(shard.Tests) != 2 {
+				t.Fatalf("shard doesn't have two tests: %v", shard)
+			}
+			actualEnvs[i] = shard.Env
+		}
+		if !reflect.DeepEqual(expectedEnvs, actualEnvs) {
+			t.Fatalf("expected shard envs %v, got %v", actual, actualEnvs)
+		}
+	})
+
+	t.Run("sorts shards by basename of first test", func(t *testing.T) {
+		input := []*Shard{
+			shard(env1, "fuchsia", 3, 2, 1, 4, 0),
+		}
+		actual, _ := WithTargetDuration(input, 1, 0, 0, 0, defaultDurations, 0, 0)
+		if len(actual) != len(input[0].Tests) {
+			t.Fatalf("expected %d shards but got %d", len(actual), len(input[0].Tests))
+		}
+		for i, shard := range actual {
+			expectedFirstTest := fullTestName(i, "fuchsia")
+			if len(shard.Tests) != 1 || shard.Tests[0].Name != expectedFirstTest {
+				t.Fatalf("expected shard %s to contain test %s", shard.Name, expectedFirstTest)
+			}
+		}
+	})
+
+	t.Run("evenly distributes multiplier shards", func(t *testing.T) {
+		input := []*Shard{{
+			Name: "env1",
+			Env:  env1,
+			Tests: []Test{{
+				Test:         makeTest(1, "fuchsia").Test,
+				Runs:         5,
+				RunAlgorithm: KeepGoing,
+			}},
+		}}
+		actual, _ := WithTargetDuration(input, 2, 0, 0, 0, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(1)},
+			{test(1), test(1)},
+			{test(1)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("evenly distributes shards based on run algorithm", func(t *testing.T) {
+		input := []*Shard{
+			{
+				Name: "env1",
+				Env:  env1,
+				Tests: []Test{
+					{
+						Test:         makeTest(1, "fuchsia").Test,
+						Runs:         5,
+						RunAlgorithm: StopOnSuccess,
+					},
+					{
+						Test:         makeTest(2, "fuchsia").Test,
+						Runs:         5,
+						RunAlgorithm: StopOnSuccess,
+					},
+				},
+			}, {
+				Name: "mult",
+				Env:  env1,
+				Tests: []Test{
+					{
+						Test:         makeTest(1, "fuchsia").Test,
+						Runs:         5,
+						RunAlgorithm: KeepGoing,
+					},
+				},
+			},
+		}
+		actual, _ := WithTargetDuration(input, 2, 0, 0, 0, defaultDurations, 0, 0)
+		expectedTests := [][]string{
+			{test(1), test(2)},
+			{test(1), test(1)},
+			{test(1), test(1)},
+			{test(1)},
+		}
+		expectedRuns := [][]runConfig{
+			{{5, StopOnSuccess}, {5, StopOnSuccess}},
+			{{2, KeepGoing}},
+			{{2, KeepGoing}},
+			{{1, KeepGoing}},
+		}
+		assertShardsContainRunConfigs(t, actual, expectedRuns)
+		assertShardsContainTests(t, actual, expectedTests)
+	})
+
+	t.Run("sets a timeout for each shard", func(t *testing.T) {
+		durations := TestDurationsMap{
+			"*":     {MedianDuration: 1 * time.Minute},
+			test(1): {MedianDuration: 5 * time.Minute},
+		}
+		actual, _ := WithTargetDuration(defaultInput, 5, 0, 0, 0, durations, 0, 0)
+		expectedTests := [][]string{
+			{test(1)},
+			{test(2), test(3), test(4), test(5), test(6)},
+		}
+		assertShardsContainTests(t, actual, expectedTests)
+
+		// Don't enforce an exact timeout to avoid being too brittle, just
+		// ensure that the timeouts are within a reasonable range. The two
+		// shards should have roughly similar timeouts because they have the
+		// same expected duration (one runs 1 5-minute test, the other runs 5
+		// 1-minute tests).
+		minTimeout := 35 * time.Minute
+		maxTimeout := 45 * time.Minute
+		for _, shard := range actual {
+			timeout := time.Duration(shard.TimeoutSecs) * time.Second
+			if timeout < minTimeout {
+				t.Errorf("%d-test shard has too short a timeout (%s < %s)", len(shard.Tests), timeout, minTimeout)
+			} else if timeout > maxTimeout {
+				t.Errorf("%d-test shard has too long a timeout (%s > %s)", len(shard.Tests), timeout, maxTimeout)
+			}
+		}
+	})
+}
+
+func depsFile(t *testing.T, buildDir string, deps ...string) string {
+	depsFile, err := os.CreateTemp(buildDir, "deps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := depsFile.Name()
+	depsFile.Close()
+	b, err := json.Marshal([]string(deps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dep := range deps {
+		// Create an empty file for each dep so that it passes the check that
+		// all deps are built.
+		touchFile(t, filepath.Join(buildDir, dep))
+	}
+	return filepath.Base(name)
+}
+
+func touchFile(t *testing.T, path string) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shardHasExpectedDeps(t *testing.T, buildDir string, tests []Test, expected []string) {
+	shard := &Shard{
+		Tests: tests,
+	}
+	if err := extractDepsFromShard(shard, buildDir); err != nil {
+		t.Fatal(err)
+	}
+	if !unorderedSlicesAreEqual(shard.Deps, expected) {
+		t.Fatalf("deps not as expected;\nactual:%#v\nexpected:%#v", shard.Deps, expected)
+	}
+}
+
+func unorderedSlicesAreEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sort.Strings(a)
+	sort.Strings(b)
+	for i, v := range a {
+		if v != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestExtractDeps(t *testing.T) {
+	buildDir := t.TempDir()
+	t.Run("no deps", func(t *testing.T) {
+		tests := []Test{{
+			Test: build.Test{
+				Name: "A",
+			},
+		}}
+		expected := []string{}
+		shardHasExpectedDeps(t, buildDir, tests, expected)
+	})
+
+	t.Run("some deps", func(t *testing.T) {
+		tests := []Test{
+			{
+				Test: build.Test{
+					Name:            "A",
+					RuntimeDepsFile: depsFile(t, buildDir, "1", "2"),
+				},
+			}, {
+				Test: build.Test{
+					Name:            "B",
+					RuntimeDepsFile: depsFile(t, buildDir, "3"),
+				},
+			},
+		}
+		expected := []string{"1", "2", "3"}
+		shardHasExpectedDeps(t, buildDir, tests, expected)
+
+		// Also check that the depfiles have been set to empty.
+		for _, test := range tests {
+			if test.RuntimeDepsFile != "" {
+				t.Fatalf("test %q had a nonempty RuntimeDepsFile field", test.Name)
+			}
+		}
+	})
+
+	t.Run("deps are deduped", func(t *testing.T) {
+		tests := []Test{
+			{
+				Test: build.Test{
+					Name:            "A",
+					RuntimeDepsFile: depsFile(t, buildDir, "1", "2", "2"),
+				},
+			}, {
+				Test: build.Test{
+					Name:            "B",
+					RuntimeDepsFile: depsFile(t, buildDir, "2", "3"),
+				},
+			},
+		}
+		expected := []string{"1", "2", "3"}
+		shardHasExpectedDeps(t, buildDir, tests, expected)
+	})
+
+	t.Run("host test paths are added to deps", func(t *testing.T) {
+		tests := []Test{
+			{
+				Test: build.Test{
+					Name:            "A",
+					OS:              "linux",
+					Path:            "path/to/A",
+					RuntimeDepsFile: depsFile(t, buildDir, "1"),
+				},
+			},
+			{
+				Test: build.Test{
+					Name:            "B",
+					OS:              "mac",
+					Path:            "path/to/B",
+					RuntimeDepsFile: depsFile(t, buildDir, "2"),
+				},
+			},
+		}
+		touchFile(t, filepath.Join(buildDir, "path/to/A"))
+		touchFile(t, filepath.Join(buildDir, "path/to/B"))
+		expected := []string{"1", "2", "path/to/A", "path/to/B"}
+		shardHasExpectedDeps(t, buildDir, tests, expected)
+	})
+}
+
+func TestComputeShardTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		// The predicted total expectedShardDuration of the shard.
+		expectedShardDuration time.Duration
+		// The timeout to set on each test.
+		perTestTimeout time.Duration
+		// The number of tests in the shard.
+		testCount int
+		// The expected timeout, as a duration string.
+		want string
+	}{
+		{
+			name:                  "average duration, average tests",
+			expectedShardDuration: 10 * time.Minute,
+			testCount:             250,
+			want:                  "38m20s",
+		},
+		{
+			name:                  "short duration, many tests",
+			expectedShardDuration: time.Minute,
+			testCount:             1000,
+			want:                  "45m20s",
+		},
+		{
+			name:                  "short duration, few tests",
+			expectedShardDuration: 10 * time.Second,
+			testCount:             3,
+			want:                  "10m26s",
+		},
+		{
+			name:                  "long duration, few tests",
+			expectedShardDuration: time.Hour,
+			testCount:             2,
+			want:                  "2h10m4s",
+		},
+		{
+			// Even if the expected shard duration is fairly short, we should
+			// allocate enough time for tests to reach their timeouts.
+			name:                  "tests with timeouts",
+			expectedShardDuration: 15 * time.Minute,
+			perTestTimeout:        30 * time.Minute,
+			testCount:             10,
+			want:                  "1h37m20s",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := subshard{duration: tc.expectedShardDuration}
+			for i := 0; i < tc.testCount; i++ {
+				s.tests = append(s.tests, Test{Timeout: tc.perTestTimeout})
+			}
+			if got := computeShardTimeout(s); got.String() != tc.want {
+				t.Errorf("computeShardTimeout() = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestApplyTestTimeouts(t *testing.T) {
+	shards := []*Shard{
+		{
+			Name: "foo", Tests: []Test{
+				{Test: build.Test{Name: "test1", OS: linux, CPU: "arm64"}},
+				{Test: build.Test{Name: "test2", OS: linux, CPU: "arm64"}},
+			},
+		},
+		{
+			Name: "foo", Tests: []Test{
+				{Test: build.Test{Name: "test3", OS: linux, CPU: x64}},
+				{Test: build.Test{Name: "test4", OS: linux, CPU: x64}},
+			},
+		},
+	}
+	timeout := 37 * time.Minute
+	ApplyTestTimeouts(shards, timeout)
+	for _, shard := range shards {
+		for _, test := range shard.Tests {
+			if test.Timeout != timeout {
+				t.Errorf("Test %s has wrong timeout %s, wanted %s", test.Name, test.Timeout, timeout)
+			}
+		}
+	}
+}
+
+func TestRandomizeTestOrder(t *testing.T) {
+	makeShard := func(name string, count int) *Shard {
+		var tests []Test
+		for i := 0; i < count; i++ {
+			tests = append(tests, Test{Test: build.Test{Name: fmt.Sprintf("test%02d", i)}})
+		}
+		return &Shard{Name: name, Tests: tests}
+	}
+
+	t.Run("same seed produces deterministic order", func(t *testing.T) {
+		s1 := makeShard("shard1", 10)
+		s2 := makeShard("shard1", 10)
+		RandomizeTestOrder([]*Shard{s1}, 12345)
+		RandomizeTestOrder([]*Shard{s2}, 12345)
+		if diff := cmp.Diff(s1.Tests, s2.Tests); diff != "" {
+			t.Fatalf("unexpected diff:\n%s", diff)
+		}
+	})
+
+	t.Run("different seeds produce different orders", func(t *testing.T) {
+		s1 := makeShard("shard1", 20)
+		s2 := makeShard("shard1", 20)
+		RandomizeTestOrder([]*Shard{s1}, 11111)
+		RandomizeTestOrder([]*Shard{s2}, 22222)
+		if reflect.DeepEqual(s1.Tests, s2.Tests) {
+			t.Fatalf("different seeds produced identical orders: %v", s1.Tests)
+		}
+	})
+
+	t.Run("different shards get different orders", func(t *testing.T) {
+		// Check that the shard name is added into the seed.
+		s1 := makeShard("shard1", 20)
+		s2 := makeShard("shard2", 20)
+		RandomizeTestOrder([]*Shard{s1, s2}, 11111)
+		if reflect.DeepEqual(s1.Tests, s2.Tests) {
+			t.Fatalf("different shards got identical orders: %v", s1.Tests)
+		}
+	})
+}
+
+func TestWithTargetDuration_RandomShardPartitioning(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "env1"},
+		Tags:       []string{"env1"},
+	}
+	makeInput := func(shardName string) (*Shard, TestDurationsMap) {
+		durations := TestDurationsMap{}
+		var tests []Test
+		durationsList := []int{30, 28, 26, 24, 22, 20, 18, 16}
+		for i, d := range durationsList {
+			name := fmt.Sprintf("test%02d", i)
+			tests = append(tests, Test{Test: build.Test{Name: name}})
+			durations[name] = build.TestDuration{MedianDuration: time.Duration(d) * time.Second}
+		}
+		return &Shard{Name: shardName, Tests: tests, Env: env1}, durations
+	}
+
+	getShardTestNames := func(shards []*Shard) [][]string {
+		var res [][]string
+		for _, s := range shards {
+			var names []string
+			for _, test := range s.Tests {
+				names = append(names, test.Name)
+			}
+			sort.Strings(names)
+			res = append(res, names)
+		}
+		return res
+	}
+
+	t.Run("same seed produces deterministic shard partitioning", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard1")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 12345, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 12345, 20)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if diff := cmp.Diff(names1, names2); diff != "" {
+			t.Fatalf("unexpected diff with same seed:\n%s", diff)
+		}
+	})
+
+	t.Run("different seeds produce different shard partitions", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard1")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 11111, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 99999, 20)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if reflect.DeepEqual(names1, names2) {
+			t.Fatalf("different seeds produced identical partitionings: %v", names1)
+		}
+	})
+
+	t.Run("seed 0 produces unrandomized result", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard1")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 0, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 0, 0)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if diff := cmp.Diff(names1, names2); diff != "" {
+			t.Fatalf("seed 0 produced different result from jitter 0:\n%s", diff)
+		}
+	})
+
+	t.Run("different shard names get different partitions with same seed", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard2")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 12345, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 12345, 20)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if reflect.DeepEqual(names1, names2) {
+			t.Fatalf("different shard names produced identical partitionings: %v", names1)
+		}
+	})
+}
+
+func TestLongestShardDuration(t *testing.T) {
+	durations := NewTestDurationsMap([]build.TestDuration{
+		{Name: "test_a", MedianDuration: 10 * time.Second},
+		{Name: "test_b", MedianDuration: 20 * time.Second},
+		{Name: "test_fast", MedianDuration: 10 * time.Millisecond},
+		{Name: "test_skipped", MedianDuration: 5 * time.Minute},
+	})
+
+	t.Run("empty shards", func(t *testing.T) {
+		if got := LongestShardDuration(nil, durations); got != 0 {
+			t.Errorf("got %v, want 0", got)
+		}
+	})
+
+	t.Run("excludes skipped shards and respects runs and StopRepeatingAfterSecs", func(t *testing.T) {
+		shards := []*Shard{
+			{
+				Name: "shard1",
+				Tests: []Test{
+					{Test: build.Test{Name: "test_a"}},
+					// StopOnSuccess defaults minRequiredRuns to 1 even if Runs > 1.
+					{Test: build.Test{Name: "test_b"}, Runs: 3, RunAlgorithm: StopOnSuccess},
+				},
+			},
+			{
+				Name: "multiplied:shard2",
+				Tests: []Test{
+					// 3 * 10s = 30s, plus 2 * 20s capped to 25s -> 55s total.
+					{Test: build.Test{Name: "test_a"}, Runs: 3, RunAlgorithm: StopOnFailure},
+					{Test: build.Test{Name: "test_b"}, Runs: 2, RunAlgorithm: StopOnFailure, StopRepeatingAfterSecs: 25},
+				},
+			},
+			{
+				Name: "shard3",
+				Tests: []Test{
+					// 10 * 10ms = 100ms, smaller than StopRepeatingAfterSecs=60s.
+					{Test: build.Test{Name: "test_fast"}, Runs: 10, RunAlgorithm: StopOnFailure, StopRepeatingAfterSecs: 60},
+				},
+			},
+			{
+				Name:      "hermetic:skipped",
+				Skippable: true,
+				Tests: []Test{
+					{Test: build.Test{Name: "test_skipped"}},
+				},
+			},
+		}
+		if got, want := LongestShardDuration(shards, durations), 55*time.Second; got != want {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	})
+}

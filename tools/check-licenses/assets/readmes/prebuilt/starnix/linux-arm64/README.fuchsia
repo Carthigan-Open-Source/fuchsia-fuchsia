@@ -1,0 +1,11 @@
+Name: Linux Debian Image
+URL: https://www.debian.org
+Version: 1.0
+Revision: debian-sid-glibc-2.41-6
+Security Critical: yes
+
+License: BSD-2-Clause, BSD-3-Clause, BSL-1.0, FSFAP, ISC, MIT, Spencer-94, Unicode-DFS-2016
+License File: LICENSE
+
+Description:
+  Linux disk image containing base libraries (i.e. libc) from Debian.

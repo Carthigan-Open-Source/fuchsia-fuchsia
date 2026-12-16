@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_host_tool.gni")
+import("//build/compiled_action.gni")
+
+if (is_host) {
+  bazel_host_tool("testing_metadata_bin") {
+    bazel_target = ":testing_metadata_bin"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/testing_metadata_bin"
+    output_name = "testing_metadata"
+  }
+}
+
+# The actual metadata file generation
+if (current_toolchain == default_toolchain) {
+  compiled_action("testing_metadata_json_action") {
+    tool = "//tools/testing_metadata:testing_metadata_bin"
+    tool_output_name = "testing_metadata"
+
+    output_file = "${root_build_dir}/testing_metadata.json"
+    depfile = "${output_file}.d"
+
+    outputs = [ output_file ]
+    check_for_output_dir_leaks = false
+
+    args = [
+      "--fuchsia-dir",
+      rebase_path("//", root_build_dir),
+      "--output",
+      rebase_path(output_file, root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+    ]
+  }
+}
+
+group("testing_metadata") {
+  testonly = true
+  deps = [ ":testing_metadata_json_action($default_toolchain)" ]
+}

@@ -1,0 +1,137 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "tas5720-dml",
+    dml = "meta/tas5720.dml",
+    driver_name = "tas5720",
+)
+
+driver_bind_bytecode(
+    name = "ti_tas5720-bind",
+    bind_output = "tas5720.bindbc",
+    dml = ":tas5720-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "tas5720-driver",
+    srcs = [
+        "tas5720.cc",
+        "tas5720.h",
+        "tas5720-inspect.cc",
+        "tas5720-inspect.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = [
+        "-Wno-conversion",
+    ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-conversion" ]
+    defines = ["_ALL_SOURCE"],
+    output_name = "tas5720",
+    deps = [
+        "//sdk/lib/inspect/component/cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "tas5720-component",
+    dml = ":tas5720-dml",
+    deps = [
+        ":tas5720-driver",
+        ":ti_tas5720-bind",
+    ],
+)
+
+# Prebuilt GN package wrapper for board_input_bundles; GN defines
+# fuchsia_driver_package("package") above the sentinel.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "tas5720",
+    archive = "@gn_targets//src/media/audio/drivers/codecs/tas5720:package",
+    drivers = [
+        "meta/tas5720.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "tas5720-test-bin",
+    srcs = [
+        "tas5720.cc",
+        "tas5720.h",
+        "tas5720-inspect.cc",
+        "tas5720-inspect.h",
+        "tas5720-test.cc",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = [
+        "-Wno-conversion",
+    ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-conversion" ]
+    defines = ["_ALL_SOURCE"],
+    gn_output_name = "tas5720-test",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "tas5720-test-component",
+    binary = ":tas5720-test-bin",
+    component_name = "tas5720-test",
+)
+
+fx_package(
+    name = "tas5720-test-package",
+    package_name = "tas5720-test",
+    test_components = [":tas5720-test-component"],
+)
+
+fx_test(
+    name = "tas5720-test",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    package = ":tas5720-test-package",
+    parallel = 4,
+)

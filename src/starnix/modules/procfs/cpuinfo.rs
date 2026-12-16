@@ -1,0 +1,135 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use fuchsia_component::client::connect_to_protocol_sync;
+use starnix_core::task::CurrentTask;
+use starnix_core::vfs::FsNodeOps;
+use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
+use starnix_logging::log_error;
+use starnix_uapi::errors::Errno;
+use std::sync::LazyLock;
+
+#[derive(Clone)]
+pub struct CpuinfoFile {}
+impl CpuinfoFile {
+    pub fn new_node() -> impl FsNodeOps {
+        DynamicFile::new_node(Self {})
+    }
+}
+
+impl DynamicFileSource for CpuinfoFile {
+    fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
+        // The task is only needed for the arm64 hardware capabilities.
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = current_task;
+        let is_qemu = SYSINFO.is_qemu();
+
+        for i in 0..zx::system_get_num_cpus() {
+            writeln!(sink, "processor\t: {}", i)?;
+
+            // Report emulated CPU as "QEMU Virtual CPU". Some LTP tests rely on this to detect
+            // that they running in a VM.
+            if is_qemu {
+                writeln!(sink, "model name\t: QEMU Virtual CPU")?;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                arm64_write_features(sink, current_task.kernel().hwcaps.arch64)?;
+            }
+            writeln!(sink)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn arm64_write_features(
+    sink: &mut DynamicFileBuf,
+    hwcap: starnix_core::task::HwCap,
+) -> Result<(), Errno> {
+    write!(sink, "Features\t:")?;
+    const HWCAP_STRINGS: [&str; 32] = [
+        "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
+        "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4",
+        "asimddp", "sha512", "sve", "asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb",
+        "paca", "pacg",
+    ];
+    const HWCAP2_STRINGS: [&str; 32] = [
+        "dcpodp",
+        "sve2",
+        "sveaes",
+        "svepmull",
+        "svebitperm",
+        "svesha3",
+        "svesm4",
+        "flagm2",
+        "frint",
+        "svei8mm",
+        "svef32mm",
+        "svef64mm",
+        "svebf16",
+        "i8mm",
+        "bf16",
+        "dgh",
+        "rng",
+        "bti",
+        "mte",
+        "ecv",
+        "afp",
+        "rpres",
+        "mte3",
+        "sme",
+        "smei16i64",
+        "smef64f64",
+        "smei8i32",
+        "smef16f32",
+        "smeb16f32",
+        "smef32f32",
+        "smefa64",
+        "wfxt",
+    ];
+
+    for i in 0..HWCAP_STRINGS.len() {
+        if hwcap.hwcap & (1 << i) != 0 {
+            write!(sink, " {}", HWCAP_STRINGS[i])?;
+        }
+    }
+    for i in 0..HWCAP2_STRINGS.len() {
+        if hwcap.hwcap2 & (1 << i) != 0 {
+            write!(sink, " {}", HWCAP2_STRINGS[i])?;
+        }
+    }
+    writeln!(sink)?;
+    Ok(())
+}
+
+struct SysInfo {
+    board_name: String,
+}
+
+impl SysInfo {
+    fn is_qemu(&self) -> bool {
+        matches!(
+            self.board_name.as_str(),
+            "Standard PC (Q35 + ICH9, 2009)" | "qemu-arm64" | "qemu-riscv64"
+        )
+    }
+
+    fn fetch() -> Result<SysInfo, anyhow::Error> {
+        let sysinfo = connect_to_protocol_sync::<fidl_fuchsia_sysinfo::SysInfoMarker>()?;
+        let board_name = match sysinfo.get_board_name(zx::MonotonicInstant::INFINITE)? {
+            (zx::sys::ZX_OK, Some(name)) => name,
+            (_, _) => "Unknown".to_string(),
+        };
+        Ok(SysInfo { board_name })
+    }
+}
+
+// `static` so the board name is fetched once and reused by every read of /proc/cpuinfo.
+static SYSINFO: LazyLock<SysInfo> = LazyLock::new(|| {
+    SysInfo::fetch().unwrap_or_else(|e| {
+        log_error!("Failed to fetch sysinfo: {e}");
+        SysInfo { board_name: "Unknown".to_string() }
+    })
+});

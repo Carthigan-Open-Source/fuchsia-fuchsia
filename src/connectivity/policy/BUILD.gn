@@ -1,0 +1,28 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("tests") {
+  testonly = true
+  deps = [
+    "http-client:tests",
+    "reachability:tests",
+    "socket-proxy:tests",
+    "tests/integration:tests",
+  ]
+}
+
+group("tests_e2e_staging") {
+  testonly = true
+  public_deps = [ "tests/e2e:tests_for_staging($host_toolchain)" ]
+}
+
+group("tests_e2e_stable_postsubmit_only") {
+  testonly = true
+  public_deps = [ "tests/e2e:tests_for_postsubmit($host_toolchain)" ]
+}
+
+group("tests_e2e_stable") {
+  testonly = true
+  public_deps = [ "tests/e2e:tests_for_presubmit($host_toolchain)" ]
+}

@@ -1,0 +1,27 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+go_library(
+    name = "flagmisc",
+    srcs = ["flagmisc.go"],
+    importpath = "go.fuchsia.dev/fuchsia/tools/lib/flagmisc",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//tools:__subpackages__",
+        "//zircon/tools:__subpackages__",
+    ],
+)
+
+host_go_test(
+    name = "flagmisc_tests",
+    srcs = ["flagmisc_test.go"],
+    embed = [":flagmisc"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "keys/root.json",
+        "keys/snapshot.json",
+        "keys/targets.json",
+        "keys/timestamp.json",
+        "repository/1.root.json",
+        "repository/1.snapshot.json",
+        "repository/1.targets.json",
+        "repository/root.json",
+        "repository/snapshot.json",
+        "repository/targets.json",
+        "repository/timestamp.json",
+    ],
+    visibility = [
+        "//src/developer/ffx/lib/pkg:__pkg__",
+        "//src/sys/pkg/tests/pkg-resolver:__pkg__",
+    ],
+)

@@ -1,0 +1,10 @@
+{
+  "version": "1",
+  "content": {
+    "files": {
+      "meta/vkcopy-test-child.cm": {
+        "hash": "ee0ec45e725a8a878f26c6e135f7e5600ed371a54fc121632ec00887ee767d25"
+      }
+    }
+  }
+}

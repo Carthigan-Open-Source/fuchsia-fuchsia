@@ -1,0 +1,287 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/config/profile/config.gni")
+import("//build/python/python_action.gni")
+import("//build/python/python_binary.gni")
+import("//build/python/python_library.gni")
+import("//build/testing/python_build_time_tests.gni")
+
+if (current_toolchain == default_toolchain) {
+  # When `select_variant` is non-empty (e.g. asan, hwasan, lto, thinlto),
+  # `variant_target()` in //build/config/BUILDCONFIG.gn redirects executable()
+  # and rustc_binary() targets from `default_toolchain` / `host_toolchain` to
+  # `fuchsia_default_variant_toolchain` / `host_default_variant_toolchain` (or
+  # the `-novariant` toolchain if no variant applies to that environment).
+  _fuchsia_verification_toolchain = fuchsia_default_variant_toolchain
+  _host_verification_toolchain = host_default_variant_toolchain
+  if (select_variant_canonical != []) {
+    if (_fuchsia_verification_toolchain == default_toolchain) {
+      _fuchsia_verification_toolchain = "${default_toolchain}-novariant"
+    }
+    if (_host_verification_toolchain == host_toolchain) {
+      _host_verification_toolchain = "${host_toolchain}-novariant"
+    }
+  }
+
+  # Records the default and variant-resolved Fuchsia and Host toolchains for the
+  # current build configuration into `${root_build_dir}/beads_toolchains.json`
+  # at `gn gen` time. `verify_build_commands.py` reads this file so it can
+  # rewrite the unvarianted GN labels in `targets_to_compare.json` to the actual
+  # variant toolchains where those targets and their Ninja commands are defined.
+  generated_file("beads_toolchains_json") {
+    outputs = [ "${root_build_dir}/beads_toolchains.json" ]
+    output_conversion = "json"
+    contents = {
+      default_toolchain = default_toolchain
+      host_toolchain = host_toolchain
+      fuchsia_toolchain = _fuchsia_verification_toolchain
+      host_variant_toolchain = _host_verification_toolchain
+    }
+  }
+
+  # Convenience group used by `verify_multi_build_configs.py` (via
+  # `build_only_labels = [ "//build/beads/verifications:example_targets" ]`) to
+  # pull only the verification targets into the GN/Ninja graph without
+  # elaborating the full product package universe.
+  #
+  # IMPORTANT: This group must depend on the GN labels of all targets listed in
+  # `targets_to_compare.json` (in their corresponding Fuchsia and/or Host
+  # verification toolchains) so that their compile and link commands are
+  # generated in `build.ninja`.
+  group("example_targets") {
+    testonly = true
+    public_deps = [
+      ":beads_toolchains_json",
+      "//build/beads/verifications/cc:beads_asm_example_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_asm_example_lib(${_host_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_c_example_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_c_example_lib(${_host_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_example_bin(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_example_bin(${_host_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_example_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_example_lib(${_host_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_example_shlib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_example_shlib(${_host_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_inst_bin(${default_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_inst_bin(${host_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib(${_host_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_werror_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_werror_lib(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_bin(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_bin(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_bin_with_linker_args(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_cdylib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_cdylib(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_lib(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_staticlib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_staticlib(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_inst_bin(${default_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_inst_bin(${host_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_werror_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_werror_lib(${_host_verification_toolchain})",
+    ]
+  }
+}
+
+if (is_host) {
+  python_binary("verify_build_commands") {
+    testonly = true
+    main_source = "verify_build_commands.py"
+    sources = [
+      "//build/api/gn_ninja_outputs.py",
+      "//build/bazel/scripts/bazel_build_args.py",
+      "//build/bazel/scripts/build_utils.py",
+      "//build/beads/scripts/compare_utils.py",
+      "//build/beads/scripts/flags_differences.py",
+      "//build/beads/scripts/gn_runner.py",
+      "//build/beads/scripts/normalize_clang_args.py",
+      "//build/beads/scripts/normalize_rustc_args.py",
+      "//build/beads/scripts/path_normalizer.py",
+      "//build/beads/scripts/shell_utils.py",
+    ]
+  }
+
+  python_library("verify_package_cutover_lib") {
+    testonly = true
+    sources = [ "verify_package_cutover.py" ]
+    library_deps = [
+      "//build/beads/scripts:compare_utils",
+      "//build/beads/scripts:cutover_utils",
+      "//build/beads/scripts:flags_differences",
+    ]
+  }
+
+  python_build_time_tests("verify_package_cutover_test") {
+    tests = [ "verify_package_cutover_test.py" ]
+    deps = [
+      ":verify_package_cutover_lib",
+
+      # A swap journal is recovered by the tests_json_parity machinery
+      # (its Python modules opt out of mypy via :checks).
+      "//build/beads/planter/machinery/checks",
+    ]
+    inputs = [
+      "//build/beads/planter/machinery/checks/cutover_consistency.sh",
+      "//build/beads/planter/machinery/checks/tests_json_parity.sh",
+      "CUTOVER_NORMALIZATIONS.md",
+      "cutover_categories.json",
+      "cutover_normalizations.json",
+    ]
+  }
+
+  python_action("verify_build_commands_for_example") {
+    # This runs `bazel aquery`, which will block if other Bazel commands are
+    # running. So use the same pool as other Bazel actions to avoid conflicts.
+    pool = "//:console($default_toolchain)"
+
+    testonly = true
+    binary_label = ":verify_build_commands"
+
+    _manifest = "//build/beads/verifications/targets_to_compare.json"
+
+    _stamp_file = "${target_out_dir}/${target_name}.stamp"
+    _report_file = "${target_out_dir}/${target_name}.report.txt"
+
+    outputs = [
+      _report_file,
+      _stamp_file,
+    ]
+
+    args = [
+      "--fuchsia-dir",
+      rebase_path("//", root_build_dir),
+      "--build-dir",
+      rebase_path(root_build_dir, root_build_dir),
+      "--manifest",
+      rebase_path(_manifest, root_build_dir),
+      "--report",
+      rebase_path(_report_file, root_build_dir),
+      "--stamp",
+      rebase_path(_stamp_file, root_build_dir),
+    ]
+    inputs = [
+      "${root_build_dir}/beads_toolchains.json",
+      "${root_build_dir}/gn_build_variables_for_bazel.json",
+      "${root_build_dir}/ninja_outputs.json",
+      "//build/bazel/starlark/expand_build_args_json.cquery",
+      "//prebuilt/third_party/ninja/${host_platform}/ninja",
+      _manifest,
+
+      # Any build file changes should trigger rerunning this action.
+      "cc/BUILD.bazel",
+      "cc/BUILD.gn",
+      "rust/BUILD.gn",
+      "rust/BUILD.bazel",
+    ]
+    deps = [
+      ":example_targets(${default_toolchain})",
+      "//:ninja_outputs_json(${default_toolchain})",
+      "//build/bazel:gn_build_variables_for_bazel(${default_toolchain})",
+    ]
+
+    # This action runs GN, Ninja, and Bazel queries, and it's very difficult
+    # to list all the files it might read.
+    hermetic_deps = false
+  }
+
+  _verify_build_commands_supported = true
+  if (select_variant != []) {
+    _supported_fuchsia_variants = [
+      "asan",
+      "asan-sancov",
+      "asan-ubsan",
+      "coverage",
+      "coverage-rust",
+      "heapdump",
+      "hwasan",
+      "hwasan-ubsan",
+      "lto",
+      "novariant",
+      "profile",
+      "profile-rust",
+      "profile-use",
+      "profile-use-rust",
+      "thinlto",
+      "ubsan",
+      "ubsan-sancov",
+    ]
+    _supported_host_variants = [
+      "asan",
+      "asan-ubsan",
+      "coverage",
+      "coverage-rust",
+      "novariant",
+      "profile",
+      "profile-rust",
+      "profile-use",
+      "profile-use-rust",
+      "tsan",
+      "ubsan",
+      "ubsan-sancov",
+    ]
+    not_needed([
+                 "_supported_fuchsia_variants",
+                 "_supported_host_variants",
+               ])
+    _fuchsia_non_novariant_candidates = 0
+    _host_non_novariant_candidates = 0
+    foreach(selector, select_variant_canonical) {
+      if (defined(selector.fuchsia_toolchain_candidate)) {
+        if (selector.variant != "novariant") {
+          _fuchsia_non_novariant_candidates += 1
+          if (!defined(selector.host)) {
+            # Omitting `host` matches both Fuchsia and host targets in GN
+            # `variant_target()`, whereas Bazel leaves host unvarianted.
+            _verify_build_commands_supported = false
+          }
+        }
+        if (_supported_fuchsia_variants + [ selector.variant ] -
+            [ selector.variant ] == _supported_fuchsia_variants) {
+          _verify_build_commands_supported = false
+        }
+        if (selector.variant == "coverage" && profile_has_c_files &&
+            !profile_has_rust_files) {
+          # Bazel's cc_toolchain forwards -fprofile-instr-generate /
+          # -fcoverage-mapping to Rust links, whereas GN omits
+          # libclang_rt.profile.a when -Cinstrument-coverage is inactive.
+          _verify_build_commands_supported = false
+        }
+      } else if (defined(selector.host_toolchain_candidate)) {
+        if (selector.variant != "novariant") {
+          _host_non_novariant_candidates += 1
+        }
+        if (_supported_host_variants + [ selector.variant ] -
+            [ selector.variant ] == _supported_host_variants) {
+          _verify_build_commands_supported = false
+        }
+        if (selector.variant == "coverage" && profile_has_c_files &&
+            !profile_has_rust_files) {
+          # See Fuchsia coverage branch above.
+          _verify_build_commands_supported = false
+        }
+      } else {
+        # Target-scoped (including target-scoped novariant) or kernel/special
+        # selectors are out of scope.
+        _verify_build_commands_supported = false
+      }
+    }
+    if (_fuchsia_non_novariant_candidates > 1 ||
+        _host_non_novariant_candidates > 1) {
+      # Multi-selector fallthroughs (e.g. `["asan", "lto"]`) can redirect
+      # excluded targets in GN to a secondary variant Bazel does not model.
+      _verify_build_commands_supported = false
+    }
+  }
+
+  group("tests") {
+    testonly = true
+    deps = [ ":verify_package_cutover_test" ]
+    if (_verify_build_commands_supported) {
+      deps += [ ":verify_build_commands_for_example" ]
+    }
+  }
+}

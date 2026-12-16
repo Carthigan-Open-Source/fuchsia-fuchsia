@@ -1,0 +1,7 @@
+Name: clang
+URL: https://llvm.googlesource.com/llvm-project
+Revision: 61aea712077a33fc4aa2be6594f5957686be2547
+Security Critical: yes
+
+License: Apache-2.0, Apache-2.0-with-LLVM-Exception, BSD-3-Clause, MIT, NCSA, Unicode-DFS-2016, Zlib
+License File: LICENSE

@@ -1,0 +1,7 @@
+Name: Cobalt Registry
+URL: https://fuchsia.googlesource.com/cobalt-registry
+Revision: 8f858883729b3e02333ab7335b445dd86b6f8278
+Security Critical: yes
+
+License: BSD-2-Clause
+License File: LICENSE

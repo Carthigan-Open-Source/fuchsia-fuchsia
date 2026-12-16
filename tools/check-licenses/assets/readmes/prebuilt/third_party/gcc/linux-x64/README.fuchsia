@@ -1,0 +1,8 @@
+Name: GCC, the GNU Compiler Collection
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/gcc/linux-amd64
+Version: git_revision:48dfb2f181e913bc49180cc42d9ba675f29da585,07ee9e316ab6d53b5ed1aae8fe7448a559abe4be
+Revision: 48dfb2f181e913bc49180cc42d9ba675f29da585
+Security Critical: no
+
+License: GPL-3.0
+License File: LICENSE

@@ -1,0 +1,88 @@
+// Copyright 2018 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+@available(added=HEAD)
+library fuchsia.hardware.usb.bus;
+
+using zx;
+using fuchsia.hardware.usb.hub;
+using fuchsia.hardware.usb.descriptor;
+using fuchsia.hardware.usb.request;
+
+alias UsbSpeed = uint32;
+
+/// Protocol served by each USB device published by the USB bus driver. All methods
+/// implicitly operate on the USB device that serves the protocol instance (typically a
+/// hub), so no device handle is passed.
+@transport("Banjo")
+@banjo_layout("ddk-protocol")
+closed protocol UsbBus {
+    /// Configures this device as a hub based on its USB hub descriptor.
+    strict ConfigureHub(struct {
+        speed UsbSpeed;
+        desc fuchsia.hardware.usb.descriptor.UsbHubDescriptor;
+        multi_tt bool;
+    }) -> (struct {
+        s zx.Result;
+    });
+    /// Informs the USB bus that a new device has been added to a port of this hub.
+    strict DeviceAdded(struct {
+        port uint32;
+        speed UsbSpeed;
+    }) -> (struct {
+        s zx.Result;
+    });
+    /// Informs the USB bus that a device has been removed from a port of this hub.
+    strict DeviceRemoved(struct {
+        port uint32;
+    }) -> (struct {
+        s zx.Result;
+    });
+    /// Used by USB hub driver to register its USB hub protocol with the USB bus driver.
+    strict SetHubInterface(resource struct {
+        hub client_end:fuchsia.hardware.usb.hub.UsbHubInterface;
+    }) -> (struct {
+        s zx.Result;
+    });
+    /// Queues a USB request with the host stack.
+    strict RequestQueue(resource struct {
+        @in_out
+        usb_request fuchsia.hardware.usb.request.UsbRequest;
+        @in_out
+        complete_cb client_end:fuchsia.hardware.usb.request.UsbRequestCompleteCallback;
+    }) -> ();
+};
+
+/// Interface for use by the HCI controller to use to notify when devices are added and removed.
+@transport("Banjo")
+@banjo_layout("ddk-interface")
+closed protocol UsbBusInterface {
+    /// Notifies the USB bus driver that a new device has been added.
+    strict AddDevice(struct {
+        device_id uint32;
+        hub_id uint32;
+        speed UsbSpeed;
+    }) -> (struct {
+        s zx.Result;
+    });
+    /// Notifies the USB bus driver that a device has been removed.
+    strict RemoveDevice(struct {
+        device_id uint32;
+    }) -> (struct {
+        s zx.Result;
+    });
+    /// Used by the HCI controller to reset a port on a USB hub.
+    strict ResetPort(struct {
+        hub_id uint32;
+        port uint32;
+        enumerating bool;
+    }) -> (struct {
+        s zx.Result;
+    });
+    /// Used by the HCI controller to reinitialize a device after it has been reset.
+    strict ReinitializeDevice(struct {
+        device_id uint32;
+    }) -> (struct {
+        s zx.Result;
+    });
+};

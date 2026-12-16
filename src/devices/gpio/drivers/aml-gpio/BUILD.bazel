@@ -1,0 +1,134 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@rules_fuchsia//fuchsia:defs.bzl",
+    "fuchsia_cc_driver",
+    "fuchsia_cc_test",
+    "fuchsia_component_manifest",
+    "fuchsia_driver_bind_bytecode",
+    "fuchsia_driver_component",
+    "fuchsia_package",
+    "fuchsia_structured_config_cpp_elf_lib",
+    "fuchsia_unittest_package",
+)
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-gpio-dml",
+    dml = "meta/aml-gpio.dml",
+    driver_name = "aml-gpio",
+)
+
+fuchsia_driver_bind_bytecode(
+    name = "aml-gpio-bind",
+    output = "aml-gpio.bindbc",
+    rules = ":aml-gpio-dml.bind",
+    deps = [
+        "@fuchsia_sdk//bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-gpio.cc",
+        "s905d2-blocks.h",
+    ],
+    hdrs = [
+        "aml-gpio.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    # TODO(https://fxbug.dev/477786942): Fix -Wconversion warnings and remove.
+    copts = ["-Wno-conversion"],
+    defines = [
+        "_ALL_SOURCE",
+    ],
+    deps = [
+        ":aml-gpio-config",
+        "//src/devices/gpio/drivers/gpio:gpio-metadata-sdk",
+        "//src/devices/lib/amlogic",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
+        "@fuchsia_sdk//fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "@fuchsia_sdk//pkg/async",
+        "@fuchsia_sdk//pkg/driver_component_cpp",
+        "@fuchsia_sdk//pkg/driver_logging_cpp",
+        "@fuchsia_sdk//pkg/driver_metadata_cpp",
+        "@fuchsia_sdk//pkg/driver_mmio_cpp",
+        "@fuchsia_sdk//pkg/driver_runtime_cpp",
+        "@fuchsia_sdk//pkg/fit-promise",
+        "@fuchsia_sdk//pkg/trace",
+        "@fuchsia_sdk//pkg/zx",
+    ],
+)
+
+fuchsia_cc_driver(
+    name = "aml-gpio-driver",
+    output_name = "aml-gpio",
+    deps = [
+        ":common",
+    ],
+)
+
+fuchsia_component_manifest(
+    name = "manifest",
+    src = ":aml-gpio-dml.cml",
+)
+
+fuchsia_driver_component(
+    name = "component",
+    bind_bytecode = ":aml-gpio-bind",
+    driver_lib = ":aml-gpio-driver",
+    manifest = ":manifest",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "aml-gpio-config",
+    cm_label = ":manifest",
+)
+
+fuchsia_package(
+    name = "aml-gpio",
+    package_name = "aml-gpio",
+    components = [":component"],
+    fuchsia_api_level = "HEAD",
+    package_repository_name = "fuchsia.com",
+    visibility = ["//visibility:public"],
+)
+
+# Tests
+fuchsia_cc_test(
+    name = "aml-gpio-test-bin",
+    srcs = [
+        "aml-gpio-test.cc",
+    ],
+    deps = [
+        ":common",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "@com_google_googletest//:gtest_main",
+        "@fuchsia_sdk//fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "@fuchsia_sdk//pkg/driver_testing_cpp",
+        "@fuchsia_sdk//pkg/fit-promise",
+        "@fuchsia_sdk//pkg/fzl",
+        "@internal_sdk//pkg/mock-mmio-reg",
+    ],
+)
+
+fuchsia_unittest_package(
+    name = "aml-gpio-test-package",
+    package_name = "aml-gpio-test",
+    fuchsia_api_level = "HEAD",
+    unit_tests = [":aml-gpio-test-bin"],
+    visibility = ["//visibility:public"],
+)

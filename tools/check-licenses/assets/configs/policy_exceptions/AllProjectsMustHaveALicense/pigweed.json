@@ -1,0 +1,15 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "third_party/pigweed/src/third_party",
+                    "third_party/pigweed/src/third_party/boringssl",
+                    "third_party/pigweed/src/third_party/emboss"
+                ]
+            }
+        ]
+    }
+}

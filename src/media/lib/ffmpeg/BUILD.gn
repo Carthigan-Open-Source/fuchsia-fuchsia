@@ -1,0 +1,103 @@
+# Copyright 2018 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
+import("//build/prebuilt/third_party/ffmpeg/ffmpeg_args.gni")
+import("//build/testing/golden_files.gni")
+
+# LINT.IfChange(ffmpeg)
+group("ffmpeg") {
+  visibility = [
+    "//src/media/codec/codecs/sw/ffmpeg:codec_runner_sw_ffmpeg",
+    "//src/media/lib",
+  ]
+
+  if (use_prebuilt_ffmpeg) {
+    public_deps = [ ":prebuilt_ffmpeg($shlib_toolchain)" ]
+  } else {
+    deps = [ "//third_party/ffmpeg" ]
+    public_configs = [ "//third_party/ffmpeg:ffmpeg_dependent_config" ]
+  }
+}
+
+if (use_prebuilt_ffmpeg) {
+  prebuilt_dir = "${cipd_prebuilt_root}/prebuilt/third_party/ffmpeg"
+  prebuilt_lib_dir = "$prebuilt_dir/$ffmpeg_profile/$current_cpu/lib"
+  prebuilt_include_dir = "$prebuilt_dir/pkg/ffmpeg/include"
+
+  # If there is a variant prebuilt, use it from the variant-named subdirectory.
+  # Otherwise use the vanilla build in the main directory.
+  if (ffmpeg_prebuilt_variants + [ toolchain_variant.name ] -
+      [ toolchain_variant.name ] != ffmpeg_prebuilt_variants) {
+    ffmpeg_lib_dir = "$prebuilt_lib_dir/${toolchain_variant.name}"
+    _ffmpeg_lib_dep = "//build/prebuilt/third_party/ffmpeg:libffmpeg_${toolchain_variant.name}"
+  } else {
+    ffmpeg_lib_dir = prebuilt_lib_dir
+    _ffmpeg_lib_dep = "//build/prebuilt/third_party/ffmpeg:libffmpeg"
+  }
+
+  ffmpeg_so = "$ffmpeg_lib_dir/libffmpeg.so"
+
+  if (current_toolchain == default_toolchain) {
+    # Ensures the checked-in variant list stays byte-identical to the staged
+    # CIPD package's `prebuilt_variants.json` (used instead of reading
+    # `//prebuilt/` directly at `gn gen` time for on-demand CIPD fetching).
+    # When variants change, land the golden refresh together with the
+    # `//manifests/prebuilts` pin bump in the same CL.
+    golden_files("verify_prebuilt_variants") {
+      visibility = [ ":prebuilt_ffmpeg" ]
+      visible_label = "//src/media/lib/ffmpeg"
+      deps = [ "//build/prebuilt/third_party/ffmpeg:prebuilt_variants" ]
+      comparisons = [
+        {
+          golden = "//build/prebuilt/third_party/ffmpeg/prebuilt_variants.golden.json"
+          candidate = "$prebuilt_dir/prebuilt_variants.json"
+        },
+      ]
+      message = "ffmpeg's prebuilt_variants.golden.json is out of sync with the staged CIPD package. This checked-in copy avoids reading //prebuilt/ at gn gen time for on-demand fetching. When adding/removing a variant (or if the ffmpeg prebuilt roller failed here), update prebuilt_variants.golden.json together with //manifests/prebuilts in the same CL; no .gn/.gni edits are needed (but update the per-variant targets in //build/prebuilt/third_party/ffmpeg/BUILD.bazel), and keep the raw unformatted bytes."
+    }
+  }
+
+  group("prebuilt_ffmpeg") {
+    assert(
+        current_cpu == target_cpu,
+        "Prebuilt ffmpeg is only staged for target_cpu ($target_cpu), got $current_cpu")
+    deps = [
+      ":prebuilt_ffmpeg_shared_library",
+      ":verify_prebuilt_variants($default_toolchain)",
+    ]
+    public_deps = [
+      "//build/prebuilt/third_party/ffmpeg:include",
+      _ffmpeg_lib_dep,
+    ]
+    public_configs = [ ":prebuilt_ffmpeg_config" ]
+  }
+
+  config("prebuilt_ffmpeg_config") {
+    visibility = [ ":prebuilt_ffmpeg" ]
+
+    include_dirs = [
+      prebuilt_include_dir,
+      "$prebuilt_include_dir/fuchsia/config/$ffmpeg_profile/$current_cpu",
+    ]
+
+    # Mark the staged include directory as a direct input so Ninja recompiles
+    # consumers when `//build/prebuilt/third_party/ffmpeg:include` refreshes its
+    # header files (otherwise headers sit behind an order-only dep and leave
+    # incremental `ninja -n` dirty after a `jiri update`).
+    inputs = [ prebuilt_include_dir ]
+
+    libs = [ ffmpeg_so ]
+  }
+
+  resource("prebuilt_ffmpeg_shared_library") {
+    deps = [ _ffmpeg_lib_dep ]
+    sources = [ ffmpeg_so ]
+    outputs = [ "lib/${toolchain_variant.libprefix}{{source_file_part}}" ]
+  }
+}
+# LINT.ThenChange(//build/prebuilt/third_party/ffmpeg/BUILD.bazel,
+# //build/prebuilt/third_party/ffmpeg/prebuilt_ffmpeg.bzl,
+# //src/media/lib/ffmpeg/BUILD.bazel:ffmpeg)

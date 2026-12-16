@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "FTL": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved FTL license usage for freetype2 projects",
+                "paths": [
+                    "third_party/freetype2"
+                ]
+            }
+        ]
+    }
+}

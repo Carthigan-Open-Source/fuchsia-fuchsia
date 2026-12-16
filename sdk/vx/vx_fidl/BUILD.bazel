@@ -1,0 +1,109 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "vx_fidl",
+    srcs = [
+        "src/deferred.rs",
+        "src/endpoints.rs",
+        "src/lib.rs",
+        "src/server.rs",
+    ],
+    crate_name = "vx_fidl",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_async",
+        "//sdk/vx/vx_core",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+vx_rust_library(
+    name = "vx_fidl_async_client",
+    srcs = [
+        "src/async_client/client.rs",
+        "src/async_client/mod.rs",
+        "src/async_client/proxy.rs",
+        "src/async_client/transport.rs",
+        "src/async_client/types.rs",
+    ],
+    crate_name = "vx_fidl_async_client",
+    crate_root = "src/async_client/mod.rs",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        ":vx_fidl",
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_async",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+vx_rust_library(
+    name = "vx_fidl_codec",
+    srcs = [
+        "src/align.rs",
+        "src/codec.rs",
+        "src/enc.rs",
+        "src/vec_views.rs",
+        "src/view.rs",
+    ],
+    crate_name = "vx_fidl_codec",
+    crate_root = "src/codec.rs",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_core",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+host_rustc_test(
+    name = "vx_fidl_codec_test",
+    srcs = ["tests/vx_fidl_codec_test.rs"],
+    crate_root = "tests/vx_fidl_codec_test.rs",
+    edition = "2024",
+    deps = [":vx_fidl_codec"],
+)
+
+host_rustc_test(
+    name = "vx_fidl_async_client_test",
+    srcs = ["tests/vx_fidl_async_client_test.rs"],
+    crate_root = "tests/vx_fidl_async_client_test.rs",
+    edition = "2024",
+    deps = [
+        ":vx_fidl",
+        ":vx_fidl_async_client",
+        "//sdk/vx/vx_async",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
+)

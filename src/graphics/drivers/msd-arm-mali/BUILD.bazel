@@ -1,0 +1,145 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "msd-arm-mali",
+    applicable_licenses = ["@gn_targets//src/graphics/drivers/msd-arm-mali:msd-arm-mali.license"],
+    archive = "@gn_targets//src/graphics/drivers/msd-arm-mali:msd-arm-mali",
+    drivers = [
+        "meta/msd_arm.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+dml_outputs(
+    name = "msd-arm-mali-dml",
+    dml = "meta/msd-arm-mali.dml",
+    driver_name = "msd_arm",
+    includes = [
+        "meta/msd_arm.shard.cml",
+        "//sdk/lib/driver:platform-device.shard",
+    ],
+)
+
+# Uses the bind rules generated from `msd-arm-mali-dml`.
+dml_outputs(
+    name = "msd-arm-mali-test-dml",
+    testonly = True,
+    disable_autobind = True,
+    dml = "meta/msd_arm_test.dml",
+    driver_name = "msd_arm_test",
+    includes = [
+        "meta/msd_arm.shard.cml",
+        "//sdk/lib/driver:platform-device.shard",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "msd_arm_bind",
+    bind_output = "msd_arm.bindbc",
+    dml = ":msd-arm-mali-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+_ENTRY_DEPS = [
+    "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+    "//sdk/fidl/fuchsia.hardware.gpu.mali:fuchsia.hardware.gpu.mali_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+    "//sdk/lib/driver/power/cpp",
+    "//src/graphics/drivers/msd-arm-mali/src",
+    "//src/graphics/drivers/msd-arm-mali/src:parent_device_dfv2",
+    "//src/graphics/magma/lib/magma/platform:bus_mapper",
+    "//src/graphics/magma/lib/magma/platform:logger",
+    "//src/graphics/magma/lib/magma/platform:trace",
+    "//src/graphics/magma/lib/magma/platform/zircon:logger_for_dfv2",
+    "//src/graphics/magma/lib/magma/platform/zircon:status",
+    "//src/graphics/magma/lib/magma/util:macros",
+    "//src/graphics/magma/lib/magma_service/sys_driver",
+    "//zircon/system/ulib/trace",
+    "//zircon/system/ulib/trace-vthread",
+    "//zircon/system/ulib/zx",
+]
+
+fx_cc_library(
+    name = "msd_arm_entry",
+    srcs = [
+        "//src/graphics/drivers/msd-arm-mali/src:driver_entry_dfv2.cc",
+    ],
+    implementation_deps = _ENTRY_DEPS + [
+        "//src/graphics/magma/lib/magma_service/sys_driver:magma_driver_base",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "msd_arm_test_entry",
+    testonly = True,
+    srcs = [
+        "//src/graphics/drivers/msd-arm-mali/src:driver_entry_dfv2.cc",
+        "//src/graphics/drivers/msd-arm-mali/src:driver_test_gtest.cc",
+    ],
+    defines = ["MAGMA_TEST_DRIVER=1"],
+    implementation_deps = _ENTRY_DEPS + [
+        "//src/graphics/drivers/msd-arm-mali/tests/hardware:tests",
+        "//src/graphics/magma/lib/magma/platform/zircon:thread_profile_dfv2",
+        "//src/graphics/magma/lib/magma_service/sys_driver:magma_driver_base",
+        "//src/graphics/magma/lib/magma_service/test_util:platform_device_helper",
+        "//src/graphics/magma/lib/magma_service/test_util:platform_msd_device_helper",
+        "//src/graphics/magma/tests/msd_conformance_tests",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "msd_arm-driver",
+    output_name = "msd_arm",
+    tags = ["assert_no_deps=//zircon/system/ulib/trace-engine:trace-engine-static"],
+    deps = [
+        ":msd_arm_entry",
+        "//src/graphics/drivers/msd-arm-mali/src",
+    ],
+)
+
+driver_component(
+    name = "msd_arm",
+    component_name = "msd_arm",
+    dml = ":msd-arm-mali-dml",
+    deps = [
+        ":msd_arm-driver",
+        ":msd_arm_bind",
+    ],
+)
+
+cc_driver(
+    name = "msd_arm_test-driver",
+    testonly = True,
+    output_name = "msd_arm_test",
+    tags = ["assert_no_deps=//zircon/system/ulib/trace-engine:trace-engine-static"],
+    deps = [
+        ":msd_arm_test_entry",
+        "//src/graphics/drivers/msd-arm-mali/src",
+    ],
+)
+
+driver_component(
+    name = "msd_arm_test",
+    testonly = True,
+    dml = ":msd-arm-mali-test-dml",
+    deps = [
+        ":msd_arm_bind",
+        ":msd_arm_test-driver",
+    ],
+)

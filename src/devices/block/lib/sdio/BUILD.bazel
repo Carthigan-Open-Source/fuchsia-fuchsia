@@ -1,0 +1,36 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# sdio library that can be shared across sdmmc drivers
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+# <lib/sdio/hw.h> includes <lib/sdmmc/hw.h>, which GN library_headers exposes
+# via public_deps.
+# @bazel2gn:raw_attribute:public_deps = [ "//src/devices/block/lib/sdmmc" ]
+fx_cc_library_headers(
+    name = "sdio_headers",
+    hdrs = [
+        "include/lib/sdio/hw.h",
+    ],
+    # fx_cc_library_headers uses deps for public header dependencies; GN
+    # library_headers uses public_deps (emitted above).
+    # @bazel2gn:skip
+    deps = [
+        "//src/devices/block/lib/sdmmc",
+    ],
+)
+
+fx_cc_library(
+    name = "sdio",
+    visibility = [
+        "//src/devices/block/drivers/aml-sdmmc:__pkg__",
+        "//src/devices/block/drivers/sdmmc:__pkg__",
+    ],
+    deps = [":sdio_headers"],
+    alwayslink = True,
+)

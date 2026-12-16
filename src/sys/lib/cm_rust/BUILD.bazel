@@ -1,0 +1,95 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_proc_macro.bzl", "rustc_proc_macro")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "cm_rust",
+    srcs = [
+        "src/capability.rs",
+        "src/config.rs",
+        "src/lib.rs",
+        "src/offer.rs",
+        "src/use.rs",
+    ] + select({
+        "//build/bazel/platforms:is_host_os": [
+            "src/serde_ext.rs",
+        ],
+        "//conditions:default": [],
+    }),
+    crate_features = select({
+        "//build/bazel/platforms:is_host_os": [
+            "serde",
+        ],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    proc_macro_deps = [
+        ":cm_rust_derive",
+        "//third_party/rust_crates/vendor:strum_macros",
+    ],
+    test_deps = [
+        "//third_party/rust_crates/vendor:difference",
+    ] + select({
+        "//build/bazel/platforms:is_host_os": [
+            "//third_party/rust_crates/vendor:serde_json",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//:__subpackages__",
+    ],
+    with_unit_tests = True,
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_common",
+        "//sdk/fidl/fuchsia.data:fuchsia.data_rust_common",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust_common",
+        "//src/lib/directed_graph",
+        "//src/lib/from-enum",
+        "//src/sys/lib/cm_fidl_validator",
+        "//src/sys/lib/cm_types",
+        "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:strum",
+        "//third_party/rust_crates/vendor:thiserror",
+    ] + select({
+        "//build/bazel/platforms:is_host_os": [
+            "//src/sys/lib/bitflags-serde-legacy",
+            "//third_party/rust_crates/vendor:serde",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rustc_proc_macro(
+    name = "cm_rust_derive",
+    srcs = ["src/macro.rs"],
+    crate_root = "src/macro.rs",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/sys/lib/routing:__pkg__"],
+    deps = [
+        "//third_party/rust_crates/vendor:darling",
+        "//third_party/rust_crates/vendor:proc-macro2",
+        "//third_party/rust_crates/vendor:quote",
+        "//third_party/rust_crates/vendor:syn",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "cm_rust_host_test",
+    binary_name = "cm_rust_test",
+)
+
+fx_unittest_package(
+    name = "cm_rust_tests",
+    unit_tests = [":cm_rust_test"],
+)

@@ -1,0 +1,19 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "crasher",
+    program: {
+        binary: "driver/restart_on_crash_driver.so",
+        host_restart_on_crash: "true",
+    },
+    capabilities: [
+        { service: "fuchsia.crashdriver.test.Device" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.crashdriver.test.Device",
+            from: "self",
+        },
+    ],
+}

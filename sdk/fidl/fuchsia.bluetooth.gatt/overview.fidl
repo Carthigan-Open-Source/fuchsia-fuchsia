@@ -1,0 +1,12 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/// Bluetooth GATT client and server protocols.
+///
+/// # Deprecation
+///
+/// Use [`fuchsia.bluetooth.gatt2`] instead.
+// TODO(https://fxbug.dev/42111895): Delete this library once API Version 33 is retired.
+@available(added=7, removed=NEXT, note="Use fuchsia.bluetooth.gatt2 instead")
+library fuchsia.bluetooth.gatt;

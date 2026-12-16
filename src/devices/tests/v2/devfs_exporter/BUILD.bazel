@@ -1,0 +1,148 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.devfs.test",
+    testonly = True,
+    srcs = ["devfs.test.fidl"],
+)
+
+dml_outputs(
+    name = "root-dml",
+    disable_autobind = True,
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "root_bind",
+    bind_output = "root.bindbc",
+    disable_autobind = True,
+)
+
+cc_driver(
+    name = "root_driver",
+    testonly = True,
+    srcs = ["root_driver.cc"],
+    output_name = "devfs_exporter_root",
+    deps = [
+        ":fuchsia.devfs.test_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "root",
+    testonly = True,
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":root_bind",
+        ":root_driver",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    # Preserve the GN output_name to avoid colliding in root_out_dir.
+    crate_name = "devfs_exporter_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.devfs.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "devfs_exporter_test-component",
+    binary = ":bin",
+    component_name = "devfs_exporter_test",
+)
+
+fx_unittest_component(
+    name = "devfs_exporter_test-rust-component",
+    binary = ":bin",
+    component_name = "devfs_exporter_test-rustdm",
+)
+
+fx_package(
+    name = "devfs_exporter_test",
+    testonly = True,
+    components = [
+        ":root",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":devfs_exporter_test-component"],
+)
+
+fx_test(
+    name = "devfs_exporter_test-pkg",
+    max_log_severity = "ERROR",
+    package = ":devfs_exporter_test",
+)
+
+fx_package(
+    name = "devfs_exporter_test-rust",
+    package_name = "devfs_exporter_test-rustdm",
+    testonly = True,
+    components = [
+        ":root",
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":devfs_exporter_test-rust-component"],
+)
+
+fx_test(
+    name = "devfs_exporter_test-rust-pkg",
+    max_log_severity = "ERROR",
+    package = ":devfs_exporter_test-rust",
+)

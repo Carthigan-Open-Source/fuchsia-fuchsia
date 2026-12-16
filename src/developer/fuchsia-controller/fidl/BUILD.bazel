@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.controller.test",
+    testonly = True,
+    srcs = ["fuchsia_controller.test.fidl"],
+    visibility = [
+        "//src/developer/fuchsia-controller/tests:__pkg__",
+        "//tools/fidl/fidlgen_python/tests:__pkg__",
+    ],
+    deps = ["//zircon/vdso/zx"],
+)
+
+fidl_library(
+    name = "fuchsia.controller.othertest",
+    testonly = True,
+    srcs = ["fuchsia_controller_other.test.fidl"],
+    visibility = [
+        "//src/developer/fuchsia-controller/tests:__pkg__",
+        "//tools/fidl/fidlgen_python/tests:__pkg__",
+    ],
+    deps = [":fuchsia.controller.test"],
+)

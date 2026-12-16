@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/icu:icu_group.bzl", "icu_group")
+
+package(default_applicable_licenses = ["//:license"])
+
+icu_group(
+    name = "lib",
+    icu_public_deps = ["//src/ui/a11y/lib/screen_reader"],
+    public_deps = [
+        "//src/ui/a11y/lib/annotation",
+        "//src/ui/a11y/lib/configuration",
+        "//src/ui/a11y/lib/focus_chain",
+        "//src/ui/a11y/lib/gesture_manager",
+        "//src/ui/a11y/lib/magnifier",
+        "//src/ui/a11y/lib/screen_reader/focus",
+        "//src/ui/a11y/lib/screen_reader/util",
+        "//src/ui/a11y/lib/semantics",
+        "//src/ui/a11y/lib/semantics/util",
+        "//src/ui/a11y/lib/tts",
+        "//src/ui/a11y/lib/view",
+    ],
+    visibility = [
+        "//src/ui/a11y:__pkg__",
+        "//src/ui/a11y/bin/a11y_manager:__pkg__",
+    ],
+)

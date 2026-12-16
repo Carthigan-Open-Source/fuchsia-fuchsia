@@ -1,0 +1,70 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "post-init-bind",
+    composite_name: "post_init",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/post-init.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+    },
+    use: [
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+        { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.pin.Service" },
+        {
+            name: "pbus",
+            service: "fuchsia.hardware.platform.bus.Service",
+            primary: true,
+            bind: { compat: "google,nelson-post-init" },
+        },
+        {
+            name: "hw-id-0",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-1",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-2",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-3",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-4",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "disp-soc-id0",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "disp-soc-id1",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "selina-osc-en",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "touch-interrupt",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+}

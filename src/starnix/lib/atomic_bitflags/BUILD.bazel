@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "atomic_bitflags",
+    srcs = ["src/lib.rs"],
+    crate_name = "atomic_bitflags",
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:paste",
+    ],
+    version = "0.1.0",
+    visibility = [
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/lib:__pkg__",
+        "//src/starnix/lib/starnix_sync:__pkg__",
+        "//src/starnix/lib/starnix_uapi:__pkg__",
+    ],
+    deps = [
+        "//third_party/rust_crates/vendor:bitflags",
+    ],
+)
+
+rustc_test(
+    name = "atomic_bitflags_test",
+    crate = ":atomic_bitflags",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "atomic_bitflags-tests",
+    unit_tests = [":atomic_bitflags_test"],
+)

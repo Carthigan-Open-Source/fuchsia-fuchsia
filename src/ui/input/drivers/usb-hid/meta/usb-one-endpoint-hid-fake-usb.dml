@@ -1,0 +1,22 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "one_endpoint_hid_bind",
+    include: [ "driver/dml/usb.constants.dml" ],
+    program: {
+        binary: "driver/usb-one-endpoint-hid-fake-usb.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.HID",
+                protocol: "fuchsia.usb.hid.test.PROTOCOL.ONE_ENDPOINT",
+            },
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+}

@@ -1,0 +1,9 @@
+Name: robotoslab
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/fonts
+Original URL: https://github.com/googlefonts/robotoslab
+Version: git_revision:53ce919947100ae0e8fbe90dc9c5137246d356d1
+Revision: 53ce919947100ae0e8fbe90dc9c5137246d356d1
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE.txt

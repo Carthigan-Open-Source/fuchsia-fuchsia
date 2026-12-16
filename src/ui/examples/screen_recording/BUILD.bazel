@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "bin",
+    srcs = [
+        "main.cc",
+        "screen_capture_helper.cc",
+        "screen_capture_helper.h",
+        "view_provider.cc",
+        "view_provider.h",
+    ],
+    gn_output_name = "screen_recording",
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fxl:fxl_cli",
+        "//src/lib/ui/flatland-frame-scheduling:simple_present",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-provider",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "screen_recording",
+)
+
+fx_component_manifest(
+    name = "screen_recording_manifest",
+    component_name = "screen_recording",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/screen_recording.cml",
+)
+
+fx_component(
+    name = "screen_recording_component",
+    compiled_manifest = ":screen_recording_manifest",
+    visibility = ["//src/ui/examples:__pkg__"],
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "screen_recording",
+    components = [":screen_recording_component"],
+)

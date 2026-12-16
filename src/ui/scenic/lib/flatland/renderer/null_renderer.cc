@@ -1,0 +1,272 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/ui/scenic/lib/flatland/renderer/null_renderer.h"
+
+#include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.math/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <lib/syslog/cpp/macros.h>
+
+#include <memory>
+#include <optional>
+
+namespace flatland {
+namespace {
+
+struct NullGpuCollection final : public Renderer::GpuCollection {
+  explicit NullGpuCollection(allocation::GlobalBufferCollectionId collection_id)
+      : collection_id(collection_id) {}
+  const allocation::GlobalBufferCollectionId collection_id;
+};
+
+struct NullGpuImage final : public Renderer::GpuImage {
+  bool WasSampled() const override { return sampled; }
+  bool sampled = false;
+};
+
+}  // namespace
+
+NullRenderer::~NullRenderer() { FX_DCHECK(thread_checker_.is_thread_valid()); }
+
+fit::result<ImportImageError, std::unique_ptr<Renderer::GpuCollection>>
+NullRenderer::CreateGpuCollection(allocation::GlobalBufferCollectionId collection_id,
+                                  fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) {
+  FX_DCHECK(thread_checker_.is_thread_valid());
+  if (collection_id == allocation::kInvalidId || !token.is_valid()) {
+    return fit::error(ImportImageError::kCollectionFailed);
+  }
+  // Closing a sysmem token without sending `Release()` first causes sysmem to
+  // fail the whole buffer collection.
+  const fidl::OneWayStatus status = fidl::WireCall(token)->Release();
+  if (!status.ok()) {
+    return fit::error(ImportImageError::kCollectionFailed);
+  }
+  return fit::ok(std::make_unique<NullGpuCollection>(collection_id));
+}
+
+fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> NullRenderer::CreateGpuImage(
+    const allocation::ImageMetadata& metadata, GpuCollection& collection,
+    uint64_t per_buffer_bytes) {
+  if (metadata.collection_id == allocation::kInvalidId ||
+      metadata.identifier == allocation::kInvalidImageId || metadata.width == 0 ||
+      metadata.height == 0) {
+    return fit::error(ImportImageError::kGpuImportFailed);
+  }
+  const auto& null_collection = static_cast<const NullGpuCollection&>(collection);
+  FX_CHECK(metadata.collection_id == null_collection.collection_id);
+  if (per_buffer_bytes == 0) {
+    return fit::error(ImportImageError::kImageTooLarge);
+  }
+  return fit::ok(std::make_unique<NullGpuImage>());
+}
+
+fpromise::promise<> NullRenderer::ImportBufferCollection(
+    allocation::GlobalBufferCollectionId collection_id,
+    fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, BufferCollectionUsage usage,
+    std::optional<fuchsia_math::SizeU> size) {
+  FX_DCHECK(thread_checker_.is_thread_valid());
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
+  FX_DCHECK(collection_id != allocation::kInvalidId);
+  FX_DCHECK(token.is_valid());
+
+  auto& map = GetBufferCollectionInfosFor(usage);
+  if (map.find(collection_id) != map.end()) {
+    FX_LOGS(ERROR) << "Duplicate GlobalBufferCollectionID: " << collection_id;
+    return fpromise::make_error_promise();
+  }
+  std::optional<fuchsia_sysmem2::ImageFormatConstraints> image_constraints;
+  if (size.has_value()) {
+    fuchsia_sysmem2::ImageFormatConstraints constraints;
+    constraints.pixel_format(fuchsia_images2::PixelFormat::kB8G8R8A8);
+    constraints.color_spaces(std::vector{fuchsia_images2::ColorSpace::kSrgb});
+    constraints.required_min_size(fuchsia_math::SizeU(size->width(), size->height()));
+    constraints.required_max_size(fuchsia_math::SizeU(size->width(), size->height()));
+    image_constraints = std::move(constraints);
+  }
+  fuchsia_sysmem2::BufferUsage sysmem_usage;
+  sysmem_usage.none(fuchsia_sysmem2::kNoneUsage);
+  auto result =
+      BufferCollectionInfo::New(sysmem_allocator, std::move(token), std::move(image_constraints),
+                                std::move(sysmem_usage), usage);
+  if (result.is_error()) {
+    FX_LOGS(ERROR) << "Unable to register collection.";
+    return fpromise::make_error_promise();
+  }
+
+  map[collection_id] = std::move(result.value());
+  return fpromise::make_ok_promise();
+}
+
+void NullRenderer::ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
+                                           BufferCollectionUsage usage) {
+  FX_DCHECK(thread_checker_.is_thread_valid());
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
+  auto& map = GetBufferCollectionInfosFor(usage);
+
+  auto collection_itr = map.find(collection_id);
+
+  // If the collection is not in the map, then there's nothing to do.
+  if (collection_itr == map.end()) {
+    return;
+  }
+
+  // Erase the sysmem collection from the map.
+  map.erase(collection_id);
+}
+
+fpromise::promise<> NullRenderer::ImportBufferImage(const allocation::ImageMetadata& metadata,
+                                                    BufferCollectionUsage usage) {
+  FX_DCHECK(thread_checker_.is_thread_valid());
+  FX_CHECK(usage != BufferCollectionUsage::kClientImage);
+  // The metadata can't have an invalid collection id.
+  if (metadata.collection_id == allocation::kInvalidId) {
+    FX_LOGS(WARNING) << "Image has invalid collection id.";
+    return fpromise::make_error_promise();
+  }
+
+  // The metadata can't have an invalid identifier.
+  if (metadata.identifier == allocation::kInvalidImageId) {
+    FX_LOGS(WARNING) << "Image has invalid identifier.";
+    return fpromise::make_error_promise();
+  }
+
+  auto& map = GetBufferCollectionInfosFor(usage);
+
+  const auto& collection_itr = map.find(metadata.collection_id);
+  if (collection_itr == map.end()) {
+    FX_LOGS(ERROR) << "Collection with id " << metadata.collection_id << " does not exist.";
+    return fpromise::make_error_promise();
+  }
+
+  auto& collection = collection_itr->second;
+  if (!collection.BuffersAreAllocated()) {
+    FX_LOGS(ERROR) << "Buffers for collection " << metadata.collection_id
+                   << " have not been allocated.";
+    return fpromise::make_error_promise();
+  }
+
+  const auto& sysmem_info = collection.GetSysmemInfo();
+  const auto vmo_count = sysmem_info.buffers().value().size();
+  const auto& image_constraints = sysmem_info.settings().value().image_format_constraints().value();
+
+  if (metadata.vmo_index >= vmo_count) {
+    FX_LOGS(ERROR) << "ImportBufferImage failed, vmo_index " << metadata.vmo_index
+                   << " must be less than vmo_count " << vmo_count;
+    return fpromise::make_error_promise();
+  }
+
+  if (metadata.width < image_constraints.min_size().value().width() ||
+      metadata.width > image_constraints.max_size().value().width()) {
+    FX_LOGS(ERROR) << "ImportBufferImage failed, width " << metadata.width
+                   << " is not within valid range [" << image_constraints.min_size().value().width()
+                   << "," << image_constraints.max_size().value().width() << "]";
+    return fpromise::make_error_promise();
+  }
+
+  if (metadata.height < image_constraints.min_size().value().height() ||
+      metadata.height > image_constraints.max_size().value().height()) {
+    FX_LOGS(ERROR) << "ImportBufferImage failed, height " << metadata.height
+                   << " is not within valid range ["
+                   << image_constraints.min_size().value().height() << ","
+                   << image_constraints.max_size().value().height() << "]";
+    return fpromise::make_error_promise();
+  }
+
+  return fpromise::make_ok_promise();
+}
+
+void NullRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
+  FX_DCHECK(thread_checker_.is_thread_valid());
+  FX_DCHECK(image_id != display::kInvalidImageId);
+}
+
+void NullRenderer::SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
+                                            const fidl::Array<float, 3>& preoffsets,
+                                            const fidl::Array<float, 3>& postoffsets) {
+  FX_DCHECK(thread_checker_.is_thread_valid());
+}
+
+// Check that the client images passed in have reached a terminal GPU state.
+void NullRenderer::Render(const allocation::ImageMetadata& render_target,
+                          std::span<const ResolvedLayer> layers, const RenderArgs& render_args) {
+  FX_DCHECK(thread_checker_.is_thread_valid());
+  for (const auto& layer : layers) {
+    if (std::holds_alternative<ResolvedLayer::SolidColorContent>(layer.content)) {
+      // Solid color layer.
+      continue;
+    }
+
+    const auto& image = std::get<ResolvedLayer::ImageContent>(layer.content);
+    FX_CHECK(image.image != nullptr);
+    const ImportWord word = image.image->word();
+    FX_DCHECK(IsReadyForGpuComposition(word));
+    if (word.released || word.gpu == ImportState::kReleased) {
+      continue;
+    }
+    if (word.gpu == ImportState::kFailed) {
+      if (image.image->ClaimGpuOmissionLog()) {
+        const auto err = image.image->gpu_error();
+        FX_LOGS(WARNING) << "Omitting image_id=" << image.image->id().value()
+                         << " (collection_id=" << image.image->metadata().collection_id
+                         << ") from GPU composition because GPU import failed ("
+                         << (err ? ImportImageErrorString(*err) : "unknown") << ").";
+      }
+      if (render_args.omitted_layer_counts != nullptr) {
+        ++(*render_args.omitted_layer_counts)[OmittedLayerTracker::ReasonIndex(
+            OmittedLayerReason::kGpuImportFailed)];
+      }
+      continue;
+    }
+    FX_DCHECK(word.gpu == ImportState::kReady);
+    auto* slot = static_cast<NullGpuImage*>(image.image->gpu_image());
+    FX_CHECK(slot != nullptr);
+    slot->sampled = true;
+  }
+
+  // Fire all of the release fences.
+  for (auto& fence : render_args.release_fences) {
+    fence.signal(0, ZX_EVENT_SIGNALED);
+  }
+}
+
+fuchsia_images2::PixelFormat NullRenderer::ChoosePreferredRenderTargetFormat(
+    const std::vector<fuchsia_images2::PixelFormat>& available_formats) const {
+  for (const auto& format : available_formats) {
+    if (format == fuchsia_images2::PixelFormat::kB8G8R8A8) {
+      return format;
+    }
+  }
+  FX_DCHECK(false) << "Preferred format is not available.";
+  return fuchsia_images2::PixelFormat::kInvalid;
+}
+
+bool NullRenderer::SupportsRenderInProtected() const { return false; }
+
+bool NullRenderer::RequiresRenderInProtected(std::span<const ResolvedLayer> layers) const {
+  for (const auto& layer : layers) {
+    if (const auto* image = std::get_if<ResolvedLayer::ImageContent>(&layer.content)) {
+      FX_CHECK(image->image != nullptr);
+      const ImportWord word = image->image->word();
+      FX_DCHECK(IsReadyForGpuComposition(word));
+    }
+  }
+  return false;
+}
+
+std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo>&
+NullRenderer::GetBufferCollectionInfosFor(BufferCollectionUsage usage) {
+  switch (usage) {
+    case BufferCollectionUsage::kRenderTarget:
+      return render_target_map_;
+    case BufferCollectionUsage::kReadback:
+      return readback_map_;
+    default:
+      FX_NOTREACHED();
+      return render_target_map_;
+  }
+}
+
+}  // namespace flatland

@@ -1,0 +1,239 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/host.gni")
+import("//build/product.gni")
+import("//build/python/python_action.gni")
+
+# Declares metadata for a set of tests and the product bundle to run them on.
+#
+# By default tests will run on the default product bundle from the build.
+# With multi-product builds, we may want to target a specific non-default
+# product bundle for a set of tests.
+
+# We can now use this GN template for declaring this desire.
+
+# product_bundle_test_group("target") {
+#   product_bundle_name = "foo"
+#   target_tests = [ ... ]
+# }
+
+#
+# Parameters:
+#
+#   target_tests (optional; default=[])
+#     [list] List of target targets to walk to find test specs.
+#     Either this or host_tests must be defined.
+#
+#   host_tests (optional; default=[])
+#     [list] List of host targets to walk to find test specs.
+#     Either this or target_tests must be defined.
+#
+#     Bazel tests are also found by walking `target_tests` and `host_tests`
+#     for bazel_test_suite() targets. Walking `target_tests` only finds
+#     device tests, and walking `host_tests` only finds host tests.
+#
+#     Host tests that this group finds still run on the host, but only
+#     through this group (so not at all if it's `build_only`), unless
+#     they're also found outside of every product_bundle_test_group().
+#
+#   product_bundle (optional)
+#     [label] The product_bundle target to run the tests against.
+#     This is preferred over `product_bundle_name`. The product bundle name
+#     is inferred from the name of this label, unless `product_bundle_name`
+#     is also provided.
+#
+#   product_bundle_name (optional; default = name of `product_bundle`, or
+#                        target_name if `product_bundle` is not provided)
+#     [str] The name of the product bundle to assign the tests to. If
+#     `product_bundle` is also provided, this overrides the name inferred
+#     from that label (the label is still added as a dependency).
+#
+#   environments (optional)
+#     [list of scopes] The environments that all tests in this group must use,
+#     overriding any environments set by individual tests.
+#     Cannot be specified with `allowed_environments` or `default_environments`.
+#     See //docs/contribute/testing/environments.md.
+#
+#   allowed_environments (optional)
+#     [list of scopes] The environments that tests in this group may use if
+#     they explicitly specify environments.
+#     Cannot be specified with `environments`.
+#
+#   default_environments (optional; default = allowed_environments)
+#     [list of scopes] The environments that tests in this group will use as
+#     their default if they do not specify environments. Must be a subset of
+#     `allowed_environments`.
+#     Cannot be specified with `environments`.
+#
+#   build_only (optional; default = false)
+#     [bool] If true, the tests in this group are built but not run.
+#
+#   dedupe_against (optional; default = [])
+#     [list of labels] Other product_bundle_test_group targets to deduplicate
+#     this group's tests against. If a test in this group would run in an
+#     environment that the same test also runs in from one of these groups,
+#     that environment is removed from this group's copy of the test. If no
+#     environments remain, the test is only built (not run) for this group.
+#     The listed groups must also be included in the build.
+#
+template("product_bundle_test_group") {
+  assert(defined(invoker.target_tests) || defined(invoker.host_tests),
+         "Either 'target_tests' or 'host_tests' must be defined")
+
+  # The test_spec should always be generate in the default toolchain even if
+  # these are e2e (host) tests, because we want to avoid accidentally creating
+  # two test specs for the same test.
+  if (is_host) {
+    group(target_name) {
+      testonly = true
+      not_needed(invoker, "*")
+      public_deps = [ ":${target_name}($default_toolchain)" ]
+    }
+  } else {
+    _product_bundle_deps = []
+    if (defined(invoker.product_bundle)) {
+      _product_bundle_deps += [ invoker.product_bundle ]
+    }
+    if (defined(invoker.product_bundle_name)) {
+      # An explicit name always wins, even over the name inferred from
+      # `product_bundle`.
+      _product_bundle_name = invoker.product_bundle_name
+    } else if (defined(invoker.product_bundle)) {
+      # The name of the product bundle is the name of the target.
+      _product_bundle_name = get_label_info(invoker.product_bundle, "name")
+    } else {
+      # The default product_bundle_name is the target_name.
+      _product_bundle_name = target_name
+    }
+
+    _build_only = defined(invoker.build_only) && invoker.build_only
+    _environments = []
+    _allowed_environments = []
+    _default_environments = []
+    if (_build_only) {
+      assert(
+          !defined(invoker.environments) &&
+              !defined(invoker.allowed_environments) &&
+              !defined(invoker.default_environments),
+          "build_only test groups should not specify environments, allowed_environments, or default_environments")
+    } else if (defined(invoker.environments)) {
+      assert(invoker.environments != [],
+             "'environments' cannot be empty if provided.")
+      assert(
+          !defined(invoker.allowed_environments) &&
+              !defined(invoker.default_environments),
+          "Cannot specify 'environments' with 'allowed_environments' or 'default_environments'")
+      _environments = invoker.environments
+    } else {
+      if (defined(invoker.allowed_environments)) {
+        assert(invoker.allowed_environments != [],
+               "'allowed_environments' cannot be empty if provided.")
+        _allowed_environments = invoker.allowed_environments
+      }
+      if (defined(invoker.default_environments)) {
+        _default_environments = invoker.default_environments
+        assert(_default_environments + _allowed_environments -
+                   _allowed_environments == [],
+               "default_environments must be a subset of allowed_environments")
+      } else {
+        _default_environments = _allowed_environments
+      }
+    }
+
+    _dedupe_against = []
+    if (defined(invoker.dedupe_against)) {
+      foreach(group_label, invoker.dedupe_against) {
+        _dedupe_against += [ get_label_info(group_label, "label_no_toolchain") ]
+      }
+    }
+
+    _tests_json = "${target_out_dir}/${target_name}/tests.json"
+    _bazel_target_tests =
+        "${target_out_dir}/${target_name}/bazel_target_tests.json"
+    _bazel_host_tests = "${target_out_dir}/${target_name}/bazel_host_tests.json"
+
+    _target_deps = _product_bundle_deps
+    if (defined(invoker.target_tests)) {
+      _target_deps += invoker.target_tests
+    }
+    _host_deps = []
+    if (defined(invoker.host_tests)) {
+      foreach(host_test, invoker.host_tests) {
+        host_test_label = get_label_info(host_test, "label_no_toolchain") +
+                          "($host_toolchain)"
+        _host_deps += [ host_test_label ]
+      }
+    }
+    _deps = _target_deps + _host_deps
+
+    generated_file("${target_name}.bazel_target_tests") {
+      visibility = [ ":*" ]
+      testonly = true
+      data_keys = [ "bazel_tests" ]
+      walk_keys = [
+        "bazel_tests_barrier",
+        "tests_barrier",
+      ]
+      outputs = [ _bazel_target_tests ]
+      output_conversion = "json"
+      deps = _target_deps
+
+      metadata = {
+        tests_barrier = []
+        bazel_tests_barrier = []
+      }
+    }
+
+    generated_file("${target_name}.bazel_host_tests") {
+      visibility = [ ":*" ]
+      testonly = true
+      data_keys = [ "bazel_tests" ]
+      walk_keys = [
+        "bazel_tests_barrier",
+        "tests_barrier",
+      ]
+      outputs = [ _bazel_host_tests ]
+      output_conversion = "json"
+      deps = _host_deps
+
+      metadata = {
+        tests_barrier = []
+        bazel_tests_barrier = []
+      }
+    }
+
+    generated_file(target_name) {
+      testonly = true
+      data_keys = [ "tests" ]
+      walk_keys = [ "tests_barrier" ]
+      outputs = [ _tests_json ]
+      output_conversion = "json"
+
+      deps = _deps + [
+               ":${target_name}.bazel_host_tests",
+               ":${target_name}.bazel_target_tests",
+             ]
+
+      metadata = {
+        tests_barrier = []
+        pb_test_groups = [
+          {
+            label = get_label_info(":${target_name}", "label_no_toolchain")
+            product_bundle_name = _product_bundle_name
+            build_only = _build_only
+            dedupe_against = _dedupe_against
+            environments = _environments
+            allowed_environments = _allowed_environments
+            default_environments = _default_environments
+            tests_json = rebase_path(_tests_json, root_build_dir)
+            bazel_target_tests =
+                rebase_path(_bazel_target_tests, root_build_dir)
+            bazel_host_tests = rebase_path(_bazel_host_tests, root_build_dir)
+          },
+        ]
+      }
+    }
+  }
+}

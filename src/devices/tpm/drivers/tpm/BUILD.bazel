@@ -1,0 +1,111 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "tpm-dml",
+    component_name = "tpm-driver",
+    dml = "meta/tpm.dml",
+    driver_name = "tpm",
+)
+
+driver_bind_bytecode(
+    name = "tpm_bind",
+    bind_output = "tpm.bindbc",
+    dml = ":tpm-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "fuchsia_driver",
+    srcs = [
+        "commands.h",
+        "registers.h",
+        "tpm.cc",
+        "tpm.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    output_name = "tpm-driver",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
+        "//sdk/fidl/fuchsia.tpm:fuchsia.tpm_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "tpm-driver",
+    component_name = "tpm-driver",
+    dml = ":tpm-dml",
+    visibility = [
+        "//src/devices/tpm:__pkg__",
+    ],
+    deps = [
+        ":fuchsia_driver",
+        ":tpm_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "tpm-driver-test-bin",
+    srcs = [
+        "commands.h",
+        "registers.h",
+        "tpm.cc",
+        "tpm.h",
+        "tpm-test.cc",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    gn_output_name = "tpm-driver-test",
+    deps = [
+        # TODO(https://fxbug.dev/357662201): This test contains a new-delete-type-mismatch
+        # error caught by ASan that should be fixed. This particular bug seems to hide
+        # another ASan bug that should also be investigated and fixed. Rather than
+        # fixing them now, let's temporarily disable this particular ASan check to
+        # unblock the clang roll.
+        "//build/config/sanitizers:suppress-asan-new-delete-type-mismatch.DO-NOT-USE-THIS",
+        "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
+        "//sdk/fidl/fuchsia.tpm:fuchsia.tpm_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "tpm-driver-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":tpm-driver-test-bin"],
+)

@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary_host_tool(
+    name = "validator",
+    srcs = ["src/main.rs"],
+    binary_name = "system_power_mode_config_validator",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/power/power-manager/system_power_mode_config:__subpackages__"],
+    deps = [
+        "//src/power/power-manager/system_power_mode_config/parser",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)
+
+host_test_data_files(
+    name = "valid_system_power_mode_test_configs",
+    srcs = ["//src/power/power-manager/system_power_mode_config/test_configs:valid_test_config.json5"],
+    dest_dir = "valid_system_power_mode_test_configs",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test_data_files(
+    name = "invalid_system_power_mode_test_configs",
+    srcs = [
+        "//src/power/power-manager/system_power_mode_config/test_configs:invalid_missing_default_level.json5",
+        "//src/power/power-manager/system_power_mode_config/test_configs:invalid_repeated_system_mode.json5",
+        "//src/power/power-manager/system_power_mode_config/test_configs:invalid_system_mode.json5",
+    ],
+    dest_dir = "invalid_system_power_mode_test_configs",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_rustc_test(
+    name = "system_power_mode_config_validator_test",
+    crate = ":validator",
+    test_data = [
+        ":invalid_system_power_mode_test_configs",
+        ":valid_system_power_mode_test_configs",
+    ],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)

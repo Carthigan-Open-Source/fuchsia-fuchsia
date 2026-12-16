@@ -1,0 +1,850 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// Wrappers for BoringSSL primitive types needed for SAE. Mundane does not provide implementations
+// for these types. All calls into BoringSSL are unsafe.
+
+use anyhow::{Error, format_err};
+use bssl_sys::{
+    BIGNUM, BN_CTX, BN_CTX_free, BN_CTX_new, BN_add, BN_bin2bn, BN_bn2bin, BN_bn2dec, BN_cmp,
+    BN_equal_consttime, BN_free, BN_is_one, BN_is_zero, BN_mod_add, BN_new, BN_nnmod, BN_num_bytes,
+    BN_one, BN_rand_range, BN_rand_range_ex, BN_set_u64, BN_sub, BN_zero, EC_GROUP, EC_GROUP_free,
+    EC_GROUP_get_degree, EC_GROUP_get_order, EC_GROUP_get0_generator, EC_GROUP_new_by_curve_name,
+    EC_POINT, EC_POINT_add, EC_POINT_dup, EC_POINT_free, EC_POINT_get_affine_coordinates_GFp,
+    EC_POINT_invert, EC_POINT_is_at_infinity, EC_POINT_mul, EC_POINT_new,
+    EC_POINT_set_affine_coordinates_GFp, EC_POINT_set_compressed_coordinates_GFp,
+    EC_wpa3_sae_hash_to_curve_p256, EC_wpa3_sae_hunt_and_peck_p256, ERR_get_error,
+    ERR_reason_symbol_name, NID_X9_62_prime256v1, OPENSSL_free,
+};
+use num_derive::{FromPrimitive, ToPrimitive};
+use std::cmp::Ordering;
+use std::fmt;
+use std::ptr::NonNull;
+
+/// Returns a pointer suitable for BoringSSL slice inputs
+/// (`third_party/boringssl/src/API-CONVENTIONS.md`), mapping empty slices to `NULL` instead of
+/// Rust's dangling non-null pointer.
+fn ffi_slice_ptr(bytes: &[u8]) -> *const u8 {
+    if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr() }
+}
+
+fn ptr_or_error<T>(ptr: *mut T) -> Result<NonNull<T>, Error> {
+    match NonNull::new(ptr) {
+        Some(non_null) => Ok(non_null),
+        None => return Err(format_err!("Found null pointer from BoringSSL")),
+    }
+}
+
+fn one_or_error(res: std::os::raw::c_int) -> Result<(), Error> {
+    match res {
+        1 => Ok(()),
+        _ => {
+            // SAFETY: `ERR_get_error` pops the oldest entry from the thread-local BoringSSL error
+            // queue, and `ERR_reason_symbol_name` has no pointer preconditions.
+            let error_reason_ptr = unsafe { ERR_reason_symbol_name(ERR_get_error()) };
+            if error_reason_ptr.is_null() {
+                return Err(format_err!("BoringSSL failed to perform an operation."));
+            }
+            // SAFETY: `error_reason_ptr` is non-null (checked above). Per `openssl/err.h`,
+            // `ERR_reason_symbol_name` returns null (including for `ERR_LIB_SYS` errno and
+            // user-defined errors) or a NUL-terminated symbol name that the caller does not own;
+            // the borrow ends immediately after formatting below.
+            let error_reason = unsafe { std::ffi::CStr::from_ptr(error_reason_ptr) };
+            Err(format_err!(
+                "BoringSSL failed to perform an operation: {}",
+                error_reason.to_string_lossy()
+            ))
+        }
+    }
+}
+
+/// An arbitrary precision integral value.
+// Safety invariant: `self.0` is a uniquely owned, non-null pointer to an initialized `BIGNUM`
+// allocated by BoringSSL (`BN_new` or `BN_bin2bn`) and freed with `BN_free` on drop. `Bignum` is
+// `!Send` and `!Sync` (via `NonNull`) and has no interior mutability (`&self` methods never mutate
+// `*self.0`).
+pub struct Bignum(NonNull<BIGNUM>);
+
+impl Drop for Bignum {
+    fn drop(&mut self) {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` is a uniquely owned, non-null `BIGNUM`
+        // allocated by BoringSSL and is not accessed after `BN_free`.
+        unsafe { BN_free(self.0.as_ptr()) }
+    }
+}
+
+/// A context structure to speed up Bignum operations.
+// Safety invariant: `self.0` is a uniquely owned, non-null pointer to an initialized `BN_CTX`
+// allocated by BoringSSL (`BN_CTX_new`) and freed with `BN_CTX_free` on drop. `BignumCtx` is
+// `!Send` and `!Sync` (via `NonNull`) and must never implement `Sync`, because BoringSSL calls
+// mutate `*self.0.as_ptr()` through `&BignumCtx` without synchronization. Rust never forms
+// references to the opaque `BN_CTX`, and BoringSSL accesses it only synchronously during each
+// call.
+pub struct BignumCtx(NonNull<BN_CTX>);
+
+impl Drop for BignumCtx {
+    fn drop(&mut self) {
+        // SAFETY: Per `BignumCtx`'s type invariant, `self.0` is a uniquely owned, non-null
+        // `BN_CTX` allocated by BoringSSL and is not accessed after `BN_CTX_free`.
+        unsafe { BN_CTX_free(self.0.as_ptr()) }
+    }
+}
+
+impl BignumCtx {
+    pub fn new() -> Result<Self, Error> {
+        // SAFETY: `BN_CTX_new` has no preconditions and returns a newly allocated `BN_CTX` or
+        // null on failure (checked by `ptr_or_error`).
+        ptr_or_error(unsafe { BN_CTX_new() }).map(Self)
+    }
+}
+
+impl Bignum {
+    pub fn new() -> Result<Self, Error> {
+        // SAFETY: `BN_new` has no preconditions and returns a newly allocated `BIGNUM` or null on
+        // failure (checked by `ptr_or_error`).
+        ptr_or_error(unsafe { BN_new() }).map(Self)
+    }
+
+    /// Returns a new Bignum with value zero.
+    // TODO(https://fxbug.dev/335283785): Remove or document unused code
+    #[allow(dead_code)]
+    pub fn zero() -> Result<Self, Error> {
+        let result = Self::new()?;
+        // SAFETY: Per `Bignum`'s type invariant, `result.0` is a uniquely owned, non-null
+        // `BIGNUM` writable in place by `BN_zero`.
+        unsafe {
+            BN_zero(result.0.as_ptr());
+        }
+        Ok(result)
+    }
+
+    /// Returns a new Bignum with value one.
+    pub fn one() -> Result<Self, Error> {
+        let result = Self::new()?;
+        // SAFETY: Per `Bignum`'s type invariant, `result.0` is a uniquely owned, non-null
+        // `BIGNUM` writable in place by `BN_one`.
+        one_or_error(unsafe { BN_one(result.0.as_ptr()) })?;
+        Ok(result)
+    }
+
+    /// Returns a new Bignum with a cryptographically random value in the range [0, max).
+    pub fn rand(max: &Bignum) -> Result<Self, Error> {
+        let result = Self::new()?;
+        // SAFETY: Per `Bignum`'s type invariant, `result.0` is a uniquely owned writable `BIGNUM`
+        // disjoint from the valid `BIGNUM` at `max.0`.
+        one_or_error(unsafe { BN_rand_range(result.0.as_ptr(), max.0.as_ptr()) })?;
+        Ok(result)
+    }
+
+    /// Returns a new Bignum with a cryptographically random value in the range [min, max).
+    pub fn rand_range_ex(min: u64, max: &Bignum) -> Result<Self, Error> {
+        let result = Self::new()?;
+        // SAFETY: Per `Bignum`'s type invariant, `result.0` is a uniquely owned writable `BIGNUM`
+        // disjoint from the valid `BIGNUM` at `max.0`.
+        one_or_error(unsafe { BN_rand_range_ex(result.0.as_ptr(), min, max.0.as_ptr()) })?;
+        Ok(result)
+    }
+
+    /// Returns a new Bignum constructed from the given bytes. Bytes are given in order of
+    /// decreasing significance.
+    pub fn new_from_slice(bytes: &[u8]) -> Result<Self, Error> {
+        // SAFETY: `ffi_slice_ptr(bytes)` is valid for `bytes.len()` initialized bytes (or null
+        // when `bytes` is empty, satisfying BoringSSL's slice convention in `API-CONVENTIONS.md`),
+        // and `null_mut()` instructs `BN_bin2bn` to allocate a fresh `BIGNUM` (or return null on
+        // failure, checked by `ptr_or_error`).
+        ptr_or_error(unsafe { BN_bin2bn(ffi_slice_ptr(bytes), bytes.len(), std::ptr::null_mut()) })
+            .map(Self)
+    }
+
+    /// Returns a new Bignum parsed from the given ascii string. The string may be given as a
+    /// decimal value, or as a hex value preceded by '0x'.
+    #[cfg(test)]
+    pub fn new_from_string(ascii: &str) -> Result<Self, Error> {
+        let ascii = std::ffi::CString::new(ascii)?;
+        let bignum = Self::new()?;
+        let mut ptr = bignum.0.as_ptr();
+        // SAFETY: `ascii` is a valid NUL-terminated C string, and `ptr` is non-null and points to
+        // the uniquely owned `BIGNUM` in `bignum`, so `BN_asc2bn` parses into `*ptr` in place
+        // without replacing or freeing it (`bignum` drops it on error).
+        one_or_error(unsafe { bssl_sys::BN_asc2bn(&mut ptr, ascii.as_ptr()) })?;
+        Ok(bignum)
+    }
+
+    pub fn new_from_u64(value: u64) -> Result<Self, Error> {
+        let bignum = Self::new()?;
+        // SAFETY: Per `Bignum`'s type invariant, `bignum.0` is a uniquely owned, non-null
+        // `BIGNUM` writable in place by `BN_set_u64`.
+        one_or_error(unsafe { BN_set_u64(bignum.0.as_ptr(), value) })?;
+        Ok(bignum)
+    }
+
+    /// Returns the sum of this Bignum and b.
+    /// Recycles b for the output to avoid unnecessary heap allocations.
+    pub fn add(&self, b: Self) -> Result<Self, Error> {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` and `b.0` are valid non-null `BIGNUM`s;
+        // `b` is owned by value (giving exclusive mutable access to `*b.0`, disjoint from
+        // `self.0`), and BoringSSL explicitly allows output `r` to alias `a` or `b`
+        // (`openssl/bn.h`).
+        one_or_error(unsafe { BN_add(b.0.as_ptr(), self.0.as_ptr(), b.0.as_ptr()) })?;
+        Ok(b)
+    }
+
+    /// Returns this Bignum minus b.
+    /// Recycles b for the output to avoid unecessary heap allocations.
+    pub fn sub(&self, b: Self) -> Result<Self, Error> {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` and `b.0` are valid non-null `BIGNUM`s;
+        // `b` is owned by value (giving exclusive mutable access to `*b.0`, disjoint from
+        // `self.0`), and BoringSSL explicitly allows output `r` to alias `a` or `b`
+        // (`openssl/bn.h`).
+        one_or_error(unsafe { BN_sub(b.0.as_ptr(), self.0.as_ptr(), b.0.as_ptr()) })?;
+        Ok(b)
+    }
+
+    /// Returns the result of `self mod m`, where both m and the result are non-negative.
+    pub fn mod_nonnegative(&self, m: &Self, ctx: &BignumCtx) -> Result<Self, Error> {
+        let result = Self::new()?;
+        // SAFETY: Per `Bignum`'s type invariant, `result.0` is a uniquely owned writable `BIGNUM`
+        // disjoint from the valid `BIGNUM`s at `self.0` and `m.0`. Passing `ctx.0.as_ptr()`
+        // through `&BignumCtx` is sound per `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            BN_nnmod(result.0.as_ptr(), self.0.as_ptr(), m.0.as_ptr(), ctx.0.as_ptr())
+        })?;
+        Ok(result)
+    }
+
+    /// Returns the result of `self + b mod m`.
+    pub fn mod_add(&self, b: &Self, m: &Self, ctx: &BignumCtx) -> Result<Self, Error> {
+        let result = Self::new()?;
+        // SAFETY: Per `Bignum`'s type invariant, `result.0` is a uniquely owned writable `BIGNUM`
+        // disjoint from the valid `BIGNUM`s at `self.0`, `b.0`, and `m.0`. Passing
+        // `ctx.0.as_ptr()` through `&BignumCtx` is sound per `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            BN_mod_add(
+                result.0.as_ptr(),
+                self.0.as_ptr(),
+                b.0.as_ptr(),
+                m.0.as_ptr(),
+                ctx.0.as_ptr(),
+            )
+        })?;
+        Ok(result)
+    }
+
+    pub fn is_one(&self) -> bool {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` is a valid non-null `BIGNUM`.
+        unsafe { BN_is_one(self.0.as_ptr()) == 1 }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` is a valid non-null `BIGNUM`.
+        unsafe { BN_is_zero(self.0.as_ptr()) == 1 }
+    }
+
+    /// Returns the length in bytes of the underlying byte array.
+    pub fn len(&self) -> usize {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` is a valid non-null `BIGNUM`.
+        unsafe { BN_num_bytes(self.0.as_ptr()) as usize }
+    }
+
+    /// Converts this bignum into a big-endian vector of at least the given minimum bytes, padded
+    /// with leading zeroes if necessary.
+    pub fn to_be_vec(&self, min_length: usize) -> Vec<u8> {
+        let len = self.len();
+        let padded_len = std::cmp::max(len, min_length);
+        let mut out = vec![0; padded_len];
+        if len != 0 {
+            // SAFETY: Per `Bignum`'s type invariant, `self.0` is a valid `BIGNUM` with no interior
+            // mutability, so `BN_num_bytes(self)` stays equal to `len`, and
+            // `out[padded_len - len..]` has exact length `len` with writable provenance over every
+            // byte `BN_bn2bin` writes.
+            let written: usize =
+                unsafe { BN_bn2bin(self.0.as_ptr(), out[padded_len - len..].as_mut_ptr()) };
+            debug_assert_eq!(written, len);
+        }
+        out
+    }
+}
+
+impl PartialEq for Bignum {
+    fn eq(&self, other: &Self) -> bool {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` and `other.0` are valid non-null
+        // `BIGNUM`s.
+        unsafe { BN_equal_consttime(self.0.as_ptr(), other.0.as_ptr()) == 1 }
+    }
+}
+impl Eq for Bignum {}
+
+impl std::cmp::Ord for Bignum {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` and `other.0` are valid non-null
+        // `BIGNUM`s.
+        unsafe { BN_cmp(self.0.as_ptr(), other.0.as_ptr()) }.cmp(&0)
+    }
+}
+
+impl PartialOrd for Bignum {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Bignum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // BoringSSL requires `OPENSSL_free` rather than `CString`; guard it against unwind too.
+        struct OpenSslStr(NonNull<std::os::raw::c_char>);
+        impl Drop for OpenSslStr {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is a uniquely owned heap buffer allocated by `BN_bn2dec` and is
+                // not accessed after `OPENSSL_free`.
+                unsafe { OPENSSL_free(self.0.as_ptr() as *mut std::os::raw::c_void) };
+            }
+        }
+
+        // SAFETY: Per `Bignum`'s type invariant, `self.0` is a valid non-null `BIGNUM`.
+        let Some(ptr) = NonNull::new(unsafe { BN_bn2dec(self.0.as_ptr()) }) else {
+            return f.write_str("<bignum: alloc failed>");
+        };
+        let guard = OpenSslStr(ptr);
+        // SAFETY: `BN_bn2dec` returns a valid NUL-terminated buffer that stays alive until `guard`
+        // drops at the end of this function, after `cstr` is no longer borrowed.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(guard.0.as_ptr()) };
+        cstr.to_string_lossy().fmt(f)
+    }
+}
+
+impl fmt::Debug for Bignum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Bignum({})", self)
+    }
+}
+
+/// Supported elliptic curve groups.
+// Note: `EcPoint`'s safety invariant relies on `EcGroupId` having only a single variant (`P256`).
+// If another curve is added here, `EcPoint` must track or check its `EcGroupId` before FFI calls.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, FromPrimitive, ToPrimitive)]
+pub enum EcGroupId {
+    P256 = 19,
+}
+
+impl EcGroupId {
+    const fn nid(&self) -> i32 {
+        match self {
+            EcGroupId::P256 => NID_X9_62_prime256v1,
+        }
+    }
+
+    pub const fn id(&self) -> u16 {
+        *self as u16
+    }
+}
+
+/// An elliptic curve group, i.e. an equation of the form:
+/// `y^2 = x^3 + ax + b  (mod p)`.
+// Safety invariant: `self.0` is a non-null pointer to an immutable static built-in `EC_GROUP`
+// returned by `EC_GROUP_new_by_curve_name` (`openssl/ec.h`). Pass `self.0` only to
+// `const EC_GROUP*` inputs or to `EC_GROUP_free`, which is documented as a safe no-op on built-in
+// groups (`openssl/ec.h`).
+pub struct EcGroup(NonNull<EC_GROUP>);
+
+impl Drop for EcGroup {
+    fn drop(&mut self) {
+        // SAFETY: Per `EcGroup`'s type invariant, `self.0` is a non-null pointer to a static
+        // built-in `EC_GROUP` from `EC_GROUP_new_by_curve_name`, on which `EC_GROUP_free` is
+        // documented as a safe no-op (`openssl/ec.h`).
+        unsafe { EC_GROUP_free(self.0.as_ptr()) }
+    }
+}
+
+impl EcGroup {
+    pub fn new(id: EcGroupId) -> Result<Self, Error> {
+        // SAFETY: `EC_GROUP_new_by_curve_name` returns a pointer to a static built-in `EC_GROUP`
+        // (or null on unknown NID, checked by `ptr_or_error`), on which `EC_GROUP_free` is
+        // documented as a safe no-op (`openssl/ec.h`).
+        ptr_or_error(unsafe { EC_GROUP_new_by_curve_name(id.nid()) }).map(Self)
+    }
+
+    /// Returns the number of bits needed to represent an element of the field underlying this
+    /// group.
+    pub fn get_degree(&self) -> usize {
+        // SAFETY: Per `EcGroup`'s type invariant, `self.0` is a valid non-null `EC_GROUP`.
+        unsafe { EC_GROUP_get_degree(self.0.as_ptr()) as usize }
+    }
+
+    /// Returns the order of this group, i.e. the number of integer points on the curve (mod p).
+    pub fn get_order(&self, ctx: &BignumCtx) -> Result<Bignum, Error> {
+        let order = Bignum::new()?;
+        // SAFETY: Per type invariants, `self.0` is a valid `EC_GROUP` and `order.0` is a uniquely
+        // owned writable `BIGNUM`. Passing `ctx.0.as_ptr()` through `&BignumCtx` is sound per
+        // `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            EC_GROUP_get_order(self.0.as_ptr(), order.0.as_ptr(), ctx.0.as_ptr())
+        })?;
+        Ok(order)
+    }
+
+    pub fn get_generator(&self) -> Result<EcPoint, Error> {
+        // SAFETY: Per `EcGroup`'s type invariant, `self.0` is a valid `EC_GROUP`.
+        let generator = unsafe { EC_GROUP_get0_generator(self.0.as_ptr()) };
+        if generator.is_null() {
+            return Err(format_err!("Failed to get generator for EcGroup"));
+        }
+        // SAFETY: Per `EcGroup`'s type invariant, `self.0` is a valid `EC_GROUP`, and `generator`
+        // is a non-null `EC_POINT` owned by `self.0` (checked above). `EC_POINT_dup` returns a
+        // freshly allocated, uniquely owned `EC_POINT`, or null on failure (checked by
+        // `ptr_or_error`).
+        ptr_or_error(unsafe { EC_POINT_dup(generator, self.0.as_ptr()) }).map(EcPoint)
+    }
+}
+
+/// A single point on an elliptic curve.
+// Safety invariant: `self.0` is a uniquely owned, non-null pointer to an initialized `EC_POINT`
+// allocated by BoringSSL (`EC_POINT_new` or `EC_POINT_dup`) and freed with `EC_POINT_free` on
+// drop. Every `EcGroup` wraps a static, immutable built-in `EC_GROUP` (`openssl/ec.h`) and
+// `EcGroupId` currently contains only `P256`, so an `EcPoint` cannot outlive its group and every
+// `EcPoint` and `&EcGroup` refer to the same group.
+pub struct EcPoint(NonNull<EC_POINT>);
+
+impl Drop for EcPoint {
+    fn drop(&mut self) {
+        // SAFETY: Per `EcPoint`'s type invariant, `self.0` is a uniquely owned, non-null
+        // `EC_POINT` allocated by BoringSSL and is not accessed after `EC_POINT_free`.
+        unsafe { EC_POINT_free(self.0.as_ptr()) }
+    }
+}
+
+impl EcPoint {
+    pub fn new(group: &EcGroup) -> Result<Self, Error> {
+        // SAFETY: Per `EcGroup`'s type invariant, `group.0` is a valid static built-in `EC_GROUP`
+        // (`openssl/ec.h`), and `EC_POINT_new` returns a newly allocated `EC_POINT` or null on
+        // failure (checked by `ptr_or_error`).
+        ptr_or_error(unsafe { EC_POINT_new(group.0.as_ptr()) }).map(Self)
+    }
+
+    /// Converts the given affine coordinates to a point on the given curve.
+    pub fn new_from_affine_coords(
+        x: Bignum,
+        y: Bignum,
+        group: &EcGroup,
+        ctx: &BignumCtx,
+    ) -> Result<Self, Error> {
+        let point = Self::new(group)?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP`, `point.0` is a uniquely
+        // owned writable `EC_POINT`, and `x.0` and `y.0` are valid `BIGNUM`s. Passing
+        // `ctx.0.as_ptr()` through `&BignumCtx` is sound per `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            EC_POINT_set_affine_coordinates_GFp(
+                group.0.as_ptr(),
+                point.0.as_ptr(),
+                x.0.as_ptr(),
+                y.0.as_ptr(),
+                ctx.0.as_ptr(),
+            )
+        })?;
+        Ok(point)
+    }
+
+    pub fn new_from_compressed_coords(
+        x: Bignum,
+        group: &EcGroup,
+        ctx: &BignumCtx,
+    ) -> Result<Self, Error> {
+        let point = Self::new(group)?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP`, `point.0` is a uniquely
+        // owned writable `EC_POINT`, and `x.0` is a valid `BIGNUM`. Passing `ctx.0.as_ptr()`
+        // through `&BignumCtx` is sound per `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            EC_POINT_set_compressed_coordinates_GFp(
+                group.0.as_ptr(),
+                point.0.as_ptr(),
+                x.0.as_ptr(),
+                0,
+                ctx.0.as_ptr(),
+            )
+        })?;
+        Ok(point)
+    }
+
+    pub fn new_wpa3_sae_hash_to_curve_p256(
+        group: &EcGroup,
+        salt: &[u8],
+        ikm: &[u8],
+    ) -> Result<Self, Error> {
+        let point = Self::new(group)?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP` and `point.0` is a
+        // uniquely owned writable `EC_POINT`; `ffi_slice_ptr` supplies valid pointers for `salt`
+        // and `ikm` (or null when empty), satisfying BoringSSL's slice convention
+        // (`API-CONVENTIONS.md`).
+        one_or_error(unsafe {
+            EC_wpa3_sae_hash_to_curve_p256(
+                group.0.as_ptr(),
+                point.0.as_ptr(),
+                ffi_slice_ptr(salt),
+                salt.len(),
+                ffi_slice_ptr(ikm),
+                ikm.len(),
+            )
+        })?;
+        Ok(point)
+    }
+
+    pub fn new_wpa3_sae_hunt_and_peck_p256(
+        group: &EcGroup,
+        salt: &[u8],
+        password: &[u8],
+        min_iterations: u8,
+    ) -> Result<Self, Error> {
+        let point = Self::new(group)?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP` and `point.0` is a
+        // uniquely owned writable `EC_POINT`; `ffi_slice_ptr` supplies valid pointers for `salt`
+        // and `password` (or null when empty), satisfying BoringSSL's slice convention
+        // (`API-CONVENTIONS.md`).
+        one_or_error(unsafe {
+            EC_wpa3_sae_hunt_and_peck_p256(
+                group.0.as_ptr(),
+                point.0.as_ptr(),
+                ffi_slice_ptr(salt),
+                salt.len(),
+                ffi_slice_ptr(password),
+                password.len(),
+                min_iterations,
+            )
+        })?;
+        Ok(point)
+    }
+
+    /// Converts a point on a curve to its affine coordinates.
+    pub fn to_affine_coords(
+        &self,
+        group: &EcGroup,
+        ctx: &BignumCtx,
+    ) -> Result<(Bignum, Bignum), Error> {
+        let x = Bignum::new()?;
+        let y = Bignum::new()?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP`, `self.0` is a valid
+        // `EC_POINT`, and `x.0` and `y.0` are disjoint uniquely owned writable `BIGNUM`s.
+        // Passing `ctx.0.as_ptr()` through `&BignumCtx` is sound per `BignumCtx`'s safety
+        // invariant.
+        one_or_error(unsafe {
+            EC_POINT_get_affine_coordinates_GFp(
+                group.0.as_ptr(),
+                self.0.as_ptr(),
+                x.0.as_ptr(),
+                y.0.as_ptr(),
+                ctx.0.as_ptr(),
+            )
+        })?;
+        Ok((x, y))
+    }
+
+    /// Converts a point on a curve to its affine x-coordinate.
+    /// This is slightly faster than `to_affine_coords` because it skips the computation for `y`
+    /// Useful for compact point representations.
+    pub fn to_affine_coords_x(&self, group: &EcGroup, ctx: &BignumCtx) -> Result<Bignum, Error> {
+        let x = Bignum::new()?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP`, `self.0` is a valid
+        // `EC_POINT`, and `x.0` is a uniquely owned writable `BIGNUM`; `y` may be null to skip
+        // computing `y` (`openssl/ec.h`). Passing `ctx.0.as_ptr()` through `&BignumCtx` is
+        // sound per `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            EC_POINT_get_affine_coordinates_GFp(
+                group.0.as_ptr(),
+                self.0.as_ptr(),
+                x.0.as_ptr(),
+                std::ptr::null_mut(),
+                ctx.0.as_ptr(),
+            )
+        })?;
+        Ok(x)
+    }
+
+    /// Multiplies the given point on the curve by m. This is equivalent to adding this point
+    /// to itself m times.
+    pub fn mul(&self, group: &EcGroup, m: &Bignum, ctx: &BignumCtx) -> Result<EcPoint, Error> {
+        let result = Self::new(group)?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP`, `result.0` is a uniquely
+        // owned writable `EC_POINT` disjoint from `self.0`, `self.0` is a valid `EC_POINT`, and
+        // `m.0` is a valid `BIGNUM`. Passing null for `n` relies on OpenSSL-compatible
+        // `EC_POINT_mul` behavior (computing `q * m` without a generator term; undocumented in
+        // BoringSSL's `openssl/ec.h`). Passing `ctx.0.as_ptr()` through `&BignumCtx` is sound per
+        // `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            EC_POINT_mul(
+                group.0.as_ptr(),
+                result.0.as_ptr(),
+                std::ptr::null(),
+                self.0.as_ptr(),
+                m.0.as_ptr(),
+                ctx.0.as_ptr(),
+            )
+        })?;
+        Ok(result)
+    }
+
+    /// Computes `self + b`. In visual terms, this means drawing a line between this point and b
+    /// and finding the third point where this line intersects the curve.
+    pub fn add(&self, group: &EcGroup, b: &EcPoint, ctx: &BignumCtx) -> Result<EcPoint, Error> {
+        let result = Self::new(group)?;
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP`, `result.0` is a uniquely
+        // owned writable `EC_POINT` disjoint from `self.0` and `b.0`, and `self.0` and `b.0` are
+        // valid `EC_POINT`s. Passing `ctx.0.as_ptr()` through `&BignumCtx` is sound per
+        // `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            EC_POINT_add(
+                group.0.as_ptr(),
+                result.0.as_ptr(),
+                self.0.as_ptr(),
+                b.0.as_ptr(),
+                ctx.0.as_ptr(),
+            )
+        })?;
+        Ok(result)
+    }
+
+    /// Inverts this point on the given curve. Mathematically this means `(x, -y)`.
+    pub fn invert(self, group: &EcGroup, ctx: &BignumCtx) -> Result<EcPoint, Error> {
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP`, and `self` is owned by
+        // value, giving exclusive mutable access to `*self.0` for in-place inversion. Passing
+        // `ctx.0.as_ptr()` through `&BignumCtx` is sound per `BignumCtx`'s safety invariant.
+        one_or_error(unsafe {
+            EC_POINT_invert(group.0.as_ptr(), self.0.as_ptr(), ctx.0.as_ptr())
+        })?;
+        Ok(self)
+    }
+
+    /// Returns true if this is the point at infinity (i.e. the zero element for point addition).
+    pub fn is_point_at_infinity(&self, group: &EcGroup) -> bool {
+        // SAFETY: Per type invariants, `group.0` is a valid `EC_GROUP` and `self.0` is a valid
+        // `EC_POINT`.
+        unsafe { EC_POINT_is_at_infinity(group.0.as_ptr(), self.0.as_ptr()) == 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bn(value: &str) -> Bignum {
+        Bignum::new_from_string(value).unwrap()
+    }
+
+    #[test]
+    fn bignum_lifetime() {
+        // Create and drop some bignums to test that we don't crash.
+        for _ in 0..10 {
+            let bignum = Bignum::new().unwrap();
+            std::mem::drop(bignum);
+        }
+    }
+
+    #[test]
+    fn bignum_new() {
+        assert_eq!(Bignum::new_from_string("100").unwrap(), bn("100"));
+        assert_eq!(Bignum::new_from_u64(100).unwrap(), bn("100"));
+        assert_eq!(Bignum::new_from_slice(&[]).unwrap(), bn("0"));
+        assert_eq!(Bignum::new_from_slice(&[0xff, 0xff][..]).unwrap(), bn("65535"));
+    }
+
+    #[test]
+    fn bignum_new_from_string_invalid() {
+        for invalid in ["", "-", "0x", "-0x", "abc", "-abc", "0xz", "10\0"] {
+            assert!(Bignum::new_from_string(invalid).is_err(), "expected error for {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn bignum_format() {
+        // Bignum::from_string should support both decimal and hex formats.
+        assert_eq!(format!("{}", bn("100")), "100");
+        assert_eq!(format!("{}", bn("0x100")), "256");
+    }
+
+    #[test]
+    fn bignum_add() {
+        let bn1 = bn("1000000000000000000000");
+        let bn2 = bn("1000000000001234567890");
+        let sum = bn1.add(bn2).unwrap();
+        assert_eq!(sum, bn("2000000000001234567890"));
+
+        let bn1 = bn("-1000000000000000000000");
+        let bn2 = bn("1000000000001234567890");
+        let sum = bn1.add(bn2).unwrap();
+        assert_eq!(sum, bn("1234567890"));
+    }
+
+    #[test]
+    fn bignum_sub() {
+        let bn1 = bn("3000000000000987654321");
+        let bn2 = bn("2000000000000000000000");
+        let diff = bn1.sub(bn2).unwrap();
+        assert_eq!(diff, bn("1000000000000987654321"));
+
+        let bn1 = bn("2000000000000012345678");
+        let bn2 = bn("-3000000000000987654321");
+        let diff = bn1.sub(bn2).unwrap();
+        assert_eq!(diff, bn("5000000000000999999999"));
+    }
+
+    #[test]
+    fn bignum_mod_nonnegative() {
+        let ctx = BignumCtx::new().unwrap();
+        let bn1 = bn("12");
+        let bn2 = bn("5");
+        let mod_nonnegative = bn1.mod_nonnegative(&bn2, &ctx).unwrap();
+        assert_eq!(mod_nonnegative, bn("2"));
+
+        let bn1 = bn("-12");
+        let bn2 = bn("5");
+        let mod_nonnegative = bn1.mod_nonnegative(&bn2, &ctx).unwrap();
+        assert_eq!(mod_nonnegative, bn("3"));
+    }
+
+    #[test]
+    fn bignum_mod_add() {
+        let ctx = BignumCtx::new().unwrap();
+        let bn1 = bn("1000000000000000000000");
+        let bn2 = bn("1000000000001234567890");
+        let m = bn("2000000000000000000000");
+        let value = bn1.mod_add(&bn2, &m, &ctx).unwrap();
+        assert_eq!(value, bn("1234567890"));
+    }
+
+    #[test]
+    fn bignum_simple_fns() {
+        assert!(bn("1").is_one());
+        assert!(!bn("100000").is_one());
+        assert!(Bignum::one().unwrap().is_one());
+
+        assert!(bn("0").is_zero());
+        assert!(!bn("1").is_zero());
+        assert!(Bignum::zero().unwrap().is_zero());
+    }
+
+    #[test]
+    fn bignum_ord() {
+        let neg = bn("-100");
+        let zero = bn("0");
+        let pos = bn("100");
+
+        assert!(neg < zero);
+        assert!(pos > neg);
+        assert_eq!(neg, neg);
+        assert_eq!(zero, zero);
+        assert_eq!(pos, pos);
+    }
+
+    #[test]
+    fn bignum_to_be_vec() {
+        assert_eq!(bn("0xff00").to_be_vec(1), vec![0xff, 0x00]);
+        assert_eq!(bn("0xff00").to_be_vec(4), vec![0x00, 0x00, 0xff, 0x00]);
+        assert_eq!(bn("0").to_be_vec(4), vec![0x00, 0x00, 0x00, 0x00]);
+    }
+
+    // RFC 5903 section 3.1
+    const ORDER: &'static str =
+        "0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551";
+    const GX: &'static str = "0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296";
+    const GY: &'static str = "0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5";
+
+    // RFC 5903 section 8.1
+    const I: &'static str = "0xC88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433";
+    const GIX: &'static str = "0xDAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180";
+    const GIY: &'static str = "0x5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3";
+
+    // IEEE Std 802.11-2020 J.10
+    const TEST_PT_X: &'static str =
+        "0xb6e38c98750c684b5d17c3d8c9a4100b39931279187ca6cced5f37ef46ddfa97";
+    const TEST_PT_Y: &'static str =
+        "0x5687e972e50f73e3898861e7edad21bea7d5f622df88243bb804920ae8e647fa";
+    const TEST_SALT: &'static [u8] = b"byteme";
+    const TEST_IKM: &'static [u8] = b"mekmitasdigoatpsk4internet";
+
+    const TEST_LOOP_PWE_X: &'static str =
+        "0xda6eb7b06a1ac5624974f90afdd6a8e9d5722634cf987c34defc91a9874e5658";
+    const TEST_LOOP_PWE_Y: &'static str =
+        "0xf4fefd130bd5be08fe68af3e4a290272ec065fd3671f3c25bf8ec419ddc9b822";
+    const TEST_LOOP_SALT: &'static [u8] =
+        &[0xa5, 0xd8, 0xaa, 0x95, 0x8e, 0x3c, 0x4d, 0x3f, 0x2f, 0xff, 0xe3, 0x87];
+    const TEST_LOOP_PASSWORD: &'static [u8] = b"mekmitasdigoat";
+
+    #[test]
+    fn ec_group_params() {
+        let group = EcGroup::new(EcGroupId::P256).unwrap();
+        let ctx = BignumCtx::new().unwrap();
+        let degree = group.get_degree();
+        let order = group.get_order(&ctx).unwrap();
+
+        // RFC 5903 section 3.1
+        assert_eq!(degree, 256);
+        assert_eq!(order, bn(ORDER));
+    }
+
+    #[test]
+    fn ec_point_to_coords() {
+        let group = EcGroup::new(EcGroupId::P256).unwrap();
+        let ctx = BignumCtx::new().unwrap();
+        let point = EcPoint::new_from_affine_coords(bn(GIX), bn(GIY), &group, &ctx).unwrap();
+        let (x, y) = point.to_affine_coords(&group, &ctx).unwrap();
+        assert_eq!(x, bn(GIX));
+        assert_eq!(y, bn(GIY));
+    }
+
+    #[test]
+    fn ec_point_to_coords_x() {
+        let group = EcGroup::new(EcGroupId::P256).unwrap();
+        let ctx = BignumCtx::new().unwrap();
+        let point = EcPoint::new_from_affine_coords(bn(GIX), bn(GIY), &group, &ctx).unwrap();
+        let x = point.to_affine_coords_x(&group, &ctx).unwrap();
+        assert_eq!(x, bn(GIX));
+    }
+
+    #[test]
+    fn ec_wrong_coords_to_point_err() {
+        let group = EcGroup::new(EcGroupId::P256).unwrap();
+        let ctx = BignumCtx::new().unwrap();
+        let result =
+            EcPoint::new_from_affine_coords(bn(GIX).add(bn("1")).unwrap(), bn(GIY), &group, &ctx);
+        let Err(err) = result else { panic!("Expected error") };
+        assert!(format!("{:?}", err).contains("POINT_IS_NOT_ON_CURVE"));
+    }
+
+    #[test]
+    fn ec_point_mul() {
+        let group = EcGroup::new(EcGroupId::P256).unwrap();
+        let ctx = BignumCtx::new().unwrap();
+        let g = EcPoint::new_from_affine_coords(bn(GX), bn(GY), &group, &ctx).unwrap();
+        let gi = g.mul(&group, &bn(I), &ctx).unwrap();
+        let (gix, giy) = gi.to_affine_coords(&group, &ctx).unwrap();
+        assert_eq!(gix, bn(GIX));
+        assert_eq!(giy, bn(GIY));
+    }
+
+    #[test]
+    fn ec_wpa3_sae_hash_to_curve_p256_test() {
+        let group = EcGroup::new(EcGroupId::P256).unwrap();
+        let ctx = BignumCtx::new().unwrap();
+        let point = EcPoint::new_wpa3_sae_hash_to_curve_p256(&group, TEST_SALT, TEST_IKM).unwrap();
+        let (x, y) = point.to_affine_coords(&group, &ctx).unwrap();
+        assert_eq!(x, bn(TEST_PT_X));
+        assert_eq!(y, bn(TEST_PT_Y));
+        assert!(EcPoint::new_wpa3_sae_hash_to_curve_p256(&group, &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn ec_wpa3_sae_hunt_and_peck_p256_test() {
+        let group = EcGroup::new(EcGroupId::P256).unwrap();
+        let ctx = BignumCtx::new().unwrap();
+        let point = EcPoint::new_wpa3_sae_hunt_and_peck_p256(
+            &group,
+            TEST_LOOP_SALT,
+            TEST_LOOP_PASSWORD,
+            40,
+        )
+        .unwrap();
+        let (x, y) = point.to_affine_coords(&group, &ctx).unwrap();
+        assert_eq!(x, bn(TEST_LOOP_PWE_X));
+        assert_eq!(y, bn(TEST_LOOP_PWE_Y));
+        assert!(EcPoint::new_wpa3_sae_hunt_and_peck_p256(&group, &[], &[], 1).is_ok());
+    }
+}

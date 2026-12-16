@@ -1,0 +1,7 @@
+Name: Etnaviv GPU tests
+URL: https://fuchsia.googlesource.com/third_party/etnaviv_gpu_tests
+Revision: 6baebbf04493b63a62118f445c99fb606934e62f
+Security Critical: no
+
+License: MIT
+License File: COPYING

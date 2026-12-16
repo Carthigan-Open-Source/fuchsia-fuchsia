@@ -1,0 +1,28 @@
+{
+    "entries": [
+        {
+            "path": "sdk/ctf/tests/pkg/fdio/BUILD.bazel",
+            "bug": "https://fxbug.dev/584881063",
+            "comment": "Excluded in //sdk:bazel_tests because only CTF builders resolve fdio-spawn-tests by absolute URL.",
+            "targets": [
+                "fdio-spawn-tests-package_test"
+            ]
+        },
+        {
+            "path": "src/media/codec/factory/BUILD.bazel",
+            "bug": "https://fxbug.dev/592807889",
+            "comment": "Excluded in //src/media:bazel_tests until wired into //bundles/buildbot/media:hardware_encoders.",
+            "targets": [
+                "codec_detect_hw_encode_test_test"
+            ]
+        },
+        {
+            "path": "zircon/system/utest/trace/BUILD.bazel",
+            "bug": "https://fxbug.dev/590684026",
+            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
+            "targets": [
+                "trace-bootfs-test"
+            ]
+        }
+    ]
+}

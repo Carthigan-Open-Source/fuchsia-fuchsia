@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "headers",
+    hdrs = ["include/magma-virtio-gpu-defs.h"],
+    visibility = ["//src/graphics/drivers/msd-virtio-gpu:__subpackages__"],
+    deps = ["//sdk/lib/magma_common"],
+    alwayslink = True,
+)
+
+dml_outputs(
+    name = "msd-virtio-gpu-dml",
+    component_name = "msd_virtio",
+    dml = "meta/msd-virtio-gpu.dml",
+    driver_name = "msd-virtio-gpu",
+)
+
+driver_bind_bytecode(
+    name = "msd-virtio-bind",
+    bind_output = "msd-virtio-gpu.bindbc",
+    dml = ":msd-virtio-gpu-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "msd-virtio-gpu-driver",
+    output_name = "msd-virtio",
+    deps = [
+        "//src/graphics/drivers/msd-virtio-gpu/src",
+        "//src/graphics/magma/lib/magma/platform/zircon:logger_for_dfv2",
+    ],
+)
+
+driver_component(
+    name = "msd-virtio-driver-component",
+    component_name = "msd_virtio",
+    dml = ":msd-virtio-gpu-dml",
+    visibility = ["//src/graphics/bundles:__pkg__"],
+    deps = [
+        ":msd-virtio-bind",
+        ":msd-virtio-gpu-driver",
+    ],
+)

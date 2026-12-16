@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "cpp",
+    srcs = ["debug_server.cc"],
+    hdrs = ["include/lib/driver/debug/cpp/debug_server.h"],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.debug:fuchsia.driver.debug_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "cpp_test",
+    srcs = ["debug_server_test.cc"],
+    deps = [
+        ":cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "driver-debug-cpp-test",
+    unit_tests = [":cpp_test"],
+)

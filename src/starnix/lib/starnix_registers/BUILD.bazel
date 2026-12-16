@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "starnix_registers",
+    srcs = ["src/lib.rs"] + select({
+        "@platforms//cpu:x86_64": ["src/x64.rs"],
+        "@platforms//cpu:arm64": ["src/arm64.rs"],
+        "@platforms//cpu:riscv64": ["src/riscv64.rs"],
+    }),
+    edition = "2024",
+    visibility = [
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/kernel/syscall_loop:__pkg__",
+    ],
+    with_unit_tests = True,
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/trace/rust:trace",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:memoffset",
+    ],
+)
+
+fx_unittest_package(
+    name = "starnix_registers_tests",
+    unit_tests = [":starnix_registers_test"],
+)

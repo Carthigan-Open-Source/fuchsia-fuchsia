@@ -1,0 +1,67 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "inspect_test",
+    testonly = True,
+    srcs = ["inspect_test.py"],
+    test_args = ["-v"],
+    deps = ["//src/testing/end_to_end/honeydew"],
+)
+
+host_py_test(
+    name = "power_test",
+    testonly = True,
+    srcs = ["power_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)
+
+host_py_test(
+    name = "screenshot_test",
+    testonly = True,
+    srcs = ["screenshot_test.py"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+        "//third_party/parameterized",
+    ],
+)
+
+host_py_test(
+    name = "deadline_test",
+    testonly = True,
+    srcs = ["deadline_test.py"],
+    test_args = ["-v"],
+    deps = ["//src/testing/end_to_end/honeydew"],
+)
+
+host_py_test(
+    name = "control_flows_test",
+    testonly = True,
+    srcs = ["control_flows_test.py"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+        "//third_party/parameterized",
+    ],
+)
+
+host_py_test(
+    name = "serial_utils_test",
+    testonly = True,
+    srcs = ["serial_utils_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/pylibs/pyserial",
+    ],
+)

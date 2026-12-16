@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fakes",
+    testonly = True,
+    srcs = [
+        "fake_codec.cc",
+        "fake_composite.cc",
+        "fake_composite_consts.cc",
+        "fake_composite_packet_stream.cc",
+        "fake_composite_ring_buffer.cc",
+    ],
+    hdrs = [
+        "fake_codec.h",
+        "fake_composite.h",
+        "fake_composite_packet_stream.h",
+        "fake_composite_ring_buffer.h",
+        "fake_device_presence_watcher.h",
+        "logging.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//src/media/audio/lib/format",
+    ],
+    visibility = ["//src/media/audio/services/device_registry:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.audio.signalprocessing:fuchsia.hardware.audio.signalprocessing_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.audio.signalprocessing:fuchsia.hardware.audio.signalprocessing_hlcpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/media/audio/services/device_registry:common",
+        "//src/media/audio/services/device_registry:device_registry_lib",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fzl",
+    ],
+    alwayslink = True,
+)

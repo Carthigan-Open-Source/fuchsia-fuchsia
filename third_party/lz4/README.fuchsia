@@ -1,0 +1,13 @@
+Name: LZ4 - Extremely fast compression
+URL: https://github.com/lz4/lz4
+Version: v1.10.0
+Revision: 2f6c4ba89dd685e402b01fdc495bacb98fd08625
+Security Critical: yes
+
+License: BSD-2-Clause
+License File: src/lib/LICENSE
+
+Local Modifications:
+  - Added Rust FFI bindings and wrapper crate under `rust/` and `rust/sys/`.
+  - Added a pure-Rust single-page LZ4-style codec derived from `src/lib/lz4.c`
+    for Zircon kernel VM page compression under `rust/page_codec/`.

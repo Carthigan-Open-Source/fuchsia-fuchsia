@@ -1,0 +1,122 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-thermal-dml",
+    dml = "meta/aml-thermal.dml",
+    driver_name = "aml-thermal",
+)
+
+driver_bind_bytecode(
+    name = "aml-thermal-bind",
+    bind_output = "aml-thermal.bindbc",
+    dml = ":aml-thermal-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-thermal.cc",
+        "aml-tsensor.cc",
+        "aml-tsensor-regs.h",
+    ],
+    hdrs = [
+        "aml-thermal.h",
+        "aml-tsensor.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/amlogic",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/sync",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg:headers",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-thermal-driver",
+    output_name = "aml-thermal",
+    deps = [":common"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-thermal-component",
+    component_name = "aml-thermal",
+    dml = ":aml-thermal-dml",
+    deps = [
+        ":aml-thermal-bind",
+        ":aml-thermal-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-thermal",
+    archive = "@gn_targets//src/devices/thermal/drivers/aml-thermal:package",
+    drivers = [
+        "meta/aml-thermal.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-thermal-test-bin",
+    srcs = ["aml-thermal-test.cc"],
+    build_flags = ["//build/config:all_source"],
+    gn_output_name = "aml-thermal-test",
+    deps = [
+        ":common",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/testing/mock-mmio-reg:mock-mmio-reg-zxtest",
+        "//src/devices/testing/no_ddk",
+        "//src/lib/ddk",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/mock-function",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-thermal-test",
+    unit_tests = [":aml-thermal-test-bin"],
+)

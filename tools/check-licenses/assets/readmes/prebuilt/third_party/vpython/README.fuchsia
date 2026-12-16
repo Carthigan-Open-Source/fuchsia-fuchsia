@@ -1,0 +1,16 @@
+Name: third_party vpython
+URL: https://chrome-infra-packages.appspot.com/p/infra/tools/luci/vpython3
+Version: git_revision:d29aedef008537a54ca177ec0a7933a2f06aa90c
+Revision: d29aedef008537a54ca177ec0a7933a2f06aa90c
+Security Critical: no
+
+License: 0BSD, Apache-2.0, BSD-3-Clause, ISC, MIT, PIL, Python-2.0, Zlib
+License File: 3.11/lib/python3.11/LICENSE.txt
+License File: 3.11/lib/python3.11/site-packages/pip-24.0.dist-info/LICENSE.txt
+License File: 3.11/lib/python3.11/site-packages/setuptools-69.2.0.dist-info/LICENSE
+License File: 3.11/lib/python3.11/site-packages/wheel-0.43.0.dist-info/LICENSE.txt
+License File: 3.8/lib/python3.8/LICENSE.txt
+License File: 3.8/lib/python3.8/site-packages/pip-20.3.4.dist-info/LICENSE.txt
+License File: 3.8/lib/python3.8/site-packages/setuptools-44.1.1.dist-info/LICENSE
+License File: 3.8/lib/python3.8/site-packages/wheel-0.37.1.dist-info/LICENSE.txt
+Generated Notice File: NOTICE.fuchsia

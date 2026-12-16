@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-vsock-service-dml",
+    dml = "meta/usb-vsock-service.dml",
+    driver_name = "usb-vsock-service",
+)
+
+driver_bind_bytecode(
+    name = "usb_vsock_service_bind",
+    bind_output = "usb-vsock-service.bindbc",
+    dml = ":usb-vsock-service-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.usb",
+    ],
+)
+
+rust_driver(
+    name = "usb-vsock-service-driver",
+    srcs = [
+        "src/lib.rs",
+        "src/vsock_service.rs",
+    ],
+    edition = "2024",
+    output_name = "usb-vsock-service",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.vsock:fuchsia.hardware.vsock_rust",
+        "//sdk/fidl/fuchsia.hardware.vsockbridge:fuchsia.hardware.vsockbridge_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/developer/lib/usb_vsock",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "usb-vsock-service",
+    dml = ":usb-vsock-service-dml",
+    visibility = ["//src/developer/remote-control/usb:__pkg__"],
+    deps = [
+        ":usb-vsock-service-driver",
+        ":usb_vsock_service_bind",
+    ],
+)
+
+rustc_test(
+    name = "usb-vsock-service-driver_test",
+    crate = ":usb-vsock-service-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.vsock:fuchsia.vsock_rust",
+        "//src/lib/fuchsia",
+        "//src/paravirtualization/vsock:lib",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-vsock-service-driver-unit-test",
+    unit_tests = [":usb-vsock-service-driver_test"],
+)

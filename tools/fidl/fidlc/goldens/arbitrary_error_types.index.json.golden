@@ -1,0 +1,273 @@
+{
+  "name": "test.arbitraryerrortypes",
+  "lib_declarations": [
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+      "data": "test.arbitraryerrortypes",
+      "start_offset": 173,
+      "end_offset": 197
+    }
+  ],
+  "using_declarations": [],
+  "dependencies": [],
+  "dependency_identifiers": [],
+  "consts": [],
+  "enums": [],
+  "unions": [
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.arbitraryerrortypes/StructError",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+              "data": "StructError",
+              "start_offset": 567,
+              "end_offset": 578
+            }
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "framework_err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "internal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.arbitraryerrortypes/UnionError",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+              "data": "UnionError",
+              "start_offset": 470,
+              "end_offset": 480
+            }
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "framework_err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "internal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.arbitraryerrortypes/UnionError",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+        "data": "UnionError",
+        "start_offset": 205,
+        "end_offset": 215
+      },
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "code",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "code",
+            "start_offset": 242,
+            "end_offset": 246
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "message",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "message",
+            "start_offset": 262,
+            "end_offset": 269
+          },
+          "type": {
+            "kind": "string"
+          }
+        }
+      ]
+    }
+  ],
+  "tables": [],
+  "structs": [
+    {
+      "is_anonymous": true,
+      "identifier": "test.arbitraryerrortypes/Example_MethodWithStructError_Response",
+      "members": [
+        {
+          "name": "wrote",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "wrote",
+            "start_offset": 540,
+            "end_offset": 545
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.arbitraryerrortypes/Example_MethodWithUnionError_Response",
+      "members": [
+        {
+          "name": "value",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "value",
+            "start_offset": 443,
+            "end_offset": 448
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.arbitraryerrortypes/StructError",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+        "data": "StructError",
+        "start_offset": 287,
+        "end_offset": 298
+      },
+      "members": [
+        {
+          "name": "code",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "code",
+            "start_offset": 314,
+            "end_offset": 318
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "wrote",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "wrote",
+            "start_offset": 331,
+            "end_offset": 336
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    }
+  ],
+  "protocols": [
+    {
+      "identifier": "test.arbitraryerrortypes/Example",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+        "data": "Example",
+        "start_offset": 376,
+        "end_offset": 383
+      },
+      "methods": [
+        {
+          "identifier": "MethodWithUnionError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "MethodWithUnionError",
+            "start_offset": 399,
+            "end_offset": 419
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "MethodWithStructError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl",
+            "data": "MethodWithStructError",
+            "start_offset": 495,
+            "end_offset": 516
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ],
+      "composed_protocols": []
+    }
+  ]
+}

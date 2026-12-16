@@ -1,0 +1,7 @@
+library test.transitivedependenciescompose;
+
+using test.middle;
+
+closed protocol Top {
+    compose test.middle.Middle;
+};

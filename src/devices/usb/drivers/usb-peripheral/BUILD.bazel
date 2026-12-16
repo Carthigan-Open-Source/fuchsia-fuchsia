@@ -1,0 +1,163 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-peripheral-dml",
+    dml = "meta/usb-peripheral.dml",
+    driver_name = "usb-peripheral",
+)
+
+driver_bind_bytecode(
+    name = "usb_peripheral_bind",
+    bind_output = "usb-peripheral.bindbc",
+    dml = ":usb-peripheral-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "usb-peripheral-config",
+    cm_label = ":usb-peripheral-dml_manifest",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "config-parser.cc",
+        "usb-dci-interface-server.cc",
+        "usb-function.cc",
+        "usb-peripheral.cc",
+    ],
+    hdrs = [
+        "config-parser.h",
+        "usb-dci-interface-server.h",
+        "usb-function.h",
+        "usb-peripheral.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/lib/async-default",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
+    ],
+    deps = [
+        ":usb-peripheral-config",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.dci:fuchsia.hardware.usb.dci_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/fidl",
+        "//sdk/lib/fit-promise",
+        "//src/devices/usb/lib/usb:cdc",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb-inspect",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "usb-peripheral-driver",
+    output_name = "usb-peripheral",
+    deps = [
+        ":common",
+    ],
+)
+
+driver_component(
+    name = "driver",
+    dml = ":usb-peripheral-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/camera:__subpackages__",
+        "//src/connectivity:__subpackages__",
+        "//src/developer:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/media:__subpackages__",
+        "//src/starnix:__subpackages__",
+        "//src/ui:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":usb-peripheral-driver",
+        ":usb_peripheral_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "usb-peripheral",
+    components = [":driver"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "usb-peripheral-unittest-bin",
+    srcs = [
+        "usb-peripheral-function-test.cc",
+        "usb-peripheral-lifecycle-test.cc",
+        "usb-peripheral-test-harness.h",
+    ],
+    gn_output_name = "usb-peripheral-unittest",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.usb.dci:fuchsia.hardware.usb.dci_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp_testing",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb-inspect",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-peripheral-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":usb-peripheral-unittest-bin"],
+)

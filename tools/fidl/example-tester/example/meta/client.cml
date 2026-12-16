@@ -1,0 +1,34 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "syslog/client.shard.cml" ],
+    program: {
+        runner: "elf",
+        binary: "bin/client_bin",
+    },
+    use: [
+        { protocol: "test.exampletester.Simple" },
+        {
+            config: "fuchsia.exampletester.DoInProcess",
+            key: "do_in_process",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+        {
+            config: "fuchsia.exampletester.Augend",
+            key: "augend",
+            type: "uint8",
+            availability: "transitional",
+            default: 1,
+        },
+        {
+            config: "fuchsia.exampletester.Addend",
+            key: "addend",
+            type: "uint8",
+            availability: "transitional",
+            default: 2,
+        },
+    ],
+}

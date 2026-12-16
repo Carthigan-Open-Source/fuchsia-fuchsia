@@ -1,0 +1,75 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+import("//build/sdk/sdk_atom.gni")
+import("//build/testing/host_test_data.gni")
+import("//src/developer/ffx/build/ffx_tool.gni")
+
+assert(is_host, "ffx_inspect is intended for the host toolchain only.")
+
+# LINT.IfChange
+bazel_ffx_tool("ffx_inspect_tool") {
+  output_name = "ffx-inspect"
+  sdk_category = "partner"
+}
+
+# LINT.ThenChange(BUILD.bazel)
+
+# Needed for Honeydew's SDK inclusion
+#
+# TODO(b/330934833): Remove when IDK allows for `testonly` targets in dep
+# tree or when we can separate the concept of data_dep from host_test_data.
+host_test_data("ffx_inspect_tool_test_data") {
+  testonly = false
+  data_deps = [ ":ffx_inspect_tool_host_tool" ]
+  sources = [
+    "${host_tools_dir}/ffx-inspect",
+    "${host_tools_dir}/ffx-inspect.json",
+  ]
+}
+
+# TODO(https://fxbug.dev/438572714): Remove once the IDK uses the Bazel atom.
+_idk_path = "tools/$current_cpu/ffx_tools/ffx-inspect"
+
+sdk_atom("sdk") {
+  category = "partner"
+  sdk_area = "Developer"
+  id = "sdk://$_idk_path"
+  idk_name = "ffx-inspect"
+  meta = {
+    dest = "$_idk_path-meta.json"
+    type = "ffx_tool"
+    source_prebuild_info = {
+      arch = current_cpu
+      file_base = "tools"
+    }
+  }
+  files = [
+    {
+      source = "$root_out_dir/ffx-inspect"
+      dest = _idk_path
+    },
+    {
+      source = "$root_out_dir/ffx-inspect.json"
+      dest = "$_idk_path.json"
+    },
+  ]
+  non_sdk_deps = [ ":ffx_inspect_tool_versioned" ]
+}
+
+group("inspect") {
+  public_deps = [
+    ":ffx_inspect_tool",
+    ":ffx_inspect_tool_host_tool",
+  ]
+}
+
+group("bin") {
+  public_deps = [ ":ffx_inspect_tool_versioned" ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/developer/ffx/plugins/inspect/..." ]
+}

@@ -1,0 +1,615 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The following files are exported for use by Bazel rules.
+exports_files([
+    "build_utils.py",
+    "fetch_cipd_prebuilt.py",
+    "generate_fx_host_tool.py",
+    "generate_host_test_wrapper.py",
+    "runfiles_utils.py",
+    "strip_host_tool.py",
+])
+
+exports_files(
+    ["compile_fx_python_stdlib_zip.py"],
+    visibility = ["//build/bazel/rules/host:__pkg__"],
+)
+
+py_library(
+    name = "bazel_compdb_utils",
+    srcs = ["bazel_compdb_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "bazel_compdb_utils_test",
+    srcs = ["bazel_compdb_utils_tests.py"],
+    main = "bazel_compdb_utils_tests.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_compdb_utils"],
+)
+
+py_library(
+    name = "git_test_utils",
+    srcs = ["git_test_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_library(
+    name = "get_git_head_commit",
+    srcs = ["get_git_head_commit.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/git:git_utils"],
+)
+
+py_library(
+    name = "build_utils",
+    srcs = ["build_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__subpackages__"],
+)
+
+py_library(
+    name = "compute_content_hash",
+    srcs = ["compute_content_hash.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":get_git_head_commit"],
+)
+
+py_library(
+    name = "stdio_redirection",
+    srcs = ["stdio_redirection.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_library(
+    name = "thread_pool_helpers",
+    srcs = ["thread_pool_helpers.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_library(
+    name = "bazel_action_file_copy_utils",
+    srcs = ["bazel_action_file_copy_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":build_utils",
+        ":thread_pool_helpers",
+    ],
+)
+
+host_py_test(
+    name = "bazel_action_file_copy_utils_test",
+    srcs = ["bazel_action_file_copy_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_action_file_copy_utils"],
+)
+
+py_library(
+    name = "bazel_build_events",
+    srcs = ["bazel_build_events.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "bazel_build_events_test",
+    srcs = ["bazel_build_events_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_build_events"],
+)
+
+py_library(
+    name = "compile_fx_python_stdlib_zip",
+    srcs = ["compile_fx_python_stdlib_zip.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "compile_fx_python_stdlib_zip_test",
+    srcs = ["compile_fx_python_stdlib_zip_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":compile_fx_python_stdlib_zip"],
+)
+
+# @bazel2gn:skip
+copy_file(
+    name = "verify_fx_host_tool",
+    src = "verify_fx_host_tool.sh",
+    out = "verify_fx_host_tool_runner.sh",
+    is_executable = True,
+    visibility = ["//build/bazel/rules/host:__pkg__"],
+)
+
+host_py_test(
+    name = "verify_fx_host_tool_test",
+    srcs = ["verify_fx_host_tool_test.py"],
+    data = ["verify_fx_host_tool.sh"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_library(
+    name = "generate_fx_host_tool",
+    srcs = ["generate_fx_host_tool.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":runfiles_utils"],
+)
+
+host_py_test(
+    name = "generate_fx_host_tool_test",
+    srcs = ["generate_fx_host_tool_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":generate_fx_host_tool"],
+)
+
+py_library(
+    name = "generate_host_test_wrapper",
+    srcs = ["generate_host_test_wrapper.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":build_utils",
+        ":runfiles_utils",
+    ],
+)
+
+host_py_test(
+    name = "generate_host_test_wrapper_test",
+    srcs = ["generate_host_test_wrapper_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":generate_host_test_wrapper"],
+)
+
+py_library(
+    name = "bazel_invocation",
+    srcs = ["bazel_invocation.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+)
+
+host_py_test(
+    name = "bazel_invocation_test",
+    srcs = ["bazel_invocation_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_invocation"],
+)
+
+py_library(
+    name = "workspace_utils",
+    srcs = ["workspace_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/beads/verifications:__pkg__"],
+    deps = [
+        ":bazel_build_flags",
+        ":bazel_invocation",
+        ":build_utils",
+    ],
+)
+
+host_py_test(
+    name = "workspace_utils_test",
+    srcs = ["workspace_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":workspace_utils"],
+)
+
+py_library(
+    name = "runfiles_utils",
+    srcs = ["runfiles_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "runfiles_utils_test",
+    srcs = ["runfiles_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":runfiles_utils"],
+)
+
+py_library(
+    name = "bazel_rust_analyzer_utils",
+    srcs = ["bazel_rust_analyzer_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":build_utils"],
+)
+
+host_py_test(
+    name = "bazel_rust_analyzer_utils_test",
+    srcs = ["bazel_rust_analyzer_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_rust_analyzer_utils"],
+)
+
+py_library(
+    name = "bazel_source_path_mapper",
+    srcs = ["bazel_source_path_mapper.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":build_utils"],
+)
+
+host_py_test(
+    name = "bazel_source_path_mapper_test",
+    srcs = ["bazel_source_path_mapper_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_source_path_mapper"],
+)
+
+host_py_test(
+    name = "stdio_redirection_test",
+    srcs = ["stdio_redirection_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":stdio_redirection"],
+)
+
+py_library(
+    name = "bazel_build_args",
+    srcs = ["bazel_build_args.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/beads/scripts:__pkg__"],
+    deps = [":build_utils"],
+)
+
+host_py_test(
+    name = "bazel_build_args_test",
+    srcs = ["bazel_build_args_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_build_args"],
+)
+
+py_library(
+    name = "bazel_build_flags",
+    srcs = ["bazel_build_flags.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "bazel_build_flags_test",
+    srcs = ["bazel_build_flags_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_build_flags"],
+)
+
+py_library(
+    name = "bazel_label_mapper",
+    srcs = ["bazel_label_mapper.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_repository_utils",
+        ":build_utils",
+        ":workspace_utils",
+    ],
+)
+
+host_py_test(
+    name = "bazel_label_mapper_test",
+    srcs = ["bazel_label_mapper_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_label_mapper"],
+)
+
+py_library(
+    name = "bazel_repository_utils",
+    srcs = ["bazel_repository_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":build_utils"],
+)
+
+host_py_test(
+    name = "bazel_repository_utils_test",
+    srcs = ["bazel_repository_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_repository_utils"],
+)
+
+py_library(
+    name = "fetch_cipd_prebuilt",
+    srcs = ["fetch_cipd_prebuilt.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/scripts:luci"],
+)
+
+host_py_test(
+    name = "fetch_cipd_prebuilt_test",
+    srcs = ["fetch_cipd_prebuilt_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":fetch_cipd_prebuilt"],
+)
+
+py_library(
+    name = "update_no_workspace_bazel_vendor_dir",
+    srcs = ["update_no_workspace_bazel_vendor_dir.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "update_no_workspace_bazel_vendor_dir_test",
+    srcs = ["update_no_workspace_bazel_vendor_dir_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":update_no_workspace_bazel_vendor_dir"],
+)
+
+# Only needed by strip_host_tool_test in Bazel; GN invokes strip_host_tool.py directly.
+# @bazel2gn:skip
+py_library(
+    name = "strip_host_tool",
+    srcs = ["strip_host_tool.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "strip_host_tool_test",
+    srcs = ["strip_host_tool_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":strip_host_tool"],
+)
+
+py_library(
+    name = "bazel_action_utils",
+    srcs = ["bazel_action_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_build_events",
+        ":build_utils",
+        "//build/rbe:rbe_settings",
+    ],
+)
+
+host_py_test(
+    name = "bazel_action_utils_test",
+    srcs = ["bazel_action_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_action_utils"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "generate_invocation_bazelrc",
+    srcs = ["generate_invocation_bazelrc.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_invocation",
+        "//build/auth:auth_env",
+        "//build/rbe:casfs",
+        "//build/resultstore:related_invocations",
+        "//build/resultstore:rs_profile",
+        "//build/scripts:luci",
+    ],
+)
+
+host_py_test(
+    name = "generate_invocation_bazelrc_test",
+    srcs = ["generate_invocation_bazelrc_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":generate_invocation_bazelrc"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "remote_services_utils",
+    srcs = ["remote_services_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_invocation",
+        "//build/rbe:rbe_profile",
+        "//build/rbe:rbe_settings",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+host_py_test(
+    name = "remote_services_utils_test",
+    srcs = ["remote_services_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":remote_services_utils"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "minimal_workspace",
+    srcs = ["minimal_workspace.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":build_utils",
+        ":remote_services_utils",
+        "//build/rbe:rbe_profile",
+        "//build/rbe:rbe_settings",
+    ],
+)
+
+host_py_test(
+    name = "minimal_workspace_test",
+    srcs = ["minimal_workspace_test.py"],
+    data = ["minimal_workspace_check_pwd.sh"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":minimal_workspace",
+        ":remote_services_utils",
+        "//build/rbe:rbe_profile",
+    ],
+)
+
+py_library(
+    name = "bazel_test_packages",
+    srcs = ["bazel_test_packages.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":build_utils"],
+)
+
+host_py_test(
+    name = "bazel_test_packages_test",
+    srcs = ["bazel_test_packages_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_test_packages"],
+)
+
+py_library(
+    name = "bazel_tests_utils",
+    srcs = ["bazel_tests_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build:__pkg__",
+        "//build/api:__pkg__",
+    ],
+    deps = [
+        ":bazel_action_file_copy_utils",
+        ":bazel_action_utils",
+        ":bazel_test_packages",
+        ":build_utils",
+        ":workspace_utils",
+        "//build/python/modules/bazel_labels",
+    ],
+)
+
+host_py_test(
+    name = "bazel_tests_utils_test",
+    srcs = ["bazel_tests_utils_test.py"],
+    data = [
+        "//build/bazel/rules/testing:fx_test.bzl",
+        "//build/bazel/starlark:FuchsiaTestInfo.cquery",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_tests_utils"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "bazel_action_impl",
+    srcs = ["bazel_action_impl.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    # LINT.IfChange(bazel_action_impl_imports)
+    # Modules imported by bazel_action_impl.py
+    deps = [
+        ":bazel_action_file_copy_utils",
+        ":bazel_action_utils",
+        ":bazel_build_events",
+        ":bazel_label_mapper",
+        ":bazel_rust_analyzer_utils",
+        ":bazel_source_path_mapper",
+        ":bazel_test_packages",
+        ":build_utils",
+        ":stdio_redirection",
+        ":thread_pool_helpers",
+        "//build/api:debug_symbols",
+    ],
+    # LINT.ThenChange(
+    #   //build/bazel/scripts/bazel_action_impl.py:imports,
+    #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
+    # )
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "bazel_ninja_delayed_actions",
+    srcs = ["bazel_ninja_delayed_actions.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    # LINT.IfChange(delayed_action_imports)
+    # Modules imported by bazel_ninja_delayed_actions.py
+    deps = [
+        ":bazel_action_file_copy_utils",
+        ":bazel_action_impl",
+        ":bazel_action_utils",
+        ":bazel_compdb_utils",
+        ":bazel_rust_analyzer_utils",
+        ":build_utils",
+        ":workspace_utils",
+        "//build/python/modules/depfile",
+        "//build/resultstore:related_invocations",
+        "//build/resultstore:rsclient",
+    ],
+    # LINT.ThenChange(
+    #   //build/bazel/scripts/bazel_ninja_delayed_actions.py:imports,
+    #   //build/bazel/bazel_action.gni:bazel_action_python_script_inputs,
+    # )
+)
+
+host_py_test(
+    name = "bazel_ninja_delayed_actions_test",
+    srcs = ["bazel_ninja_delayed_actions_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_ninja_delayed_actions"],
+)
+
+py_library(
+    name = "bazel_besproxy_wrap",
+    srcs = ["bazel_besproxy_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_invocation",
+        ":build_utils",
+        "//build/auth:auth_env",
+        "//build/rbe:rbe_profile",
+        "//build/resultstore:related_invocations",
+        "//build/resultstore:rs_profile",
+        "//build/resultstore:rsclient",
+    ],
+)
+
+host_py_test(
+    name = "bazel_besproxy_wrap_test",
+    srcs = ["bazel_besproxy_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bazel_besproxy_wrap"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "export_rules_fuchsia",
+    srcs = ["export_rules_fuchsia.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "export_rules_fuchsia_test",
+    srcs = ["export_rules_fuchsia_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":export_rules_fuchsia"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "update_bazel_vendor_dir",
+    srcs = ["update_bazel_vendor_dir.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "update_bazel_vendor_dir_test",
+    srcs = ["update_bazel_vendor_dir_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":update_bazel_vendor_dir"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "copy_bazel_debug_symbols",
+    srcs = ["copy_bazel_debug_symbols.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_action_impl",
+        ":bazel_action_utils",
+        ":build_utils",
+        "//build/api:debug_symbols",
+    ],
+)
+
+host_py_test(
+    name = "copy_bazel_debug_symbols_test",
+    srcs = ["copy_bazel_debug_symbols_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":copy_bazel_debug_symbols"],
+)

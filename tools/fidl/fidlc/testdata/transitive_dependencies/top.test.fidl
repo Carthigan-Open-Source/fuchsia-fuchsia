@@ -1,0 +1,7 @@
+library test.transitivedependencies;
+
+using test.middle;
+
+type Baz = struct {
+    g test.middle.Bar;
+};

@@ -1,0 +1,5 @@
+Name: intel
+URL: https://fuchsia.googlesource.com/fuchsia
+Revision: HEAD
+Security Critical: yes
+First Party: yes

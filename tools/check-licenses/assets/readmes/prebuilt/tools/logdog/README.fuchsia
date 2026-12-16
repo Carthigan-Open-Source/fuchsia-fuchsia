@@ -1,0 +1,4 @@
+Name: tools logdog
+URL: https://chrome-infra-packages.appspot.com/p/infra/tools/luci/logdog/logdog/linux-amd64
+Revision: git_revision:3148350dc86c56ab2462d33db18785a730402858
+Security Critical: no

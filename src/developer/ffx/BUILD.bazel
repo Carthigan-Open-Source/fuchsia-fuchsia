@@ -1,0 +1,70 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/tools/json_merge:json_merge.bzl", "json_merge")
+load("//src/developer/ffx/build:gn_ffx_test_data.bzl", "gn_ffx_test_data")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Keep in sync with `json_merge("ffx-defaults.json")` in `BUILD.gn`.
+# TODO(https://fxbug.dev/512659653): As remaining `ffx_plugin` targets migrate
+# to Bazel, replace
+# `//src/developer/ffx/plugins/{emulator,log}:data/config.json` with
+# `:<plugin>_config` subtargets.
+json_merge(
+    name = "ffx-defaults.json",
+    srcs = [
+        "data/config.json",
+        "//src/developer/ffx/frontends/ffx:ffx_lib_config",
+        "//src/developer/ffx/lib/pbms:data/config.json",
+        "//src/developer/ffx/plugins/emulator:data/config.json",
+        "//src/developer/ffx/plugins/log:ffx_log_config",
+        "//src/developer/ffx/plugins/product:data/config.json",
+        "//src/developer/ffx/plugins/repository:ffx_repository_config",
+        "//src/developer/ffx/plugins/test:ffx_test_config",
+        "//src/developer/ffx/plugins/trace:ffx_trace_config",
+    ],
+    deep_merge = True,
+    visibility = ["//src/developer/ffx/config/macro/proc_macro:__pkg__"],
+)
+
+# Exposes the full GN-built ffx binary (`host-tools/ffx`) to Bazel host tests
+# until //src/developer/ffx/frontends/ffx includes all built-in plugins.
+# Needed for SDK inclusion
+#
+# TODO(https://fxbug.dev/330934833): Remove when IDK allows for `testonly` targets in dep
+# tree or when we can separate the concept of data_dep from host_test_data.
+# @bazel2gn:skip
+gn_ffx_test_data(
+    name = "test_data",
+    testonly = False,
+    expected_files = ["ffx"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/rules/host_tests:__pkg__",
+        "//src/developer/ffx/build/tests:__pkg__",
+    ],
+)
+
+# Mirrors GN's //src/developer/ffx:suite_test_data for Bazel host tests.
+# @bazel2gn:skip
+filegroup(
+    name = "suite_test_data",
+    testonly = True,
+    srcs = [
+        ":test_data",
+        "//src/developer/ffx/plugins/component:ffx_component_tool_test_data",
+        "//src/developer/ffx/plugins/debug:ffx_debug_plugin_tool_test_data",
+        "//src/developer/ffx/plugins/emulator:ffx_emulator_tool_test_data",
+        "//src/developer/ffx/plugins/product_bundle:ffx_product_bundle_tool_test_data",
+        "//src/developer/ffx/plugins/repository:ffx_repository_tool_test_data",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//scripts/ffx_complete:__pkg__",
+        "//src/developer/ffx:__subpackages__",
+        "//src/memory/tools/dupefinder/tests/e2e:__pkg__",
+    ],
+)

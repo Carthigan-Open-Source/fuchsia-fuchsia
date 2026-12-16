@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "hello_world_v0",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    edition = "2024",
+)
+
+fx_packaged_binary(
+    name = "hello_world_v0_packaged",
+    testonly = True,
+    binary = ":hello_world_v0",
+    binary_name = "hello_world_v0",
+)
+
+fx_component_manifest(
+    name = "hello_world-manifest",
+    testonly = True,
+    component_name = "hello_world",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/component_manager/tests:meta/use_elf_runner.shard",
+    ],
+    manifest = "meta/hello_world.cml",
+)
+
+fx_component(
+    name = "hello_world-component",
+    testonly = True,
+    compiled_manifest = ":hello_world-manifest",
+    deps = [":hello_world_v0_packaged"],
+)

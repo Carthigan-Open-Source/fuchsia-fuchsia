@@ -1,0 +1,30 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "state_recorder_test",
+    srcs = [
+        "inspect_buffer_test.cc",
+        "state_recorder_test.cc",
+    ],
+    deps = [
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/power/state_recorder/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "power_state_recorder_cpp_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":state_recorder_test"],
+)

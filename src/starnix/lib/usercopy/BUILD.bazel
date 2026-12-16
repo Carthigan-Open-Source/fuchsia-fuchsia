@@ -1,0 +1,141 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "usercopy_cpp_reference_routines",
+    srcs = [
+        "hermetic_common.h",
+        "hermetic_copy.cc",
+        "hermetic_copy.h",
+        "hermetic_copy_common.h",
+        "hermetic_copy_until_null_byte.cc",
+        "hermetic_copy_until_null_byte.h",
+        "hermetic_zero.cc",
+        "hermetic_zero.h",
+    ],
+    copts = [
+        "-O3",
+        "-fno-omit-frame-pointer",
+        "-mno-omit-leaf-frame-pointer",
+    ],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", "//build/config:frame_pointers", ":leaf-frame-pointer" ]
+)
+
+fx_cc_library(
+    name = "usercopy_assembly_routines",
+    srcs = select({
+        "@platforms//cpu:x86_64": [
+            "arch/x64/atomic_compare_exchange.S",
+            "arch/x64/atomic_error.S",
+            "arch/x64/atomic_load.S",
+            "arch/x64/atomic_store.S",
+            "arch/x64/hermetic_copy.S",
+            "arch/x64/hermetic_copy_error.S",
+            "arch/x64/hermetic_copy_until_null_byte.S",
+            "arch/x64/hermetic_zero.S",
+        ],
+        "@platforms//cpu:arm64": [
+            "arch/arm64/atomic_compare_exchange.S",
+            "arch/arm64/atomic_error.S",
+            "arch/arm64/atomic_load.S",
+            "arch/arm64/atomic_store.S",
+            "arch/arm64/hermetic_copy.S",
+            "arch/arm64/hermetic_copy_error.S",
+            "arch/arm64/hermetic_copy_until_null_byte.S",
+            "arch/arm64/hermetic_zero.S",
+        ],
+        "@platforms//cpu:riscv64": [
+            "arch/riscv64/atomic_compare_exchange.S",
+            "arch/riscv64/atomic_error.S",
+            "arch/riscv64/atomic_load.S",
+            "arch/riscv64/atomic_store.S",
+            "arch/riscv64/hermetic_copy.S",
+            "arch/riscv64/hermetic_copy_error.S",
+            "arch/riscv64/hermetic_copy_until_null_byte.S",
+            "arch/riscv64/hermetic_zero.S",
+        ],
+    }),
+)
+
+rustc_library(
+    name = "usercopy",
+    srcs = ["src/lib.rs"],
+    crate_name = "usercopy",
+    edition = "2024",
+    link_deps = [":usercopy_assembly_routines"],
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/kernel/core:__pkg__"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "usercopy_test",
+    crate = ":usercopy",
+    # Sets only the GN output_name, which meta/usercopy_test.cml runs.
+    crate_name = "usercopy_lib_test",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_packaged_binary(
+    name = "usercopy_test_packaged_bin",
+    testonly = True,
+    binary = ":usercopy_test",
+    binary_name = "usercopy_lib_test",
+)
+
+fx_component_manifest(
+    name = "usercopy-unittests-manifest",
+    testonly = True,
+    component_name = "usercopy_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/usercopy_test.cml",
+)
+
+fx_test_component(
+    name = "usercopy-unittests-component",
+    compiled_manifest = ":usercopy-unittests-manifest",
+    deps = [":usercopy_test_packaged_bin"],
+)
+
+fx_package(
+    name = "starnix-usercopy-unittests-package",
+    package_name = "starnix-usercopy-unittests",
+    test_components = [":usercopy-unittests-component"],
+)
+
+fx_test(
+    name = "starnix-usercopy-unittests",
+    create_no_exception_channel = True,
+    package = ":starnix-usercopy-unittests-package",
+)

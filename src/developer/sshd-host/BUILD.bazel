@@ -1,0 +1,172 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/sshd-host.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "sshd_constants",
+    hdrs = ["constants.h"],
+    visibility = [
+        "//src/developer/vsock-sshd-host:__pkg__",
+        "//src/firmware/lib/fastboot:__pkg__",
+    ],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/592360908): Verify whether authorized_keys should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "authorized_keys",
+    srcs = ["authorized_keys.cc"],
+    hdrs = ["authorized_keys.h"],
+    implementation_deps = [
+        ":sshd_constants",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    # authorized_keys.h unguardedly includes <fidl/fuchsia.boot/cpp/fidl.h> and <zircon/status.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/vsock-sshd-host:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//src/zircon/lib/zircon",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = ["service.cc"],
+    hdrs = ["service.h"],
+    implementation_deps = [
+        ":authorized_keys",
+        ":sshd_constants",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fdio",
+    ],
+    # service.h unguardedly includes FIDL headers and <lib/zx/{process,socket}.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+        "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "bin",
+    srcs = ["sshd-host.cc"],
+    gn_output_name = "sshd-host",
+    # sshd-host.cc unguardedly includes <fidl/fuchsia.boot/cpp/fidl.h> and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":authorized_keys",
+        ":lib",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    gn_output_name = "sshd-host-test",
+    # test.cc unguardedly includes <fidl/fuchsia.boot/cpp/test_base.h> and <lib/zx/object.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":authorized_keys",
+        ":lib",
+        ":sshd_constants",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp_testing",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "sshd-host-test-packaged",
+    testonly = True,
+    binary = ":test",
+    binary_name = "sshd-host-test",
+)
+
+fx_component_manifest(
+    name = "sshd-host-test-manifest",
+    testonly = True,
+    component_name = "sshd-host-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/sshd-host-test.cml",
+)
+
+fx_test_component(
+    name = "sshd-host-test-component",
+    compiled_manifest = ":sshd-host-test-manifest",
+    deps = [":sshd-host-test-packaged"],
+)
+
+fx_package(
+    name = "sshd-host-tests-package",
+    package_name = "sshd-host-tests",
+    testonly = True,
+    test_components = [":sshd-host-test-component"],
+)
+
+fx_test(
+    name = "sshd-host-tests",
+    max_log_severity = "ERROR",
+    package = ":sshd-host-tests-package",
+)

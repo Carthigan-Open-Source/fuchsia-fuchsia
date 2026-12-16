@@ -1,0 +1,13 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+members:
+  - 'abarth@google.com'
+  - 'abdulla@google.com'
+  - 'davemoore@google.com'
+  - 'drewry@google.com'
+  - 'hjfreyer@google.com'
+  - 'jamesr@google.com'
+  - 'leannogasawara@google.com'
+  - 'silberst@google.com'

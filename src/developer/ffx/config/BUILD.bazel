@@ -1,0 +1,96 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/aliases.rs",
+        "src/api/mod.rs",
+        "src/api/query.rs",
+        "src/api/value.rs",
+        "src/environment.rs",
+        "src/environment/context.rs",
+        "src/environment/kind.rs",
+        "src/environment/test_env.rs",
+        "src/keys.rs",
+        "src/lib.rs",
+        "src/logging.rs",
+        "src/mapping/file_check.rs",
+        "src/mapping/filter.rs",
+        "src/mapping/flatten.rs",
+        "src/mapping/mod.rs",
+        "src/mapping/workspace.rs",
+        "src/nested.rs",
+        "src/paths.rs",
+        "src/runtime.rs",
+        "src/storage.rs",
+    ],
+    crate_name = "ffx_config",
+    edition = "2024",
+    tags = [
+        "assert_no_deps=//src/developer/ffx/lib/target/*",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    version = "0.1.0",
+    visibility = [
+        "//src/developer/debug/ffx_zxdb:__pkg__",
+        "//src/developer/ffx:__subpackages__",
+        "//src/developer/fuchsia-controller:__pkg__",
+        "//src/lib/assembly/api:__pkg__",
+        "//src/lib/assembly/cli_args:__pkg__",
+        "//src/lib/assembly/sdk:__pkg__",
+    ],
+    deps = [
+        "//src/developer/ffx/command/error:lib",
+        "//src/developer/ffx/config/domain:lib",
+        "//src/developer/ffx/config/macro:config-macros",
+        "//src/developer/ffx/lib/errors:lib",
+        "//src/developer/ffx/lib/futures:lib",
+        "//src/developer/ffx/lib/logging:lib",
+        "//src/developer/ffx/lib/sdk:lib",
+        "//src/developer/ffx/lib/version:lib",
+        "//src/lib/agents:lib",
+        "//src/lib/analytics/rust:lib",
+        "//src/lib/fuchsia-lockfile:lib",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:camino",
+        "//third_party/rust_crates/vendor:home",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:regex",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+# bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
+# @bazel2gn:skip
+host_rustc_test(
+    name = "lib_test",
+    compile_data = [
+        "test_data/sdk/meta/manifest.json",
+        "test_data/sdk/tools/x64/a_host_tool-meta.json",
+        "test_data/sdk/tools/x64/a-host-tool",
+    ],
+    crate = ":lib",
+    edition = "2024",
+    rustc_env = {
+        "DOMAINS_TEST_DATA_PATH": "test_data",
+    },
+    test_data = ["//src/developer/ffx/config/domain:test_data"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)

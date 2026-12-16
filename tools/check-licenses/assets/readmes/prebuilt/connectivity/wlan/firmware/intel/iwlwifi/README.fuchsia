@@ -1,0 +1,7 @@
+Name: iwlwifi
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/firmware/wlan/intel/iwlwifi
+Revision: version:10
+Security Critical: yes
+
+License: LicenseRef-BSD-Binary-Only
+License File: LICENCE.iwlwifi_firmware

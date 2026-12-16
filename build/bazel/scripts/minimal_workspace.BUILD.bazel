@@ -1,0 +1,59 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rbe:rbe.bzl", "RBE_USE_LARGE_WORKER")
+
+# These actions can all be run remotely, and do not require any toolchain.
+
+genrule(
+    name = "pwd",
+    outs = ["pwd.txt"],
+    cmd = "pwd > $@",
+)
+
+# This test will pass only if :pwd was run remotely inside `remote_exec_root`.
+native_test(
+    name = "remote_pwd_test",
+    src = "check_pwd.sh",
+    out = "remote_pwd_test.sh",
+    args = [
+        "$(rootpath expect_pwd_pattern.txt)",
+        "$(rootpath :pwd)",
+    ],
+    data = [
+        "expect_pwd_pattern.txt",
+        ":pwd",
+    ],
+)
+
+# Explicitly test remote execution on the larger worker pool.
+genrule(
+    name = "pwd_large",
+    outs = ["pwd_large.txt"],
+    cmd = "pwd > $@",
+    exec_properties = RBE_USE_LARGE_WORKER,
+)
+
+# This test will pass only if :pwd_large was run remotely on the large worker pool.
+native_test(
+    name = "remote_pwd_large_test",
+    src = "check_pwd.sh",
+    out = "remote_pwd_large_test.sh",
+    args = [
+        "$(rootpath expect_pwd_pattern.txt)",
+        "$(rootpath :pwd_large)",
+    ],
+    data = [
+        "expect_pwd_pattern.txt",
+        ":pwd_large",
+    ],
+)
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-2-Clause"],
+    license_text = "LICENSE",
+)

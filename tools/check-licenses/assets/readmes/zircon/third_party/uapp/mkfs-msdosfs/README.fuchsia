@@ -1,0 +1,8 @@
+Name: uapp mkfs-msdosfs
+URL: https://github.com/freebsd/freebsd/tree/master/sbin/newfs_msdos
+Version: git
+Revision: 13e83a849b63119fc7e773d2196891bffb842bb8
+Security Critical: yes
+
+License: BSD-2-Clause, BSD-2-Clause-NetBSD
+Generated Notice File: NOTICE.fuchsia

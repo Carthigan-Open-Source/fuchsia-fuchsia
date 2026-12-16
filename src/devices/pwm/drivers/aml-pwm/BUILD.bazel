@@ -1,0 +1,115 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-pwm-dml",
+    dml = "meta/aml-pwm.dml",
+    driver_name = "aml-pwm",
+)
+
+driver_bind_bytecode(
+    name = "aml-pwm-bind",
+    bind_output = "aml-pwm.bindbc",
+    dml = ":aml-pwm-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["aml-pwm.cc"],
+    hdrs = [
+        "aml-pwm.h",
+        "aml-pwm-regs.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/pwm/drivers/pwm:pwm-metadata",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwmimpl:fuchsia.hardware.pwmimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-pwm-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "aml-pwm",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "aml-pwm-component",
+    component_name = "aml-pwm",
+    dml = ":aml-pwm-dml",
+    deps = [
+        ":aml-pwm-bind",
+        ":aml-pwm-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-pwm",
+    archive = "@gn_targets//src/devices/pwm/drivers/aml-pwm:package",
+    drivers = [
+        "meta/aml-pwm.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-pwm-test-bin",
+    srcs = ["aml-pwm-test.cc"],
+    gn_output_name = "aml-pwm-test",
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/testing/mock-mmio-reg",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-pwm-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-pwm-test-bin"],
+)

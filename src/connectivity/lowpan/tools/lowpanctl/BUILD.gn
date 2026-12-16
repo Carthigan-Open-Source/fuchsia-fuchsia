@@ -1,0 +1,20 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Kept in GN because unmigrated GN callers (`//src/testing/sl4f:lib` and
+# `//src/connectivity/lowpan/tools:tools`) still depend on `:lowpanctl`.
+# `//src/testing/sl4f:lib` expands in non-default variant toolchains, where
+# `bazel_action()` defines no target.
+if (current_toolchain == default_toolchain) {
+  bazel_fuchsia_package("lowpanctl") {
+    bazel_config = "fuchsia_platform"
+  }
+} else {
+  # Intentionally empty: matches `fuchsia_package()` no-op behavior in
+  # non-default variant toolchains expanded by `//src/testing/sl4f:lib`.
+  group("lowpanctl") {
+  }
+}

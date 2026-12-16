@@ -1,0 +1,2 @@
+include /src/firmware/OWNERS
+include /src/devices/usb/OWNERS

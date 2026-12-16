@@ -1,0 +1,8 @@
+Name: rules_rust++i+rules_rust_tinyjson
+URL: https://static.crates.io/crates/tinyjson/tinyjson-2.5.1.crate
+Version: 2.5.1
+Revision: 8f0ed1e06965797359c948cca71f16dba26622ac
+Security Critical: no
+
+License: MIT
+License File: LICENSE.txt

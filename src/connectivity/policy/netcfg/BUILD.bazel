@@ -1,0 +1,225 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/devices.rs",
+        "src/dhcpv4.rs",
+        "src/dhcpv6.rs",
+        "src/dns.rs",
+        "src/errors.rs",
+        "src/filter.rs",
+        "src/interface.rs",
+        "src/lib.rs",
+        "src/masquerade.rs",
+        "src/network/mod.rs",
+        "src/network/reachability.rs",
+        "src/network/token_registry.rs",
+        "src/telemetry/mod.rs",
+        "src/telemetry/processors/mod.rs",
+        "src/telemetry/processors/network_properties.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "netcfg",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:derivative"],
+    visibility = ["//src/connectivity/policy/netcfg/integration/fake-netcfg:__pkg__"],
+    deps = [
+        ":netcfg-structured-config",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.net.dhcp:fuchsia.net.dhcp_rust",
+        "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust",
+        "//sdk/fidl/fuchsia.net.filter:fuchsia.net.filter_rust",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
+        "//sdk/fidl/fuchsia.net.masquerade:fuchsia.net.masquerade_rust",
+        "//sdk/fidl/fuchsia.net.name:fuchsia.net.name_rust",
+        "//sdk/fidl/fuchsia.net.ndp:fuchsia.net.ndp_rust",
+        "//sdk/fidl/fuchsia.net.policy.properties:fuchsia.net.policy.properties_rust",
+        "//sdk/fidl/fuchsia.net.policy.socketproxy:fuchsia.net.policy.socketproxy_rust",
+        "//sdk/fidl/fuchsia.net.reachability:fuchsia.net.reachability_rust",
+        "//sdk/fidl/fuchsia.net.resources:fuchsia.net.resources_rust",
+        "//sdk/fidl/fuchsia.net.routes.admin:fuchsia.net.routes.admin_rust",
+        "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_rust",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/lib/fidl_fuchsia_net_dhcpv6_ext",
+        "//src/connectivity/lib/net-declare",
+        "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/packet-formats",
+        "//src/connectivity/network/dhcpv4/lib",
+        "//src/connectivity/network/lib/dns_server_watcher",
+        "//src/connectivity/network/lib/netfilter",
+        "//src/connectivity/policy/lib/properties",
+        "//src/diagnostics/lib/redactor_client",
+        "//src/lib/async-utils",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/derive",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/diagnostics/log/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/network/fidl_fuchsia_net_dhcp_ext",
+        "//src/lib/network/fidl_fuchsia_net_ext",
+        "//src/lib/network/fidl_fuchsia_net_filter_ext",
+        "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
+        "//src/lib/network/fidl_fuchsia_net_matchers_ext",
+        "//src/lib/network/fidl_fuchsia_net_ndp_ext",
+        "//src/lib/network/fidl_fuchsia_net_routes_ext",
+        "//src/lib/windowed-stats",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:either",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:glob",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json5",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":lib",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.net.routes:fuchsia.net.routes_rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:pretty_assertions",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_packaged_binary(
+    name = "lib_test_packaged_bin",
+    testonly = True,
+    binary = ":lib_test",
+    binary_name = "netcfg_lib_test",
+)
+
+fx_component_manifest(
+    name = "netcfg-tests_manifest",
+    testonly = True,
+    component_name = "netcfg-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/netcfg_lib_test.cml",
+)
+
+fx_test_component(
+    name = "netcfg-tests_component",
+    compiled_manifest = ":netcfg-tests_manifest",
+    deps = [":lib_test_packaged_bin"],
+)
+
+fx_package(
+    name = "netcfg-tests-package",
+    package_name = "netcfg-tests",
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":netcfg-tests_component"],
+)
+
+fx_test(
+    name = "netcfg-tests",
+    max_log_severity = "ERROR",
+    package = ":netcfg-tests-package",
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "netcfg",
+    edition = "2024",
+    deps = [
+        ":lib",
+        "//src/lib/fuchsia",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    binary = ":bin",
+    binary_name = "netcfg",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "netcfg",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/netcfg.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "netcfg-structured-config",
+    cm_label = ":manifest",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "netcfg",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_package(
+    name = "package-for-tests",
+    package_name = "netcfg",
+    testonly = True,
+    components = [":component"],
+    resources = [
+        "//src/connectivity/policy/tests/integration/management:netcfg-netemul-configs",
+    ],
+)

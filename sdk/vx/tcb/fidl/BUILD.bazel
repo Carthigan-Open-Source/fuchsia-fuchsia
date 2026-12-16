@@ -1,0 +1,85 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Trusted Lean 4 FIDL v2 wire, schema, IR, persistence, and transport TCB."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+lean_library(
+    name = "wire",
+    src = "Wire.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/tcb/unicode:utf8",
+        "//sdk/vx/tcb/zircon/types:bytes",
+    ],
+)
+
+lean_library(
+    name = "schema",
+    src = "Schema.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        ":wire",
+        "//sdk/vx/tcb/zircon/types",
+    ],
+)
+
+lean_library(
+    name = "ir",
+    src = "Ir.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        ":schema",
+        "//sdk/vx/tcb/zircon/types",
+    ],
+)
+
+lean_library(
+    name = "persist",
+    src = "Persist.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        ":schema",
+        ":wire",
+    ],
+)
+
+lean_library(
+    name = "transport",
+    src = "Transport.lean",
+    role = "trusted",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        ":schema",
+        ":wire",
+    ],
+)

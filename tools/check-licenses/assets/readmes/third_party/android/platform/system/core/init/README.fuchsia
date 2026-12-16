@@ -1,0 +1,11 @@
+Name: init
+URL: https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/core
+Revision: a3b721a32242006b59cb12bd62c9133632af3a2d
+Security Critical: yes
+
+License: Apache-2.0
+License File: NOTICE
+Non-License File: MODULE_LICENSE_APACHE2
+
+Description:
+  Android init process and service manager.

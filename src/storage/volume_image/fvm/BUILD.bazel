@@ -1,0 +1,133 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "options",
+    hdrs = ["options.h"],
+    visibility = ["//src/storage/volume_image/adapter:__pkg__"],
+    deps = ["//src/storage/volume_image:volume-descriptor"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fvm-descriptor",
+    srcs = ["fvm_descriptor.cc"],
+    hdrs = ["fvm_descriptor.h"],
+    implementation_deps = ["//src/storage/volume_image/utils:block-utils"],
+    visibility = ["//src/storage/volume_image/adapter:__pkg__"],
+    deps = [
+        ":options",
+        "//sdk/lib/fit-promise",
+        "//src/storage/fvm",
+        "//src/storage/volume_image:partition",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fvm-image-extend",
+    srcs = ["fvm_image_extend.cc"],
+    hdrs = ["fvm_image_extend.h"],
+    implementation_deps = [":fvm-metadata"],
+    visibility = ["//src/storage/volume_image/adapter:__pkg__"],
+    deps = [
+        ":options",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fvm-metadata",
+    srcs = ["fvm_metadata.cc"],
+    hdrs = ["fvm_metadata.h"],
+    implementation_deps = ["//zircon/system/ulib/fbl"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//src/storage/fvm",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fvm-sparse-image",
+    srcs = [
+        "fvm_sparse_image.cc",
+        "fvm_sparse_image_reader.cc",
+    ],
+    hdrs = [
+        "fvm_sparse_image.h",
+        "fvm_sparse_image_reader.h",
+    ],
+    implementation_deps = [
+        "//src/storage/volume_image/utils:block-utils",
+        "//src/storage/volume_image/utils:lz4-compression",
+        "//src/storage/volume_image/utils:lz4-decompress-reader",
+    ],
+    visibility = [
+        "//src/storage/bin/fvm:__pkg__",
+        "//src/storage/volume_image/adapter:__pkg__",
+        "//src/storage/volume_image/utils:__pkg__",
+    ],
+    deps = [
+        ":fvm-descriptor",
+        "//sdk/lib/fit-promise",
+        "//src/storage/fvm",
+        "//src/storage/volume_image/utils:compression-interfaces",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fvm-unpack",
+    srcs = ["fvm_unpack.cc"],
+    hdrs = ["fvm_unpack.h"],
+    implementation_deps = [
+        "//src/storage/volume_image/utils:fd-io",
+        "//zircon/system/ulib/fbl",
+    ],
+    visibility = ["//src/storage/bin/fvm:__pkg__"],
+    deps = [
+        ":fvm-metadata",
+        "//sdk/lib/fit-promise",
+        "//src/storage/fvm",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+# This source set is included in the volume image test package in the directory
+# above.
+fx_cc_library(
+    name = "fvm-test",
+    testonly = True,
+    srcs = [
+        "fvm_descriptor_test.cc",
+        "fvm_image_extend_test.cc",
+        "fvm_sparse_image_test.cc",
+        "fvm_unpack_test.cc",
+    ],
+    implementation_deps = [
+        ":fvm-descriptor",
+        ":fvm-image-extend",
+        ":fvm-sparse-image",
+        ":fvm-unpack",
+        "//src/lib/json_parser",
+        "//src/storage/fvm",
+        "//src/storage/volume_image/serialization:schema",
+        "//src/storage/volume_image/utils:block-utils",
+        "//src/storage/volume_image/utils:guid",
+        "//src/storage/volume_image/utils:lz4-compression",
+        "//third_party/lz4",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
+    alwayslink = True,
+)

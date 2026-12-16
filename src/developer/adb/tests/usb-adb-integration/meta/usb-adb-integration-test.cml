@@ -1,0 +1,28 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//sdk/lib/driver_test_realm/realm_builder/client.shard.cml",
+        "//sdk/lib/sys/component/realm_builder.shard.cml",
+        "//src/sys/test_runners/rust/default.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        binary: "bin/usb_adb_integration_test",
+    },
+    use: [
+        // Backs the fake component namespace that adb file sync reads and writes.
+        {
+            storage: "tmp",
+            path: "/tmp",
+        },
+    ],
+    offer: [
+        {
+            storage: "data",
+            from: "parent",
+            to: "#realm_builder",
+        },
+    ],
+}

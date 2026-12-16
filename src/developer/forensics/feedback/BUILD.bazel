@@ -1,0 +1,132 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "attachment_providers",
+    srcs = ["attachment_providers.cc"],
+    hdrs = ["attachment_providers.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+    ],
+    # attachment_providers.h unguardedly uses zx::job and includes Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback/tests:__pkg__"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback/attachments:disk_backed_system_log",
+        "//src/developer/forensics/feedback/attachments:file_backed_provider",
+        "//src/developer/forensics/feedback/attachments:inspect",
+        "//src/developer/forensics/feedback/attachments:kernel_log",
+        "//src/developer/forensics/feedback/attachments:previous_boot_inspect",
+        "//src/developer/forensics/feedback/attachments:process_tree",
+        "//src/developer/forensics/feedback_data:inspect_budget",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/backoff",
+        "//src/lib/timekeeper",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "config",
+    srcs = ["config.cc"],
+    hdrs = ["config.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+        "//third_party/rapidjson",
+    ],
+    # config.h unguardedly includes <lib/inspect/cpp/vmo/types.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":constants",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "constants",
+    hdrs = ["constants.h"],
+    # constants.h unguardedly includes <lib/zx/time.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/utils:storage_size",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "network_watcher",
+    srcs = ["network_watcher.cc"],
+    hdrs = ["network_watcher.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+    ],
+    # network_watcher.h unguardedly includes <fidl/fuchsia.net.reachability/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.net.reachability:fuchsia.net.reachability_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/backoff",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "redactor_factory",
+    srcs = ["redactor_factory.cc"],
+    hdrs = ["redactor_factory.h"],
+    # redactor_factory.h unguardedly includes <lib/inspect/cpp/vmo/types.h> and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":config",
+        ":constants",
+        "//src/developer/forensics/utils/redact",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "stop_signals",
+    srcs = ["stop_signals.cc"],
+    hdrs = ["stop_signals.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+    ],
+    # stop_signals.h unguardedly includes <lib/zx/channel.h> and FIDL C++ headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/utils:errors",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

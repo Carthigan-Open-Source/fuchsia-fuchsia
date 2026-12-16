@@ -1,0 +1,102 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@fuchsia_build_info//:args.bzl",
+    # Aliased to match the stringified GN variable above the bazel2gn sentinel
+    # (GN's args.gni declares an integer, while args.bzl exports a string).
+    _vim3_mcu_fan_default_level = "vim3_mcu_fan_default_level",
+)
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "vim3-mcu-dml",
+    dml = "meta/vim3-mcu.dml",
+    driver_name = "vim3-mcu",
+)
+
+driver_bind_bytecode(
+    name = "vim3_mcu_bind",
+    bind_output = "vim3-mcu.bindbc",
+    dml = ":vim3-mcu-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common_sources",
+    srcs = ["vim3-mcu.cc"],
+    hdrs = ["vim3-mcu.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    defines = ["VIM3_MCU_FAN_DEFAULT_LEVEL=" + _vim3_mcu_fan_default_level],
+    public_configs = ["//build/config/fuchsia:enable_zircon_asserts"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.fan:fuchsia.hardware.fan_cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "vim3-mcu-driver",
+    output_name = "vim3-mcu",
+    deps = [
+        ":common_sources",
+        "//zircon/system/ulib/pretty",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "vim3-mcu",
+    dml = ":vim3-mcu-dml",
+    visibility = ["//src/devices/mcu:__pkg__"],
+    deps = [
+        ":vim3-mcu-driver",
+        ":vim3_mcu_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "vim3-mcu-test-bin",
+    srcs = ["vim3-mcu-test.cc"],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    gn_output_name = "vim3-mcu-test",
+    deps = [
+        ":common_sources",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/i2c/testing/mock-i2c",
+        "//src/devices/testing/no_ddk",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "vim3-mcu-test",
+    unit_tests = [":vim3-mcu-test-bin"],
+)

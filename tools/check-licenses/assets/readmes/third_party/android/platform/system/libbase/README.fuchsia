@@ -1,0 +1,10 @@
+Name: libbase
+URL: https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/libbase
+Revision: 55aab9e9acb686b59ddb57877084a0be0cac020f
+Security Critical: yes
+
+License: Apache-2.0, BSD-3-Clause
+License File: NOTICE
+
+Description:
+  Android base C++ library (libbase).

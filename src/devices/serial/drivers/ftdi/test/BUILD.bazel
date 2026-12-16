@@ -1,0 +1,145 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "ftdi-i2c-test",
+    srcs = ["ftdi-i2c-test.cc"],
+    # Required for parent directory #include "ftdi-i2c.h" and "ftdi.h".
+    copts = ["-Isrc/devices/serial/drivers/ftdi"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/devices/serial/drivers/ftdi:common",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_unittest_package(
+    name = "ftdi-i2c-test-package",
+    package_name = "ftdi-i2c-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ftdi-i2c-test"],
+)
+
+fx_cc_test_binary(
+    name = "ftdi-unittest",
+    srcs = ["ftdi-unittest.cc"],
+    # Required for parent directory #include "ftdi.h".
+    copts = ["-Isrc/devices/serial/drivers/ftdi"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/serial/drivers/ftdi:common",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "ftdi-unittest-package",
+    package_name = "ftdi-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":ftdi-unittest"],
+)
+
+fx_cc_test_binary(
+    name = "ftdi-integration",
+    srcs = ["ftdi-test.cc"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//src/devices/usb/lib/usb",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher",
+        "//src/ui/input/lib/hid",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "ftdi-integration-test-component",
+    binary = ":ftdi-integration",
+    component_name = "ftdi-integration-test",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "ftdi-integration-test_pkg",
+    package_name = "ftdi-integration-test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//src/devices/board/drivers/integration-test:integration-test",
+        "//src/devices/bus/drivers/platform:platform",
+        "//src/devices/serial/drivers/ftdi:ftdi",
+        "//src/devices/serial/drivers/ftdi:ftdi-fake-usb",
+        "//src/devices/serial/drivers/serial:serial",
+        "//src/devices/usb/drivers/usb-bus:usb-bus",
+        "//src/devices/usb/drivers/usb-composite:usb-composite",
+        "//src/devices/usb/drivers/usb-peripheral:driver",
+        "//src/devices/usb/drivers/usb-virtual-bus:usb-virtual-bus",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    tags = ["manual"],
+    test_components = [":ftdi-integration-test-component"],
+)
+
+fx_test(
+    name = "ftdi-integration-test",
+    # For 'Failed to get banjo protocol' from the compat shim.
+    max_log_severity = "ERROR",
+    package = ":ftdi-integration-test_pkg",
+)

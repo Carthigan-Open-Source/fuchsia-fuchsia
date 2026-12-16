@@ -1,0 +1,130 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Coding-table compiler (`LowerToTable`) and Rust/Lean table emitters."""
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_binary.bzl", "lean_test")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "CodingTable.lean",
+        "EmitLeanTable.lean",
+        "EmitLeanTableHelpers.lean",
+        "EmitRustTable.lean",
+        "LowerToTable.lean",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_library(
+    name = "model",
+    src = "CodingTable.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//examples:__subpackages__",
+        "//sdk:__subpackages__",
+        "//src:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/specs/fidl:wire_predicates",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)
+
+lean_library(
+    name = "lower_to_table",
+    src = "LowerToTable.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":model",
+        "//sdk/vx/specs/fidl:wire_predicates",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_library(
+    name = "emit_rust_table",
+    src = "EmitRustTable.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+    ],
+)
+
+lean_library(
+    name = "emit_lean_table_helpers",
+    src = "EmitLeanTableHelpers.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/lean:ast",
+        "//tools/fidl/fidlgen_curry/codegen/lean:print",
+    ],
+)
+
+lean_library(
+    name = "emit_lean_table",
+    src = "EmitLeanTable.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":emit_lean_table_helpers",
+        ":lower_to_table",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/lean:ast",
+        "//tools/fidl/fidlgen_curry/codegen/lean:print",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+    ],
+)
+
+lean_test(
+    name = "coding_table_emit_test",
+    size = "small",
+    src = "CodingTableEmitTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":emit_lean_table",
+        ":emit_rust_table",
+        ":lower_to_table",
+        ":model",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+py_binary(
+    name = "verify_coding_table_blob",
+    srcs = ["verify_coding_table_blob.py"],
+    main = "verify_coding_table_blob.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//examples:__subpackages__",
+        "//sdk:__subpackages__",
+        "//src:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+)

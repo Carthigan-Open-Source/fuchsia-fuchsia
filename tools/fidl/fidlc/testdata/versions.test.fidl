@@ -1,0 +1,106 @@
+@available(added=1)
+library test.versions;
+
+@available(added=2, deprecated=3)
+alias Alias = string;
+
+@available(added=2, deprecated=3, note="use ReplacedConst instead")
+const Const uint32 = 0;
+
+@available(added=1, deprecated=2, removed=3, note="removed in version 3")
+const RemovedConst uint32 = 1;
+
+@available(added=1, replaced=3)
+const ReplacedConst uint32 = 10;
+
+@available(added=3)
+const ReplacedConst uint64 = 20;
+
+@available(added=3)
+type ReplacementEnum = flexible enum {
+    A = 1;
+};
+
+@available(added=1, replaced=3)
+type ReplacedWithAlias = strict enum {
+    A = 1;
+};
+
+@available(added=3)
+alias ReplacedWithAlias = ReplacementEnum;
+
+@available(added=2, deprecated=3)
+type Bits = strict(removed=3) flexible(added=3) bits {
+    @available(added=2, deprecated=3)
+    A = 1;
+};
+
+@available(added=2, deprecated=3)
+type Enum = strict(removed=3) flexible(added=3) enum {
+    @available(added=2, deprecated=3)
+    A = 1;
+    @available(added=2, removed=3)
+    REMOVED = 2;
+    @available(added=2, replaced=3, renamed="RENAMED_B")
+    B = 3;
+    @available(added=3)
+    RENAMED_B = 3;
+};
+
+@available(added=2, deprecated=3)
+type Struct = resource(added=3) struct {
+    @available(added=2, deprecated=3)
+    x uint32;
+};
+
+@available(added=2, deprecated=3)
+type Table = resource(added=3) table {
+    @available(added=2, deprecated=3)
+    1: x uint32;
+    @available(added=2, removed=3)
+    2: removed_field uint32;
+    @available(added=2, replaced=3)
+    3: replaced_field uint32;
+    @available(added=3)
+    3: replaced_field uint64;
+};
+
+@available(added=2, deprecated=3)
+type Union = resource(added=3) strict(removed=3) flexible(added=3) union {
+    @available(added=2, deprecated=3)
+    1: x uint32;
+    @available(added=2, replaced=3, renamed="renamed_y")
+    2: y uint32;
+    @available(added=3)
+    2: renamed_y uint32;
+};
+
+closed protocol OtherProtocol {};
+
+@available(added=2, deprecated=3)
+closed(removed=3) ajar(added=3, removed=4) open(added=4) protocol Protocol {
+    @available(added=2, deprecated=3)
+    compose OtherProtocol;
+
+    @available(added=2, deprecated=3)
+    strict Foo();
+
+    @available(added=2, replaced=3, renamed="RenamedBar")
+    strict Bar();
+
+    @available(added=3)
+    @selector("test.versions/Protocol.Bar")
+    strict RenamedBar();
+};
+
+@available(added=2, deprecated=3)
+service Service {
+    @available(added=2, deprecated=3)
+    p client_end:Protocol;
+};
+
+@available(added=NEXT)
+const ADDED_AT_NEXT bool = true;
+
+@available(added=HEAD)
+const ADDED_AT_HEAD bool = true;

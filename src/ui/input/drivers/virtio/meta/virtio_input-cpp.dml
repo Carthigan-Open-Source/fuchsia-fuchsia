@@ -1,0 +1,38 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "virtio_input_bind",
+    composite_name: "virtio_input",
+    include: [ "driver/dml/pci.constants.dml" ],
+    program: {
+        compat: "driver/virtio_input-cpp.so",
+    },
+    capabilities: [
+        { service: "fuchsia.input.report.Service" },
+    ],
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    vid: "pci.VID.VIRTIO",
+                    did: "pci.DID.VIRTIO_DEV_TYPE_INPUT",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.input.report.Service",
+            from: "self",
+        },
+    ],
+}

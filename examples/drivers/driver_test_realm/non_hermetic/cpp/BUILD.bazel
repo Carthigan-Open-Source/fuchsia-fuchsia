@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# [START example]
+fx_cc_test_binary(
+    name = "driver_test_realm_example_non_hermetic_cpp",
+    srcs = ["test.cc"],
+    aspect_hints = ["//sdk/lib/driver_test_realm:client_includes"],
+    # Uses Fuchsia-only device-watcher and Zircon/FIDL APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/syslog/cpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "driver_test_realm_example_non_hermetic_cpp_component",
+    binary = ":driver_test_realm_example_non_hermetic_cpp",
+    component_name = "driver_test_realm_example_non_hermetic_cpp",
+)
+
+fx_package(
+    name = "driver_test_realm_example_non_hermetic_cpp.package",
+    package_name = "driver_test_realm_example_non_hermetic_cpp",
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        # Add drivers to the package here.
+        # The test-parent driver is the default root driver for DriverTestRealm.
+        "//src/devices/misc/drivers/test-parent",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":driver_test_realm_example_non_hermetic_cpp_component"],
+)
+
+fx_test(
+    name = "driver_test_realm_example_non_hermetic_cpp_test",
+    package = ":driver_test_realm_example_non_hermetic_cpp.package",
+)
+# [END example]

@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""`fidlc` JSON IR AST and total parser for `fidlgen_curry` (`role = "proof"`)."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_binary.bzl", "lean_test")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Ir.lean",
+        "IrTest.lean",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_library(
+    name = "ir",
+    src = "Ir.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_test(
+    name = "ir_test",
+    size = "small",
+    src = "IrTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":ir"],
+)

@@ -1,0 +1,45 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load(":sources.bzl", "CARGO_GNAW_BIN_DEPS", "CARGO_GNAW_BIN_SRCS", "CARGO_GNAW_EDITION", "CARGO_GNAW_LIB_COMPILE_DATA", "CARGO_GNAW_LIB_DEPS", "CARGO_GNAW_LIB_PROC_MACRO_DEPS", "CARGO_GNAW_LIB_SRCS")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(cargo_gnaw_targets)
+rustc_binary(
+    name = "cargo-gnaw-bin",
+    srcs = CARGO_GNAW_BIN_SRCS,
+    crate_name = "gnaw",
+    edition = CARGO_GNAW_EDITION,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+    deps = CARGO_GNAW_BIN_DEPS,
+)
+
+rustc_library(
+    name = "cargo-gnaw-lib",
+    srcs = CARGO_GNAW_LIB_SRCS,
+    compile_data = CARGO_GNAW_LIB_COMPILE_DATA,
+    crate_name = "gnaw_lib",
+    edition = CARGO_GNAW_EDITION,
+    proc_macro_deps = CARGO_GNAW_LIB_PROC_MACRO_DEPS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//tools/auto_owners:__pkg__",
+        "//tools/cargo-gnaw/tests:__pkg__",
+    ],
+    deps = CARGO_GNAW_LIB_DEPS,
+)
+# LINT.ThenChange(//build/bazel/update-rustc-third-party/cargo_gnaw.BUILD.bazel:cargo_gnaw_targets)
+
+host_rustc_test(
+    name = "cargo-gnaw-tests",
+    crate = ":cargo-gnaw-lib",
+    edition = CARGO_GNAW_EDITION,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

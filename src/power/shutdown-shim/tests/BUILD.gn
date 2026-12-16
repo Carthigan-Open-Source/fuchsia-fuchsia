@@ -1,0 +1,26 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+
+# TODO(https://fxbug.dev/570694755): Remove this duplicate GN component target
+# once the GN-only test packages in `//src/sys/pkg/bin/omaha-client` and
+# `//src/sys/pkg/lib/omaha-client-fuchsia` migrate to Bazel.
+# LINT.IfChange
+# The shutdown shim runs from the ZBI in prod, so there isn't a
+# fuchsia_component target that exists yet that we can depend on. Let's define
+# one here so we can put the shim in our test package.
+fuchsia_component("shutdown_shim_component") {
+  manifest = "meta/shutdown-shim.cml"
+  component_name = "shutdown-shim"
+  deps = [ "..:bin" ]
+  testonly = true
+}
+
+# LINT.ThenChange(BUILD.bazel)
+
+group("tests") {
+  testonly = true
+  deps = []
+}

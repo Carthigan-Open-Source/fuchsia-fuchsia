@@ -1,0 +1,51 @@
+ffx component destroy
+ffx component list
+ffx component show
+ffx component storage copy
+ffx component storage list
+ffx component storage make-directory
+ffx config get
+ffx config set
+ffx debug symbol-index list
+ffx debug symbol-index add
+ffx debug symbol-index remove
+ffx debug symbol-index clean
+ffx doctor
+ffx emu console
+ffx emu list
+ffx emu screenshot
+ffx emu show
+ffx emu snapshot delete
+ffx emu snapshot list
+ffx emu snapshot load
+ffx emu snapshot save
+ffx emu start
+ffx emu stop
+ffx package file-hash
+ffx product download
+ffx product get-artifacts
+ffx product get-image-path
+ffx product lookup
+ffx log
+ffx repository create
+ffx repository publish
+ffx repository server start
+ffx repository server stop
+ffx session launch
+ffx session restart
+ffx target add
+ffx target bootloader boot
+ffx target flash
+ffx target list
+ffx target registry set
+ffx target registry watch
+ffx target remove
+ffx target repository register
+ffx target snapshot
+ffx target screenshot
+ffx target show
+ffx target status
+ffx target wait
+ffx test run
+ffx wlan client batch-config dump
+ffx wlan client batch-config restore

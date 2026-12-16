@@ -1,0 +1,82 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/sys/test_runners/gtest/default.shard.cml",
+        "syslog/client.shard.cml",
+        "vulkan/client.shard.cml",
+    ],
+    program: {
+        binary: "bin/vkext",
+    },
+    use: [
+        {
+            config: "fuchsia.gpu.test.GpuVendorId",
+            key: "gpu_vendor_id",
+            availability: "transitional",
+            type: "uint32",
+            default: 0,
+        },
+
+        // True if the GPU can import NV12 textures from sysmem.
+        {
+            config: "fuchsia.gpu.test.SupportSysmemYuv",
+            key: "support_sysmem_yuv",
+            availability: "transitional",
+            type: "bool",
+            default: false,
+        },
+
+        // True if the GPU can import YV12 textures from sysmem.
+        {
+            config: "fuchsia.gpu.test.SupportSysmemYv12",
+            key: "support_sysmem_yv12",
+            availability: "transitional",
+            type: "bool",
+            default: false,
+        },
+
+        // True if the GPU can import A2B10G10R10 textures from sysmem.
+        {
+            config: "fuchsia.gpu.test.SupportSysmemA2B10G10R10",
+            key: "support_sysmem_a2b10g10r10",
+            availability: "transitional",
+            type: "bool",
+            default: false,
+        },
+
+        // True if the GPU can import linear textures from sysmem and render to them.
+        {
+            config: "fuchsia.gpu.test.SupportSysmemRenderableLinear",
+            key: "support_sysmem_renderable_linear",
+            availability: "transitional",
+            type: "bool",
+            default: true,
+        },
+
+        // True if the GPU can import linear non-RGBA (e.g. R or RG) textures from sysmem.
+        {
+            config: "fuchsia.gpu.test.SupportSysmemLinearNonRGBA",
+            key: "support_sysmem_linear_nonrgba",
+            availability: "transitional",
+            type: "bool",
+            default: true,
+        },
+        {
+            config: "fuchsia.gpu.test.SupportProtectedMemory",
+            key: "support_protected_memory",
+            availability: "transitional",
+            type: "bool",
+            default: false,
+        },
+        {
+            config: "fuchsia.gpu.test.DisabledTestPattern",
+            key: "disabled_test_pattern",
+            availability: "transitional",
+            type: "string",
+            max_size: 1024,
+            default: "",
+        },
+    ],
+}

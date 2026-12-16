@@ -1,0 +1,70 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "offer.shard.cml",
+        "client.shard.cml",
+        "use.shard.cml",
+    ],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//sdk/lib/vulkan:__pkg__",
+        "//src/connectivity/policy/http-client:__pkg__",
+        "//src/media/audio/services/ffxdaemon:__pkg__",
+        "//src/power/testing/fake-powersensor:__pkg__",
+        "//src/starnix/modules/usbfs:__pkg__",
+    ],
+)
+
+cml_shard(
+    name = "offer.shard",
+    shard = "offer.shard.cml",
+    visibility = [
+        "//sdk/lib/driver_test_realm:__subpackages__",
+        "//src/starnix/tests:__pkg__",
+        "//src/sys/component_manager:__pkg__",
+        "//src/sys/pkg/lib/isolated-swd:__pkg__",
+    ],
+)
+
+cml_shard(
+    name = "use.shard",
+    shard = "use.shard.cml",
+    visibility = [
+        "//src/camera/bin/device:__pkg__",
+        "//src/connectivity/bluetooth/tools/bt-snoop:__pkg__",
+        "//src/media/audio/audio_core/test/api:__pkg__",
+        "//src/media/audio/services/device_registry:__pkg__",
+        "//src/settings/service:__pkg__",
+        "//src/ui/examples/flatland-rainbow:__pkg__",
+        "//src/ui/examples/screen_recording:__pkg__",
+        "//src/ui/examples/simplest-app-flatland:__pkg__",
+        "//src/ui/lib/input_pipeline:__pkg__",
+        "//src/ui/testing/input_helper:__pkg__",
+        "//src/virtualization/bin/vmm/device:__subpackages__",
+    ],
+)
+
+cml_shard(
+    name = "client.shard",
+    includes = [
+        ":offer.shard",
+        ":use.shard",
+    ],
+    shard = "client.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+# Expose the .api file to the definition of the library.
+exports_files(
+    ["trace.api"],
+    visibility = [
+        "//zircon/system/ulib/trace:__pkg__",
+    ],
+)

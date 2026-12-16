@@ -1,0 +1,100 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "tpm-lpc-dml",
+    dml = "meta/tpm-lpc.dml",
+    driver_name = "tpm-lpc",
+)
+
+driver_bind_bytecode(
+    name = "tpm-lpc_bind",
+    bind_output = "tpm-lpc.bindbc",
+    dml = ":tpm-lpc-dml",
+    deps = ["//src/devices/bind/fuchsia.acpi"],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "fuchsia_driver",
+    srcs = [
+        "tpm-lpc.cc",
+        "tpm-lpc.h",
+    ],
+    output_name = "tpm-lpc",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "tpm-lpc-driver",
+    component_name = "tpm-lpc",
+    dml = ":tpm-lpc-dml",
+    visibility = ["//src/devices/tpm:__pkg__"],
+    deps = [
+        ":fuchsia_driver",
+        ":tpm-lpc_bind",
+    ],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "tpm-lpc-unit-tests",
+    srcs = [
+        "tpm-lpc.cc",
+        "tpm-lpc.h",
+        "unit-tests.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/acpi/mock:mock-acpi",
+        "//src/devices/lib/driver",
+        "//src/devices/testing/fake-mmio-reg",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "tpm-lpc-tests",
+    unit_tests = [":tpm-lpc-unit-tests"],
+)

@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "minfs-allocator-unit",
+    srcs = ["allocator_test.cc"],
+    # allocator_test.cc unguardedly includes <lib/zx/vmo.h> and Fuchsia-only
+    # block_client headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/bitmap",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "minfs-allocator-test",
+    binary = ":minfs-allocator-unit",
+)
+
+fx_package(
+    name = "minfs-allocator-tests.package",
+    package_name = "minfs-allocator-tests",
+    testonly = True,
+    test_components = [":minfs-allocator-test"],
+)
+
+fx_test(
+    name = "minfs-allocator-tests",
+    package = ":minfs-allocator-tests.package",
+)

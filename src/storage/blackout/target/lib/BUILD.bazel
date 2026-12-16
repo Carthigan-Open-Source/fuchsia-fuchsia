@@ -1,0 +1,51 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "blackout-target",
+    srcs = [
+        "src/lib.rs",
+        "src/random_op.rs",
+        "src/static_tree.rs",
+    ],
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    visibility = [
+        "//src/storage/blackout/target/blackout-integration:__pkg__",
+        "//src/storage/blackout/target/blobfs-checkerboard:__pkg__",
+        "//src/storage/blackout/target/fs-tree:__pkg__",
+        "//src/storage/blackout/target/fvm-minfs-random-op:__pkg__",
+        "//src/storage/blackout/target/fxfs-random-op:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.storage.partitions:fuchsia.storage.partitions_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/storage/blackout/fidl/fuchsia.blackout.test:fuchsia.blackout.test_rust",
+        "//src/storage/lib/block_matcher",
+        "//src/storage/lib/fs_management/rust:fs_management",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+rustc_test(
+    name = "blackout-target_test",
+    crate = ":blackout-target",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/lib/ramdevice_client/rust:ramdevice_client",
+    ],
+)

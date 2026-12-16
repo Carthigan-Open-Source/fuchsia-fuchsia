@@ -1,0 +1,47 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-canvas",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        default_dispatcher_scheduler_role: "fuchsia.graphics.display.drivers.aml-canvas.device",
+    },
+    capabilities: [
+        {
+            service: "fuchsia.hardware.amlogiccanvas.Service",
+            constraints: {
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+            },
+        },
+        {
+            driver_config: "fuchsia.hardware.amlogiccanvas.Metadata",
+            properties: {
+                consumers: {
+                    type: "vector",
+                    element: { ref: "fuchsia.hardware.amlogiccanvas.Service/constraints" },
+                    max_count: "MAX",
+                },
+            },
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,canvas" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.amlogiccanvas.Service",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,181 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/// Coordinates userspace memory management under memory pressure by delivering
+/// kill signals to Starnix containers so they can terminate lower-importance
+/// processes and reclaim memory.
+///
+/// The typical usage is:
+///  - A central memory coordinator serves [`Coordinator`], monitors system-wide
+///    memory pressure and kernel memory telemetry, and decides when memory
+///    reclamation is required.
+///  - Starnix containers implement [`KillTarget`] and register a client end
+///    with [`Coordinator.RegisterKillTarget`].
+///  - When memory pressure rises, the coordinator sends a [`KillSignal`]
+///    sequentially across registered [`KillTarget`]s until one reclaims a
+///    process (rather than broadcasting to every target), conveying the minimum
+///    OOM score threshold of eligible processes, an optional expiration
+///    deadline, and a [`TelemetrySnapshot`].
+///  - When queried, a target selects and terminates an eligible process under
+///    its management to free memory, returning a [`ReclaimResult`] once
+///    reclamation completes.
+@available(added=HEAD)
+library fuchsia.starnix.lmk;
+
+using fuchsia.kernel;
+using zx;
+
+/// Minimum OOM score threshold for low-memory reclamation, covering the
+/// kill-eligible range `0..=1000` (negative OOM scores denote unkillable
+/// processes and are never matched).
+///
+/// Higher values denote lower-importance, more reclaimable processes. A
+/// [`KillTarget`] considers processes whose OOM score is greater than or equal
+/// to this threshold eligible for termination; values above
+/// [`MAX_KILL_PRIORITY`] match no processes.
+alias KillPriority = uint16;
+
+/// Default minimum OOM score threshold used when [`KillSignal.priority`] is
+/// absent, targeting only the lowest-importance cached processes.
+const DEFAULT_KILL_PRIORITY KillPriority = 900;
+
+/// Maximum kill-eligible OOM score assignable to a process (`0..=1000`).
+const MAX_KILL_PRIORITY KillPriority = 1000;
+
+/// Maximum byte length of the optional diagnostic name passed to
+/// [`Coordinator.RegisterKillTarget`].
+const MAX_TARGET_NAME_LENGTH uint32 = 128;
+
+/// Snapshot of Fuchsia kernel memory, compression, refault, and stall
+/// telemetry captured at trigger time.
+///
+/// Rate and fraction fields are normalized over the coordinator's recent
+/// telemetry sampling window (the elapsed interval between consecutive
+/// coordinator samples) so consumers can interpret them without knowing the
+/// window duration.
+///
+/// Peers receiving a [`TelemetrySnapshot`] (such as [`KillTarget`] or [`Debug`]
+/// servers) may disconnect by closing the channel (for example, with
+/// `ZX_ERR_INVALID_ARGS`) if any field is invalid.
+type TelemetrySnapshot = table {
+    /// Whole-system kernel memory statistics. Treated as unavailable if absent.
+    1: memory_stats fuchsia.kernel.MemoryStats;
+    /// Kernel memory compression statistics. Treated as unavailable if absent.
+    2: memory_stats_compression fuchsia.kernel.MemoryStatsCompression;
+    /// Combined pager and short-lived decompression refault rate in
+    /// bytes/second measured over the coordinator's recent sampling window,
+    /// where short-lived decompressions count compressed pages decompressed
+    /// within a short coordinator-defined lifetime threshold after compression.
+    /// Must be finite and `>= 0.0` when present; treated as `0.0` if absent.
+    3: page_refault_bytes_per_second float32;
+    /// Fraction of the coordinator's recent sampling window spent in SOME
+    /// memory stall. Must be finite and in `0.0..=1.0` when present; treated as
+    /// `0.0` if absent.
+    4: memory_stalls_some_rate float32;
+    /// Fraction of the coordinator's recent sampling window spent in FULL
+    /// memory stall. Must be finite and in `0.0..=1.0` when present; treated as
+    /// `0.0` if absent.
+    5: memory_stalls_full_rate float32;
+};
+
+/// Reclamation directive emitted by the low-memory coordinator.
+type KillSignal = table {
+    /// Minimum OOM score threshold of processes eligible for reclamation
+    /// (`0..=1000`; values above [`MAX_KILL_PRIORITY`] match no processes).
+    /// Optional; if absent, defaults to [`DEFAULT_KILL_PRIORITY`].
+    1: priority KillPriority;
+    /// System memory, compression, refault, and stall telemetry at trigger
+    /// time. Optional; if absent, treated as an empty [`TelemetrySnapshot`]
+    /// (unavailable kernel stats and `0.0` rates).
+    2: telemetry TelemetrySnapshot;
+    /// Optional expiration deadline on the Zircon monotonic timeline.
+    ///
+    /// If absent, the request does not expire. If the monotonic clock has
+    /// reached or passed `deadline` before reclamation executes, the
+    /// [`KillTarget`] must skip terminating any process and return
+    /// `killed_count: 0`, `freed_anonymous_bytes: 0`, and
+    /// `candidates_exhausted: false`.
+    3: deadline zx.InstantMono;
+};
+
+/// Summary of memory reclamation performed in response to a [`KillSignal`].
+type ReclaimResult = table {
+    /// Number of processes killed and reclaimed. Defaults to `0` if absent.
+    1: killed_count uint32;
+    /// Total private anonymous bytes reclaimed. Defaults to `0` if absent.
+    2: freed_anonymous_bytes uint64;
+    /// True only when `killed_count` is `0` and no killable candidates remain
+    /// with an OOM score at or above [`KillSignal.priority`]. Defaults to
+    /// `false` if absent.
+    3: candidates_exhausted bool;
+};
+
+/// Error returned by [`Coordinator.RegisterKillTarget`].
+type RegisterError = flexible enum : uint32 {
+    /// The registration request omitted the required `target` client end.
+    MISSING_TARGET = 1;
+};
+
+/// Registry through which Starnix containers subscribe to receive low-memory
+/// reclamation signals from the central memory coordinator.
+@discoverable
+open protocol Coordinator {
+    /// Registers a kill target with the coordinator.
+    ///
+    /// The coordinator monitors `ZX_CHANNEL_PEER_CLOSED` on `target` (not on
+    /// `Coordinator`) and automatically unregisters the target when `target`
+    /// closes. Returns [`RegisterError.MISSING_TARGET`] if `target` is absent.
+    ///
+    /// `name` is optional and used strictly for diagnostics and logging; it is
+    /// never used to deduplicate or replace other registered targets.
+    flexible RegisterKillTarget(resource table {
+        /// Optional diagnostic label for logging and debugging.
+        1: name string:MAX_TARGET_NAME_LENGTH;
+        /// Client end of the container's [`KillTarget`] implementation.
+        /// Required.
+        2: target client_end:KillTarget;
+    }) -> () error RegisterError;
+};
+
+/// Target interface implemented by Starnix containers to accept low-memory kill
+/// signals and reclaim memory from eligible lower-importance processes under
+/// their management.
+open protocol KillTarget {
+    /// Requests reclamation of a single eligible process (typically returning
+    /// `killed_count` of `0` or `1`) whose OOM score is at or above
+    /// [`KillSignal.priority`], returning once its memory has been reclaimed.
+    ///
+    /// The coordinator queries registered targets sequentially until one
+    /// reclaims a process. Because a prior call may time out or race with
+    /// [`Debug.TriggerKill`], overlapping `Reclaim` requests may arrive on the
+    /// same channel; implementations should serialize or safely handle
+    /// concurrent calls and honor [`KillSignal.deadline`] to avoid acting on
+    /// expired requests.
+    ///
+    /// Implementations may close the channel (for example, with
+    /// `ZX_ERR_INVALID_ARGS`) if [`KillSignal.telemetry`] contains invalid
+    /// values.
+    flexible Reclaim(KillSignal) -> (ReclaimResult);
+};
+
+/// Internal test and debug trigger interface for conformance and integration
+/// tests.
+@discoverable
+open protocol Debug {
+    /// Dispatches [`KillSignal`] sequentially across registered [`KillTarget`]s
+    /// until one reclaims a process. Still dispatches even when automatic LMK
+    /// monitoring is disabled.
+    ///
+    /// The server may apply or tighten [`KillSignal.deadline`] on each
+    /// forwarded target call. If [`KillSignal.deadline`] elapses before
+    /// reclamation completes, reclamation stops and the method returns
+    /// `killed_count: 0`, `freed_anonymous_bytes: 0`, and
+    /// `candidates_exhausted: false`, skipping any remaining targets.
+    ///
+    /// When no targets are registered, returns `killed_count: 0`,
+    /// `freed_anonymous_bytes: 0`, and `candidates_exhausted: false`. The
+    /// server may close the channel (for example, with `ZX_ERR_INVALID_ARGS`)
+    /// if [`KillSignal.telemetry`] contains invalid values.
+    flexible TriggerKill(KillSignal) -> (ReclaimResult);
+};

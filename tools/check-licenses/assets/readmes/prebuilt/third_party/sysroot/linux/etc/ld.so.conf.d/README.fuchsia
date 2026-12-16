@@ -1,0 +1,8 @@
+Name: sysroot linux etc ld.so.conf.d
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/sysroot/linux
+Version: git_revision:1d35e3be9be587ed0de81ea4208be7cc01a7748c
+Revision: 1d35e3be9be587ed0de81ea4208be7cc01a7748c
+Security Critical: no
+
+Description:
+  Linux sysroot ld.so.conf.d configuration files.

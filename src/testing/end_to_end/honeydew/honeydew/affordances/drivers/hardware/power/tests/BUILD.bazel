@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(unit_tests)
+host_py_test(
+    name = "unit_tests",
+    testonly = True,
+    srcs = ["unit_tests.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:unit_tests)

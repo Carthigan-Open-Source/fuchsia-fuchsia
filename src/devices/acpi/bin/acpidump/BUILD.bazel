@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "src",
+    srcs = ["acpidump.cc"],
+    hdrs = ["acpidump.h"],
+    implementation_deps = [
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/zircon/lib/zircon",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/lib/cmdline",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# GN places this legacy Zircon binary under $root_out_dir/zircon-migrated.
+# @bazel2gn:raw_attribute:output_dir = "$root_out_dir/zircon-migrated"
+fx_cc_binary(
+    name = "acpidump",
+    srcs = ["main.cc"],
+    gn_output_name = "acpidump",
+    visibility = ["//visibility:private"],
+    deps = [":src"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["acpidump_test.cc"],
+    deps = [
+        ":src",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "acpidump-test-bootfs-test",
+    binary = ":test",
+    test_name = "acpidump-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

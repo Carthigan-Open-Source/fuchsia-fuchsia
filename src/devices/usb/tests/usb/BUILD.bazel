@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "usb",
+    srcs = ["usb-test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.tester:fuchsia.hardware.usb.tester_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "usb-bootfs-test",
+    binary = ":usb",
+    test_name = "usb-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

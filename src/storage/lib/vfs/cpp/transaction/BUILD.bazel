@@ -1,0 +1,116 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "transaction",
+    srcs = [
+        "buffered_operations_builder.cc",
+        "transaction_handler.cc",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "device_transaction_handler.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    hdrs = [
+        "buffered_operations_builder.h",
+        "transaction_handler.h",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "device_transaction_handler.h",
+        ],
+        "//conditions:default": [],
+    }),
+    implementation_deps = select({
+        "@platforms//os:fuchsia": [
+            "//src/storage/lib/trace:cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//src/storage:__subpackages__"],
+    deps = [
+        "//src/storage/lib/buffer",
+        "//src/storage/lib/operation",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//src/storage/lib/block_client/cpp:interface",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_test_binary(
+    name = "fs-transaction-test",
+    srcs = [
+        "buffered_operations_builder_test.cc",
+        "device_transaction_handler_test.cc",
+    ],
+    gn_output_name = "fs_transaction_test",
+    # Uses unguarded Zircon headers and Fuchsia-only block_client/zx deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":transaction",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/lib/block_client/cpp:fake_device",
+        "//src/storage/lib/block_client/cpp:interface",
+        "//src/storage/lib/buffer",
+        "//src/storage/lib/operation",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fs_transaction_test_packaged",
+    testonly = True,
+    binary = ":fs-transaction-test",
+    binary_name = "fs_transaction_test",
+    install_root = "test/",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component_manifest(
+    name = "fs-transaction-tests-manifest",
+    testonly = True,
+    component_name = "fs-transaction-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/fs_transaction_tests.cml",
+)
+
+fx_test_component(
+    name = "fs-transaction-tests-component",
+    compiled_manifest = ":fs-transaction-tests-manifest",
+    deps = [":fs_transaction_test_packaged"],
+)
+
+fx_package(
+    name = "fs-transaction-tests-pkg",
+    package_name = "fs-transaction-tests",
+    testonly = True,
+    test_components = [":fs-transaction-tests-component"],
+)
+
+fx_test(
+    name = "fs-transaction-tests",
+    package = ":fs-transaction-tests-pkg",
+)

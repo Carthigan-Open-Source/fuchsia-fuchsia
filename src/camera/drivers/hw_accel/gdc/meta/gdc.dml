@@ -1,0 +1,23 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "gdc",
+    program: {
+        colocate: "true",
+        compat: "driver/gdc.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        {
+            name: "camera-sensor",
+            primary: true,
+            bind: { compat: "fuchsia,camera-sensor2" },
+        },
+        {
+            name: "pdev",
+            bind: { compat: "arm,mali-gdc" },
+        },
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+}

@@ -1,0 +1,12 @@
+set noparent
+
+# Because we 'set noparent' to avoid inheriting all WLAN owners, re-include
+# the global /OWNERS per-file rules. In /OWNERS, "**/BUILD.*" only matches
+# subdirectories, so explicitly match top-level build files here as well.
+include /OWNERS
+per-file BUILD.gn,BUILD.bazel = file:/build/bazel/BAZEL_MIGRATION_OWNERS
+per-file BUILD.gn,BUILD.bazel = file:/build/GIT_CLONE_FUCHSIA_OWNERS
+
+gabbyjackson@google.com
+mnck@google.com
+swiggett@google.com

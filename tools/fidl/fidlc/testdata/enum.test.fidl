@@ -1,0 +1,51 @@
+library test.enum;
+
+type MyStrictEnum = strict enum : uint32 {
+    FOO = 1;
+    BAR = 2;
+};
+
+type MyFlexibleEnum = flexible enum : uint32 {
+    FOO = 1;
+    BAR = 2;
+};
+
+type MyFlexibleEnumWithCustomUnknown = flexible enum : uint32 {
+    FOO = 1;
+    BAR = 2;
+    @unknown
+    CUSTOM_UNKNOWN = 3;
+};
+
+type MyEmptyFlexibleEnum = flexible enum : uint32 {};
+
+type MyStrictUint8Enum = strict enum : uint8 {
+    ZERO = 0;
+    MAX_VAL = 255;
+};
+
+type MyFlexibleUint16Enum = flexible enum : uint16 {
+    LOW = 1;
+    HIGH = 0x1000;
+};
+
+type MyStrictUint64Enum = strict enum : uint64 {
+    SMALL = 1;
+    LARGE = 0x8000000000000000;
+};
+
+type MyStrictInt8Enum = strict enum : int8 {
+    NEG = -1;
+    POS = 1;
+};
+
+type MyFlexibleInt16Enum = flexible enum : int16 {
+    NEG = -100;
+    ZERO = 0;
+    POS = 100;
+};
+
+type MyStrictInt64Enum = strict enum : int64 {
+    MIN_VAL = -1000000000000;
+    MAX_VAL = 1000000000000;
+};

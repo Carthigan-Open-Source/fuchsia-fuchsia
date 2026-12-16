@@ -1,0 +1,20 @@
+Name: Mesa
+URL: https://gitlab.freedesktop.org/mesa/mesa
+Original URL: https://www.mesa3d.org/
+Version: gitlab/mesa-25.3.4
+Revision: 23e3445940104465152dcfc1d5952d09d3ba7b37
+Security Critical: yes
+
+License: Apache-2.0, BSD-2-Clause, BSD-2-Clause-NetBSD, BSD-3-Clause, BSL-1.0, HPND, ICU, ISC, MIT, MIT-0, MIT-Khronos-old, Unlicense
+License File: src/CREDITS.fuchsia
+License File: src/src/imgui/LICENSE.txt
+License File: src/src/vulkan/runtime/radix_sort/LICENSE
+License File: src/src/vulkan/screenshot-layer/LICENSE.txt
+Non-License File: src/docs/license.rst
+Non-License File: src/src/mesa/glapi/glapi/gen/license.py
+
+Description:
+  The Mesa3D graphics library.
+
+Local Modifications:
+  extensive, repo is under active development.

@@ -1,0 +1,168 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use crate::errors::ParseError;
+use crate::{Host, UrlParts};
+
+pub const SCHEME: &str = "fuchsia-pkg";
+
+/// A URL locating a Fuchsia package repository.
+/// Has the form "fuchsia-pkg://<repository>", where "repository" is a valid hostname.
+/// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url?hl=en#repository
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepositoryUrl {
+    host: Host,
+}
+
+impl RepositoryUrl {
+    /// Returns an error if the provided hostname does not comply with the package URL spec:
+    /// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url#repository
+    pub fn parse_host(host: String) -> Result<Self, ParseError> {
+        Ok(Self { host: Host::parse(host)? })
+    }
+
+    /// Parse a "fuchsia-pkg://" URL that locates a package repository.
+    pub fn parse(url: &str) -> Result<Self, ParseError> {
+        let UrlParts { scheme, host, path, hash, resource, .. } = UrlParts::parse(url)?;
+        let repo = Self::from_parts(scheme, host)?;
+        if path.is_some() {
+            return Err(ParseError::ExtraPathSegments);
+        }
+        if hash.is_some() {
+            return Err(ParseError::CannotContainHash);
+        }
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
+        }
+        Ok(repo)
+    }
+
+    /// Creates a `RepositoryUrl` from the scheme and host of a parsed URL, checking the scheme
+    /// before the host.
+    pub(crate) fn from_parts(scheme: Option<&str>, host: Option<Host>) -> Result<Self, ParseError> {
+        if scheme.ok_or(ParseError::MissingScheme)? != SCHEME {
+            return Err(ParseError::InvalidScheme);
+        }
+
+        Ok(Self { host: host.ok_or(ParseError::MissingHost)? })
+    }
+
+    /// The hostname of the URL.
+    pub fn host(&self) -> &str {
+        self.host.as_ref()
+    }
+
+    /// Consumes the URL and returns the hostname.
+    pub fn into_host(self) -> String {
+        self.host.into()
+    }
+}
+
+impl std::str::FromStr for RepositoryUrl {
+    type Err = ParseError;
+
+    fn from_str(url: &str) -> Result<Self, Self::Err> {
+        Self::parse(url)
+    }
+}
+
+impl std::convert::TryFrom<&str> for RepositoryUrl {
+    type Error = ParseError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl std::fmt::Display for RepositoryUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}://{}", SCHEME, self.host.as_ref())
+    }
+}
+
+impl serde::Serialize for RepositoryUrl {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        self.to_string().serialize(ser)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RepositoryUrl {
+    fn deserialize<D>(de: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let url = String::deserialize(de)?;
+        Ok(Self::parse(&url).map_err(|err| serde::de::Error::custom(err))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::PackagePathSegmentError;
+    use crate::test::assert_parse_err;
+    use std::convert::TryFrom as _;
+
+    #[test]
+    fn parse_err() {
+        assert_parse_err!(
+            RepositoryUrl,
+            [
+                ("example.org", ParseError::MissingScheme),
+                ("fuchsia-boot://example.org", ParseError::InvalidScheme),
+                ("fuchsia-pkg://", ParseError::MissingHost),
+                ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://-example.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://example-.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://xn--", ParseError::InvalidHost),
+                ("fuchsia-pkg://example.org/path", ParseError::ExtraPathSegments),
+                (
+                    "fuchsia-pkg://example.org//",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
+                ),
+                (
+                    "fuchsia-pkg://example.org?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::CannotContainHash,
+                ),
+                ("fuchsia-pkg://example.org#resource", ParseError::CannotContainResource),
+                ("fuchsia-pkg://example.org/#resource", ParseError::CannotContainResource),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_ok() {
+        for (url, host, display) in [
+            ("fuchsia-pkg://example.org", "example.org", "fuchsia-pkg://example.org"),
+            ("fuchsia-pkg://example.org/", "example.org", "fuchsia-pkg://example.org"),
+            ("fuchsia-pkg://example", "example", "fuchsia-pkg://example"),
+            ("fuchsia-pkg://xn--99999", "xn--99999", "fuchsia-pkg://xn--99999"),
+        ] {
+            // Creation
+            assert_eq!(RepositoryUrl::parse(url).unwrap().host(), host, "the url {:?}", url);
+            assert_eq!(url.parse::<RepositoryUrl>().unwrap().host(), host, "the url {:?}", url);
+            assert_eq!(RepositoryUrl::try_from(url).unwrap().host(), host, "the url {:?}", url);
+            assert_eq!(
+                serde_json::from_str::<RepositoryUrl>(&format!("\"{url}\"")).unwrap().host(),
+                host,
+                "the url {:?}",
+                url
+            );
+
+            // Stringification
+            assert_eq!(
+                RepositoryUrl::parse(url).unwrap().to_string(),
+                display,
+                "the url {:?}",
+                url
+            );
+            assert_eq!(
+                serde_json::to_string(&RepositoryUrl::parse(url).unwrap()).unwrap(),
+                format!("\"{display}\""),
+                "the url {:?}",
+                url
+            );
+        }
+    }
+}

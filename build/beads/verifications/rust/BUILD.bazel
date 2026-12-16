@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_cdylib.bzl", "rustc_cdylib")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "beads_rust_example_lib",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+)
+
+rustc_binary(
+    name = "beads_rust_example_bin",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    visibility = ["//build/beads/verifications:__pkg__"],
+    deps = [":beads_rust_example_lib"],
+)
+
+build_flags(
+    name = "beads_rust_linker_args_build_flags",
+    rustflags = [
+        "-Clink-arg=-Wl,--build-id=md5",
+        "-Clink-arg=-Wl,--hash-style=sysv",
+    ],
+)
+
+rustc_binary(
+    name = "beads_rust_example_bin_with_linker_args",
+    srcs = ["src/main.rs"],
+    build_flags = [":beads_rust_linker_args_build_flags"],
+    edition = "2024",
+    visibility = ["//build/beads/verifications:__pkg__"],
+    deps = [":beads_rust_example_lib"],
+)
+
+rustc_library(
+    name = "beads_rust_no_werror_lib",
+    srcs = ["src/lib.rs"],
+    disable_build_flags = ["//build/config:werror"],
+    edition = "2024",
+)
+
+rustc_staticlib(
+    name = "beads_rust_example_staticlib",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    deps = [":beads_rust_example_lib"],
+)
+
+rustc_cdylib(
+    name = "beads_rust_example_cdylib",
+    srcs = ["src/cdylib.rs"],
+    edition = "2024",
+    visibility = ["//build/beads/verifications:__pkg__"],
+    deps = [":beads_rust_example_lib"],
+)
+
+rustc_binary(
+    name = "beads_rust_no_inst_bin",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    deps = [":beads_rust_example_lib"],
+)

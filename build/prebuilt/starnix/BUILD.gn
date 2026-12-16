@@ -1,0 +1,35 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+cipd_prebuilt_license("linux_amd64_license") {
+  public_package_name = "Linux Debian Image"
+  paths = [ "//prebuilt/starnix/linux-amd64/LICENSE" ]
+}
+
+cipd_prebuilt("linux_amd64") {
+  applicable_licenses = [ ":linux_amd64_license" ]
+  paths = [ "//prebuilt/starnix/linux-amd64/amd64_system.img" ]
+}
+
+cipd_prebuilt_license("linux_arm64_license") {
+  public_package_name = "Linux Debian Image"
+  paths = [ "//prebuilt/starnix/linux-arm64/LICENSE" ]
+}
+
+cipd_prebuilt("linux_arm64") {
+  applicable_licenses = [ ":linux_arm64_license" ]
+  paths = [ "//prebuilt/starnix/linux-arm64/arm64_system.img" ]
+}
+
+cipd_prebuilt_license("linux_riscv64_license") {
+  public_package_name = "Linux Debian Image"
+  paths = [ "//prebuilt/starnix/linux-riscv64/LICENSE" ]
+}
+
+cipd_prebuilt("linux_riscv64") {
+  applicable_licenses = [ ":linux_riscv64_license" ]
+  paths = [ "//prebuilt/starnix/linux-riscv64/riscv64_system.img" ]
+}

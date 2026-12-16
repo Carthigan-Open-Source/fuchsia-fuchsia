@@ -1,0 +1,22 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.hardware.clock.measure",
+    srcs = [
+        "measure.fidl",
+    ],
+    visibility = [
+        "//src/devices/clock/bin/clock:__pkg__",
+        "//src/devices/clock/drivers/amlogic-clk:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//zircon/vdso/zx",
+    ],
+)

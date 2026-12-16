@@ -1,0 +1,148 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "goldfish-dml",
+    dml = "meta/goldfish.dml",
+    driver_name = "goldfish",
+)
+
+driver_bind_bytecode(
+    name = "goldfish-bind",
+    dml = ":goldfish-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "pipe_connection.cc",
+        "pipe_device.cc",
+    ],
+    hdrs = [
+        "pipe_connection.h",
+        "pipe_device.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//src/devices/lib/goldfish/pipe_headers",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
+        "//sdk/fidl/fuchsia.hardware.goldfish.pipe:fuchsia.hardware.goldfish.pipe_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/lib/dma-buffer",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "goldfish_driver-driver",
+    srcs = [
+        "pipe_driver.cc",
+        "pipe_driver.h",
+    ],
+    output_name = "goldfish",
+    deps = [
+        ":common",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "goldfish_driver",
+    component_name = "goldfish",
+    dml = ":goldfish-dml",
+    visibility = [
+        "//src/graphics/bundles:__pkg__",
+        "//src/graphics/drivers/misc:__pkg__",
+    ],
+    deps = [
+        ":goldfish-bind",
+        ":goldfish_driver-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "goldfish",
+    archive = "@gn_targets//src/graphics/drivers/misc/goldfish:goldfish",
+    drivers = [
+        "meta/goldfish.cm",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "goldfish-pipe-device-test",
+    srcs = ["pipe_device_test.cc"],
+    build_flags = ["//build/config:all_source"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.goldfish.pipe:fuchsia.hardware.goldfish.pipe_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp_testing",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/acpi/mock:mock-acpi",
+        "//src/devices/testing/fake-bti",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/mmio-ptr",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "goldfish-pipe-device-test-package",
+    package_name = "goldfish-pipe-device-test",
+    max_log_severity = "ERROR",
+    # GN only includes this test package in `group("tests")` on x64.
+    # @bazel2gn:skip
+    target_compatible_with = select({
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    unit_tests = [":goldfish-pipe-device-test"],
+)

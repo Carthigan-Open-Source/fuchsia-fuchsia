@@ -1,0 +1,17 @@
+Name: rules_license+
+URL: https://github.com/bazelbuild/rules_license
+Version: 1.0.0
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+Non-License File: rules/check_licenses_shim.bzl
+Non-License File: rules/gather_licenses_info.bzl
+Non-License File: rules/license.bzl
+Non-License File: rules/license_impl.bzl
+Non-License File: rules/license_kind.bzl
+Non-License File: rules/licenses_core.bzl
+Non-License File: sample_reports/licenses_used.bzl
+
+Description:
+  License declaration rules for Bazel.

@@ -1,0 +1,28 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "xhci",
+    include: [ "//src/devices/usb/drivers/xhci/meta/xhci-common.shard.cml" ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "generic-xhci" },
+        },
+        {
+            name: "xhci",
+            service: "fuchsia.hardware.usb.phy.Service",
+            availability: "optional",
+        },
+
+        // The interrupt controller providing the interrupt. Including this parent enables composite
+        // binding and ensures the interrupt controller starts before xhci.
+        {
+            name: "interrupt-controller-0",
+            availability: "optional",
+            bind: { node_name: "interrupt-controller-0" },
+        },
+    ],
+}

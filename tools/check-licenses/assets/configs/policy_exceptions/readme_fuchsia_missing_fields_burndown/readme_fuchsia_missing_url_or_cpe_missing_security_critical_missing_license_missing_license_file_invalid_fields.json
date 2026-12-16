@@ -1,0 +1,18 @@
+{
+    "policy_exceptions": {
+        "ReadmeFuchsiaNeedsUpdate": [
+            {
+                "bug": "b/585200385",
+                "description": "Legacy README.fuchsia files missing required fields; tracked for cleanup.",
+                "paths": [
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/zlib",
+                    "third_party/mesa",
+                    "third_party/ogg",
+                    "tools/check-licenses/assets/readmes/prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/zlib",
+                    "tools/check-licenses/assets/readmes/third_party/mesa",
+                    "tools/check-licenses/assets/readmes/third_party/ogg"
+                ]
+            }
+        ]
+    }
+}

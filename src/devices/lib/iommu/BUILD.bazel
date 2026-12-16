@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "iommu-x86",
+    srcs = ["iommu-x86.cc"],
+    hdrs = ["iommu-x86.h"],
+    implementation_deps = ["//src/zircon/lib/zircon"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/board/drivers/x86:__pkg__"],
+    deps = [
+        ":iommu",
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//src/lib/ddk",
+        "//third_party/acpica",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "iommu-arm",
+    srcs = [
+        "iommu-arm.cc",
+        "iommu-arm.h",
+    ],
+    implementation_deps = ["//zircon/system/ulib/zx"],
+    visibility = ["//visibility:private"],
+    deps = [":iommu"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "iommu",
+    hdrs = ["iommu.h"],
+    visibility = [
+        "//src/devices/board/drivers/x86:__pkg__",
+        "//src/devices/board/lib/acpi:__pkg__",
+    ],
+    deps = ["//zircon/system/ulib/zx"],
+    alwayslink = True,
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "iommu-test",
+    srcs = ["iommu-x86-test.cc"],
+    deps = [
+        ":iommu-x86",
+        "//src/devices/testing/no_ddk",
+        "//src/lib/ddk",
+        "//third_party/acpica",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "iommu-bootfs-test",
+    binary = ":iommu-test",
+    test_name = "iommu-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

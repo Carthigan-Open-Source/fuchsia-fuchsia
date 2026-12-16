@@ -1,0 +1,162 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+        "g12b-clk.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
+    children: [
+        {
+            name: "audio-controller-ff642000",
+            url: "fuchsia-pkg://fuchsia.com/aml-g12-composite#meta/aml-g12-composite.cm",
+            compatible: "amlogic,audio-controller",
+        },
+    ],
+    offer: [
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            from: "#clock-controller-ff63c000",
+            to: "#audio-controller-ff642000",
+        },
+        {
+            name: "clock-gate",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#audio-controller-ff642000",
+            constraints: { clock_id: "g12b_clk.AUDIO" },
+        },
+        {
+            name: "clock-pll",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#audio-controller-ff642000",
+            constraints: { clock_id: "g12b_clk.HIFI_PLL" },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#audio-controller-ff642000",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOX_11",
+                                call: {
+                                    pin_config: {
+                                        function: 1,
+                                        drive_strength_ua: 3000,
+                                    },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOX_10",
+                                call: {
+                                    pin_config: {
+                                        function: 1,
+                                        drive_strength_ua: 3000,
+                                    },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOX_9",
+                                call: {
+                                    pin_config: {
+                                        function: 1,
+                                        drive_strength_ua: 3000,
+                                    },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOX_8",
+                                call: {
+                                    pin_config: { function: 2 },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOA_1",
+                                call: {
+                                    pin_config: {
+                                        function: "a311d_gpio.GPIOA_1_TDMB_SCLK_FN",
+                                        drive_strength_ua: 3000,
+                                    },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOA_2",
+                                call: {
+                                    pin_config: {
+                                        function: "a311d_gpio.GPIOA_2_TDMB_FS_FN",
+                                        drive_strength_ua: 3000,
+                                    },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOA_3",
+                                call: {
+                                    pin_config: {
+                                        function: "a311d_gpio.GPIOA_3_TDMB_D0_FN",
+                                        drive_strength_ua: 3000,
+                                    },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOA_4",
+                                call: {
+                                    pin_config: { function: 2 },
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            name: "gpio-tdm-a-sclk",
+            service: "fuchsia.hardware.gpio.Service",
+            from: "#gpio-controller-ff634400",
+            to: "#audio-controller-ff642000",
+            constraints: {
+                pin: "a311d_gpio.GPIOX_11",
+                name: "gpio-tdm-a-sclk",
+            },
+        },
+        {
+            name: "gpio-tdm-b-sclk",
+            service: "fuchsia.hardware.gpio.Service",
+            from: "#gpio-controller-ff634400",
+            to: "#audio-controller-ff642000",
+            constraints: {
+                pin: "a311d_gpio.GPIOA_1",
+                name: "gpio-tdm-b-sclk",
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#audio-controller-ff642000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "audio",
+                        address: "a311d_hw.EE_AUDIO_BASE",
+                        size: "a311d_hw.EE_AUDIO_LENGTH",
+                    },
+                ],
+                btis: [
+                    {
+                        name: "audio",
+                        id: "vim3_bti.AUDIO",
+                    },
+                ],
+            },
+        },
+    ],
+}

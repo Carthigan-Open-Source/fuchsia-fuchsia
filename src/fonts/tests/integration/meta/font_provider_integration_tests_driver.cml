@@ -1,0 +1,56 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/sys/test_runners/rust/default.shard.cml",
+        "inspect/offer.shard.cml",
+        "sys/component/realm_builder.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        binary: "bin/font_provider_integration_tests",
+    },
+    collections: [
+        {
+            name: "coll",
+            durability: "transient",
+        },
+    ],
+    capabilities: [
+        {
+            config: "fuchsia.fonts.FontManifest",
+            type: "string",
+            max_size: 1024,
+            value: "",
+        },
+        {
+            config: "fuchsia.fonts.VerboseLogging",
+            type: "bool",
+            value: true,
+        },
+    ],
+    offer: [
+        {
+            directory: "config-data",
+            from: "parent",
+            to: "#coll",
+        },
+        {
+            protocol: [
+                "fuchsia.pkg.FontResolver",
+                "fuchsia.tracing.provider.Registry",
+            ],
+            from: "parent",
+            to: "#coll",
+        },
+        {
+            config: [
+                "fuchsia.fonts.FontManifest",
+                "fuchsia.fonts.VerboseLogging",
+            ],
+            from: "self",
+            to: "#coll",
+        },
+    ],
+}

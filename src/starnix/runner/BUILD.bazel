@@ -1,0 +1,111 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/no_starnix_vendor_driver_services.core_shard.cml",
+        "meta/starnix_runner.core_shard.cml",
+        "meta/starnix_runner.root_shard.cml",
+        "meta/starnix_vendor_driver_services.bootstrap_shard.cml",
+        "meta/starnix_vendor_driver_services.core_shard.cml",
+        "meta/starnix_vendor_driver_services.root_shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_binary(
+    name = "starnix_runner_bin",
+    srcs = ["main.rs"],
+    binary_name = "starnix_runner",
+    crate_root = "main.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/config:starnix_clippy_lints",
+    deps = [
+        ":starnix_runner_config",
+        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
+        "//sdk/fidl/fuchsia.input.injection:fuchsia.input.injection_rust",
+        "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
+        "//sdk/lib/async/rust/scope_dispatcher",
+        "//sdk/lib/scheduler/rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/trace/rust:trace-provider",
+        "//src/starnix/runner/lib/kernel_manager",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:async-channel",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "starnix_runner_bin_test",
+    crate = ":starnix_runner_bin",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "starnix_runner_packaged_bin",
+    binary = ":starnix_runner_bin",
+    binary_name = "starnix_runner",
+)
+
+fx_component_manifest(
+    name = "starnix_runner_component_manifest",
+    component_name = "starnix_runner",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/starnix_runner.cml",
+)
+
+# Starnix runner is configured by software assembly.
+fuchsia_structured_config_rust_lib(
+    name = "starnix_runner_config",
+    cm_label = ":starnix_runner_component_manifest",
+)
+
+fx_component(
+    name = "starnix_runner_component",
+    compiled_manifest = ":starnix_runner_component_manifest",
+    deps = [":starnix_runner_packaged_bin"],
+)
+
+fx_unittest_package(
+    name = "starnix_runner_bin-tests",
+    unit_tests = [":starnix_runner_bin_test"],
+)

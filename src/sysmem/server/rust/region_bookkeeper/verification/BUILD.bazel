@@ -1,0 +1,33 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/testing/formal_verification:rust_lean_verification_test.bzl",
+    "rust_lean_verification_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rust_lean_verification_test(
+    name = "region_bookkeeper_verification_test",
+    timeout = "moderate",
+    assumptions_lean = "spec/Assumptions.lean",
+    contract_lean = "spec/Contract.lean",
+    contract_lean_target = "RegionBookkeeperContract",
+    crate_name = "sysmem_region_bookkeeper_core",
+    crate_srcs = [
+        "//src/sysmem/server/rust/region_bookkeeper:core/src/lib.rs",
+    ],
+    lakefile = "lakefile.lean",
+    proof_lean = [
+        "proof/Proof.lean",
+    ],
+    spec_lean = "spec/Spec.lean",
+    # TODO(https://fxbug.dev/595806536): Allowlist in
+    # //build/testing/timeouts:per_test_timeout_allowlist and set explicit
+    # timeout_secs (e.g., 600) before Charon/Aeneas/Lean 4 prebuilt toolchains
+    # are deployed on CQ bots (today CQ only runs fast static checks via
+    # --if-toolchains-present).
+    timeout_secs = None,
+)

@@ -1,0 +1,68 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "uci_commands_test",
+    testonly = True,
+    srcs = ["uci_commands_test.py"],
+    test_args = ["-v"],
+    deps = ["//src/testing/end_to_end/mobly_controller/openwrt_access_point"],
+)
+
+host_py_test(
+    name = "dhcp_controller_test",
+    testonly = True,
+    srcs = ["dhcp_controller_test.py"],
+    test_args = ["-v"],
+    # Keep openwrt_access_point (which depends on honeydew) before libs so
+    # libs's `imports = [".."]` does not shadow honeydew on sys.path.
+    # do not sort
+    deps = [
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point",
+        "//src/testing/end_to_end/libs",
+    ],
+)
+
+host_py_test(
+    name = "station_status_test",
+    testonly = True,
+    srcs = ["station_status_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point",
+    ],
+)
+
+host_py_test(
+    name = "syslog_test",
+    testonly = True,
+    srcs = ["syslog_test.py"],
+    test_args = ["-v"],
+    # Keep openwrt_access_point (which depends on honeydew) before libs so
+    # libs's `imports = [".."]` does not shadow honeydew on sys.path.
+    # do not sort
+    deps = [
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point",
+        "//src/testing/end_to_end/libs",
+    ],
+)
+
+host_py_test(
+    name = "network_controller_test",
+    testonly = True,
+    srcs = ["network_controller_test.py"],
+    test_args = ["-v"],
+    # Keep openwrt_access_point (which depends on honeydew) before libs so
+    # libs's `imports = [".."]` does not shadow honeydew on sys.path.
+    # do not sort
+    deps = [
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point",
+        "//src/testing/end_to_end/libs",
+    ],
+)

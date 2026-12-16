@@ -1,0 +1,73 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-cpu",
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.cpu.ctrl.Service" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            bind: { compat: "amlogic,cpu" },
+        },
+        {
+            name: "power-01",
+            service: "fuchsia.hardware.power.Service",
+            primary: true,
+        },
+        {
+            name: "sys-pll-div16",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "sys-cpu-div16",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "sys-cpu-big-clk",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "power-02",
+            service: "fuchsia.hardware.power.Service",
+            availability: "optional",
+        },
+        {
+            name: "sys-pllb-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "sys-cpub-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "sys-cpu-little-clk",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.cpu.ctrl.Service",
+            from: "self",
+        },
+    ],
+}

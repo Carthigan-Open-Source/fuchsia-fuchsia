@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "driver_loader",
+    srcs = ["loader.cc"],
+    hdrs = [
+        "diagnostics.h",
+        "loader.h",
+    ],
+    visibility = ["//src/devices/bin/driver_manager:__subpackages__"],
+    deps = [
+        # These all provide headers used by diagnostics.h and/or loader.h.
+        "//sdk/fidl/fuchsia.driver.loader:fuchsia.driver.loader_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fdio",
+        "//sdk/lib/ld:remote",
+        "//src/devices/lib/log",
+        "//src/lib/elfldltl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

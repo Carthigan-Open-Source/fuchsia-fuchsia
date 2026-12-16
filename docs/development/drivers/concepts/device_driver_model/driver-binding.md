@@ -1,0 +1,483 @@
+# Driver binding
+
+For writing bind rules, refer to the [Bind Rules Tutorial](/docs/development/drivers/tutorials/bind-rules-tutorial.md).
+
+In Fuchsia, the driver framework maintains a tree of nodes representing
+hardware or virtual devices in the system. A driver binds to a parent node and
+may add child nodes. For example, a USB driver might bind to a PCI node (its
+parent) and add an ethernet node (its child). To determine which nodes a driver
+can bind to, each driver has bind rules and each node has a set of properties.
+A bind rule defines a condition that matches the properties of the nodes the
+driver can bind to.
+
+Bind rules and the conditions they refer to are defined by a domain-specific
+language. The bind compiler (`bindc`) consumes this language and produces
+bytecode for bind rules. The language has two kinds of source files: rules and
+libraries. Libraries are used to share node property definitions between
+drivers and bind rules. The compiler also produces C++ and Rust bindings from
+bind libraries so that drivers can refer to node properties in code.
+
+## The compiler
+
+The compiler takes a list of library sources and one rule source, and compiles
+the bind rules into bytecode (`.bindbc`). For example:
+
+```posix-terminal
+fx bindc compile \
+  --include src/devices/bind/fuchsia.usb/fuchsia.usb.bind \
+  --output gizmo.bindbc \
+  tools/bindc/examples/gizmo.bind
+```
+
+The compiled `.bindbc` file is packaged in the driver component and referenced
+by the `bind` field of the `program` block in the driver's component manifest
+(`.cml`). See the [driver runner documentation](/docs/concepts/components/v2/driver_runner.md)
+and [driver development documentation](/docs/development/drivers/developer_guide/driver-development.md)
+for details.
+
+## Bind rules {#bind-rules}
+
+A bind rule defines the conditions for the driver index to match a driver to a
+node. Each statement in the bind rule is a condition over the properties of the
+node that must hold true for the driver to bind. If all conditions evaluate to
+true, the driver manager binds the driver to the node and starts the driver
+component.
+
+A bind rule should be thought of as a declarative expression of the conditions under which a
+driver should bind. As such, the order of execution of condition expressions is not relevant to its
+final evaluation. It may help to consider the bind rule to be a Boolean formula.
+
+There are four kinds of statements:
+
+ - **Condition statements** are equality (or inequality) expressions of the form
+   `<key> == <value>` (or `<key> != <value>`).
+ - **Accept statements** are lists of permissible values for a given key.
+ - **If statements** provide simple branching.
+ - **True and false statements** can be used to explicitly evaluate a bind rule.
+
+### Example
+
+This example bind rule can be found at [//tools/bindc/examples/gizmo.bind](/tools/bindc/examples/gizmo.bind).
+
+```
+using fuchsia.usb;
+
+// The device must be a USB device.
+fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;
+
+if fuchsia.usb.VID == fuchsia.usb.VID.INTEL {
+  // If the device's vendor is Intel, the device class must be audio.
+  fuchsia.usb.CLASS == fuchsia.usb.CLASS.AUDIO;
+} else if fuchsia.usb.VID == fuchsia.usb.VID.REALTEK {
+  // If the device's vendor is Realtek, the device class must be one of the following values:
+  accept fuchsia.usb.CLASS {
+    fuchsia.usb.CLASS.COMM,
+    fuchsia.usb.CLASS.VIDEO,
+  }
+} else {
+  // If the vendor is neither Intel or Realtek, do not bind.
+  false;
+}
+```
+
+### Language restrictions
+
+There are some restrictions on the language that are imposed to improve readability and ensure that
+bind rules are simple representations of the conditions under which a driver should bind.
+
+ - **Empty blocks are not allowed**.
+   It's ambiguous whether an empty block should mean that the driver will bind or abort. The
+   author should use an explicit `true` or `false` statement.
+
+ - **If statements must have else blocks and are terminal**.
+   This restriction increases readability by making explicit the branches of execution. Since no
+   statement may follow an `if` statement, it is easy to trace a path through the bind rules.
+
+ - **True and false statements must be the only statement in their scope**.
+   Bind rules are not imperative programs and the order of evaluation is not important. Mixing
+   boolean statements (particularly `true`) with other conditions may lead to situations where this
+   is not clear.
+
+### Grammar
+
+```
+rule = using-list , ( statement )+ ;
+
+using-list = ( using , ";" )* ;
+
+using = "using" , compound-identifier , ( "as" , IDENTIFIER ) ;
+
+statement = condition , ";" | accept | if-statement | true | false ;
+
+condition = compound-identifier , condition-op , value ;
+
+condition-op = "==" | "!=" ;
+
+accept = "accept" , compound-identifier , "{" ( value , "," )+ "}" ;
+
+if-statement = "if" , condition , "{" , ( statement )+ , "}" ,
+                ( "else if" , "{" , ( statement )+ , "}" )* ,
+                "else" , "{" , ( statement )+ , "}" ;
+
+true = "true" , ";" ;
+
+false = "false" , ";" ;
+
+compound-identifier = IDENTIFIER ( "." , IDENTIFIER )* ;
+
+value = compound-identifier | STRING-LITERAL | NUMERIC-LITERAL | "true" | "false" ;
+```
+
+An identifier matches the regex `[a-zA-Z]([a-zA-Z0-9_]*[a-zA-Z0-9])?` and must not match any
+keyword. The list of keywords is:
+
+```
+accept
+as
+else
+false
+if
+true
+using
+```
+
+A string literal matches the regex `”[^”]*”`, and a numeric literal matches the regex `[0-9]+` or
+`0x[0-9A-F]+`.
+
+The bind compiler will ignore (treat as whitespace) any line prefixed by `//`, and any multiple
+lines delimited by `/*` and `*/`.
+
+
+### Composite Bind
+
+In addition to binding drivers to single nodes, drivers in Fuchsia can use
+composite bind rules to bind to a composite node formed from multiple parent
+nodes. For details on creating composite nodes with composite node
+specifications, see
+[Create a composite node](/docs/development/drivers/developer_guide/create-a-composite-node.md).
+The bind rules follow the same language specification as non-composite bind
+rules, separated into parent blocks that each contain a name and set of
+statements.
+
+There must be exactly one primary parent in the bind rules. If the composite
+driver sets `colocate: "true"`, it is started in the same driver host as the
+primary parent.
+
+An example composite bind rule file can be found at
+[//tools/bindc/examples/composite-gizmo.bind](/tools/bindc/examples/composite-gizmo.bind).
+
+```
+composite gizmo_pci;
+
+using fuchsia;
+
+primary parent "pci" {
+  fuchsia.Service == "fuchsia.hardware.pci.Service";
+}
+
+parent "tee" {
+  if fuchsia.Service == "fuchsia.hardware.tee.Service" {
+    fuchsia.COMPATIBLE == "fuchsia,tee";
+  } else {
+    fuchsia.COMPATIBLE == "fuchsia,tee-fallback";
+  }
+}
+```
+
+The grammar for composite bind is:
+
+```
+composite-bind-rules = [composite-device], using-list , ( parent )+ ;
+
+composite-device = “composite” , IDENTIFIER;
+
+parent = [ "primary" ], "parent" , STRING-LITERAL , "{" , ( statement )+ , "}"
+```
+
+### Build targets
+
+To declare bind rules within the Fuchsia build system, use the following build target:
+
+```gn
+driver_bind_rules("bind") {
+  rules = <bind rules filename>
+  bind_output = <generated bind binary filename>
+  deps = [ <list of bind library targets> ]
+}
+```
+
+For more details, refer to [//build/bind/bind.gni](/build/bind/bind.gni).
+
+## Testing
+The bind compiler supports a data-driven unit test framework for bind rules that allows you to
+test your bind rules in isolation from the driver. A test case for a bind rule consists of a
+device specification and an expected result, i.e. bind or abort. Test cases are passed to the bind
+compiler in the form of JSON specification files and the compiler executes each test case by
+running the debugger.
+
+Note: Bind tests are only intended (and enforced at build time by `bindc` error `E502`) for
+non-trivial bind rules that use branching or negation (`if`/`else` or `!=`). Trivial rules that
+consist solely of unconditional `==` conditions, `accept` lists, or standalone `true;`/`false;` are
+rejected by `bindc` `E502`.
+
+The JSON specification must be a list of test case objects, where each object contains:
+
+ - `name` A string for the name of the test case.
+ - `expected` The expected result. Must be `“match”` or `“abort”`.
+ - `device` A list of string key value pairs describing the properties of a device. This is
+   similar to the debugger's device specifications (see
+   [this example](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/bindc/examples/gizmo.dev)).
+
+If the test is for a composite device, then each node in the device can have a
+list of test case objects. The JSON specification for the unit tests will be a
+list of node objects instead. Each node object contains:
+
+-   `node` A string for the node name. It must match a node in the bind rules
+    tests.
+-   `tests` A list of test case objects.
+
+### Example
+
+This example test specification checks both an expected abort and an expected match against the
+non-trivial branching rules in
+[//tools/bindc/examples/gizmo.bind](/tools/bindc/examples/gizmo.bind):
+
+```json
+[
+  {
+    "name": "Vendor",
+    "expected": "abort",
+    "device": {
+      "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+      "fuchsia.usb.VID": "fuchsia.usb.VID.GOOGLE"
+    }
+  },
+  {
+    "name": "Intel",
+    "expected": "match",
+    "device": {
+      "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+      "fuchsia.usb.VID": "fuchsia.usb.VID.INTEL",
+      "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO"
+    }
+  }
+]
+```
+
+Here is an example test specification for composite bind rules such as
+[//tools/bindc/examples/composite-gizmo.bind](/tools/bindc/examples/composite-gizmo.bind). Each
+test case checks if the node's bind rules match a device with the listed properties:
+
+```json
+[
+    {
+        "node": "pci",
+        "tests": [
+            {
+                "name": "Match",
+                "expected": "match",
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.pci.Service\""
+                }
+            },
+            {
+                "name": "Abort pci",
+                "expected": "abort",
+                "device": {
+                    "fuchsia.Service": "\"fuchsia.hardware.tee.Service\""
+                }
+            }
+        ]
+    },
+    {
+        "node": "tee",
+        "tests": [
+            {
+                "name": "Match tee",
+                "expected": "match",
+                "device": {
+                    "fuchsia.COMPATIBLE": "\"fuchsia,tee\"",
+                    "fuchsia.Service": "\"fuchsia.hardware.tee.Service\""
+                }
+            },
+            {
+                "name": "Abort tee",
+                "expected": "abort",
+                "device": {
+                    "fuchsia.COMPATIBLE": "\"fuchsia,tee-fallback\"",
+                    "fuchsia.Service": "\"fuchsia.hardware.tee.Service\""
+                }
+            }
+        ]
+    }
+]
+```
+
+### Build
+
+Add a `tests` argument to your `driver_bind_rules` target to generate a bind test target. Its name
+will be the original target's name plus `_test`. For example, the following generates
+`example_bind_test`:
+
+```gn
+driver_bind_rules("example_bind") {
+  rules = "meta/gizmo.bind"
+  bind_output = "gizmo.bindbc"
+  tests = "meta/tests.json"
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
+}
+```
+
+### Run
+
+If you have defined a build target for your test then you can run the tests as usual with fx test.
+
+```
+fx test example_bind_test
+```
+
+Otherwise you can run the bind tool directly. For example:
+
+```
+fx bindc test \
+  <path/to/rules.bind> \
+  --test-spec <path/to/tests.json> \
+  --include <path/to/library.bind>
+```
+
+## Bind libraries {#bind-libraries}
+
+A bind library defines a set of properties that drivers may assign to their children. Also,
+bind rules may refer to bind libraries.
+
+### Namespacing
+
+A bind library begins by defining its namespace:
+
+```
+library <vendor>.<library>;
+```
+
+Every namespace must begin with a vendor and each vendor should ensure that there are no clashes
+within their own namespace. However, the language allows for one vendor to extend the library of
+another. Google will use `fuchsia` for public libraries.
+
+Any values introduced by a library are namespaced. For example, the following library defines a
+new PCI device ID `GIZMO_VER_1`.
+
+```
+library gizmotronics.gizmo;
+
+using fuchsia.pci as pci;
+
+extend uint pci.device_id {
+  GIZMO_VER_1 = 0x4242,
+};
+```
+
+To refer to this value the driver author should use the fully qualified name, as follows.
+
+```
+using fuchsia.pci as pci;
+using gizmotronics.gizmo;
+
+pci.device_id == gizmotronics.gizmo.device_id.GIZMO_VER_1
+```
+
+### Keys and values
+
+Device property definitions look similar to variable declarations in other languages.
+
+```
+<type> <name>;
+Or:
+<type> <name> {
+  <value>,
+  <value>,
+  …
+};
+```
+
+A bind library may also extend properties from other libraries.
+
+```
+extend <type> <name> {
+  <value>,
+  …
+};
+```
+
+Each key has a type, and all values that correspond to that key must be of that type. The language
+supports primitive types: one of `uint`, `string`, or `bool`; and enumerations (`enum`). When
+defining keys you should prefer enumerations except when values will be provided by an external
+source, such as hardware.
+
+When defining a primitive value use the form `<identifier> = <literal>`, and for enumerations
+only an identifier is necessary. It is valid to define multiple primitive values with the same
+literal.
+
+### Grammar
+
+```
+library = library-header , using-list , declaration-list ;
+
+library-header = "library" , compound-identifier , ";" ;
+
+using-list = ( using , ";" )* ;
+
+using = "using" , compound-identifier , ( "as" , IDENTIFIER ) ;
+
+compound-identifier = IDENTIFIER ( "." , IDENTIFIER )* ;
+
+declaration-list = ( declaration , ";" )* ;
+
+declaration = primitive-declaration | enum-declaration ;
+
+primitive-declaration = ( "extend" ) , type , compound-identifier ,
+                        ( "{" primitive-value-list "}" ) ;
+
+type = "uint" | "string" | "bool";
+
+primitive-value-list = ( IDENTIFIER , "=" , literal , "," )* ;
+
+enum-declaration = ( "extend" ) , "enum" , compound-identifier ,
+                   ( "{" , enum-value-list , "}" ) ;
+
+enum-value-list = ( IDENTIFIER , "," )* ;
+
+literal = STRING-LITERAL | NUMERIC-LITERAL | "true" | "false" ;
+```
+
+An identifier matches the regex `[a-zA-Z]([a-zA-Z0-9_]*[a-zA-Z0-9])?` and must not match any
+keyword. The list of keywords is:
+
+```
+as
+bool
+enum
+extend
+library
+string
+uint
+using
+```
+
+A string literal matches the regex `”[^”]*”`, and a numeric literal matches the regex `[0-9]+` or
+`0x[0-9A-F]+`.
+
+The bind compiler will ignore (treat as whitespace) any line prefixed by `//`, and any multiple
+lines delimited by `/*` and `*/`.
+
+### Build targets
+
+To declare a bind library within the Fuchsia build system, use the following build target:
+
+```gn
+bind_library(<library name>) {
+  source = <bind library filename>
+  public_deps = [ <list of bind library targets> ]
+}
+```
+
+For more details, refer to [//build/bind/bind.gni](/build/bind/bind.gni).
+

@@ -1,0 +1,7 @@
+Name: fsatrace
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/3pp/fsatrace/linux-amd64
+Revision: version:2@293203db83ebf37e63bd5477daf5b26dc98f8667
+Security Critical: no
+
+License: ISC
+License File: LICENSE

@@ -1,0 +1,383 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load(
+    "//build/config/sanitizers:sanitizer_default_options.bzl",
+    "extra_options_for_all_sanitizers",
+)
+load("//build/config/sanitizers:sanitizer_extra_options.bzl", "sanitizer_extra_options")
+load(
+    ":sanitizer_default_options_test.bzl",
+    "asan_fuzzer_variant_compile_test",
+    "asan_variant_compile_test",
+    "asan_variant_link_test",
+    "hwasan_variant_compile_test",
+    "hwasan_variant_link_test",
+    "no_variant_compile_test",
+    "no_variant_link_test",
+    "tsan_variant_link_test",
+    "ubsan_variant_compile_test",
+    "ubsan_variant_link_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Built in the host configuration by
+# //build/bazel/rules/tests:quick_targets_to_build_in_host_configuration.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":asan_default_options_in_asan_fuzzer_variant_test",
+        ":asan_default_options_in_asan_variant_test",
+        ":dependent_library_in_asan_variant_test",
+        ":dependent_library_in_hwasan_variant_test",
+        ":extra_options_in_asan_variant_test",
+        ":extra_options_in_hwasan_variant_test",
+        ":hwasan_default_options_in_hwasan_variant_test",
+        ":lsan_tagged_options_in_hwasan_variant_test",
+        ":lsan_tagged_options_in_ubsan_variant_test",
+        ":lsan_tagged_options_without_variant_test",
+        ":multi_tagged_options_in_asan_variant_test",
+        ":multi_tagged_options_in_hwasan_variant_test",
+        ":multi_tagged_options_in_ubsan_variant_test",
+        ":multi_tagged_options_without_variant_test",
+        ":plain_cc_binary_in_asan_variant_test",
+        ":plain_cc_binary_in_hwasan_variant_test",
+        ":plain_cc_binary_in_tsan_variant_test",
+        ":plain_cc_binary_in_ubsan_variant_test",
+        ":plain_cc_binary_without_variant_test",
+        ":plain_rust_binary_in_asan_variant_test",
+        ":plain_rust_binary_without_variant_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+platform(
+    name = "flagless_fuchsia_arm64_platform",
+    constraint_values = [
+        "@platforms//os:fuchsia",
+        "@platforms//cpu:arm64",
+        "//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules",
+    ],
+    tags = ["manual"],
+)
+
+# Compile flags added by the C++ toolchain features of each variant.
+_HWASAN_VARIANT_COMPILE_FLAGS = [
+    "-fsanitize=hwaddress",
+    "-fsanitize=undefined",
+]
+
+_ASAN_VARIANT_COMPILE_FLAGS = [
+    "-fsanitize=address",
+    "-fsanitize=undefined",
+]
+
+# The options libraries must analyze successfully in variant builds and
+# never be instrumented themselves.
+hwasan_variant_compile_test(
+    name = "hwasan_default_options_in_hwasan_variant_test",
+    target_under_test = "//build/config/sanitizers:hwasan_default_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+hwasan_variant_compile_test(
+    name = "extra_options_in_hwasan_variant_test",
+    target_under_test = ":test_override_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+asan_variant_compile_test(
+    name = "asan_default_options_in_asan_variant_test",
+    target_under_test = "//build/config/sanitizers:asan_default_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+asan_fuzzer_variant_compile_test(
+    name = "asan_default_options_in_asan_fuzzer_variant_test",
+    expected_flag_substrings = [
+        "detect_leaks=0",
+        "malloc_context_size=128",
+    ],
+    target_under_test = "//build/config/sanitizers:asan_default_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+asan_variant_compile_test(
+    name = "extra_options_in_asan_variant_test",
+    target_under_test = ":test_override_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+# Libraries that depend on the options libraries stay instrumented.
+fx_cc_library(
+    name = "test_dependent_library",
+    srcs = ["target_for_elf_inspection.cc"],
+    tags = ["manual"],
+    deps = [":test_override_options"],
+)
+
+hwasan_variant_compile_test(
+    name = "dependent_library_in_hwasan_variant_test",
+    expected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+    target_under_test = ":test_dependent_library",
+)
+
+asan_variant_compile_test(
+    name = "dependent_library_in_asan_variant_test",
+    expected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+    target_under_test = ":test_dependent_library",
+)
+
+# Options that are only compiled in variants with the "lsan" tag.
+sanitizer_extra_options(
+    name = "test_lsan_tagged_options",
+    args = ["report_objects=1"],
+    sanitizer = "lsan",
+    variant_tags = ["lsan"],
+)
+
+hwasan_variant_compile_test(
+    name = "lsan_tagged_options_in_hwasan_variant_test",
+    target_under_test = ":test_lsan_tagged_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+ubsan_variant_compile_test(
+    name = "lsan_tagged_options_in_ubsan_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_lsan_tagged_options",
+)
+
+no_variant_compile_test(
+    name = "lsan_tagged_options_without_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_lsan_tagged_options",
+)
+
+# Options gated on multiple overlapping variant tags (both "asan" and "lsan"
+# match simultaneously in an ASan variant).
+sanitizer_extra_options(
+    name = "test_multi_tagged_options",
+    args = ["detect_leaks=0"],
+    sanitizer = "lsan",
+    variant_tags = [
+        "asan",
+        "lsan",
+    ],
+)
+
+asan_variant_compile_test(
+    name = "multi_tagged_options_in_asan_variant_test",
+    target_under_test = ":test_multi_tagged_options",
+    unexpected_flags = _ASAN_VARIANT_COMPILE_FLAGS,
+)
+
+hwasan_variant_compile_test(
+    name = "multi_tagged_options_in_hwasan_variant_test",
+    target_under_test = ":test_multi_tagged_options",
+    unexpected_flags = _HWASAN_VARIANT_COMPILE_FLAGS,
+)
+
+ubsan_variant_compile_test(
+    name = "multi_tagged_options_in_ubsan_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_multi_tagged_options",
+)
+
+no_variant_compile_test(
+    name = "multi_tagged_options_without_variant_test",
+    expect_compile = False,
+    target_under_test = ":test_multi_tagged_options",
+)
+
+# Baseline extra options
+sanitizer_extra_options(
+    name = "test_base_options",
+    args = [
+        "detect_leaks=1",
+        "quarantine_size_mb=48",
+    ],
+    sanitizer = "asan",
+)
+
+# Overriding extra options (higher priority in dependency order)
+sanitizer_extra_options(
+    name = "test_override_options",
+    args = [
+        "quarantine_size_mb=64",
+        "verbosity=2",
+    ],
+    sanitizer = "asan",
+    deps = [":test_base_options"],
+)
+
+# Runtime verification test (executes the callback and validates reversal/aggregation)
+host_cc_test(
+    name = "sanitizer_extra_options_test",
+    srcs = ["sanitizer_extra_options_test.cc"],
+    deps = [
+        ":test_override_options",
+    ],
+)
+
+# A binary target linking extra options for ELF section inspection
+fx_cc_binary(
+    name = "target_for_elf_inspection",
+    srcs = ["target_for_elf_inspection.cc"],
+    deps = [
+        ":test_override_options",
+    ],
+)
+
+# Host test that verifies the special ELF section contents using llvm-readelf
+host_py_test(
+    name = "check_elf_section_test",
+    srcs = ["check_elf_section.py"],
+    main = "check_elf_section.py",
+    main_callable = "main",
+    test_args = [
+        "--readelf",
+        "$(rlocationpath @prebuilt_clang//:bin/llvm-readelf)",
+        "--binary",
+        "$(rlocationpath :target_for_elf_inspection)",
+        "--section",
+        "asan_default_options_strings",
+        "--expected",
+        "quarantine_size_mb=64:verbosity=2",
+        "--expected",
+        "detect_leaks=1:quarantine_size_mb=48",
+        "--expected",
+        "detect_stack_use_after_return=1:quarantine_size_mb=32",
+    ],
+    test_data = [
+        ":target_for_elf_inspection",
+        "@prebuilt_clang//:bin/llvm-readelf",
+    ],
+    deps = [
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Test extra_options_for_all_sanitizers
+extra_options_for_all_sanitizers(
+    name = "test_all_sanitizers_options",
+    args = ["print_summary=1"],
+)
+
+fx_cc_binary(
+    name = "test_all_sanitizers_bin",
+    srcs = ["target_for_elf_inspection.cc"],
+    deps = [":test_all_sanitizers_options"],
+)
+
+# Verify plain C++ and Rust executables automatically link the active
+# sanitizer's default options via default_variant_executable_deps.
+fx_cc_binary(
+    name = "plain_cc_binary",
+    srcs = ["target_for_elf_inspection.cc"],
+    tags = ["manual"],
+)
+
+rustc_binary(
+    name = "plain_rust_binary",
+    srcs = ["plain_rust_binary.rs"],
+    edition = "2024",
+    tags = ["manual"],
+)
+
+asan_variant_link_test(
+    name = "plain_cc_binary_in_asan_variant_test",
+    expected_input_substrings = [
+        "libasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libhwasan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+hwasan_variant_link_test(
+    name = "plain_cc_binary_in_hwasan_variant_test",
+    expected_input_substrings = [
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+tsan_variant_link_test(
+    name = "plain_cc_binary_in_tsan_variant_test",
+    expected_input_substrings = ["libtsan_default_options."],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+)
+
+ubsan_variant_link_test(
+    name = "plain_cc_binary_in_ubsan_variant_test",
+    expected_input_substrings = ["libubsan_default_options."],
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+no_variant_link_test(
+    name = "plain_cc_binary_without_variant_test",
+    target_under_test = ":plain_cc_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libtsan_default_options.",
+        "libubsan_default_options.",
+    ],
+)
+
+asan_variant_link_test(
+    name = "plain_rust_binary_in_asan_variant_test",
+    expected_input_substrings = [
+        "libasan_default_options.",
+        "liblsan_default_options.",
+        "libubsan_default_options.",
+    ],
+    target_under_test = ":plain_rust_binary",
+    unexpected_input_substrings = [
+        "libhwasan_default_options.",
+        "libtsan_default_options.",
+    ],
+)
+
+no_variant_link_test(
+    name = "plain_rust_binary_without_variant_test",
+    target_under_test = ":plain_rust_binary",
+    unexpected_input_substrings = [
+        "libasan_default_options.",
+        "libhwasan_default_options.",
+        "liblsan_default_options.",
+        "libtsan_default_options.",
+        "libubsan_default_options.",
+    ],
+)

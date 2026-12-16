@@ -1,0 +1,15 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "third_party/github.com/ARM-software/HWCPipe/src/third_party",
+                    "third_party/github.com/ARM-software/HWCPipe/src/vendor/arm/mali",
+                    "third_party/github.com/ARM-software/HWCPipe/src/vendor/arm/pmu"
+                ]
+            }
+        ]
+    }
+}

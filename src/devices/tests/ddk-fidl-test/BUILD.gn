@@ -1,0 +1,116 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bind/bind.gni")
+import("//build/components.gni")
+import("//build/drivers.gni")
+import("//build/test.gni")
+
+fuchsia_driver_dml("fidl-wire-driver-dml") {
+  dml = "meta/fidl-wire-driver.dml"
+  driver_name = "fidl-wire-driver"
+}
+
+driver_bind_rules("ddk-fidl-bind") {
+  dml_label = ":fidl-wire-driver-dml"
+  deps = [ "//src/devices/bind/fuchsia" ]
+}
+
+fuchsia_cc_driver("fidl-wire-driver-driver") {
+  legacy = true
+  output_name = "fidl-wire-driver"
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
+  ]
+  sources = [ "fidl-wire-driver.cc" ]
+
+  deps = [
+    ":ddk-fidl-bind",
+    "//src/devices/lib/driver",
+    "//src/devices/tests/fuchsia-hardware-test:fuchsia.hardware.test_cpp",
+    "//src/lib/ddk",
+    "//src/lib/ddktl",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_driver_component("fidl-wire-driver") {
+  component_name = "fidl-wire-driver"
+  deps = [ ":fidl-wire-driver-driver" ]
+  dml_label = ":fidl-wire-driver-dml"
+}
+
+fuchsia_driver_dml("fidl-async-wire-driver-dml") {
+  dml = "meta/fidl-async-wire-driver.dml"
+  driver_name = "fidl-async-wire-driver"
+}
+
+driver_bind_rules("ddk-fidl-async-bind") {
+  dml_label = ":fidl-async-wire-driver-dml"
+  deps = [ "//src/devices/bind/fuchsia" ]
+}
+
+fuchsia_cc_driver("fidl-async-wire-driver-driver") {
+  legacy = true
+  output_name = "fidl-async-wire-driver"
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
+  ]
+  sources = [ "fidl-async-wire-driver.cc" ]
+
+  deps = [
+    ":ddk-fidl-async-bind",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//src/devices/lib/driver",
+    "//src/devices/tests/fuchsia-hardware-test:fuchsia.hardware.test_cpp",
+    "//src/lib/ddk",
+    "//src/lib/ddktl",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_driver_component("fidl-async-wire-driver") {
+  component_name = "fidl-async-wire-driver"
+  deps = [ ":fidl-async-wire-driver-driver" ]
+  dml_label = ":fidl-async-wire-driver-dml"
+}
+
+test("ddk-fidl-test") {
+  sources = [ "test.cc" ]
+  deps = [
+    "//sdk/lib/fdio",
+    "//sdk/lib/fidl",
+    "//src/devices/testing/driver-integration-test-shim",
+    "//src/devices/tests/fuchsia-hardware-test:fuchsia.hardware.test_cpp",
+    "//src/lib/ddk",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/zxtest",
+  ]
+}
+
+fuchsia_unittest_package("ddk-fidl-test-package") {
+  package_name = "ddk-fidl-test"
+
+  deps = [
+    ":ddk-fidl-test",
+    ":fidl-async-wire-driver",
+    ":fidl-wire-driver",
+    "//src/devices/board/drivers/integration-test",
+    "//src/devices/bus/drivers/platform",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":ddk-fidl-test-package" ]
+}

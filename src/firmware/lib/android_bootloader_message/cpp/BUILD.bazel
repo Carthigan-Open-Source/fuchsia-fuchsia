@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = ["include/lib/android_bootloader_message/cpp/android_bootloader_message.h"],
+    deps = [
+        "//src/firmware/lib/android_bootloader_message",
+    ],
+)
+
+# C++ utilities for working with the Android bootloader message.
+fx_cc_library(
+    name = "cpp",
+    srcs = ["android_bootloader_message.cc"],
+    visibility = [
+        "//src/developer/adb:__subpackages__",
+        "//src/firmware:__subpackages__",
+    ],
+    deps = [":headers"],
+)
+
+host_cc_test(
+    name = "android_bootloader_message_cpp_test",
+    srcs = ["test/android_bootloader_message_test.cc"],
+    deps = [
+        ":cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)

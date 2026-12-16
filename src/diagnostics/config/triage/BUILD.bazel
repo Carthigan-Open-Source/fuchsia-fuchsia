@@ -1,0 +1,77 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The list of triage configuration files in the current directory that
+# are used to implement the `fx triage` command. Files that are not listed
+# in this variable will be ignored.
+# LINT.IfChange(triage_files)
+_TRIAGE_FILES = [
+    "a11y.triage",
+    "audio.triage",
+    "bluetooth.triage",
+    "cpu.triage",
+    "disk.triage",
+    "fonts.triage",
+    "httpsdate_time_source.triage",
+    "intl.dart_aot.triage",
+    "intl.dart_aot_product.triage",
+    "intl.dart_jit.triage",
+    "intl.dart_jit_product.triage",
+    "intl.flutter_aot.triage",
+    "intl.flutter_aot_product.triage",
+    "intl.flutter_jit.triage",
+    "intl.flutter_jit_product.triage",
+    "intl.triage",
+    "memory.triage",
+    "scenic.triage",
+    "sysmem.triage",
+    "test_manager.triage",
+    "ui.starnix_runner.triage",
+    "wlan.triage",
+]
+
+_DETECT_FILES = [
+    # Unconditional detect files.
+    "//src/diagnostics/config/triage/detect:driver_health_detect.triage",
+    "//src/diagnostics/config/triage/detect:session-detect.triage",
+    "//src/diagnostics/config/triage/detect:sysmem-detect.triage",
+    "//src/diagnostics/config/triage/detect:wlan-detect.triage",
+    # Conditional detect files.
+    "//src/diagnostics/config/triage/detect:mali-detect.triage",
+    "//src/diagnostics/config/triage/detect:omaha-client-detect.triage",
+    "//src/diagnostics/config/triage/detect:brcmfmac-detect.triage",
+]
+# LINT.ThenChange(BUILD.gn:triage_files)
+
+host_test_data_files(
+    name = "triage_configs_test_configs",
+    testonly = True,
+    srcs = _TRIAGE_FILES + _DETECT_FILES,
+    dest_dir = "configs",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test(
+    name = "triage_configs_test",
+    binary = "//src/diagnostics/triage/build/triage_config_test_runner",
+    data = [":triage_configs_test_configs"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        arg
+        for f in _TRIAGE_FILES + [
+            label.split(":")[1]
+            for label in _DETECT_FILES
+        ]
+        for arg in [
+            "--config",
+            "configs/" + f,
+        ]
+    ],
+)

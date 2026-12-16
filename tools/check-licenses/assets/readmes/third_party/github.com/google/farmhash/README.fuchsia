@@ -1,0 +1,7 @@
+Name: github.com google farmhash
+URL: https://fuchsia.googlesource.com/third_party/github.com/google/farmhash
+Revision: 1031a9f264503d044c07a1dd116c285587fcd6c5
+Security Critical: no
+
+License: MIT
+License File: COPYING

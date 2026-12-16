@@ -1,0 +1,107 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-light-dml",
+    dml = "meta/aml-light.dml",
+    driver_name = "aml-light",
+)
+
+driver_bind_bytecode(
+    name = "aml_light_bind",
+    bind_output = "aml-light.bindbc",
+    dml = ":aml-light-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "aml-light-driver-source",
+    srcs = ["aml-light.cc"],
+    hdrs = ["aml-light.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/driver",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.light:fuchsia.hardware.light_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-light-driver",
+    output_name = "aml-light",
+    deps = [":aml-light-driver-source"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-light-component",
+    component_name = "aml-light",
+    dml = ":aml-light-dml",
+    deps = [
+        ":aml-light-driver",
+        ":aml_light_bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-light",
+    archive = "@gn_targets//src/ui/light/drivers/aml-light:package",
+    drivers = [
+        "meta/aml-light.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-light-test",
+    srcs = ["aml-light-test.cc"],
+    deps = [
+        ":aml-light-driver-source",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/testing/no_ddk",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/mock-function",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-light-test-package",
+    package_name = "aml-light-test",
+    unit_tests = [":aml-light-test"],
+)

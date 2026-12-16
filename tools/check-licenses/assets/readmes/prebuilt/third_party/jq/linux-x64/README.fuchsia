@@ -1,0 +1,7 @@
+Name: jq
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/jq/linux-amd64
+Revision: a17dd3248a666d01be75f6b16be37e80e20b0954
+Security Critical: no
+
+License: ICU, MIT, X11-Lucent
+License File: share/doc/jq/COPYING

@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+cipd_prebuilt("droidserif_regular") {
+  paths = [ "//prebuilt/third_party/fonts/droidserif/DroidSerif-Regular.ttf" ]
+}
+
+cipd_prebuilt("quintessential_regular") {
+  paths = [
+    "//prebuilt/third_party/fonts/quintessential/Quintessential-Regular.ttf",
+  ]
+}
+
+cipd_prebuilt("roboto_regular") {
+  paths = [ "//prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf" ]
+}
+
+cipd_prebuilt("robotomono_bold") {
+  paths = [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-Bold.ttf" ]
+}
+
+cipd_prebuilt("robotomono_bold_italic") {
+  paths =
+      [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-BoldItalic.ttf" ]
+}
+
+cipd_prebuilt("robotomono_italic") {
+  paths = [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-Italic.ttf" ]
+}
+
+cipd_prebuilt("robotomono_regular") {
+  paths = [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf" ]
+}
+
+cipd_prebuilt("robotoslab_regular") {
+  paths = [ "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf" ]
+}
+
+cipd_prebuilt("shortstack_regular") {
+  paths = [ "//prebuilt/third_party/fonts/shortstack/ShortStack-Regular.ttf" ]
+}

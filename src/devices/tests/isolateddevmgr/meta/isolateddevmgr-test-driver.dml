@@ -1,0 +1,19 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "metadata-test-bind",
+    program: {
+        compat: "driver/isolateddevmgr-test-driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            compat: [
+                "fuchsia,metadata-test-1",
+                "fuchsia,metadata-test-2",
+            ],
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+}

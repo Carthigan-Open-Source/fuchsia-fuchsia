@@ -1,0 +1,19 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "root",
+    program: {
+        compat: "driver/compat-runtime-v1-root.so",
+        bind: { compat: "fuchsia,test-parent" },
+    },
+    capabilities: [
+        { service: "fuchsia.compat.runtime.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.compat.runtime.Service",
+            from: "self",
+        },
+    ],
+}

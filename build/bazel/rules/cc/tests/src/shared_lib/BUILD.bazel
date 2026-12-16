@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Standalone shared-library test fixture imported via `built_cc_shared_library_import()`."""
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
+    "built_cc_shared_library_import",
+)
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "shared_lib.inner_impl",
+    srcs = ["shared_lib.cc"],
+    hdrs = ["include/shared_lib/shared_lib.h"],
+    includes = ["include"],
+)
+
+fx_cc_shared_library_only(
+    name = "shared_lib_export",
+    shared_lib_name = "libshared_lib.so",
+    deps = [":shared_lib.inner_impl"],
+)
+
+built_cc_shared_library_import(
+    name = "shared_lib",
+    cc_library = ":shared_lib.inner_impl",
+    shared_library = ":shared_lib_export",
+    visibility = ["//build/bazel/rules/cc/tests:__subpackages__"],
+)

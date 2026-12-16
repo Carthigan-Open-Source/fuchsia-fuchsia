@@ -1,0 +1,7 @@
+Name: crosvm
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/crosvm/linux-arm64
+Revision: 658cb3d31388c2904faec539dfc351fbbbc2c783
+Security Critical: yes
+
+License: BSD-3-Clause
+License File: LICENSE

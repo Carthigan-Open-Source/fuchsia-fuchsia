@@ -1,0 +1,301 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "intel-display-dml",
+    dml = "meta/intel-display.dml",
+    driver_name = "intel-display",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "intel-display-bind",
+    dml = ":intel-display-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+fx_cc_library(
+    name = "common_srcs",
+    srcs = [
+        "acpi-memory-region.cc",
+        "clock/cdclk.cc",
+        "ddi.cc",
+        "ddi-aux-channel.cc",
+        "ddi-physical-layer.cc",
+        "ddi-physical-layer-manager.cc",
+        "display-device.cc",
+        "dp-aux-channel-impl.cc",
+        "dp-capabilities.cc",
+        "dp-display.cc",
+        "dpll.cc",
+        "dpll-config.cc",
+        "edid-reader.cc",
+        "firmware-bridge.cc",
+        "fuse-config.cc",
+        "gtt.cc",
+        "hdmi-display.cc",
+        "i2c/gmbus-i2c.cc",
+        "igd.cc",
+        "intel-display.cc",
+        "intel-display-driver.cc",
+        "interrupts.cc",
+        "pch-engine.cc",
+        "pipe.cc",
+        "pipe-manager.cc",
+        "power.cc",
+        "power-controller.cc",
+    ],
+    hdrs = [
+        "acpi-memory-region.h",
+        "acpi-memory-region-util.h",
+        "clock/cdclk.h",
+        "ddi.h",
+        "ddi-aux-channel.h",
+        "ddi-physical-layer.h",
+        "ddi-physical-layer-internal.h",
+        "ddi-physical-layer-manager.h",
+        "display-device.h",
+        "display-timing-mode-conversion.h",
+        "dp-aux-channel.h",
+        "dp-aux-channel-impl.h",
+        "dp-capabilities.h",
+        "dp-display.h",
+        "dpcd.h",
+        "dpll.h",
+        "dpll-config.h",
+        "edid-reader.h",
+        "firmware-bridge.h",
+        "fuse-config.h",
+        "gtt.h",
+        "hardware-common.h",
+        "hdmi-display.h",
+        "i2c/gmbus-gpio.h",
+        "i2c/gmbus-i2c.h",
+        "igd.h",
+        "intel-display.h",
+        "intel-display-driver.h",
+        "interrupts.h",
+        "pch-engine.h",
+        "pci-ids.h",
+        "pipe.h",
+        "pipe-manager.h",
+        "power.h",
+        "power-controller.h",
+        "registers.h",
+        "registers-ddi.h",
+        "registers-ddi-phy-tiger-lake.h",
+        "registers-dpll.h",
+        "registers-gmbus.h",
+        "registers-gt-mailbox.h",
+        "registers-pch.h",
+        "registers-pipe.h",
+        "registers-pipe-scaler.h",
+        "registers-transcoder.h",
+        "registers-typec.h",
+        "tiling.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    public_configs = ["//build/config/fuchsia:enable_zircon_asserts"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.intelgpucore:fuchsia.hardware.intelgpucore_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.hardware.backlight:fuchsia.hardware.backlight_cpp",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/zbi-format",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/devices/pci/lib/pci",
+        "//src/graphics/display/lib/api-protocols/cpp",
+        "//src/graphics/display/lib/api-types/cpp",
+        "//src/graphics/display/lib/driver-utils",
+        "//src/graphics/display/lib/edid",
+        "//src/lib/ddk:ddk-hw-headers",
+        "//src/lib/fxl",
+        "//src/lib/zbitl",
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/region-alloc",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "driver",
+    output_name = "intel-display",
+    deps = [":common_srcs"],
+)
+
+driver_component(
+    name = "intel-display",
+    dml = ":intel-display-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/graphics/display:__pkg__",
+    ],
+    deps = [
+        ":driver",
+        ":intel-display-bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "intel-display-tests-bin",
+    srcs = [
+        "acpi-memory-region-unittest.cc",
+        "acpi-memory-region-util-unittest.cc",
+        "ddi-aux-channel-unittest.cc",
+        "ddi-physical-layer-manager-unittest.cc",
+        "ddi-physical-layer-unittest.cc",
+        "display-timing-mode-conversion-unittest.cc",
+        "dp-capabilities-unittest.cc",
+        "dp-display-unittest.cc",
+        "dpll-config-unittest.cc",
+        "dpll-unittest.cc",
+        "fake-dp-aux-channel.cc",
+        "fake-dp-aux-channel.h",
+        "firmware-bridge-unittest.cc",
+        "fuse-config-unittest.cc",
+        "gtt-unittest.cc",
+        "hardware-common-unittest.cc",
+        "i2c/gmbus-gpio-unittest.cc",
+        "intel-display-driver-test.cc",
+        "intel-display-test.cc",
+        "interrupts-unittest.cc",
+        "pch-engine-unittest.cc",
+        "pipe-manager-unittest.cc",
+        "pipe-unittest.cc",
+        "power-controller-unittest.cc",
+        "power-unittest.cc",
+        "registers-arbiter.h",
+        "registers-arbiter-unittest.cc",
+        "registers-ddi-phy-tiger-lake-unittest.cc",
+        "registers-ddi-unittest.cc",
+        "registers-dpll-unittest.cc",
+        "registers-gmbus-unittest.cc",
+        "registers-memory-controller.h",
+        "registers-memory-controller-unittest.cc",
+        "registers-pipe-scaler-unittest.cc",
+        "registers-pipe-unittest.cc",
+        "registers-transcoder-unittest.cc",
+        "registers-typec-unittest.cc",
+        "registers-unittest.cc",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    gn_output_name = "intel-display-tests",
+    deps = [
+        ":common_srcs",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp_testing",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp_testing",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-mmio-reg/cpp",
+        "//sdk/lib/driver/fake-resource/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/mock-mmio/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/zbi-format",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/pci/testing:pci-protocol-fake",
+        "//src/graphics/display/drivers/intel-display/testing:fake-framebuffer",
+        "//src/graphics/display/drivers/intel-display/testing:mock-allocator",
+        "//src/graphics/display/lib/api-types/cpp",
+        "//src/graphics/display/lib/edid-values",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/mmio-ptr",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "intel-display-tests-bin_packaged",
+    testonly = True,
+    binary = ":intel-display-tests-bin",
+    binary_name = "intel-display-tests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "intel-display-tests_manifest",
+    testonly = True,
+    component_name = "intel-display-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:death_test.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/intel-display-tests.cml",
+)
+
+fx_test_component(
+    name = "intel-display-tests-component",
+    compiled_manifest = ":intel-display-tests_manifest",
+    deps = [":intel-display-tests-bin_packaged"],
+)
+
+fx_package(
+    name = "intel-display-tests-package",
+    package_name = "intel-display-tests",
+    testonly = True,
+    test_components = [":intel-display-tests-component"],
+)
+
+fx_test(
+    name = "intel-display-tests",
+    max_log_severity = "ERROR",
+    package = ":intel-display-tests-package",
+)

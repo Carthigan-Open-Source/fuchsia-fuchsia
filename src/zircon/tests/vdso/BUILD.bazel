@@ -1,0 +1,82 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# GN bootfs_test("vdso-bootfs-test") expects distribution_entries metadata to install to /boot/test/vdso-test.
+fx_cc_test_binary(
+    name = "vdso",
+    srcs = ["vdso.cc"],
+    deps = [
+        "//src/lib/elfldltl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+# GN bootfs_test("vdso-base-bootfs-test") expects distribution_entries metadata to install to /boot/test/vdso-base-test.
+fx_cc_test_binary(
+    name = "vdso-base",
+    srcs = ["vdso-base.c"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+# GN bootfs_test("vdso-variant-bootfs-test") expects distribution_entries metadata to install to /boot/test/vdso-variant.
+fx_cc_test_binary(
+    name = "vdso-variant",
+    srcs = ["vdso-variant.c"],
+    data = [":vdso-variant-helper_bin"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
+    ],
+)
+
+fx_packaged_binary(
+    name = "vdso-variant-helper_bin",
+    testonly = True,
+    binary = ":vdso-variant-helper",
+    binary_name = "vdso-variant-helper",
+)
+
+fx_cc_binary(
+    name = "vdso-variant-helper",
+    testonly = True,
+    srcs = ["helper/vdso-variant-helper.c"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "vdso-variant-bootfs-test",
+    binary = ":vdso-variant",
+    test_name = "vdso-variant",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+fx_bootfs_test(
+    name = "vdso-base-bootfs-test",
+    binary = ":vdso-base",
+    test_name = "vdso-base-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+fx_bootfs_test(
+    name = "vdso-bootfs-test",
+    binary = ":vdso",
+    test_name = "vdso-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

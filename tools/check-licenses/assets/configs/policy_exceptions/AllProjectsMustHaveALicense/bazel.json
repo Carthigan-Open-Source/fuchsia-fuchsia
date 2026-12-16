@@ -1,0 +1,26 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "b/585200385",
+                "description": "Bazel embedded tool subdirectories and registry metadata directories do not ship standalone license files on disk.",
+                "paths": [
+                    "prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/def_parser",
+                    "prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/grpc",
+                    "prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/ijar",
+                    "prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/java/j2objc",
+                    "prebuilt/third_party/bazel/linux-x64/install_base/embedded_tools/third_party/py/abseil",
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/def_parser",
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/grpc",
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/ijar",
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/java/j2objc",
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/py/abseil",
+                    "third_party/bazel_registries",
+                    "third_party/bazel_vendor/fuchsia_in_tree/rules_go+/go/tools/fetch_repo",
+                    "third_party/bazel_vendor/fuchsia_in_tree/rules_go+/go/tools/releaser",
+                    "third_party/bazel_vendor/fuchsia_in_tree/rules_go+/go/tools/windows-testrunner"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,11 @@
+# Description:
+#   Linux Syscall Support (LSS) provides a header file that can be included
+#   into your application whenever you need to make direct system calls.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "linux-syscall-support",
+    hdrs = ["src/linux_syscall_support.h"],
+    visibility = ["//third_party/crashpad:__pkg__"],
+)

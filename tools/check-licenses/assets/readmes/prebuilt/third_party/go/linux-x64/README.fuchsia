@@ -1,0 +1,10 @@
+Name: The Go Programming Language
+URL: https://go.dev/
+Version: version:3@1.27.3
+Revision: version:3@1.27.3
+Security Critical: no
+
+License: Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MIT, OpenSSL
+License File: src/cmd/compile/internal/ssa/_gen/vendor/golang.org/x/tools/LICENSE
+License File: src/crypto/internal/boring/LICENSE
+Generated Notice File: NOTICE.fuchsia

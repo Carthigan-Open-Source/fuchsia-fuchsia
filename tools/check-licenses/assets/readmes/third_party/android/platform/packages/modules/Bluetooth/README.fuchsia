@@ -1,0 +1,10 @@
+Name: android platform packages modules Bluetooth
+URL: https://android.googlesource.com/platform/packages/modules/Bluetooth
+Revision: 4eb3c74a4af627363e356eec8c615ea5c4815063
+Security Critical: yes
+
+License: Apache-2.0
+Generated Notice File: NOTICE.fuchsia
+
+Description:
+  Based on Android.pb which specifies `SPDX-license-identifier-Apache-2.0` but doesn't reference a copy of it.

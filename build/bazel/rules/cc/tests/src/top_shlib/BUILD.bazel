@@ -1,0 +1,61 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Composite shared library exercising `built_cc_shared_library_import()`."""
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
+    "built_cc_shared_library_import",
+)
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+_PUBLIC_DEPS = [
+    "//build/bazel/rules/cc/tests/src/shared_lib",
+    "//build/bazel/rules/cc/tests/src/static_lib",
+    "//src/zircon/lib/zircon",
+]
+
+# Empty target used to verify `aspect_hints` forwarding.
+filegroup(
+    name = "test_aspect_hint",
+    srcs = [],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)
+
+fx_cc_library(
+    name = "top_shlib.inner_impl",
+    srcs = [
+        "include/top_shlib/internal.h",
+        "top_shlib.cc",
+    ],
+    hdrs = ["include/top_shlib/top_shlib.h"],
+    defines = ["TOP_SHLIB_DEFINE=1"],
+    implementation_deps = ["//build/bazel/rules/cc/tests/src/mid_shlib"],
+    includes = ["include"],
+    deps = _PUBLIC_DEPS,
+)
+
+fx_cc_shared_library_only(
+    name = "top_shlib_export",
+    shared_lib_name = "libtop_shlib.so",
+    deps = [":top_shlib.inner_impl"],
+)
+
+built_cc_shared_library_import(
+    name = "top_shlib",
+    aspect_hints = [":test_aspect_hint"],
+    cc_library = ":top_shlib.inner_impl",
+    shared_library = ":top_shlib_export",
+    visibility = [
+        "//build/bazel/rules/cc/tests:__subpackages__",
+        "//build/bazel/rules/packages/tests:__pkg__",
+    ],
+    deps = _PUBLIC_DEPS,
+)

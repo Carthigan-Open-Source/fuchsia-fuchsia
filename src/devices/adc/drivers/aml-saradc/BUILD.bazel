@@ -1,0 +1,87 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-saradc-dml",
+    dml = "meta/aml-saradc.dml",
+    driver_name = "aml-saradc",
+)
+
+driver_bind_bytecode(
+    name = "aml_saradc_bind",
+    bind_output = "aml-saradc.bindbc",
+    dml = ":aml-saradc-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+rust_driver(
+    name = "aml-saradc-driver",
+    srcs = [
+        "src/lib.rs",
+        "src/registers.rs",
+    ],
+    edition = "2024",
+    output_name = "aml-saradc",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/metadata/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/driver/platform-device/rust:pdev",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "aml-saradc-component",
+    dml = ":aml-saradc-dml",
+    deps = [
+        ":aml-saradc-driver",
+        ":aml_saradc_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "aml-saradc",
+    components = [":aml-saradc-component"],
+    visibility = [
+        "//boards/vim3:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+rustc_test(
+    name = "aml-saradc-driver_test",
+    crate = ":aml-saradc-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "aml-saradc-rust-test",
+    # test_get_sample_fails_if_interrupt_cannot_be_waited_on logs an error.
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-saradc-driver_test"],
+)

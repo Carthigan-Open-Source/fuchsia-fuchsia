@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "lsblk",
+    srcs = [
+        "lsblk.cc",
+        "lsblk.h",
+        "main.cc",
+    ],
+    # Uses Fuchsia-only Zircon and FIDL headers/dependencies.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/block/bin:__pkg__",
+        "//src/devices/block/drivers/ufs/test/e2e:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl",
+        "//src/storage/gpt",
+        "//src/zircon/lib/zircon",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "lsblk_test_bin",
+    srcs = [
+        "lsblk.cc",
+        "lsblk.h",
+        "lsblk-test.cc",
+    ],
+    gn_output_name = "lsblk_test",
+    # Uses Fuchsia-only FIDL headers/dependencies.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp_testing",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/gpt",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
+)
+
+fx_unittest_package(
+    name = "lsblk_test",
+    unit_tests = [":lsblk_test_bin"],
+)

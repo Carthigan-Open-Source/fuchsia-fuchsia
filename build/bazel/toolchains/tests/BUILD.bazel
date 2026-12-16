@@ -1,0 +1,117 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("//build/bazel/rules:stamp_group.bzl", "stamp_group")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+_NOT_RISCV64 = select({
+    "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
+
+filegroup(
+    name = "tests",
+    srcs = [":build"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+linux_resource(
+    name = "hello_libc_linux",
+    testonly = True,
+    src = ":hello_libc",
+    dest = "data/tests/hello_libc",
+    target_compatible_with = _NOT_RISCV64,
+)
+
+linux_resource(
+    name = "hello_libcpp_linux",
+    testonly = True,
+    src = ":hello_libcpp",
+    dest = "data/tests/hello_libcpp",
+    target_compatible_with = _NOT_RISCV64,
+)
+
+linux_resource(
+    name = "hello_fx_libcpp_linux",
+    testonly = True,
+    src = ":hello_fx_libcpp",
+    dest = "data/tests/hello_fx_libcpp",
+    target_compatible_with = _NOT_RISCV64,
+)
+
+linux_resource(
+    name = "hello_rust_linux",
+    testonly = True,
+    src = ":hello_rust",
+    dest = "data/tests/hello_rust",
+    target_compatible_with = _NOT_RISCV64,
+)
+
+# Exercises C/C++ toolchain sysroot/runtime linking and Rust compilation on the
+# Starnix Linux target platform matching the current Fuchsia build architecture.
+stamp_group(
+    name = "build_only_tests",
+    testonly = True,
+    stamp = "build_only_tests.stamp",
+    target_compatible_with = _NOT_RISCV64,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+    deps = [
+        ":hello_fx_libcpp_linux",
+        ":hello_libc_linux",
+        ":hello_libcpp_linux",
+        ":hello_rust_linux",
+    ] if build_config.host_os == "linux" else [],
+)
+
+# A stamp group used to ensure that all dependencies are properly
+# built in the current build configuration. This is used to verify
+# that the toolchain configuration can compile and link C and C++
+# targets properly.
+stamp_group(
+    name = "build",
+    stamp = "build.stamp",
+    deps = [
+        ":hello_fx_libcpp",
+        ":hello_libc",
+        ":hello_libcpp",
+        ":hello_rust",
+    ],
+)
+
+# A trivial C source file that prints "hello libc" to stdout.
+# Building this verifies that the toolchain can link a C executable
+# that only depends on the C library properly.
+cc_binary(
+    name = "hello_libc",
+    srcs = ["hello_libc.c"],
+)
+
+# A trivial C++ source file that prints "hello libc++" to std::cout.
+# Building this verifies that the toolchain can link a C++ executable
+# that only depends on the C++ runtime library properly.
+cc_binary(
+    name = "hello_libcpp",
+    srcs = ["hello_libcpp.cc"],
+)
+
+# Same as hello_libcpp, using fx_cc_binary() to exercise in-tree default build_flags.
+fx_cc_binary(
+    name = "hello_fx_libcpp",
+    srcs = ["hello_libcpp.cc"],
+    disable_instrumentation = True,
+    disable_syslog_backend = True,
+)
+
+# A trivial Rust binary that prints "hello rust" to stdout.
+rustc_binary(
+    name = "hello_rust",
+    srcs = ["hello_rust.rs"],
+    edition = "2024",
+)

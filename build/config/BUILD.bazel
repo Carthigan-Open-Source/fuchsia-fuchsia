@@ -1,0 +1,1299 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load(
+    "@fuchsia_build_info//:args.bzl",
+    "call_graph_section",
+    "clang_embed_bitcode",
+    "clang_enable_error_reproducers",
+    "clang_toolchain_version",
+    "deny_warnings",
+    "enable_frame_pointers",
+    "experimental_cxx_version",
+    "rustc_version_string",
+    "stack_clash_protection",
+    "time_trace",
+    "use_ccache",
+)
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
+load(
+    "@fuchsia_rules_common//build_flags:default_flag_values.bzl",
+    "DEFAULT_WARNINGS_DEFINES",
+    "IN_TREE_DEFAULT_WARNINGS_CFLAGS",
+    "THREAD_SAFETY_CFLAGS",
+    "THREAD_SAFETY_DEFINES",
+)
+load(
+    "//build/bazel/config/derived:fuchsia_cxx_version.bzl",
+    "fuchsia_cxx_version",
+    "fuchsia_sdk_cxx_supported_versions",
+)
+load(":compress_debuginfo.bzl", "compress_debuginfo_build_flags")
+load(":dwarf_version.bzl", "dwarf_version_build_flags")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(in_tree_clang_prefix_map)
+# The list of "-fdebug-prefix-map={FROM}={TO}" flags below ensures that the
+# source file paths embedded in DWARF debug sections within compiled binaries
+# respect the GN-based convention of using a "../../" prefix for checked-in
+# source files. By default, Bazel actions run relative to the execroot and
+# would embed a source path like "src/foo/lib.cc" instead of
+# "../../src/foo/lib.cc".
+#
+# Note that the following flags are matched in reverse order by Clang (the last
+# matching entry wins), so specific guard prefixes must appear after the ""
+# catch-all entry.
+_IN_TREE_DEBUG_PREFIX_MAP_FLAGS = [
+    "-fdebug-prefix-map={}={}".format(old, new)
+    for old, new in (
+        ("", "../../"),  # Fallback: prepend "../../" to checkout-relative paths.
+        (".", "."),  # Preserve "." (-ffile-compilation-dir=.) instead of "../../.".
+        ("./", "../../"),  # Strip "./" (from -iquote .) so "./foo" -> "../../foo".
+        ("./bazel-out/", "bazel-out/"),  # Guard -iquote . ./bazel-out/ lookups.
+        ("./external/", "external/"),  # Guard -iquote . ./external/ lookups.
+        ("./fuchsia_build_generated/", "fuchsia_build_generated/"),  # Guard -iquote . GN-bridged lookups.
+        ("../", "../"),  # Avoid doubling "../" on already-relative parent paths.
+        ("bazel-out/", "bazel-out/"),  # Keep generated outputs unprefixed.
+        ("external/", "external/"),  # Keep external repository files unprefixed.
+        ("fuchsia_build_generated/", "fuchsia_build_generated/"),  # Keep GN-bridged files.
+        ("/", "/"),  # Keep absolute sysroot/toolchain paths unchanged.
+    )
+]
+# LINT.ThenChange(
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:in_tree_clang_prefix_map,
+#   //build/beads/scripts/normalize_clang_args.py:in_tree_clang_prefix_map,
+#   //build/beads/scripts/normalize_clang_args_test.py:in_tree_clang_prefix_map,
+# )
+
+# LINT.IfChange(relative_paths)
+# NOTE: This assumes is_gcc=false && is_pecoff=false in Bazel.
+build_flags(
+    name = "relative_paths",
+    cflags = [
+        # Make builds independent of the absolute file path. -ffile-prefix-map= can
+        # be used to the same effect, but it requires putting the absolute path to
+        # the build directory in the compile command, thus making it dependent on
+        # the absolute path of build directory. -ffile-compilation-dir is designed
+        # to address this issue, making both debug info and coverage mapping
+        # independent of the absolute path of the build directory.
+        "-ffile-compilation-dir=.",
+
+        # This makes sure that include directories in the toolchain are represented
+        # as relative to the build directory (because that's how we invoke the
+        # compiler), rather than absolute.  This can affect __FILE__ expansions
+        # (e.g. assertions in system headers).  We normally run a compiler that's
+        # someplace within the source tree, so its absolute installation path will
+        # have a prefix matching `absolute_path` and hence be mapped to
+        # `relative_path` in the debugging information, so this should actually be
+        # superfluous for purposes of the debugging information.
+        "-no-canonical-prefixes",
+
+        # Strip the leading "./" added when Clang resolves quoted headers via
+        # @rules_cc's `-iquote .` so header and main-file `__FILE__` strings
+        # both expand to `<path>` (fuchsia_logging::StripDots strips "../" but
+        # not "./") without prefixing bazel-out/ or external/ with "../../".
+        "-fmacro-prefix-map=./=",
+    ] + _IN_TREE_DEBUG_PREFIX_MAP_FLAGS,
+    ldflags = [
+        "-ffile-compilation-dir=.",
+        "-no-canonical-prefixes",
+    ],
+    # `-Zremap-cwd-prefix` ensures that absolute paths do not leak into
+    # outputs for universal reproducibility while keeping the command line
+    # free of absolute paths for remote caching benefit.
+    # Available since: https://github.com/rust-lang/rust/pull/87320
+    #
+    # Note that rustc matches `--remap-path-prefix` entries in reverse order
+    # (the last matching entry wins), and uses default `--remap-path-scope=all`
+    # so serialized crate metadata (`.rmeta`/`.rlib`) stays free of sandbox
+    # execroot paths. Do NOT sort these flags alphabetically: in ASCII,
+    # `"--remap-path-prefix=.=."` (`.` = 0x2E), `"--remap-path-prefix=../=../"`
+    # (`..` sorts before `=`), and `"--remap-path-prefix=${..."` (`$` = 0x24)
+    # sort before `"--remap-path-prefix==../.."` (`=` = 0x3D), which would let
+    # `==../..` override `.=.` and rewrite `DW_AT_comp_dir` from `.` to `../..`.
+    rustflags = [
+        "-Zremap-cwd-prefix=.",
+        "--remap-path-prefix==../..",
+        "--remap-path-prefix=.=.",
+        "--remap-path-prefix=../=../",
+        "--remap-path-prefix=bazel-out/=bazel-out/",
+        "--remap-path-prefix=external/=external/",
+        "--remap-path-prefix=fuchsia_build_generated/=fuchsia_build_generated/",
+        # @rules_rust passes these three flags earlier on the command line to
+        # strip sandbox prefixes, which `==../..` above would otherwise
+        # override. Re-emitting them here restores sandbox stripping.
+        #
+        # `${output_base}`, `${pwd}`, and `${exec_root}` are placeholders
+        # expanded at execution time by @rules_rust's `process_wrapper`
+        # (`${output_base}` first so inner `${pwd}` and `${exec_root}` match
+        # before it). Keeping `${pwd}=.` explicit also avoids relying on
+        # unstable `-Zremap-cwd-prefix=.` ordering relative to `==../..`.
+        "--remap-path-prefix=${output_base}=.",
+        "--remap-path-prefix=${pwd}=.",
+        "--remap-path-prefix=${exec_root}=.",
+    ],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(
+#   BUILD.gn:relative_paths,
+#   //build/bazel/config/BUILD.gn:relative_paths,
+#   //build/beads/scripts/normalize_rustc_args.py:relative_paths,
+# )
+
+# LINT.IfChange(libcxx_include)
+# This is separate from :compiler so it can be removed from configs when also
+# adding :no-libc++-include.
+# NOTE: This assumes zircon_toolchain=false in Bazel.
+build_flags(
+    name = "libc++-include",
+    visibility = ["//visibility:public"],
+)
+
+# Adding this must always be paired with removing :libc++-include.
+# NOTE: This assumes is_gcc=false in Bazel.
+build_flags(
+    name = "no-libc++-include",
+    cflags_cc = ["-nostdinc++"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:libcxx_include)
+
+# LINT.IfChange(debug)
+build_flags(
+    name = "debug",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:debug)
+
+# LINT.IfChange(symbol_visibility_hidden)
+# NOTE: This assumes zircon_toolchain == false in Bazel.
+build_flags(
+    name = "symbol_visibility_hidden",
+    cflags = ["-fvisibility=hidden"],
+    # Disable libc++ visibility annotations to make sure that the compiler option
+    # has effect on symbols defined in libc++ headers. Note that we don't want to
+    # disable these annotations altogether to ensure that our toolchain is usable
+    # outside of our build since not every user uses hidden visibility by default.
+    defines = ["_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS"],
+    # NOTE: asmflags is not supported. Bazel passes cflags to assembly actions.
+    # asmflags = cflags
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:symbol_visibility_hidden)
+
+# LINT.IfChange(symbol_no_undefined)
+compiler_build_flags(
+    name = "symbol_no_undefined",
+    # Because of its interaction with build variants (host sanitizer builds
+    # must not pass --no-undefined when linking shared libraries), the
+    # --no-undefined flag is handled directly in the Bazel C++ toolchain
+    # configuration (cc_features.bzl) and cannot be added here.
+    #
+    # Consequently, `disable_build_flags = ["//build/config:symbol_no_undefined"]`
+    # has no effect in Bazel; use `build_flags = ["//build/config:symbol_allow_undefined"]`
+    # instead, and restrict visibility here to @fuchsia_build_info to prevent
+    # accidental misuse.
+    # linker_flags = [ "--no-undefined" ],
+    visibility = ["@fuchsia_build_info//:__subpackages__"],
+)
+# LINT.ThenChange(
+#   BUILD.gn:symbol_no_undefined,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:symbol_no_undefined,
+# )
+
+# LINT.IfChange(symbol_allow_undefined)
+# Allow undefined symbols when linking shared libraries, overriding the default
+# -Wl,--no-undefined injected by the C++ toolchain configuration.
+compiler_build_flags(
+    name = "symbol_allow_undefined",
+    linker_flags = [
+        "-z",
+        "undefs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# LINT.ThenChange(BUILD.gn:symbol_allow_undefined)
+# NOTE: In Bazel, -fPIC vs -fPIE is controlled by the C++ toolchain's `pic`
+# feature rather than response files. See //build/bazel/BAZEL_PIE_VS_PIC.md.
+# LINT.IfChange(shared_library_config)
+build_flags(
+    name = "shared_library_config",
+    subflags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:shared_library_config"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:shared_library_config)
+
+# NOTE: See //build/bazel/BAZEL_PIE_VS_PIC.md.
+# LINT.IfChange(executable_config)
+build_flags(
+    name = "executable_config",
+    subflags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:executable_config"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:executable_config)
+
+# LINT.IfChange(default_libs)
+build_flags(
+    name = "default_libs",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:default_libs)
+
+# LINT.IfChange(language)
+build_flags(
+    name = "language",
+    cflags_c = ["-std=c11"],
+    cflags_cc = ["-std=c++{}".format(fuchsia_cxx_version)],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:language)
+
+# LINT.IfChange(cxx_versions)
+# These configs can be used to override the C++ version for a particular
+# target.  This is used primarily for tests to specifically validate building
+# under supported modes other than $fuchsia_cxx_version.
+[
+    build_flags(
+        name = "c++{}".format(cxx_version),
+        cflags_cc = ["-std=c++{}".format(cxx_version)],
+
+        # TODO(https://fxbug.dev/42064981): libc++ now marks the C++20
+        # synchronization primitives as deprecated in older C++ standards which
+        # affects Fuchsia since we use these primitives across the codebase. We
+        # temporarily suppress these warnings until C++20 becomes the default.
+        defines = ["_LIBCPP_DISABLE_DEPRECATION_WARNINGS"] if cxx_version < 20 else [],
+        visibility = ["//visibility:public"],
+    )
+    for cxx_version in fuchsia_sdk_cxx_supported_versions
+]
+# LINT.ThenChange(BUILD.gn:cxx_versions)
+
+# LINT.IfChange(icf)
+compiler_build_flags(
+    name = "icf",
+    # This changes C/C++ semantics and might be incompatible with third-party
+    # code that relies on function pointers comparison.
+    # TODO(https://fxbug.dev/572722205): Consider --icf=safe.
+    # Assume GN condition 'is_pecoff == false && linker == "lld"' is always true in Bazel.
+    linker_flags = ["--icf=all"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:icf)
+
+# LINT.IfChange(all_source)
+# "_ALL_SOURCE" is used by some system headers to expose more features (say in
+# fcntl.h) beyond those strictly defined in standard.
+build_flags(
+    name = "all_source",
+    defines = ["_ALL_SOURCE"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:all_source)
+
+# LINT.IfChange(auto_var_init)
+# NOTE: This assumes is_gcc=false in Bazel.
+build_flags(
+    name = "auto_var_init",
+    # Automatically initialize variables with a pattern.
+    cflags = ["-ftrivial-auto-var-init=pattern"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:auto_var_init)
+
+# LINT.IfChange(thread_safety_annotations)
+# NOTE: This assumes is_gcc=false in Bazel.
+build_flags(
+    name = "thread_safety_annotations",
+    cflags = THREAD_SAFETY_CFLAGS,
+    defines = THREAD_SAFETY_DEFINES,
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:thread_safety_annotations)
+
+# LINT.IfChange(libcpp_remove_transitive_includes)
+build_flags(
+    name = "libcpp_remove_transitive_includes",
+    defines = ["_LIBCPP_REMOVE_TRANSITIVE_INCLUDES"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:libcpp_remove_transitive_includes)
+
+# LINT.IfChange(no-template-backtrace-limit)
+build_flags(
+    name = "no-template-backtrace-limit",
+    cflags_cc = ["-ftemplate-backtrace-limit=0"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:no-template-backtrace-limit)
+
+# LINT.IfChange(no_exceptions)
+build_flags(
+    name = "no_exceptions",
+    cflags_cc = ["-fno-exceptions"],
+    ldflags = ["-fno-exceptions"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:no_exceptions)
+
+# LINT.IfChange(rtti)
+build_flags(
+    name = "rtti",
+    cflags_cc = ["-frtti"],
+    # cflags_objcc is not supported in Bazel.
+    ldflags = ["-frtti"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "no_rtti",
+    cflags_cc = ["-fno-rtti"],
+    # cflags_objcc is not supported in Bazel.
+    ldflags = ["-fno-rtti"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:rtti)
+
+# LINT.IfChange(default_include_dirs)
+build_flags(
+    name = "default_include_dirs",
+    # This target is intentionally empty in Bazel because:
+    #
+    # - Bazel already sets the top-level workspace directory
+    #   as default include directory, through the execroot.
+    #
+    # The root_gen_dir is a GN-specific concept with no Bazel
+    # equivalent, and is likely incorrect (GN targets should be
+    # fixed to not depend on this default path, and the entry
+    # removed from the list.
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.bazel:default_include_dirs)
+
+# LINT.IfChange(linker_gc)
+build_flags(
+    name = "linker_gc",
+    subflags = [
+        ":linker_gc.compiler",
+        ":linker_gc.linker",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# NOTE: This assumes is_pecoff == false in Bazel.
+compiler_build_flags(
+    name = "linker_gc.linker",
+    # These are the link-time flags to take advantage of the code generation
+    # flags in build_flags("linker_gc.compiler").
+    linker_flags = ["--gc-sections"],
+    visibility = ["//visibility:private"],
+)
+
+# These are the code-generation flags.
+build_flags(
+    name = "linker_gc.compiler",
+    cflags = [
+        "-fdata-sections",
+        "-ffunction-sections",
+    ],
+    # Just to be safe, pass them to the linker too.
+    ldflags = [
+        "-fdata-sections",
+        "-ffunction-sections",
+    ],
+    # `-Zfunction-sections` flag controls both text and data sections.
+    rustflags = ["-Zfunction-sections"],
+    visibility = ["//visibility:private"],
+)
+
+build_flags(
+    name = "default_linker_gc",
+    subflags = [":linker_gc"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:linker_gc)
+
+# LINT.IfChange(dwarf_version)
+# This uses a custom rule to extract the value of the
+# dwarf_version at analysis time and generate a target
+# that produces the corresponding BuildFlagsInfo value.
+dwarf_version_build_flags(
+    name = "dwarf_version",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:dwarf_version)
+
+# LINT.IfChange(debuginfo_configs)
+
+# Each of the debuginfo_<level> configs below corresponds to a single setting
+# that controls the amount of debugging information used and is controlled by
+# the debuginfo argument. The default_debuginfo level is set to
+# debuginfo_{debuginfo} for convenience, but individual targets can override
+# their debuginfo level by manually applying one of the configs below.
+
+build_flags(
+    name = "debuginfo_none",
+    cflags = ["-g0"],
+    # NOTE: asmflags is not supported. Bazel uses cflags.
+    # asmflags = [ "-g0" ],
+    ldflags = ["-g0"],
+    rustflags = ["-Cdebuginfo=0"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "debuginfo_backtrace",
+    cflags = ["-g1"],
+    # NOTE: asmflags is not supported. Bazel uses cflags.
+    # asmflags = [ "-g1" ],
+    ldflags = ["-g1"],
+    rustflags = ["-Cdebuginfo=1"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "debuginfo_debug",
+    cflags = [
+        "-g3",
+
+        # Add command-line details to each TU's DW_AT_producer to aid build
+        # diagnosis working backwards from debug files.  Clang aliases this switch
+        # to -grecord-command-line, but both compilers accept this spelling for it.
+        "-grecord-gcc-switches",
+    ],
+    # NOTE: asmflags is not supported. Bazel uses cflags.
+    # asmflags = [ "-g3", "-grecord-gcc-switches" ],
+    ldflags = [
+        "-g3",
+        "-grecord-gcc-switches",
+    ],
+    rustflags = ["-Cdebuginfo=2"],
+    visibility = ["//visibility:public"],
+)
+
+# LINT.ThenChange(BUILD.gn:debuginfo_configs)
+
+# LINT.IfChange(compress_debuginfo)
+# Use a custom rule which produces a BuildFlagsInfo value that
+# depends on the toolchain-specific compress_debuginfo variable.
+compress_debuginfo_build_flags(
+    name = "compress_debuginfo",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compress_debuginfo)
+
+# LINT.IfChange(default_debuginfo)
+build_flags(
+    name = "default_debuginfo",
+    # Assume is_gcc == false && is_pecoff == false && is_dwarf == true in Bazel.
+    cflags = [
+        # This option forces Clang to only emit class type information when
+        # constructors are emitted which can significantly reduce debug info
+        # size. Eventually, this option will enabled by default in Clang when
+        # -fno-standalone-debug is used.
+        "-Xclang",
+        "-debug-info-kind=constructor",
+    ],
+    subflags = select({
+        "//build/bazel/config/select/debuginfo:none": [":debuginfo_none"],
+        "//build/bazel/config/select/debuginfo:backtrace": [":debuginfo_backtrace"],
+        "//build/bazel/config/select/debuginfo:debug": [":debuginfo_debug"],
+    }) + [
+        ":dwarf_version",
+        ":compress_debuginfo",
+    ],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:default_debuginfo)
+
+# LINT.IfChange(frame_pointers)
+# NOTE: This assumes zircon_toolchain == false in Bazel.
+build_flags(
+    name = "frame_pointers",
+    cflags = [
+        "-fno-omit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+    ],
+    ldflags = [
+        "-fno-omit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+    ],
+    rustflags = ["-Cforce-frame-pointers"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(
+#   BUILD.gn:frame_pointers,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:clang_sanitizer_frame_pointers,
+# )
+
+# LINT.IfChange(no_frame_pointers)
+# NOTE: This assumes zircon_toolchain == false in Bazel.
+build_flags(
+    name = "no_frame_pointers",
+    cflags = ["-fomit-frame-pointer"],
+    ldflags = ["-fomit-frame-pointer"],
+    # rustc automatically does this for release builds, and there's no way to
+    # force it for non-release.
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:no_frame_pointers)
+
+# LINT.IfChange(default_frame_pointers)
+config_setting(
+    name = "is_linux_host_flavor",
+    constraint_values = [
+        "@platforms//os:linux",
+        "//build/bazel/platforms:linux_flavor_host",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+selects.config_setting_group(
+    name = "standalone_lsan",
+    match_all = [
+        "//build/bazel/config/variant_features:lsan_true",
+        "//build/bazel/config/variant_features:asan_false",
+        "//build/bazel/config/variant_features:hwasan_false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "sanitizer_overrides_frame_pointers",
+    match_any = [
+        "//build/bazel/config/variant_features:asan_true",
+        ":standalone_lsan",
+    ],
+)
+
+selects.config_setting_group(
+    name = "is_linux_host_without_asan_or_lsan",
+    match_all = [
+        ":is_linux_host_flavor",
+        "//build/bazel/config/variant_features:asan_false",
+        "//build/bazel/config/variant_features:lsan_false",
+    ],
+)
+
+build_flags(
+    name = "default_frame_pointers",
+    # In GN (BUILDCONFIG.gn), host_toolchain += toolchain_variant.suffix in all
+    # host variant toolchains, so enable_frame_pointers defaults to false across
+    # all Linux host configurations unless overridden by asan or standalone lsan.
+    subflags = select({
+        ":sanitizer_overrides_frame_pointers": [],
+        ":is_linux_host_without_asan_or_lsan": [":no_frame_pointers"],
+        "//conditions:default": [":frame_pointers"] if enable_frame_pointers else [":no_frame_pointers"],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:default_frame_pointers)
+
+# LINT.IfChange(standalone)
+# This should be used by executables that avoid the normal libc dependencies.
+# These must also omit toolchain-provided instrumentation runtimes that will
+# themselves depend on libc.
+# NOTE: This assumes is_gcc=false in Bazel.
+build_flags(
+    name = "standalone",
+    ldflags = [
+        # The sanitizer runtimes need libc ABIs that aren't provided here.
+        "-fno-sanitize-link-runtime",
+
+        # The standard profiling runtime can't be used in standalone contexts.  The
+        # instrumentation works fine to collect data, and //src/lib/llvm-profdata
+        # can be used to wire up a custom runtime if possible in context.
+        "-noprofilelib",
+
+        # Make sure the unwinder isn't implicitly brought in for any reason.
+        "-unwindlib=none",
+    ],
+    subflags = ["//build/config/zircon:nolibc-nostartfiles"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:standalone)
+
+# LINT.IfChange(bp_compression_sort)
+# Enable LLD's balanced partitioning for ordering function sections.
+compiler_build_flags(
+    name = "bp-compression-sort",
+    linker_flags = ["--bp-compression-sort=function"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:bp_compression_sort)
+
+# LINT.IfChange(linker_string_merging)
+compiler_build_flags(
+    name = "linker_string_merging",
+    # Assume is_pecoff == false in Bazel
+    linker_flags = ["-O2"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:linker_string_merging)
+
+# LINT.IfChange(optimize_configs)
+
+# Each 'optimize_$optimize' config below corresponds to a single setting that's
+# controlled by a 'foo_optimize' argument. The 'default_optimize' level is set
+# to an 'optimize_$optimize' for convenience, but individual targets can
+# override their optimization level by removing default_optimize and manually
+# applying one of
+# the configs below.
+
+_OPTIMIZE_WITHOUT_LTO = {
+    "none": "none",
+    "debug": "debug",
+    "minimal": "minimal",
+    "moderate": "moderate",
+    "moderate_lto": "moderate",
+    "moderate_thinlto": "moderate",
+    "sanitizer": "sanitizer",
+    "profile": "profile",
+    "coverage": "coverage",
+    "size": "size",
+    "size_lto": "size",
+    "size_thinlto": "size",
+    "size_thinlto_clang": "size",
+    "speed": "speed",
+    "speed_lto": "speed",
+    "speed_thinlto": "speed",
+}
+
+build_flags(
+    name = "default_optimize",
+    subflags = select({
+        "//build/bazel/config/select/optimize:{}".format(opt): [":optimize_{}".format(opt)]
+        for opt in _OPTIMIZE_WITHOUT_LTO
+    }),
+    visibility = ["//visibility:public"],
+)
+
+# Primary optimization level matching default_optimize, without LTO/ThinLTO
+# subflags (used for Rust proc-macro and exec targets).
+build_flags(
+    name = "default_optimize_without_lto",
+    subflags = select({
+        "//build/bazel/config/select/optimize:{}".format(opt): [":optimize_{}".format(non_lto_opt)]
+        for opt, non_lto_opt in _OPTIMIZE_WITHOUT_LTO.items()
+    }),
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "optimize_none",
+    cflags = ["-O0"],
+    ldflags = ["-O0"],
+    rustflags = ["-Copt-level=0"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "optimize_debug",
+    cflags = ["-Og"],
+    ldflags = ["-Og"],
+
+    # Rust doesn't recognize opt level "g", the closest is "1".
+    # See: https://doc.rust-lang.org/rustc/codegen-options/index.html#opt-level
+    rustflags = ["-Copt-level=1"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "optimize_minimal",
+    cflags = ["-O1"],
+    ldflags = ["-O1"],
+    rustflags = ["-Copt-level=1"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "optimize_moderate",
+    cflags = ["-O2"],
+    ldflags = ["-O2"],
+    rustflags = ["-Copt-level=2"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "optimize_size",
+    # NOTE: -mllvm -enable-ml-inliner=release is injected by ml_inliner_feature in
+    # toolchain_utils.bzl so per-target features = ["-ml_inliner"] opt-outs work.
+    cflags = ["-Os"],
+    ldflags = ["-Os"],
+    rustflags = ["-Copt-level=s"],
+
+    # Assume is_elf == true in Bazel
+    subflags = [
+        ":linker_string_merging",
+
+        # Enable LLD's Balanced Partitioning (BP) to reorder functions for better
+        # binary compression. This optimization is specific to the ELF linker (ld.lld)
+        # and is not supported by the Windows/COFF linker (lld-link) used for EFI.
+        ":bp-compression-sort",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "optimize_speed",
+    cflags = ["-O3"],
+    ldflags = ["-O3"],
+    rustflags = ["-Copt-level=3"],
+    subflags = [":linker_string_merging"],
+    visibility = ["//visibility:public"],
+)
+
+# Each of those "well-optimized" primary optimization modes gets corresponding
+# _lto and _thinlto modes.
+[
+    build_flags(
+        name = "optimize_{}_{}".format(primary, lto),
+        subflags = [
+            ":optimize_{}".format(primary),
+            "//build/config/lto:{}-if-compatible".format(lto),
+        ],
+        visibility = ["//visibility:public"],
+    )
+    for primary in ("moderate", "size", "speed")
+    for lto in ("lto", "thinlto")
+]
+
+selects.config_setting_group(
+    name = "toolchain_is_instrumented_or_lto",
+    match_any = [
+        "//build/bazel/config/variant_features:instrumented_true",
+        "//build/bazel/config/variant_features:lto_true",
+    ],
+)
+
+# TODO(https://fxbug.dev/517626589): Remove this and just use
+# optimize_size_thinlto when compiler issues are resolved.
+build_flags(
+    name = "optimize_size_thinlto_clang",
+    # Primarily optimize for size.
+    # Do not enable LTO for the instrumented variants.
+    # Do not enable LTO (here) for the lto or thinlto variants.
+    subflags = [":optimize_size"] + select({
+        ":toolchain_is_instrumented_or_lto": [],
+        "//conditions:default": ["//build/config/lto:thinlto-clang"],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:optimize_configs)
+
+# LINT.IfChange(optimize_sanitizer)
+build_flags(
+    name = "optimize_sanitizer",
+    # Instrumentation adds overhead that is greatly improved by optimization.
+    # -O1 is well-tested with the instrumentation modes and does not degrade the
+    # comprehensibility of backtraces produced by sanitizer failures.
+    cflags = ["-O1"],
+    ldflags = ["-O1"],
+    rustflags = ["-Copt-level=1"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:optimize_sanitizer)
+
+# LINT.IfChange(optimize_profile)
+build_flags(
+    name = "optimize_profile",
+    cflags = ["-O1"],
+    ldflags = ["-O1"],
+    rustflags = ["-Copt-level=1"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:optimize_profile)
+
+# LINT.IfChange(optimize_coverage)
+build_flags(
+    name = "optimize_coverage",
+    cflags = ["-O1"],
+    ldflags = ["-O1"],
+    rustflags = ["-Copt-level=1"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:optimize_coverage)
+
+# LINT.IfChange(no-stack-protector)
+compiler_build_flags(
+    name = "no-stack-protector",
+    c_family_flags = ["-fno-stack-protector"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:no-stack-protector)
+
+# LINT.IfChange(sdk_extra_warnings)
+# Code that goes into the SDK or otherwise contributes to the SDK surface area
+# in source form will be compiled in many different environments. As such, we
+# should compile it with stricter warnings in fuchsia.git.
+build_flags(
+    name = "sdk_extra_warnings",
+    cflags_cc = [
+        "-Wnon-virtual-dtor",
+        "-Wshadow",
+        "-Wctad-maybe-unsupported",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Same as `sdk_extra_warnings`, but intended to be added to the configuration of
+# test targets that exercise SDK headers, to verify that the public headers of
+# SDK libraries build under a stricter set of warnings.
+build_flags(
+    name = "test_exercising_sdk_headers",
+    subflags = [":sdk_extra_warnings"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:sdk_extra_warnings)
+
+# LINT.IfChange(color_diagnostics)
+# NOTE: This assumes is_gcc == false in Bazel.
+compiler_build_flags(
+    name = "color_diagnostics",
+    c_family_flags = ["-fcolor-diagnostics"],
+    linker_flags = ["--color-diagnostics"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:color_diagnostics)
+
+# LINT.IfChange(crash_diagnostics)
+# NOTE: This assumes is_gcc == false in Bazel. -fcrash-diagnostics-dir is omitted
+# as incompatible with Bazel sandboxing.
+compiler_build_flags(
+    name = "crash_diagnostics",
+    c_family_flags = ["-fcrash-diagnostics=all"] + (
+        ["-gen-reproducer=error"] if clang_enable_error_reproducers else []
+    ),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:crash_diagnostics)
+
+# LINT.IfChange(call-graph-section)
+# NOTE: This assumes is_gcc == false && is_elf == true in Bazel.
+compiler_build_flags(
+    name = "call-graph-section",
+    c_family_flags = ["-fexperimental-call-graph-section"] if call_graph_section else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:call-graph-section)
+
+# LINT.IfChange(stack-size-section)
+# NOTE: This assumes is_gcc == false in Bazel.
+compiler_build_flags(
+    name = "stack-size-section",
+    c_family_flags = ["-fstack-size-section"],
+    rust_linker_llvm_flags = ["--stack-size-section"],
+    rustflags = ["-Zemit-stack-sizes"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:stack-size-section)
+
+# LINT.IfChange(stack-clash-protection)
+selects.config_setting_group(
+    name = "is_linux_or_fuchsia",
+    match_any = [
+        "@platforms//os:fuchsia",
+        "@platforms//os:linux",
+    ],
+)
+
+selects.config_setting_group(
+    name = "is_64bit_target_cpu",
+    match_any = [
+        "@platforms//cpu:arm64",
+        "@platforms//cpu:riscv64",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+selects.config_setting_group(
+    name = "supports_stack_clash_protection",
+    match_all = [
+        ":is_linux_or_fuchsia",
+        ":is_64bit_target_cpu",
+    ],
+)
+
+build_flags(
+    name = "stack-clash-protection",
+    cflags = select({
+        ":supports_stack_clash_protection": ["-fstack-clash-protection"],
+        "//conditions:default": [],
+    }) if stack_clash_protection else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:stack-clash-protection)
+
+# LINT.IfChange(time-trace)
+# NOTE: This assumes is_gcc == false in Bazel.
+build_flags(
+    name = "time-trace",
+    cflags = ["-ftime-trace"] if time_trace else [],
+    ldflags = ["-ftime-trace"] if time_trace else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:time-trace)
+
+# LINT.IfChange(rust-depinfo)
+build_flags(
+    name = "rust-depinfo",
+    rustflags = ["-Zbinary-dep-depinfo"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:rust-depinfo)
+
+# LINT.IfChange(toolchain_version_stamp)
+build_flags(
+    name = "toolchain_version_stamp",
+    defines = ['TOOLCHAIN_VERSION="{}"'.format(clang_toolchain_version)] if clang_toolchain_version else [],
+    rustflags = ['--cfg=__rust_toolchain="{}"'.format(rustc_version_string)],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:toolchain_version_stamp)
+
+# LINT.IfChange(cpu_baseline)
+compiler_build_flags(
+    name = "cpu_baseline",
+    compiler_subflags = select({
+        "@platforms//cpu:arm": ["//build/config/arm"],
+        "@platforms//cpu:arm64": ["//build/config/arm64"],
+        "@platforms//cpu:riscv64": ["//build/config/riscv64"],
+        "@platforms//cpu:x86_64": ["//build/config/x64"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:cpu_baseline)
+
+# LINT.IfChange(clang_defaults)
+# NOTE: This assumes is_elf == true in Bazel. The x64 assembly-only flag
+# `-Wa,--mrelax-relocations=yes` is injected on assemble actions in
+# cc_features.bzl because build_flags() has no separate asmflags attribute.
+build_flags(
+    name = "clang_defaults",
+    cflags_cc = select({
+        "@platforms//os:linux": ["-stdlib=libc++"],
+        "//conditions:default": [],
+    }),
+    ldflags = select({
+        "@platforms//os:linux": [
+            "-stdlib=libc++",
+            "--start-no-unused-arguments",
+            "-unwindlib=libunwind",
+            "-rtlib=compiler-rt",
+            "--end-no-unused-arguments",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:clang_defaults)
+
+# LINT.IfChange(embed_bitcode)
+build_flags(
+    name = "embed_bitcode",
+    cflags = [
+        "-Xclang",
+        "-fembed-bitcode=all",
+    ] if clang_embed_bitcode else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:embed_bitcode)
+
+# LINT.IfChange(fast-math)
+# -ffast-math enables 4 sets of optimizations:
+#     no-math-errno, no-rounding-math, unsafe-math-optimizations, finite-math-only
+# This config sets the first 3. Use one of the subsequent configs to disable/enable the last one.
+build_flags(
+    name = "fast-math-baseline",
+    cflags = [
+        "-fno-math-errno",
+        "-fno-rounding-math",
+
+        # Enables six targeted optimizations: approx-func, associative-math,
+        # reciprocal-math, no-signed-zeros, no-trapping-math and fp-contract=fast
+        "-funsafe-math-optimizations",
+
+        # -ffinite-math-only is set (or cleared) elsewhere.
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Disables finite-math-only, but sets all other fast-math optimizations. Allow
+# inf/nan to be used (while avoiding UB), with the other float-based
+# optimizations.
+build_flags(
+    name = "fast-math",
+    cflags = [
+        "-fno-finite-math-only",  # Implies honor-infinities and honor-nans.
+    ],
+    subflags = [":fast-math-baseline"],
+    visibility = ["//visibility:public"],
+)
+
+# Enables finite-math-only, along with all other fast-math optimizations.
+# To be used when inf/nan are guaranteed to NOT be encountered.
+build_flags(
+    name = "fast-math-no-inf-nan",
+    cflags = [
+        "-ffinite-math-only",  # Implies no-honor-infinities and no-honor-nans.
+    ],
+    subflags = [":fast-math-baseline"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:fast-math)
+
+# LINT.IfChange(ffp_contract)
+build_flags(
+    name = "ffp_contract",
+    cflags = ["-ffp-contract=off"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:ffp_contract)
+
+# LINT.IfChange(gnuc_version)
+# NOTE: This assumes is_gcc == false in Bazel.
+build_flags(
+    name = "gnuc_version",
+    cflags = select({
+        "@platforms//os:linux": ["-fgnuc-version=6"],
+        "//conditions:default": ["-fgnuc-version=16.1"],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:gnuc_version)
+
+# LINT.IfChange(compiler)
+# NOTE: This assumes is_gcc == false in Bazel.
+build_flags(
+    name = "compiler",
+    cflags_cc = ["-fvisibility-inlines-hidden"],
+    subflags = [
+        ":color_diagnostics",
+        ":crash_diagnostics",
+        ":time-trace",
+        ":toolchain_version_stamp",
+        ":call-graph-section",
+        ":stack-size-section",
+        ":stack-clash-protection",
+        ":rust-depinfo",
+        ":clang_defaults",
+        ":embed_bitcode",
+        ":gnuc_version",
+        ":ffp_contract",
+    ] + select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:compiler"],
+        "@platforms//os:linux": ["//build/config/linux:compiler"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler)
+
+# LINT.IfChange(release)
+build_flags(
+    name = "release",
+    defines = ["NDEBUG=1"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:release)
+
+# LINT.IfChange(Wno-unused-template)
+build_flags(
+    name = "Wno-unused-template",
+    cflags = ["-Wno-unused-template"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:Wno-unused-template)
+
+# LINT.IfChange(Wno-unused-but-set-variable)
+build_flags(
+    name = "Wno-unused-but-set-variable",
+    cflags = ["-Wno-unused-but-set-variable"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:Wno-unused-but-set-variable)
+
+# LINT.IfChange(Wno-nontrivial-memaccess)
+# NOTE: This assumes is_gcc == false in Bazel.
+build_flags(
+    name = "Wno-nontrivial-memaccess",
+    cflags = ["-Wno-nontrivial-memaccess"],
+    visibility = [
+        "//src/lib/android:__pkg__",
+        "//third_party/openweave-core/src/include:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:Wno-nontrivial-memaccess)
+
+# LINT.IfChange(Wno-deprecated-this-capture)
+build_flags(
+    name = "Wno-deprecated-this-capture",
+    cflags_cc = ["-Wno-deprecated-this-capture"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:Wno-deprecated-this-capture)
+
+# LINT.IfChange(default_warnings)
+# NOTE: This assumes is_gcc == false in Bazel.
+build_flags(
+    name = "default_warnings",
+    cflags = IN_TREE_DEFAULT_WARNINGS_CFLAGS,
+    defines = DEFAULT_WARNINGS_DEFINES,
+    subflags = [
+        ":Wno-deprecated-this-capture",
+        ":Wno-unused-but-set-variable",
+        ":Wno-unused-template",
+    ],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:default_warnings)
+
+# LINT.IfChange(werror)
+# NOTE: This assumes is_pecoff == false in Bazel.
+# Matches BUILD.gn:werror: deny_warnings only gates Rust -Dwarnings, while
+# C/C++ -Werror and -Wa,--fatal-warnings are gated only on not use_ccache.
+compiler_build_flags(
+    name = "werror",
+    cflags = ([] if use_ccache else [
+        "-Werror",
+        "-Wa,--fatal-warnings",
+    ] + (["-Wno-error=deprecated-declarations"] if experimental_cxx_version else [])),
+    rustflags = ["-Dwarnings"] if deny_warnings else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:werror)
+
+selects.config_setting_group(
+    name = "ubsan_without_asan",
+    match_all = [
+        "//build/bazel/config/variant_features:ubsan_true",
+        "//build/bazel/config/variant_features:asan_false",
+        "//build/bazel/config/variant_features:hwasan_false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "asan_fuzzer",
+    match_all = [
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:fuzzer_true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "lto_full",
+    match_all = [
+        "//build/bazel/config/variant_features:lto_true",
+        "//build/bazel/config/variant_features:thinlto_false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "standalone_coverage_rust",
+    match_all = [
+        "//build/bazel/config/variant_features:coverage-rust_true",
+        "//build/bazel/config/variant_features:coverage_false",
+    ],
+)
+
+# LINT.IfChange(default_variant_build_flags)
+build_flags(
+    name = "default_variant_build_flags",
+    subflags = select({
+        "//build/bazel/config/variant_features:asan_true": ["//build/config/sanitizers:asan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:hwasan_true": ["//build/config/sanitizers:hwasan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:ubsan_true": ["//build/config/sanitizers:ubsan"],
+        "//conditions:default": [],
+    }) + select({
+        ":standalone_lsan": ["//build/config/sanitizers:lsan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:tsan_true": ["//build/config/sanitizers:tsan"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:sancov_true": ["//build/config/sanitizers:sancov"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:cfi_true": ["//build/config/sanitizers:cfi"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:fuzzer_true": ["//build/config/fuzzer:fuzzer"],
+        "//conditions:default": [],
+    }) + select({
+        ":asan_fuzzer": ["//build/config/sanitizers:rust-asan"],
+        "//conditions:default": [],
+    }) + select({
+        ":lto_full": ["//build/config/lto:lto"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:thinlto_true": ["//build/config/lto:thinlto"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:coverage_true": ["//build/config/profile:coverage"],
+        "//conditions:default": [],
+    }) + select({
+        ":standalone_coverage_rust": ["//build/config/profile:coverage-rust"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:coverage-cts_true": ["//build/config/profile:coverage-cts"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile_true": ["//build/config/profile:profile"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile-rust_true": ["//build/config/profile:profile-rust"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile-use_true": ["//build/config/profile:profile-use"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:profile-use-rust_true": ["//build/config/profile:profile-use-rust"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:heapdump_true": ["//build/config/profile:heapdump"],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_build_info//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:default_variant_build_flags)
+
+build_flags(
+    name = "default_variant_executable_deps",
+    subflags = select({
+        "//build/bazel/config/variant_features:asan_true": ["//build/config/sanitizers:asan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:hwasan_true": ["//build/config/sanitizers:hwasan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        ":ubsan_without_asan": ["//build/config/sanitizers:ubsan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        ":standalone_lsan": ["//build/config/sanitizers:lsan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:tsan_true": ["//build/config/sanitizers:tsan_executable_deps"],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:heapdump_true": ["//build/config/profile:heapdump_executable_deps"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//:__subpackages__"],
+)

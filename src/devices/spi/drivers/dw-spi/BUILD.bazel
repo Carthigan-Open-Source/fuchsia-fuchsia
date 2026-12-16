@@ -1,0 +1,123 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "dw-spi-dml",
+    dml = "meta/dw-spi.dml",
+    driver_name = "dw-spi",
+)
+
+dml_parser_rust_library(
+    name = "dw-spi-metadata",
+    dml = ":dw-spi-dml",
+)
+
+driver_bind_bytecode(
+    name = "bind_rules",
+    bind_output = "dw-spi.bindbc",
+    dml = ":dw-spi-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "dw-spi-driver",
+    srcs = [
+        "src/lib.rs",
+        "src/spi_device.rs",
+        "src/spi_device/registers.rs",
+        "src/tests.rs",
+    ],
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    output_name = "dw-spi",
+    deps = [
+        ":dw-spi-metadata",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust_next",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_rust_next",
+        "//sdk/fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_rust_next",
+        "//sdk/fidl/fuchsia.hardware.powerdomain:fuchsia.hardware.powerdomain_rust_next",
+        "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_rust_next",
+        "//sdk/fidl/fuchsia.hardware.sharedmemory:fuchsia.hardware.sharedmemory_rust_next",
+        "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_rust",
+        "//sdk/fidl/fuchsia.hardware.spiimpl:fuchsia.hardware.spiimpl_rust_next",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/metadata/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/driver/platform-device/rust:pdev",
+        "//sdk/lib/driver/power/rust",
+        "//sdk/lib/driver/resource/rust:fdf_resource",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "dw-spi-component",
+    dml = ":dw-spi-dml",
+    deps = [
+        ":bind_rules",
+        ":dw-spi-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "dw-spi",
+    archive = "@gn_targets//src/devices/spi/drivers/dw-spi:package",
+    drivers = [
+        "meta/dw-spi.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+rustc_test(
+    name = "dw-spi-driver_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":dw-spi-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
+        "//sdk/lib/driver/fake-clock/rust",
+        "//sdk/lib/driver/fake-gpio/rust",
+        "//sdk/lib/driver/fake-pin/rust",
+        "//sdk/lib/driver/fake-platform-device/rust",
+        "//sdk/lib/driver/fake-powerdomain/rust",
+        "//sdk/lib/driver/fake-reset/rust",
+        "//sdk/lib/driver/runtime/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/mapped-vmo",
+    ],
+)
+
+fx_unittest_package(
+    name = "dw-spi-test",
+    package_name = "dw_spi_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":dw-spi-driver_test"],
+)

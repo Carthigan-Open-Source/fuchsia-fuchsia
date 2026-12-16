@@ -1,0 +1,105 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// This shard defines all of scenic's component manifest except for `program`
+// (forked for elf and dso variants) and configuration `use` declarations
+// (split into `config.shard.cml` for production and `test-config.shard.cml` for
+// tests).
+{
+    include: [
+        "inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+        "trace/client.shard.cml",
+        "vulkan/client.shard.cml",
+    ],
+    children: [
+        {
+            name: "image-compression",
+            url: "#meta/image-compression.cm",
+        },
+    ],
+    capabilities: [
+        {
+            protocol: [
+                "fuchsia.ui.annotation.Registry",
+                "fuchsia.ui.composition.Allocator",
+                "fuchsia.ui.composition.Flatland",
+                "fuchsia.ui.composition.FlatlandDisplay",
+                "fuchsia.ui.composition.FlatlandFactory",
+                "fuchsia.ui.composition.internal.DisplayOwnership",
+                "fuchsia.ui.composition.internal.ScreenCapture",
+                "fuchsia.ui.composition.ScreenCapture",
+                "fuchsia.ui.composition.Screenshot",
+                "fuchsia.ui.composition.TrustedFlatlandFactory",
+                "fuchsia.ui.display.color.Converter",
+                "fuchsia.ui.display.internal.DisplayPower",
+                "fuchsia.ui.display.singleton.DisplayPower",
+                "fuchsia.ui.display.singleton.Info",
+                "fuchsia.ui.display.singleton.VsyncSource",
+                "fuchsia.ui.focus.FocusChainListenerRegistry",
+                "fuchsia.ui.input.accessibility.PointerEventRegistry",
+                "fuchsia.ui.input.internal.InputOwnership",
+                "fuchsia.ui.lifecycle.LifecycleController",
+                "fuchsia.ui.observation.scope.Registry",
+                "fuchsia.ui.observation.test.Registry",
+                "fuchsia.ui.pointer.augment.LocalHit",
+                "fuchsia.ui.pointerinjector.dso.Registry",
+                "fuchsia.ui.pointerinjector.Registry",
+                "fuchsia.ui.views.ViewRefInstalled",
+            ],
+        },
+    ],
+    use: [
+        { service: "fuchsia.vulkan.loader.TrustedService" },
+        {
+            storage: "tmp",
+            path: "/tmp",
+        },
+        {
+            protocol: [
+                "fuchsia.metrics.MetricEventLoggerFactory",
+                "fuchsia.scheduler.RoleManager",
+                "fuchsia.sysmem.Allocator",
+                "fuchsia.sysmem2.Allocator",
+            ],
+        },
+        { service: "fuchsia.hardware.display.Service" },
+        {
+            protocol: "fuchsia.ui.compression.internal.ImageCompressor",
+            from: "#image-compression",
+        },
+    ],
+    expose: [
+        {
+            protocol: [
+                "fuchsia.ui.annotation.Registry",
+                "fuchsia.ui.composition.Allocator",
+                "fuchsia.ui.composition.Flatland",
+                "fuchsia.ui.composition.FlatlandDisplay",
+                "fuchsia.ui.composition.FlatlandFactory",
+                "fuchsia.ui.composition.internal.DisplayOwnership",
+                "fuchsia.ui.composition.internal.ScreenCapture",
+                "fuchsia.ui.composition.ScreenCapture",
+                "fuchsia.ui.composition.Screenshot",
+                "fuchsia.ui.composition.TrustedFlatlandFactory",
+                "fuchsia.ui.display.color.Converter",
+                "fuchsia.ui.display.internal.DisplayPower",
+                "fuchsia.ui.display.singleton.DisplayPower",
+                "fuchsia.ui.display.singleton.Info",
+                "fuchsia.ui.display.singleton.VsyncSource",
+                "fuchsia.ui.focus.FocusChainListenerRegistry",
+                "fuchsia.ui.input.accessibility.PointerEventRegistry",
+                "fuchsia.ui.input.internal.InputOwnership",
+                "fuchsia.ui.lifecycle.LifecycleController",
+                "fuchsia.ui.observation.scope.Registry",
+                "fuchsia.ui.observation.test.Registry",
+                "fuchsia.ui.pointer.augment.LocalHit",
+                "fuchsia.ui.pointerinjector.dso.Registry",
+                "fuchsia.ui.pointerinjector.Registry",
+                "fuchsia.ui.views.ViewRefInstalled",
+            ],
+            from: "self",
+        },
+    ],
+}

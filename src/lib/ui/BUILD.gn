@@ -1,0 +1,42 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+import("//build/components.gni")
+
+group("ui") {
+  testonly = true
+  deps = [
+    "carnelian",
+    "fidl_fuchsia_ui_focus_ext",
+    "fidl_fuchsia_ui_views_ext",
+    "input-synthesis",
+    "keymaps",
+    "scenic/cpp",
+    "terminal",
+    "wayland",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  public_deps = [
+    ":bazel_tests",
+    "carnelian:carnelian-layout-tests",
+    "carnelian:carnelian-render-tests-package",
+    "carnelian:carnelian-tests-package",
+    "fidl_fuchsia_ui_focus_ext:tests",
+    "fidl_fuchsia_ui_views_ext:tests",
+    "flatland-frame-scheduling:tests",
+    "fuchsia-framebuffer:fuchsia-framebuffer-tests",
+    "fuchsia-vulkan:fuchsia_vulkan_tests",
+    "input-synthesis:tests",
+    "keymaps:tests",
+    "terminal:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/lib/ui/..." ]
+}

@@ -1,0 +1,41 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-pwm",
+    composite_name: "amlogic_pwm",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        {
+            service: [
+                "fuchsia.hardware.pwm.PwmChannelsMetadata",
+                "fuchsia.hardware.pwmimpl.Service",
+            ],
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,meson-g12a-ee-pwm" },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: [
+                "fuchsia.hardware.pwm.PwmChannelsMetadata",
+                "fuchsia.hardware.pwmimpl.Service",
+            ],
+            from: "self",
+        },
+    ],
+}

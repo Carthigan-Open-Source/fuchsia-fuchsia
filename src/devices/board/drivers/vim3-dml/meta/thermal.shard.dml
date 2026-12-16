@@ -1,0 +1,98 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "a311d-hw.constants.dml" ],
+    children: [
+        {
+            name: "temperature-sensor-ff634800",
+            url: "fuchsia-pkg://fuchsia.com/aml-trip#meta/aml-trip.cm",
+            compatible: "amlogic,g12a-thermal",
+        },
+        {
+            name: "temperature-sensor-ff634c00",
+            url: "fuchsia-pkg://fuchsia.com/aml-trip#meta/aml-trip.cm",
+            compatible: "amlogic,g12a-thermal",
+        },
+    ],
+    offer: [
+        {
+            from: "#self",
+            to: "#temperature-sensor-ff634800",
+            driver_config: "fuchsia.hardware.trippoint.TripDeviceMetadata",
+            critical_temp_celsius: 101,
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            from: "#clock-controller-ff63c000",
+            to: "#temperature-sensor-ff634800",
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            from: "#clock-controller-ff63c000",
+            to: "#temperature-sensor-ff634c00",
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#temperature-sensor-ff634800",
+            constraints: {
+                mmio: [
+                    {
+                        name: "pll",
+                        address: "a311d_hw.TEMP_SENSOR_PLL_BASE",
+                        size: "a311d_hw.TEMP_SENSOR_PLL_LENGTH",
+                    },
+                    {
+                        name: "trim",
+                        address: "a311d_hw.TEMP_SENSOR_PLL_TRIM",
+                        size: "a311d_hw.TEMP_SENSOR_TRIM_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "thermal",
+                        number: "a311d_hw.TS_PLL_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                ],
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#temperature-sensor-ff634c00",
+            constraints: {
+                mmio: [
+                    {
+                        name: "ddr",
+                        address: "a311d_hw.TEMP_SENSOR_DDR_BASE",
+                        size: "a311d_hw.TEMP_SENSOR_DDR_LENGTH",
+                    },
+                    {
+                        name: "trim",
+                        address: "a311d_hw.TEMP_SENSOR_DDR_TRIM",
+                        size: "a311d_hw.TEMP_SENSOR_TRIM_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "thermal",
+                        number: "a311d_hw.TS_DDR_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                ],
+            },
+        },
+        {
+            from: "#self",
+            to: "#temperature-sensor-ff634c00",
+            driver_config: "fuchsia.hardware.trippoint.TripDeviceMetadata",
+            critical_temp_celsius: 110,
+        },
+    ],
+}

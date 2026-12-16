@@ -1,0 +1,102 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "cr50-spi-driver-dml",
+    dml = "meta/cr50-spi-driver.dml",
+    driver_name = "cr50-spi-driver",
+)
+
+driver_bind_bytecode(
+    name = "cr50-spi_bind",
+    bind_output = "cr50-spi.bindbc",
+    dml = ":cr50-spi-driver-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "fuchsia_driver",
+    srcs = [
+        "cr50-spi.cc",
+        "cr50-spi.h",
+    ],
+    output_name = "cr50-spi-driver",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.spi:fuchsia.hardware.spi_cpp",
+        "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "cr50-spi-driver",
+    dml = ":cr50-spi-driver-dml",
+    visibility = ["//src/devices/tpm:__pkg__"],
+    deps = [
+        ":cr50-spi_bind",
+        ":fuchsia_driver",
+    ],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "cr50-spi-test-bin",
+    srcs = [
+        "cr50-spi.cc",
+        "cr50-spi.h",
+        "cr50-spi-test.cc",
+    ],
+    gn_output_name = "cr50-spi-test",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.spi:fuchsia.hardware.spi_cpp",
+        "//sdk/fidl/fuchsia.hardware.tpmimpl:fuchsia.hardware.tpmimpl_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/acpi/mock:mock-acpi",
+        "//src/devices/lib/driver",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "cr50-spi-test",
+    unit_tests = [":cr50-spi-test-bin"],
+)

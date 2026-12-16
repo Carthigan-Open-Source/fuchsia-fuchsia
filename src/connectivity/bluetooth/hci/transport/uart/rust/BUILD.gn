@@ -1,0 +1,92 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bind/bind.gni")
+import("//build/components.gni")
+import("//build/drivers.gni")
+
+fuchsia_driver_dml("uart-dml") {
+  dml = "meta/uart.dml"
+  driver_name = "uart"
+  component_name = "bt-transport-uart-rust"
+}
+
+driver_bind_rules("bt_transport_uart_rust_bind") {
+  dml_label = ":uart-dml"
+  bind_output = "bt-transport-uart-rust.bindbc"
+  deps = [
+    "//src/devices/bind/fuchsia",
+    "//src/devices/bind/fuchsia.serial",
+  ]
+}
+
+fuchsia_structured_config_rust_lib("bt-transport-uart-rust-config") {
+  cm_label = ":uart-dml_manifest"
+}
+
+fuchsia_rust_driver("bt-transport-uart-rust-driver") {
+  edition = "2024"
+  with_unit_tests = true
+  output_name = "bt-transport-uart-rust"
+
+  configs += [ "//build/config/rust/lints:clippy_warn_all" ]
+
+  sources = [
+    "src/lib.rs",
+    "src/packet.rs",
+    "src/queue.rs",
+    "src/serial.rs",
+    "src/tests/fake_serial.rs",
+    "src/tests/mod.rs",
+  ]
+
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_rust",
+    "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_rust_next",
+    "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_rust_next",
+    "//sdk/lib/driver/component/rust",
+    "//sdk/lib/driver/runtime/rust/fidl",
+    "//sdk/rust/zx",
+    "//src/connectivity/bluetooth/sunstone/sapphire-emboss",
+    "//src/devices/bind/fuchsia:fuchsia_rust",
+    "//src/lib/fidl/rust_next/fidl_next",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+  ]
+
+  test_deps = [
+    "//sdk/lib/driver/runtime/rust",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-sync",
+  ]
+}
+
+fuchsia_driver_component("bt-transport-uart-rust") {
+  dml_label = ":uart-dml"
+  deps = [
+    ":bt-transport-uart-rust-driver",
+    ":bt_transport_uart_rust_bind",
+  ]
+}
+
+fuchsia_driver_package("uart-rust") {
+  package_name = "bt-transport-uart-rust"
+  driver_components = [ ":bt-transport-uart-rust" ]
+}
+
+fuchsia_unittest_package("bt-transport-uart-rust-tests") {
+  deps = [ ":bt-transport-uart-rust-driver_test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":bt-transport-uart-rust-tests" ]
+}

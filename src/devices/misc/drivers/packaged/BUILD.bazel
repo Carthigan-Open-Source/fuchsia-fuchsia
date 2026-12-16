@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_driver(
+    name = "lib",
+    srcs = ["packaged_driver.cc"],
+    output_name = "packaged_driver",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+dml_outputs(
+    name = "dml",
+    disable_autobind = True,
+    dml = "meta/packaged_driver.dml",
+    driver_name = "packaged_driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "packaged_driver.bindbc",
+    dml = ":dml",
+)
+
+driver_component(
+    name = "component",
+    dml = ":dml",
+    visibility = [
+        "//src/devices/misc:__pkg__",
+        "//src/devices/tests/v2/driver-runner-integration:__pkg__",
+    ],
+    deps = [
+        ":bind",
+        ":lib",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "packaged_driver",
+    components = [":component"],
+)

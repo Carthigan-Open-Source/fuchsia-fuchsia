@@ -1,0 +1,16 @@
+{
+    "policy_exceptions": {
+        "AllLicenseTextsMustBeRecognized": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "prebuilt/third_party/llvm/fuchsia-arm64/include/llvm/Support/LICENSE.TXT",
+                    "prebuilt/third_party/llvm/fuchsia-x64/include/llvm/Support/LICENSE.TXT",
+                    "prebuilt/third_party/llvm/linux-arm64/include/llvm/Support/LICENSE.TXT",
+                    "prebuilt/third_party/llvm/linux-x64/include/llvm/Support/LICENSE.TXT"
+                ]
+            }
+        ]
+    }
+}

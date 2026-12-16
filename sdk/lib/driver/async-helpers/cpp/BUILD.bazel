@@ -1,0 +1,41 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+# driver async helper library used by driver_compat library
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "cpp",
+    srcs = [
+        "async_task.cc",
+        "task_group.cc",
+    ],
+    hdrs = [
+        "include/lib/driver/async-helpers/cpp/async_task.h",
+        "include/lib/driver/async-helpers/cpp/task_group.h",
+    ],
+    includes = [
+        "include",
+    ],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/driver/runtime:driver_runtime_cpp",
+            "//sdk/lib/fit",
+            "//src/devices/lib/driver:driver_runtime",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/async-cpp",
+            "@fuchsia_sdk//pkg/driver_runtime_cpp",
+            "@fuchsia_sdk//pkg/fit",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)

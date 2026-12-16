@@ -1,0 +1,10 @@
+Name: Goldfish OpenGL
+URL: https://android.googlesource.com/device/generic/goldfish-opengl
+Revision: ce23d619c7bd23db8500f7675322d42ca7ee4466
+Security Critical: yes
+
+License: Apache-2.0, BSD-2-Clause, MIT
+License File: LICENSE
+License File: third-party/fuchsia/LICENSE
+Generated Notice File: NOTICE.fuchsia
+Non-License File: system/include/MODULE_LICENSE_MIT

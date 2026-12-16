@@ -1,0 +1,5 @@
+Name: tools artifacts
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/infra/artifacts
+Version: git_revision:7dbf35e4d7e26871c152c466bdb36fb0f57a7308
+Revision: 7dbf35e4d7e26871c152c466bdb36fb0f57a7308
+Security Critical: no

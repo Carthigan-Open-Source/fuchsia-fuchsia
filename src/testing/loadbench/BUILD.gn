@@ -1,0 +1,10 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# //src/testing:testing still references this package from GN.
+bazel_fuchsia_package("loadbench") {
+  bazel_config = "fuchsia_platform"
+}

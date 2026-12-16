@@ -1,0 +1,391 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# In GN, `//sdk/lib/driver_test_realm/simple` is an umbrella group
+# bundling `client_includes`, `simple_component`, and DTR deps.
+# @bazel2gn:raw_attribute:if (is_fuchsia) { deps += [ "//sdk/lib/driver_test_realm/simple" ] }
+fx_cc_test_binary(
+    name = "fdio-test",
+    # FDIO tests that can run on host as well as target.
+    srcs = [
+        "badfd.cc",
+        "directory.cc",
+        "eventfd.cc",
+        "fdio_lock.cc",
+        "fdio_mmap.cc",
+        "fdio_poll.cc",
+        "fdio_rmdir.cc",
+        "fdio_select.cc",
+        "fdio_timerfd.cc",
+        "fdio_unistd.cc",
+        "pipe.cc",
+        "predicates.h",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "fdio_atexit.cc",
+            "fdio_chroot.cc",
+            "fdio_currently_allocated_fd_count.cc",
+            "fdio_directory.cc",
+            "fdio_eventfd.cc",
+            "fdio_fd.cc",
+            "fdio_fdio.cc",
+            "fdio_get_vmo.cc",
+            "fdio_handle_fd.cc",
+            "fdio_io.cc",
+            "fdio_ioctl.cc",
+            "fdio_memfd.cc",
+            "fdio_namespace.cc",
+            "fdio_null_namespace.cc",
+            "fdio_on_mapped.cc",
+            "fdio_open_max.cc",
+            "fdio_pipe.cc",
+            "fdio_pty.cc",
+            "fdio_root.cc",
+            "fdio_socket.cc",
+            "fdio_socket_cleanup.cc",
+            "fdio_spawn.cc",
+            "fdio_startup.cc",
+            "fdio_stubs.cc",
+            "fdio_unsafe.cc",
+            "fdio_watcher.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    aspect_hints = select({
+        "@platforms//os:fuchsia": [
+            # In GN, `//sdk/lib/driver_test_realm/simple` is added via raw_attribute above.
+            # @bazel2gn:skip
+            "//sdk/lib/driver_test_realm/simple:client_includes",
+        ],
+        "//conditions:default": [],
+    }),
+    build_flags = ["//build/config:all_source"],
+    visibility = ["//src/starnix/tests:__pkg__"],
+    deps = [
+        "//src/lib/fxl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zxtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+            "//sdk/fidl/fuchsia.hardware.pty:fuchsia.hardware.pty_cpp",
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+            "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+            "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp_testing",
+            "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+            "//sdk/lib/component/incoming/cpp",
+            "//sdk/lib/fdio",
+            "//sdk/lib/fit",
+            "//sdk/lib/zxio",
+            "//src/connectivity/network/tests/socket:util",
+            "//zircon/system/ulib/sync",
+            "//zircon/system/ulib/test-utils",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "fdio-test_host_test",
+    binary = ":fdio-test",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+fx_packaged_binary(
+    name = "fdio-test_packaged_bin",
+    testonly = True,
+    binary = ":fdio-test",
+    binary_name = "fdio-test",
+    install_root = "test/",
+)
+
+fx_cc_test_binary(
+    name = "cleanpath-tests",
+    srcs = ["fdio_cleanpath.cc"],
+    deps = [
+        "//sdk/lib/fdio:cleanpath",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "fdio-gtest",
+    srcs = [
+        "opath.cc",
+        "socketpair.cc",
+        "socketpair_test_helpers.h",
+    ] + select({
+        "@platforms//os:fuchsia": ["fdio_socketpair.cc"],
+        "//conditions:default": [],
+    }),
+    aspect_hints = select({
+        "@platforms//os:fuchsia": ["//src/sys/test_runners:tmp_storage"],
+        "//conditions:default": [],
+    }),
+    build_flags = ["//build/config:all_source"],
+    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+    copts = ["-Wno-vla-cxx-extension"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/fbl",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/lib/fdio",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "fdio-gtest_host_test",
+    binary = ":fdio-gtest",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+fx_cc_binary(
+    name = "accept-child",
+    testonly = True,
+    srcs = ["fdio_atexit_test_accept_child.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "accept-child_packaged_bin",
+    testonly = True,
+    binary = ":accept-child",
+    binary_name = "accept-child",
+)
+
+fx_cc_binary(
+    name = "chroot-child",
+    testonly = True,
+    srcs = ["fdio_chroot_child.cc"],
+    deps = select({
+        "@platforms//os:fuchsia": ["//sdk/lib/fdio"],
+        "//conditions:default": [],
+    }),
+)
+
+fx_packaged_binary(
+    name = "chroot-child_packaged_bin",
+    testonly = True,
+    binary = ":chroot-child",
+    binary_name = "chroot-child",
+)
+
+# Used by tests in fdio_startup.cc.
+fx_cc_binary(
+    name = "cwd-child",
+    testonly = True,
+    srcs = ["fdio_cwd_child.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/fdio"],
+)
+
+fx_packaged_binary(
+    name = "cwd-child_packaged_bin",
+    testonly = True,
+    binary = ":cwd-child",
+    binary_name = "cwd-child",
+)
+
+fx_cc_binary(
+    name = "no-startup-cwd-child",
+    testonly = True,
+    srcs = [
+        "fdio_cwd_child.cc",
+        "fdio_no_startup.cc",
+    ],
+    linkopts = ["-Wl,--export-dynamic-symbol=__libc_extensions_init"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/fdio"],
+)
+
+fx_packaged_binary(
+    name = "no-startup-cwd-child_packaged_bin",
+    testonly = True,
+    binary = ":no-startup-cwd-child",
+    binary_name = "no-startup-cwd-child",
+)
+
+fx_cc_binary(
+    name = "failed-fd-child",
+    testonly = True,
+    srcs = ["fdio_failed_fd_child.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/fdio"],
+)
+
+fx_packaged_binary(
+    name = "failed-fd-child_packaged_bin",
+    testonly = True,
+    binary = ":failed-fd-child",
+    binary_name = "failed-fd-child",
+)
+
+fx_cc_binary(
+    name = "hello-world",
+    testonly = True,
+    srcs = ["hello.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/fdio"],
+)
+
+fx_packaged_binary(
+    name = "hello-world_packaged_bin",
+    testonly = True,
+    binary = ":hello-world",
+    binary_name = "hello-world",
+)
+
+fx_cc_binary(
+    name = "null-namespace-child",
+    testonly = True,
+    srcs = ["fdio_null_namespace_child.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/zircon/lib/zircon",
+    ],
+)
+
+fx_packaged_binary(
+    name = "null-namespace-child_packaged_bin",
+    testonly = True,
+    binary = ":null-namespace-child",
+    binary_name = "null-namespace-child",
+)
+
+fx_cc_binary(
+    name = "echo-args",
+    testonly = True,
+    srcs = ["echo_args.cc"],
+)
+
+fx_packaged_binary(
+    name = "echo-args_packaged_bin",
+    testonly = True,
+    binary = ":echo-args",
+    binary_name = "echo-args",
+)
+
+resource(
+    name = "shebang-test-script",
+    testonly = True,
+    srcs = ["test_bins/shebang_test_script"],
+    allow_binary_output_dir = True,
+    outputs = ["bin/shebang_test_script"],
+)
+
+fx_unittest_component(
+    name = "fdio-gtest-component",
+    binary = ":fdio-gtest",
+    component_name = "fdio-gtest-component",
+)
+
+fx_unittest_component(
+    name = "cleanpath-tests-component",
+    binary = ":cleanpath-tests",
+    component_name = "cleanpath-tests-component",
+)
+
+fx_component_manifest(
+    name = "fdio-zxtest-component_manifest",
+    testonly = True,
+    component_name = "fdio-zxtest-component",
+    includes = [
+        "//sdk/lib/driver_test_realm:meta/client.shard.cml",
+        "//sdk/lib/driver_test_realm/simple:meta/client.shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fdio_test.cml",
+)
+
+fx_test_component(
+    name = "fdio-zxtest-component",
+    compiled_manifest = ":fdio-zxtest-component_manifest",
+    test_type = "system",
+    deps = [
+        ":accept-child_packaged_bin",
+        ":chroot-child_packaged_bin",
+        ":cwd-child_packaged_bin",
+        ":echo-args_packaged_bin",
+        ":failed-fd-child_packaged_bin",
+        ":fdio-test_packaged_bin",
+        ":hello-world_packaged_bin",
+        ":no-startup-cwd-child_packaged_bin",
+        ":null-namespace-child_packaged_bin",
+        ":shebang-test-script",
+    ],
+)
+
+fx_package(
+    name = "fdio-unittest-package",
+    testonly = True,
+    components = [
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//sdk/lib/driver_test_realm/simple:simple_component",
+        "//src/bringup/bin/ptysvc:component",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [
+        ":cleanpath-tests-component",
+        ":fdio-gtest-component",
+        ":fdio-zxtest-component",
+    ],
+)
+
+fx_test(
+    name = "fdio-unittest-package_test",
+    package = ":fdio-unittest-package",
+)

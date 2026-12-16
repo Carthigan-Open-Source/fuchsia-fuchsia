@@ -1,0 +1,407 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "descriptors",
+    hdrs = ["include/usb/descriptors.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library(
+    name = "usb-fidl",
+    hdrs = [
+        "include/usb/internal/request-fidl.h",
+        "include/usb/request-fidl.h",
+    ],
+    # In GN, DFV1_LOGGING is provided by :enable_dfv1_logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV1_LOGGING"],
+    includes = ["include"],
+    public_configs = [
+        ":enable_dfv1_logging",
+        ":includes",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library(
+    name = "usb-fidl-dfv2-compat-logging",
+    hdrs = [
+        "include/usb/internal/request-fidl.h",
+        "include/usb/request-fidl.h",
+    ],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable_dfv2_compat_logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    includes = ["include"],
+    public_configs = [
+        ":enable_dfv2_compat_logging",
+        ":includes",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Includes headers from visibility-restricted or transitive targets.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "usb-fidl-syslog",
+    hdrs = [
+        "include/usb/internal/request-fidl.h",
+        "include/usb/request-fidl.h",
+    ],
+    # In GN, SYSLOG_LOGGING is provided by :enable_syslog_logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["SYSLOG_LOGGING"],
+    includes = ["include"],
+    public_configs = [
+        ":enable_syslog_logging",
+        ":includes",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library(
+    name = "usb-fidl-sdk",
+    hdrs = [
+        "include/usb/internal/request-fidl.h",
+        "include/usb/sdk/request-fidl.h",
+    ],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+            "//sdk/lib/driver/logging/cpp",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/driver_logging_cpp",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "audio",
+    hdrs = ["include/usb/audio.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "video",
+    hdrs = ["include/usb/video.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ums",
+    hdrs = ["include/usb/ums.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "hid",
+    hdrs = ["include/usb/hid.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "cdc",
+    hdrs = ["include/usb/cdc.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":descriptors",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "peripheral",
+    hdrs = ["include/usb/peripheral.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "peripheral-test",
+    hdrs = ["include/usb/peripheral-test.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/428285014): Migrate Banjo-dependent targets to Bazel
+# once Banjo C/C++ bindings are supported in `fidl_library()`.
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library(
+    name = "usb",
+    srcs = [
+        "align.h",
+        "usb.cc",
+        "usb-request.cc",
+        "usb-wrapper.cc",
+    ],
+    hdrs = [
+        "include/usb/request-cpp.h",
+        "include/usb/usb.h",
+        "include/usb/usb-request.h",
+    ],
+    implementation_deps = [
+        "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_c",
+        "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+    ],
+    includes = ["include"],
+    public_configs = [":includes"],
+    # Depends on Fuchsia-only :descriptors, Banjo, DDK, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/ethernet/drivers/aml-ethernet:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
+        "//src/devices/board/drivers/astro:__pkg__",
+        "//src/devices/board/drivers/nelson:__pkg__",
+        "//src/devices/board/drivers/sherlock:__pkg__",
+        "//src/devices/serial/drivers/ftdi:__pkg__",
+        "//src/devices/serial/drivers/ftdi/test:__pkg__",
+        "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",
+        "//src/devices/usb/lib/usb-endpoint:__pkg__",
+        "//src/devices/usb/lib/usb/tests:__pkg__",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:__pkg__",
+    ],
+    deps = [
+        ":descriptors",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_c",
+        # <ddk/usb/usb.h> has #include <fuchsia/hardware/usb/c/banjo.h>.
+        "//src/lib/ddk",
+        # <usb/request-cpp.h> has  #include <lib/operation/operation.h>.
+        "//sdk/lib/fit",
+        "//src/devices/lib/dev-operation",
+        "//src/devices/lib/io-buffer",
+    ],
+    alwayslink = True,
+)
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library(
+    name = "usb-dfv2-compat-logging",
+    srcs = [
+        "align.h",
+        "usb.cc",
+        "usb-request.cc",
+        "usb-wrapper.cc",
+    ],
+    hdrs = [
+        "include/usb/request-cpp.h",
+        "include/usb/usb.h",
+        "include/usb/usb-request.h",
+    ],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable_dfv2_compat_logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    implementation_deps = [
+        "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_c",
+        "//sdk/banjo/ddk.hw.physiter:ddk.hw.physiter_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+    ],
+    includes = ["include"],
+    public_configs = [
+        ":enable_dfv2_compat_logging",
+        ":includes",
+    ],
+    # Depends on Fuchsia-only :descriptors, Banjo, DDK, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/camera/drivers/usb_video:__pkg__",
+        "//src/camera/drivers/usb_video/tests:__pkg__",
+        "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88772b:__pkg__",
+        "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__pkg__",
+        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
+        "//src/devices/serial/drivers/ftdi:__pkg__",
+        "//src/devices/serial/drivers/ftdi/test:__pkg__",
+        "//src/devices/serial/drivers/usb-cdc-acm:__pkg__",
+        "//src/devices/usb/drivers/usb-bus:__pkg__",
+        "//src/devices/usb/drivers/usb-composite:__pkg__",
+        "//src/devices/usb/drivers/usb-hub:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests/virtual-bus-tester:__pkg__",
+        "//src/devices/usb/drivers/usb-virtual-bus/tests/virtual-bus-tester-function:__pkg__",
+        "//src/devices/usb/drivers/xhci:__pkg__",
+        "//src/devices/usb/lib/usb-endpoint:__pkg__",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:__pkg__",
+        "//src/media/audio/drivers/usb-audio:__pkg__",
+        "//src/media/audio/drivers/usb-audio/tests:__pkg__",
+        "//src/ui/input/drivers/usb-hid:__pkg__",
+    ],
+    deps = [
+        ":descriptors",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_c",
+        # <ddk/usb/usb.h> has #include <fuchsia/hardware/usb/c/banjo.h>.
+        "//src/lib/ddk",
+        # <usb/request-cpp.h> has  #include <lib/operation/operation.h>.
+        "//sdk/lib/fit",
+        "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+        "//src/devices/lib/io-buffer",
+    ],
+    alwayslink = True,
+)

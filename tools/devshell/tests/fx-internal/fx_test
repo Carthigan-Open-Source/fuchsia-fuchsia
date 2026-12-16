@@ -1,0 +1,577 @@
+#!/bin/bash
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### Test the common fx execution flows, namely fx help and fx <subcommand>
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
+BT_FILE_DEPS=(
+  "scripts/fx"
+  # TODO(https://fxbug.dev/578685714): Drop scripts/fx-help.awk once the legacy FX_PYTHON_CLI=0 soak ends.
+  "scripts/fx-help.awk"
+  "tools/devshell/vendor"
+  "tools/devshell/lib/fx-cmd-locator.sh"
+  "tools/devshell/lib/fx-optional-features.sh"
+  "tools/devshell/lib/generate-ssh-config.sh"
+  "tools/devshell/lib/vars.sh"
+  "tools/devshell/lib/is_invoked_by_agent.sh"
+  "tools/devshell/lib/agent_session_ids.txt"
+  "tools/devshell/lib/agents.txt"
+  "tools/devshell/lib/platform.sh"
+)
+btf::add_fx_cli_deps || exit $?
+
+BT_SET_UP() {
+  base_dir="${BT_TEMP_DIR}"
+  source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
+  fx="$(btf::setup_fx)"
+  btf::link_host_python3 >/dev/null || return $?
+  FUCHSIA_DIR="${BT_TEMP_DIR}"
+}
+
+_create_subcommand() {
+  local subcommand="$1"
+  local subcommand_file="${base_dir}/$2/${subcommand}"
+  local subcommand_output="$3"
+  local summary="$4"
+  local long_description_1="$5"
+  local long_description_2="$6"
+  local category="Testing"
+  if [[ $# -gt 6 ]]; then
+    category="$7"
+  fi
+  mkdir -p "$(dirname "${subcommand_file}")"
+  cat >"${subcommand_file}" <<EOF
+#!/bin/bash
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### ${summary}
+#### CATEGORY=${category}
+
+## ${long_description_1}
+## ${long_description_2}
+
+source "${FUCHSIA_DIR}/tools/devshell/lib/vars.sh" || exit $?
+
+echo "${subcommand_output}"
+EOF
+  chmod u+x "${subcommand_file}"
+  BT_ASSERT_FILE_EXISTS "${subcommand_file}"
+  [[ -x "${subcommand_file}" ]]
+  BT_ASSERT_GOOD_STATUS $? "File ${subcommand_file} must be executable"
+}
+
+# test for `fx help`
+TEST_fx-help() {
+  # check that the usage and --full lines are present
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help | grep "Run Fuchsia")" "Run Fuchsia development commands"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help | grep "usage:")" "usage: fx"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help | grep "\-\-full")" "--full"
+}
+
+# test for `fx help --full`
+TEST_fx-help-full() {
+  local subcommand="mycommand1"
+  local summary="Simple mock script used to test help extraction"
+  _create_subcommand "${subcommand}" "tools/devshell" "howdy!" "${summary}" "line1" "line2"
+  # check the sections are included, and the command name and summary
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help --full | grep "Run Fuchsia")" "Run Fuchsia development commands"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help --full | grep "${subcommand}")" "${subcommand}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help --full | grep "${subcommand}")" "${summary}"
+}
+
+# TODO(https://fxbug.dev/578685714): Remove this legacy FX_PYTHON_CLI=0 soak test
+# and scripts/fx-help.awk from BT_FILE_DEPS once scripts/fx-help.awk is deleted.
+TEST_fx-help-full-legacy-bash-soak() {
+  local subcommand="mycommand_legacy"
+  local summary="Legacy bash help extraction soak test"
+  _create_subcommand "${subcommand}" "tools/devshell" "howdy!" "${summary}" "line1" "line2"
+  cat > "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json" <<'EOF'
+{
+  "reg-legacy-help": {
+    "category": "Testing",
+    "summary": "Registered tool listed by legacy fx-help.awk",
+    "script": "//tools/devshell/mycommand_legacy"
+  }
+}
+EOF
+  local test_path="${PATH}"
+  if ! command -v column >/dev/null 2>&1; then
+    local stub_bin="${BT_TEMP_DIR}/stub_bin"
+    mkdir -p "${stub_bin}"
+    cat > "${stub_bin}/column" <<'EOF'
+#!/bin/bash
+tr '|' ' '
+EOF
+    chmod +x "${stub_bin}/column"
+    test_path="${stub_bin}:${PATH}"
+  fi
+  local out
+  out="$(PATH="${test_path}" FX_PYTHON_CLI=0 "${fx}" help --full)"
+  BT_EXPECT_GOOD_STATUS $?
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "Run Fuchsia development commands"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "${subcommand}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "${summary}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "reg-legacy-help"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "Registered tool listed by legacy fx-help.awk"
+}
+
+# ensure that categories are normalized
+TEST_fx-normalized-category() {
+  local subcommand="mycommand1"
+  local category="Category UpperCASE 1"
+  local norm_category_header="Category uppercase 1:"
+  _create_subcommand "${subcommand}" "tools/devshell" "howdy!" "summary1" "line1" "line2" "${category}"
+  # check that the normalized category shows up in fx help
+  BT_EXPECT_EQ "$(${fx} help --full | grep -B 1 "${subcommand}" | head -n 1)" "${norm_category_header}"
+}
+
+# test for `fx help <subcommand>`
+TEST_fx-help-subcommand() {
+  local subcommand="mycommand1"
+  local line1="Usage:"
+  local line2="  fx mysubcommand bla bla"
+  _create_subcommand "${subcommand}" "tools/devshell" "howdy!" "summary" "${line1}" "${line2}"
+  # check the long description
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help "${subcommand}")" "${line1}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} help "${subcommand}")" "${line2}"
+}
+
+# executes a simple subcommand and checks its output
+TEST_fx-subcommand-run() {
+  local subcommand="mycommand1"
+  local output="Howdy!"
+  _create_subcommand "${subcommand}" "tools/devshell" "${output}" "summary" "line1" "line2"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} "${subcommand}")" "${output}"
+}
+
+# executes a simple subcommand in contrib and checks its output
+TEST_fx-contrib-subcommand-run() {
+  local subcommand="mycommand-contrib"
+  local output="Hello contrib!"
+  _create_subcommand "${subcommand}" "tools/devshell/contrib" "${output}" "summary" "line1" "line2"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} "${subcommand}")" "${output}"
+}
+
+# executes a simple subcommand in vendor/mycompany and checks its output
+TEST_fx-vendor-subcommand-run() {
+  local subcommand="mycommand-vendor"
+  local output="Hello vendor!"
+  local vendor="mycompany"
+  _create_subcommand "${subcommand}" "vendor/${vendor}/scripts/devshell" "${output}" "summary" "line1" "line2"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} vendor "${vendor}" "${subcommand}")" "${output}"
+}
+
+# executes a host tool subcommand
+# if this test fails, check if the directory that host tools are installed has
+# changed. There are at least two places that use this path hard coded:
+#  //build/host.gni  (template install_host_tools)
+#  //scripts/fx      (method get_host_tools_dir)
+# This test will fail if fx is changed to look for host tools in a different
+# directory. It will NOT fail if the install_host_tools template changes.
+TEST_fx-hosttools-subcommand-run() {
+  # create build directory in a subshell to not pollute the test
+  build_dir="out/default"
+  (
+      source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/../../lib/vars.sh || exit $?
+      mkdir -p "${BT_TEMP_DIR}/${build_dir}"
+      fx-change-build-dir "${build_dir}"
+  )
+  local host_tools_dir="${build_dir}/host-tools"
+  local subcommand="myhosttool"
+  local output="Hello host tool!"
+  _create_subcommand "${subcommand}" "${host_tools_dir}" "${output}" "summary" "line1" "line2"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$(${fx} "${subcommand}")" "${output}"
+}
+
+# executes a simple fx command from different fuchsia checkout,
+# while the two fuchsia checkouts have the same version of fx. This is
+# not allowed, as while the callers API may be the same, the callee's
+# expectations may not be met.
+TEST_fx-run_from_same_version() {
+  # creates a temp fuchsia checkout directory.
+  BT_TEMP_DIR_1="$(mktemp -d)"
+  cp -RL "${BT_TEMP_DIR}/." "${BT_TEMP_DIR_1}"
+  cd "${BT_TEMP_DIR_1}"
+  # check whether fx command executed successfully, since the two fuchsia checkouts
+  # have the same versions of fx code.
+  output="$(${fx} help 2>&1)"
+  BT_EXPECT_EQ $? 1
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "ERROR: You are executing fx from outside of the current source tree"
+}
+
+# executes fx command from different fuchsia checkout to detect the
+# inconsistencies in fx versions.
+TEST_fx-run_from_different_version() {
+  local output
+
+  local line1="ERROR: You are executing fx from outside of the current source tree"
+  local line2="    'fx' was executed from:"
+
+  # creates a temp fuchsia checkout directory and run fx command.
+  BT_TEMP_DIR_1="$(mktemp -d)"
+  cp -RL "${BT_TEMP_DIR}/." "${BT_TEMP_DIR_1}"
+  cd "${BT_TEMP_DIR_1}"
+  # Modify the fx script of the new fuchsia source code tree, so the content
+  # comparsion of fx script fails between the two versions of source code.
+  echo "# test" >>  "${BT_TEMP_DIR}/scripts/fx"
+
+  output="$(${fx} help 2>&1)"
+  BT_EXPECT_EQ $? 1
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "${line1}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "${line2} ${BT_TEMP_DIR}"
+}
+
+# executes a simple fx command from foreign fuchsia checkout using
+# .jiri_root/bin/fx, which we expect to be in the `$PATH`.
+# Since we redirect the `fx` commandline invocation to the foreign
+# fuchsia checkout's `fx`, this is allowed.
+TEST_fx-run_from_foreign_checkout_from_path() {
+  local output
+
+  # Initialize the fake primary checkout with ".jiri_root/bin/fx".
+  local primary_checkout="${BT_TEMP_DIR}"
+  mkdir -p "${primary_checkout}/.jiri_root/bin"
+  ln -sf "../../scripts/fx" "${primary_checkout}/.jiri_root/bin/fx"
+
+  # Create a fake foreign checkout directory.
+  local foreign_checkout="$(mktemp -d)"
+  mkdir -p "${foreign_checkout}/scripts"
+  mkdir -p "${foreign_checkout}/some_dir"
+  touch "${foreign_checkout}/.fx-root"
+
+  # Create a mock fx script in the foreign checkout that we expect to be executed.
+  cat > "${foreign_checkout}/scripts/fx" <<'EOF'
+#!/bin/bash
+echo "Running from foreign checkout"
+echo "Args: $@"
+echo "Cwd: $(pwd)"
+EOF
+  chmod +x "${foreign_checkout}/scripts/fx"
+
+  # cd into some subdirectory of the foreign checkout.
+  cd "${foreign_checkout}/some_dir"
+
+  # Invoke the fx script from $PATH.
+  output="$(PATH="${primary_checkout}/.jiri_root/bin:${PATH}" fx help arg1 arg2 2>&1)"
+
+  BT_EXPECT_EQ $? 0
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "Running from foreign checkout"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "Args: help arg1 arg2"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "Cwd: ${foreign_checkout}/some_dir"
+
+  # Invoke the fx script directly.
+  output="$(${primary_checkout}/scripts/fx help arg1 arg2 2>&1)"
+  BT_EXPECT_EQ $? 1
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "ERROR: You are executing fx from outside of the current source tree"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "    'fx' was executed from:"
+
+  # Clean up the separate temp directory.
+  rm -rf "${foreign_checkout}"
+}
+
+# Tests that `fx -d` errors out with an appropariate error message.
+TEST_fx-deprecated-target-flag-test() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "Tool should not run."
+  local out="${BT_TEMP_DIR}/_fx_stdout"
+
+  BT_EXPECT_FAIL "${fx}" "-d" "foo" "${subcommand}" >"$out" 2>&1
+
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "Unknown global argument -d"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${out}" "Tool should not run."
+}
+
+# Tests that $FUCHSIA_NODENAME and $FUCHSIA_DEVICE_ADDR are set appropriately
+# when no default targets are set.
+TEST_fx-target-flag-unspecified-test() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "<\${FUCHSIA_NODENAME},\${FUCHSIA_DEVICE_ADDR}>"
+  local out="${BT_TEMP_DIR}/_fx_stdout"
+
+  echo "fx-default-target" > "${FUCHSIA_DIR}/out/default.device"
+  BT_EXPECT "${fx}" "${subcommand}" >"$out" 2>&1
+
+  BT_EXPECT_FILE_CONTAINS "${out}" "<,>"
+}
+
+# Tests that $FUCHSIA_NODENAME and $FUCHSIA_DEVICE_ADDR are set appropriately
+# when a default target is set via `fx set-device`.
+TEST_fx-target-flag-unspecified-default-device-test() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "<\${FUCHSIA_NODENAME},\${FUCHSIA_DEVICE_ADDR}>"
+  local out="${BT_TEMP_DIR}/_fx_stdout"
+
+  echo "fx-default-target" > "${FUCHSIA_DIR}/out/default.device"
+  BT_EXPECT "${fx}" "${subcommand}" >"$out" 2>&1
+
+  BT_EXPECT_FILE_CONTAINS "${out}" "<,>"
+}
+
+# Tests that $FUCHSIA_NODENAME and $FUCHSIA_DEVICE_ADDR are set appropriately
+# when `fx -t` is specified.
+TEST_fx-target-short-flag-specified-test() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "<\${FUCHSIA_NODENAME},\${FUCHSIA_DEVICE_ADDR}>"
+  local out="${BT_TEMP_DIR}/_fx_stdout"
+
+  BT_EXPECT "${fx}" -t foo "${subcommand}" >"$out" 2>&1
+
+  BT_EXPECT_FILE_CONTAINS "${out}" "<foo,>"
+}
+
+# Tests that $FUCHSIA_NODENAME is set appropriately when `fx -t` is specified
+# with serial: or id: target specifiers.
+TEST_fx-target-serial-and-id-flag-specified-test() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "<\${FUCHSIA_NODENAME},\${FUCHSIA_DEVICE_ADDR}>"
+  local out="${BT_TEMP_DIR}/_fx_stdout"
+
+  BT_EXPECT "${fx}" -t serial:EM-C0B2F2D96 "${subcommand}" >"$out" 2>&1
+  BT_EXPECT_FILE_CONTAINS "${out}" "<serial:EM-C0B2F2D96,>"
+
+  BT_EXPECT "${fx}" -t id:EM-C0B2F2D96 "${subcommand}" >"$out" 2>&1
+  BT_EXPECT_FILE_CONTAINS "${out}" "<id:EM-C0B2F2D96,>"
+}
+
+# Tests that $FUCHSIA_NODENAME and $FUCHSIA_DEVICE_ADDR are overridden when
+# `fx --target` is specified and a fx-level default target is set.
+TEST_fx-target-long-flag-specified-with-env-test() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "<\${FUCHSIA_NODENAME},\${FUCHSIA_DEVICE_ADDR}>"
+  local out="${BT_TEMP_DIR}/_fx_stdout"
+
+  echo "fx-default-target" > "${FUCHSIA_DIR}/out/default.device"
+  BT_EXPECT FUCHSIA_NODENAME=bar FUCHSIA_DEVICE_ADDR=baz "${fx}" --target=foo "${subcommand}" >"$out" 2>&1
+
+  BT_EXPECT_FILE_CONTAINS "${out}" "<foo,>"
+}
+
+TEST_fx-antigravity-quiet-build() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "FX_BUILD_QUIET=\${FX_BUILD_QUIET}"
+
+  # Case 1: Running in antigravity, no verbose flags -> FX_BUILD_QUIET should be 1
+  local out
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}")
+  BT_EXPECT_EQ "${out}" "FX_BUILD_QUIET=1"
+
+  # Case 2: Running in antigravity, with FUCHSIA_DEVSHELL_VERBOSITY=1 -> FX_BUILD_QUIET should not be 1
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" ANTIGRAVITY_AGENT=1 FUCHSIA_DEVSHELL_VERBOSITY=1 "${fx}" "${subcommand}")
+  BT_EXPECT_EQ "${out}" "FX_BUILD_QUIET="
+
+  # Case 3: Running in antigravity, with -x flag -> FX_BUILD_QUIET should not be 1
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" ANTIGRAVITY_AGENT=1 "${fx}" -x "${subcommand}")
+  BT_EXPECT_EQ "${out}" "FX_BUILD_QUIET="
+}
+
+TEST_fx-antigravity-sandbox-check() {
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" "success"
+
+  local mock_status_sandboxed="${BT_TEMP_DIR}/mock_proc_status_sandboxed"
+  cat >"${mock_status_sandboxed}" <<EOF
+Name:	bash
+State:	S (sleeping)
+Seccomp:	2
+Seccomp_filters:	2
+EOF
+
+  local mock_status_unsandboxed="${BT_TEMP_DIR}/mock_proc_status_unsandboxed"
+  cat >"${mock_status_unsandboxed}" <<EOF
+Name:	bash
+State:	S (sleeping)
+Seccomp:	0
+Seccomp_filters:	0
+EOF
+
+  local mock_status_no_seccomp="${BT_TEMP_DIR}/mock_proc_status_no_seccomp"
+  cat >"${mock_status_no_seccomp}" <<EOF
+Name:	bash
+State:	S (sleeping)
+EOF
+
+  local out="${BT_TEMP_DIR}/out.txt"
+  local mock_sandbox_dir="${BT_TEMP_DIR}/mock_sandbox"
+  mkdir -p "${mock_sandbox_dir}"
+
+  # Case 1: In agent sandbox (ANTIGRAVITY_AGENT=1, /.sandbox exists, Seccomp=2) -> should fail with error message
+  BT_EXPECT_FAIL _FX_SANDBOX_MARKER="${mock_sandbox_dir}" _FX_PROC_STATUS="${mock_status_sandboxed}" ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}" >"${out}" 2>&1
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "Running fx in a sandboxed environment is not supported."
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "BypassSandbox: true"
+
+  # Case 2: In agent unsandboxed (ANTIGRAVITY_AGENT=1, /.sandbox exists, Seccomp=0) -> should succeed
+  local res
+  res=$(_FX_SANDBOX_MARKER="${mock_sandbox_dir}" _FX_PROC_STATUS="${mock_status_unsandboxed}" ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}" 2>&1)
+  BT_EXPECT_EQ "${res}" "success"
+
+  # Case 3: Not in agent (ANTIGRAVITY_AGENT unset, /.sandbox exists, Seccomp=2) -> should succeed (normal non-agent env)
+  res=$(_FX_SANDBOX_MARKER="${mock_sandbox_dir}" _FX_PROC_STATUS="${mock_status_sandboxed}" ANTIGRAVITY_AGENT= "${fx}" "${subcommand}" 2>&1)
+  BT_EXPECT_EQ "${res}" "success"
+
+  # Case 4: Status file has no Seccomp line (ANTIGRAVITY_AGENT=1, /.sandbox exists) -> should succeed
+  res=$(_FX_SANDBOX_MARKER="${mock_sandbox_dir}" _FX_PROC_STATUS="${mock_status_no_seccomp}" ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}" 2>&1)
+  BT_EXPECT_EQ "${res}" "success"
+
+  # Case 5: Status file does not exist (ANTIGRAVITY_AGENT=1, /.sandbox exists) -> should succeed
+  res=$(_FX_SANDBOX_MARKER="${mock_sandbox_dir}" _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}" 2>&1)
+  BT_EXPECT_EQ "${res}" "success"
+
+  # Case 6: In agent with inherited Seccomp=2 but no /.sandbox marker -> should succeed
+  res=$(_FX_SANDBOX_MARKER="${BT_TEMP_DIR}/no_sandbox_marker" _FX_PROC_STATUS="${mock_status_sandboxed}" ANTIGRAVITY_AGENT=1 "${fx}" "${subcommand}" 2>&1)
+  BT_EXPECT_EQ "${res}" "success"
+}
+
+TEST_fx-on-demand-prebuilts-executable() {
+  local mock_bin="${BT_TEMP_DIR}/prebuilt/third_party/mytool/bin/mytool"
+  mkdir -p "$(dirname "${mock_bin}")"
+  cat >"${mock_bin}" <<'EOF'
+#!/bin/bash
+echo "ran mytool: $@"
+EOF
+  chmod +x "${mock_bin}"
+
+  cat >"${BT_TEMP_DIR}/tools/devshell/mytool.fx" <<'EOF'
+#### CATEGORY=Other
+#### EXECUTABLE=${PREBUILT_3P_DIR}/mytool/bin/mytool
+### test prebuilt executable
+EOF
+
+  # Note: BT_TEMP_DIR is an isolated per-test temp directory that ${fx} uses as
+  # FUCHSIA_DIR, and BT_RUN_TESTS runs TEST_* functions sequentially.
+  local log_file="${BT_TEMP_DIR}/out/.on-demand-fetch-log"
+  rm -f "${log_file}"
+
+  # Default (logging disabled): does not write to //out/.on-demand-fetch-log
+  local out
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" FX_ON_DEMAND_PREBUILTS_LOG_FETCHES= "${fx}" mytool arg1 2>&1)
+  BT_EXPECT_EQ "${out}" "ran mytool: arg1"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${log_file}"
+
+  # Logging enabled (FX_ON_DEMAND_PREBUILTS_LOG_FETCHES=1): writes fetch request to //out/.on-demand-fetch-log
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" FX_ON_DEMAND_PREBUILTS_LOG_FETCHES=1 "${fx}" mytool arg1 2>&1)
+  BT_EXPECT_EQ "${out}" "ran mytool: arg1"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${log_file}" "jiri fetch-package prebuilt/third_party/mytool/bin/mytool"
+}
+
+# Ensure that ${PREBUILT_PYTHON3} in EXECUTABLE metadata is expanded, so that a
+# non-executable script is run via the declared interpreter.
+TEST_fx-executable-metadata-prebuilt-python3() {
+  # Intentionally not executable; must be run via ${PREBUILT_PYTHON3}.
+  cat >"${BT_TEMP_DIR}/tools/devshell/foo.py" <<'EOF'
+import sys
+print("ran python3: " + " ".join(sys.argv))
+EOF
+  chmod 644 "${BT_TEMP_DIR}/tools/devshell/foo.py"
+  cat >"${BT_TEMP_DIR}/tools/devshell/foo.fx" <<'EOF'
+#### CATEGORY=Other
+#### EXECUTABLE=${PREBUILT_PYTHON3} ${FUCHSIA_DIR}/tools/devshell/foo.py
+### test prebuilt python3 executable
+EOF
+
+  local out
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" foo arg1 2>&1)
+  BT_EXPECT_EQ "${out}" "ran python3: ${BT_TEMP_DIR}/tools/devshell/foo.py arg1"
+}
+
+TEST_fx-on-demand-prebuilts-header-and-helper() {
+  local subcommand="${BT_TEMP_DIR}/tools/devshell/myscript"
+  cat >"${subcommand}" <<EOF
+#!/bin/bash
+#### CATEGORY=Source tree
+#### PREBUILTS=\${PREBUILT_SHAC} \${PREBUILT_JQ}
+### test prebuilts header
+
+source "${BT_TEMP_DIR}/tools/devshell/lib/vars.sh" || exit \$?
+fx-ensure-prebuilt "\${PREBUILT_BLOATY}" "\${PREBUILT_SHAC}" || exit \$?
+echo "script completed"
+EOF
+  chmod +x "${subcommand}"
+
+  local log_file="${BT_TEMP_DIR}/out/.on-demand-fetch-log"
+  rm -f "${log_file}"
+
+  # Logging disabled: should not create //out/.on-demand-fetch-log
+  local out
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" FX_ON_DEMAND_PREBUILTS_LOG_FETCHES= "${fx}" myscript 2>&1)
+  BT_EXPECT_EQ "${out}" "script completed"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${log_file}"
+
+  # Logging enabled: should batch PREBUILTS from header and log fx-ensure-prebuilt calls
+  out=$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" FX_ON_DEMAND_PREBUILTS_LOG_FETCHES=1 "${fx}" myscript 2>&1)
+  BT_EXPECT_EQ "${out}" "script completed"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${log_file}" "jiri fetch-package prebuilt/tools/shac/shac prebuilt/third_party/jq/"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${log_file}" "jiri fetch-package prebuilt/third_party/bloaty/"
+
+  # Error cases: 0 arguments or a path outside //prebuilt should fail and not log
+  BT_EXPECT_FAIL fx-ensure-prebuilt 2>/dev/null
+  FX_ON_DEMAND_PREBUILTS_LOG_FETCHES=1 BT_EXPECT_FAIL fx-ensure-prebuilt "${BT_TEMP_DIR}/out/default/host-tools/not-a-prebuilt" 2>/dev/null
+  local log_contents
+  log_contents="$(cat "${log_file}")"
+  [[ "${log_contents}" != *"not-a-prebuilt"* ]]
+  BT_EXPECT_GOOD_STATUS $?
+}
+
+TEST_fx-stub-integration-bootstrap() {
+  unset _FX_SYNC_RAN
+  local subcommand="mycommand1"
+  _create_subcommand "${subcommand}" "tools/devshell" 'subcommand:_FX_SYNC_RAN=${_FX_SYNC_RAN:-}'
+
+  local sync_log="${BT_TEMP_DIR}/sync_calls.txt"
+  mkdir -p "${BT_TEMP_DIR}/tools/devshell"
+  cat > "${BT_TEMP_DIR}/tools/devshell/sync" <<EOF
+#!/bin/bash
+echo "sync" >> "${sync_log}"
+exit "\${MOCK_SYNC_EXIT:-0}"
+EOF
+  chmod +x "${BT_TEMP_DIR}/tools/devshell/sync"
+
+  local out
+
+  # Standard Jiri checkout (.jiri_root exists without .fxsync): skips sync.
+  mkdir -p "${BT_TEMP_DIR}/.git"
+  out="$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" "${subcommand}" 2>&1)"
+  BT_EXPECT_GOOD_STATUS $?
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${sync_log}"
+
+  # Not a git checkout (no .git, even without .jiri_root): skips sync.
+  rm -rf "${BT_TEMP_DIR}/.git" "${BT_TEMP_DIR}/.jiri_root"
+  out="$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" "${subcommand}" 2>&1)"
+  BT_EXPECT_GOOD_STATUS $?
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${sync_log}"
+
+  # Fresh git clone (no .jiri_root): runs sync before executing the subcommand
+  # and exports _FX_SYNC_RAN=1 to the subcommand environment.
+  mkdir -p "${BT_TEMP_DIR}/.git"
+  out="$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" "${subcommand}" 2>&1)"
+  BT_EXPECT_GOOD_STATUS $?
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${sync_log}" "sync"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "subcommand:_FX_SYNC_RAN=1"
+
+  # Existing .fxsync checkout (.jiri_root and .fxsync both exist): runs sync.
+  rm -f "${sync_log}"
+  mkdir -p "${BT_TEMP_DIR}/.jiri_root" "${BT_TEMP_DIR}/.fxsync"
+  out="$(_FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" "${subcommand}" 2>&1)"
+  BT_EXPECT_GOOD_STATUS $?
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${sync_log}" "sync"
+
+  # Nested fx invocation (_FX_SYNC_RAN already set): skips sync.
+  rm -f "${sync_log}"
+  out="$(_FX_SYNC_RAN=1 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" "${subcommand}" 2>&1)"
+  BT_EXPECT_GOOD_STATUS $?
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${sync_log}"
+
+  # Failing sync aborts before executing the subcommand and propagates exit status.
+  rm -f "${sync_log}"
+  local rc=0
+  out="$(MOCK_SYNC_EXIT=17 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" "${subcommand}" 2>&1)" || rc=$?
+  BT_EXPECT_EQ "${rc}" 17
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${sync_log}" "sync"
+  [[ "${out}" != *"subcommand:"* ]]
+  BT_EXPECT_GOOD_STATUS $?
+}
+
+BT_RUN_TESTS "$@"

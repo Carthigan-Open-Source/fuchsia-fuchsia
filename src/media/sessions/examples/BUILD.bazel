@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "example_player_bin",
+    srcs = ["src/main.rs"],
+    crate_name = "example_player",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "example_player_packaged_bin",
+    binary = ":example_player_bin",
+    binary_name = "example_player",
+)
+
+fx_component_manifest(
+    name = "example_player_manifest",
+    component_name = "example_player",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/example_player.cml",
+)
+
+fx_component(
+    name = "example_player_component",
+    compiled_manifest = ":example_player_manifest",
+    deps = [":example_player_packaged_bin"],
+)
+
+fx_package(
+    name = "example_player",
+    components = [":example_player_component"],
+)

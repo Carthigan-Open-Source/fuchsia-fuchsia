@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "resource",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# An uncompressed erofs image with a few files in the root directory.
+resource(
+    name = "simple_erofs_image",
+    srcs = [
+        "data/simple.erofs",
+        "data/simple_512.erofs",
+        "data/simple_lz4.erofs",
+        "data/simple_lz4_legacy.erofs",
+    ],
+    outputs = ["data/{{source_file_part}}"],
+    visibility = [
+        "//src/starnix/modules/erofs:__pkg__",
+        "//src/storage/erofs:__subpackages__",
+    ],
+)
+
+# The raw source files that were packed into simple.erofs.
+resource(
+    name = "simple_raw_files",
+    srcs = [
+        "data/simple/file1",
+        "data/simple/mixed_compression",
+        "data/simple/photosynthesis",
+        "data/simple/quantum",
+    ],
+    outputs = ["data/simple/{{source_file_part}}"],
+    visibility = [
+        "//src/starnix/modules/erofs:__pkg__",
+        "//src/storage/erofs:__subpackages__",
+    ],
+)

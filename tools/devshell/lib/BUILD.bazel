@@ -1,0 +1,73 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "agent_session_ids.txt",
+        "agents.txt",
+        "fx-optional-features.sh",
+        "platform.sh",
+    ],
+    visibility = [
+        "//scripts/lib/agents:__pkg__",
+        "//src/lib/agents:__pkg__",
+        "//src/lib/analytics/cpp/core_dev_tools:__pkg__",
+        "//tools/devshell/fx_cli:__pkg__",
+        "//tools/lib/agents:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "devshell_test_files",
+    srcs = [
+        "agent_session_ids.txt",
+        "agents.txt",
+        "bazel_utils.sh",
+        "build_api_client.sh",
+        "disktools.sh",
+        "fvm.sh",
+        "fx-cmd-locator.sh",
+        "fx-flash.sh",
+        "fx-mkzedboot.sh",
+        "fx-optional-features.sh",
+        "fx-remote.sh",
+        "generate-ssh-config.sh",
+        "get_fuchsia_subdir_git_revision.sh",
+        "host_symbolizer.sh",
+        "is_invoked_by_agent.sh",
+        "metrics.sh",
+        "metrics_custom_report.sh",
+        "platform.sh",
+        "scm.py",
+        "shac_runner.py",
+        "style.sh",
+        "updates.sh",
+        "vars.sh",
+        "verify-default-keys.sh",
+    ],
+    visibility = ["//tools/devshell:__pkg__"],
+)
+
+host_py_test(
+    name = "scm_test",
+    srcs = [
+        "scm.py",
+        "scm_test.py",
+    ],
+    imports = ["."],
+)
+
+host_py_test(
+    name = "shac_runner_test",
+    srcs = [
+        "scm.py",
+        "shac_runner.py",
+        "shac_runner_test.py",
+    ],
+    imports = ["."],
+)

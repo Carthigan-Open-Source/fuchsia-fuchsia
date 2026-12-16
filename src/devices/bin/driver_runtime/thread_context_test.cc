@@ -1,0 +1,113 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/devices/bin/driver_runtime/thread_context.h"
+
+#include <lib/driver/testing/cpp/driver_runtime.h>
+#include <lib/zx/thread.h>
+
+#include <thread>
+
+#include <zxtest/zxtest.h>
+
+namespace thread_context {
+
+class ThreadContextTest : public zxtest::Test {
+ protected:
+  // Returns a fake driver pointer that can be used with thread_context APIs.
+  // Do not try to access the internals of the pointer.
+  const void* CreateFakeDriver() {
+    // We don't actually need a real pointer.
+    int driver = next_driver_;
+    next_driver_++;
+    return reinterpret_cast<const void*>(driver);
+  }
+
+  std::vector<const void*> CreateFakeDrivers(size_t num_drivers) {
+    std::vector<const void*> drivers;
+    for (size_t i = 0; i < num_drivers; i++) {
+      drivers.push_back(CreateFakeDriver());
+    }
+    return drivers;
+  }
+
+ private:
+  fdf_testing::internal::DriverRuntimeEnv runtime_env;
+
+  int next_driver_ = 0xDEADBEEF;
+};
+
+TEST_F(ThreadContextTest, PushPopStack) {
+  constexpr size_t kNumDrivers = 100;
+  std::vector<const void*> drivers = CreateFakeDrivers(kNumDrivers);
+
+  for (const auto& driver : drivers) {
+    PushDriver(driver);
+    EXPECT_EQ(GetCurrentDriver(), driver);
+  }
+
+  for (size_t i = 0; i < kNumDrivers; i++) {
+    size_t pop_driver_idx = kNumDrivers - i - 1;
+    PopDriver();
+    const void* expect_driver = pop_driver_idx == 0 ? nullptr : drivers[pop_driver_idx - 1];
+    EXPECT_EQ(GetCurrentDriver(), expect_driver);
+    EXPECT_FALSE(IsDriverInCallStack(drivers[pop_driver_idx]));
+
+    for (size_t j = 0; j < pop_driver_idx; j++) {
+      EXPECT_TRUE(IsDriverInCallStack(drivers[j]));
+    }
+  }
+}
+
+TEST_F(ThreadContextTest, PopEmptyStack) {
+  ASSERT_DEATH([] { PopDriver(); });
+}
+
+TEST_F(ThreadContextTest, CallStackPerThread) {
+  const void* driverA = CreateFakeDriver();
+  const void* driverB = CreateFakeDriver();
+
+  PushDriver(driverA);
+
+  std::thread t = std::thread([&] {
+    EXPECT_NULL(GetCurrentDriver());
+
+    PushDriver(driverB);
+    EXPECT_EQ(GetCurrentDriver(), driverB);
+    EXPECT_TRUE(IsDriverInCallStack(driverB));
+    EXPECT_FALSE(IsDriverInCallStack(driverA));
+  });
+
+  t.join();
+
+  EXPECT_EQ(GetCurrentDriver(), driverA);
+  EXPECT_TRUE(IsDriverInCallStack(driverA));
+  EXPECT_FALSE(IsDriverInCallStack(driverB));
+
+  PopDriver();
+}
+
+TEST_F(ThreadContextTest, RemoveCurrentDriverOnThreadExit) {
+  const void* driver = CreateFakeDriver();
+  zx_koid_t tid = ZX_KOID_INVALID;
+
+  std::thread t([&] {
+    zx_info_handle_basic_t info;
+    ASSERT_OK(
+        zx::thread::self()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+    tid = info.koid;
+
+    PushDriver(driver);
+    auto current = GetDriverOnTid(tid);
+    ASSERT_OK(current.status_value());
+    EXPECT_EQ(*current, driver);
+  });
+
+  t.join();
+
+  auto after_exit = GetDriverOnTid(tid);
+  EXPECT_EQ(after_exit.status_value(), ZX_ERR_NOT_FOUND);
+}
+
+}  // namespace thread_context

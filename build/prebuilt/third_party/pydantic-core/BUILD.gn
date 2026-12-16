@@ -1,0 +1,89 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/licenses/license.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
+import("//build/python/python_library.gni")
+import("//build/testing/host_test_data.gni")
+
+license("license") {
+  public_package_name = "pydantic_core"
+  license_files = [ "//third_party/pylibs/pydantic/src/pydantic-core/LICENSE" ]
+}
+
+# Precompiled pydantic_core Python wheel fetched on demand from CIPD.
+# To update the version, update the `pydantic_core` package in
+# `//manifests/prebuilts` and run `//manifests/update-lockfiles.sh`.
+cipd_prebuilt("pydantic-core-wheel") {
+  visibility = [ ":*" ]
+  paths = [ "//prebuilt/third_party/pydantic-core-wheel" ]
+  applicable_licenses = [ ":license" ]
+}
+
+if (is_host) {
+  _extracted_dir = "${target_gen_dir}/pydantic_core"
+  _init_py = "${_extracted_dir}/__init__.py"
+  _core_schema_py = "${_extracted_dir}/core_schema.py"
+  _so_file = "${_extracted_dir}/_pydantic_core.so"
+
+  action("extract_pydantic_core") {
+    visibility = [
+      ":*",
+      "//scripts/debug/zxdb_cli/daemon:*",
+    ]
+    script = "extract_pydantic_core.py"
+    deps = [ ":pydantic-core-wheel" ]
+    outputs = [
+      _init_py,
+      _core_schema_py,
+      _so_file,
+    ]
+    depfile = "${target_gen_dir}/${target_name}.d"
+    args = [
+      "--wheel-dir",
+      rebase_path(
+          "${cipd_prebuilt_root}/prebuilt/third_party/pydantic-core-wheel",
+          root_build_dir),
+      "--output-init",
+      rebase_path(_init_py, root_build_dir),
+      "--output-core-schema",
+      rebase_path(_core_schema_py, root_build_dir),
+      "--output-so",
+      rebase_path(_so_file, root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+      "--shlib-dir",
+      rebase_path(_extracted_dir, root_build_dir),
+    ]
+    applicable_licenses = [ ":license" ]
+  }
+
+  python_library("pydantic_core") {
+    visibility = [
+      ":*",
+      "//third_party/pylibs/pydantic:*",
+    ]
+    enable_mypy = false
+    sources = [
+      "__init__.py",
+      "core_schema.py",
+    ]
+    source_root = _extracted_dir
+    deps = [
+      ":extract_pydantic_core",
+      "//third_party/pylibs/typing_extensions",
+    ]
+  }
+
+  # Test targets should depend on this target to ensure that the library's
+  # binary components are available at runtime.
+  host_test_data("test_data") {
+    sources = [
+      _core_schema_py,
+      _init_py,
+      _so_file,
+    ]
+    deps = [ ":extract_pydantic_core" ]
+  }
+}

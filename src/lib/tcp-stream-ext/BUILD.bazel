@@ -1,0 +1,114 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "tcp-stream-ext",
+    srcs = ["src/lib.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    visibility = ["//src/connectivity/network/tests/connect:__pkg__"],
+    deps = [
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_test(
+    name = "tcp-stream-ext_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":tcp-stream-ext",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//third_party/rust_crates/vendor:proptest",
+        "//third_party/rust_crates/vendor:socket2",
+    ],
+)
+
+rustc_test(
+    name = "stub-netstack-test",
+    srcs = ["src/stub_netstack_test.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/stub_netstack_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":tcp-stream-ext",
+        "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_component(
+    name = "stub-netstack-test-component",
+    binary = ":stub-netstack-test",
+    component_name = "stub-netstack-test",
+)
+
+fx_packaged_binary(
+    name = "tcp-stream-ext_test_packaged",
+    testonly = True,
+    binary = ":tcp-stream-ext_test",
+    binary_name = "tcp_stream_ext_lib_test",
+)
+
+fx_component_manifest(
+    name = "tcp-stream-ext_test-component_manifest",
+    testonly = True,
+    component_name = "tcp-stream-ext_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network/netstack3:meta/client-debug.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/tcp_stream_ext_lib_test.cml",
+)
+
+fx_test_component(
+    name = "tcp-stream-ext_test-component",
+    compiled_manifest = ":tcp-stream-ext_test-component_manifest",
+    deps = [":tcp-stream-ext_test_packaged"],
+)
+
+fx_package(
+    name = "tcp-stream-ext-tests.package",
+    package_name = "tcp-stream-ext-tests",
+    testonly = True,
+    subpackages = ["//src/connectivity/network/netstack3:package-debug"],
+    test_components = [
+        ":stub-netstack-test-component",
+        ":tcp-stream-ext_test-component",
+    ],
+)
+
+fx_test(
+    name = "tcp-stream-ext-tests",
+    package = ":tcp-stream-ext-tests.package",
+)

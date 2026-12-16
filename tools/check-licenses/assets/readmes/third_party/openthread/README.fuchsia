@@ -1,0 +1,20 @@
+Name: OpenThread
+URL: https://github.com/openthread/openthread
+Version: N/A
+Revision: e1aa60068fff73ae5fa457b57b16527f04f34258
+Security Critical: yes
+
+License: BSD-3-Clause
+License File: LICENSE
+License File: tools/otci/LICENSE
+Non-License File: NOTICE
+
+Description:
+  OpenThread released by Google is an open-source implementation of the Thread
+  networking protocol.
+
+Local Modifications:
+  Added Fuchsia platform configuration headers
+  (include/openthread-config-fuchsia.h), BUILD.gn files, BUILD.bazel files
+  (including in the third_party directory, which is built from flattened
+  submodules), and README.fuchsia for Fuchsia integration.

@@ -1,0 +1,273 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange
+fx_package(
+    name = "inspect_cpp_codelab",
+    components = [
+        "//examples/diagnostics/inspect/codelab/cpp/client:client_part_1",
+        "//examples/diagnostics/inspect/codelab/cpp/client:client_part_2",
+        "//examples/diagnostics/inspect/codelab/cpp/client:client_part_3",
+        "//examples/diagnostics/inspect/codelab/cpp/client:client_part_4",
+        "//examples/diagnostics/inspect/codelab/cpp/client:client_part_5",
+        "//examples/diagnostics/inspect/codelab/cpp/fizzbuzz",
+        "//examples/diagnostics/inspect/codelab/cpp/part_1",
+        "//examples/diagnostics/inspect/codelab/cpp/part_2",
+        "//examples/diagnostics/inspect/codelab/cpp/part_3",
+        "//examples/diagnostics/inspect/codelab/cpp/part_4",
+        "//examples/diagnostics/inspect/codelab/cpp/part_5",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)
+
+alias(
+    name = "inspect_cpp_codelab_part_1_unittests",
+    testonly = True,
+    actual = "//examples/diagnostics/inspect/codelab/cpp/part_1:unittests",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "inspect_cpp_codelab_part_1_unittest",
+    binary = ":inspect_cpp_codelab_part_1_unittests",
+)
+
+alias(
+    name = "inspect_cpp_codelab_part_2_unittests",
+    testonly = True,
+    actual = "//examples/diagnostics/inspect/codelab/cpp/part_2:unittests",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "inspect_cpp_codelab_part_2_unittest",
+    binary = ":inspect_cpp_codelab_part_2_unittests",
+)
+
+alias(
+    name = "inspect_cpp_codelab_part_3_unittests",
+    testonly = True,
+    actual = "//examples/diagnostics/inspect/codelab/cpp/part_3:unittests",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "inspect_cpp_codelab_part_3_unittest",
+    binary = ":inspect_cpp_codelab_part_3_unittests",
+)
+
+alias(
+    name = "inspect_cpp_codelab_part_4_unittests",
+    testonly = True,
+    actual = "//examples/diagnostics/inspect/codelab/cpp/part_4:unittests",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "inspect_cpp_codelab_part_4_unittest",
+    binary = ":inspect_cpp_codelab_part_4_unittests",
+)
+
+alias(
+    name = "inspect_cpp_codelab_part_5_unittests",
+    testonly = True,
+    actual = "//examples/diagnostics/inspect/codelab/cpp/part_5:unittests",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "inspect_cpp_codelab_part_5_unittest",
+    binary = ":inspect_cpp_codelab_part_5_unittests",
+)
+
+fx_package(
+    name = "inspect_cpp_codelab_unittests_pkg",
+    package_name = "inspect_cpp_codelab_unittests",
+    testonly = True,
+    test_components = [
+        ":inspect_cpp_codelab_part_1_unittest",
+        ":inspect_cpp_codelab_part_2_unittest",
+        ":inspect_cpp_codelab_part_3_unittest",
+        ":inspect_cpp_codelab_part_4_unittest",
+        ":inspect_cpp_codelab_part_5_unittest",
+    ],
+)
+
+fx_test(
+    name = "inspect_cpp_codelab_unittests",
+    package = ":inspect_cpp_codelab_unittests_pkg",
+)
+
+fx_packaged_binary(
+    name = "inspect_cpp_codelab_part_1_integration_test_packaged",
+    testonly = True,
+    binary = "//examples/diagnostics/inspect/codelab/cpp/part_1:integration_test",
+    binary_name = "inspect_cpp_codelab_part_1_integration_test",
+)
+
+fx_component_manifest(
+    name = "inspect_cpp_codelab_part_1_integration_test_manifest",
+    testonly = True,
+    component_name = "inspect_cpp_codelab_part_1_integration_test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "//examples/diagnostics/inspect/codelab/cpp/part_1:meta/integration_test.cml",
+)
+
+fx_test_component(
+    name = "inspect_cpp_codelab_part_1_integration_test",
+    compiled_manifest = ":inspect_cpp_codelab_part_1_integration_test_manifest",
+    deps = [":inspect_cpp_codelab_part_1_integration_test_packaged"],
+)
+
+fx_packaged_binary(
+    name = "inspect_cpp_codelab_part_2_integration_test_packaged",
+    testonly = True,
+    binary = "//examples/diagnostics/inspect/codelab/cpp/part_2:integration_test",
+    binary_name = "inspect_cpp_codelab_part_2_integration_test",
+)
+
+fx_component_manifest(
+    name = "inspect_cpp_codelab_part_2_integration_test_manifest",
+    testonly = True,
+    component_name = "inspect_cpp_codelab_part_2_integration_test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "//examples/diagnostics/inspect/codelab/cpp/part_2:meta/integration_test.cml",
+)
+
+fx_test_component(
+    name = "inspect_cpp_codelab_part_2_integration_test",
+    compiled_manifest = ":inspect_cpp_codelab_part_2_integration_test_manifest",
+    deps = [":inspect_cpp_codelab_part_2_integration_test_packaged"],
+)
+
+fx_packaged_binary(
+    name = "inspect_cpp_codelab_part_3_integration_test_packaged",
+    testonly = True,
+    binary = "//examples/diagnostics/inspect/codelab/cpp/part_3:integration_test",
+    binary_name = "inspect_cpp_codelab_part_3_integration_test",
+)
+
+fx_component_manifest(
+    name = "inspect_cpp_codelab_part_3_integration_test_manifest",
+    testonly = True,
+    component_name = "inspect_cpp_codelab_part_3_integration_test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "//examples/diagnostics/inspect/codelab/cpp/part_3:meta/integration_test.cml",
+)
+
+fx_test_component(
+    name = "inspect_cpp_codelab_part_3_integration_test",
+    compiled_manifest = ":inspect_cpp_codelab_part_3_integration_test_manifest",
+    deps = [":inspect_cpp_codelab_part_3_integration_test_packaged"],
+)
+
+fx_packaged_binary(
+    name = "inspect_cpp_codelab_part_4_integration_test_packaged",
+    testonly = True,
+    binary = "//examples/diagnostics/inspect/codelab/cpp/part_4:integration_test",
+    binary_name = "inspect_cpp_codelab_part_4_integration_test",
+)
+
+fx_component_manifest(
+    name = "inspect_cpp_codelab_part_4_integration_test_manifest",
+    testonly = True,
+    component_name = "inspect_cpp_codelab_part_4_integration_test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "//examples/diagnostics/inspect/codelab/cpp/part_4:meta/integration_test.cml",
+)
+
+fx_test_component(
+    name = "inspect_cpp_codelab_part_4_integration_test",
+    compiled_manifest = ":inspect_cpp_codelab_part_4_integration_test_manifest",
+    deps = [":inspect_cpp_codelab_part_4_integration_test_packaged"],
+)
+
+fx_packaged_binary(
+    name = "inspect_cpp_codelab_part_5_integration_test_packaged",
+    testonly = True,
+    binary = "//examples/diagnostics/inspect/codelab/cpp/part_5:integration_test",
+    binary_name = "inspect_cpp_codelab_part_5_integration_test",
+)
+
+fx_component_manifest(
+    name = "inspect_cpp_codelab_part_5_integration_test_manifest",
+    testonly = True,
+    component_name = "inspect_cpp_codelab_part_5_integration_test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "//examples/diagnostics/inspect/codelab/cpp/part_5:meta/integration_test.cml",
+)
+
+fx_test_component(
+    name = "inspect_cpp_codelab_part_5_integration_test",
+    compiled_manifest = ":inspect_cpp_codelab_part_5_integration_test_manifest",
+    deps = [":inspect_cpp_codelab_part_5_integration_test_packaged"],
+)
+
+fx_package(
+    name = "inspect_cpp_codelab_integration_tests_pkg",
+    package_name = "inspect_cpp_codelab_integration_tests",
+    testonly = True,
+    components = [
+        "//examples/diagnostics/inspect/codelab/cpp/fizzbuzz",
+        "//examples/diagnostics/inspect/codelab/cpp/part_1",
+        "//examples/diagnostics/inspect/codelab/cpp/part_2",
+        "//examples/diagnostics/inspect/codelab/cpp/part_3",
+        "//examples/diagnostics/inspect/codelab/cpp/part_4",
+        "//examples/diagnostics/inspect/codelab/cpp/part_5",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [
+        ":inspect_cpp_codelab_part_1_integration_test",
+        ":inspect_cpp_codelab_part_2_integration_test",
+        ":inspect_cpp_codelab_part_3_integration_test",
+        ":inspect_cpp_codelab_part_4_integration_test",
+        ":inspect_cpp_codelab_part_5_integration_test",
+    ],
+)
+
+# There's expected error logs that happen in the integration test where
+# PEER_CLOSED arises when testing without FizzBuzz being present.
+fx_test(
+    name = "inspect_cpp_codelab_integration_tests",
+    max_log_severity = "ERROR",
+    package = ":inspect_cpp_codelab_integration_tests_pkg",
+)

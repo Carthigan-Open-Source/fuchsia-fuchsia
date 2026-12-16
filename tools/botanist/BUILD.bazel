@@ -1,0 +1,202 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["targets/emu_net_allowlist/allowlist.txt"],
+    visibility = ["//src/tests/emulator_internet:__pkg__"],
+)
+
+go_library(
+    name = "botanist_lib",
+    srcs = [
+        "common.go",
+        "phase.go",
+        "pipeline.go",
+        "pkg.go",
+        "session.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/botanist",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":constants",
+        ":repo",
+        "//tools/build",
+        "//tools/lib/logger",
+        "//tools/lib/osmisc",
+        "//tools/lib/retry",
+        "//tools/lib/streams",
+        "//tools/lib/subprocess",
+        "//tools/net/netboot",
+    ],
+)
+
+go_library(
+    name = "repo",
+    srcs = [
+        "repo/config.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/botanist/repo",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//src/sys/pkg/lib/repo",
+    ],
+)
+
+go_library(
+    name = "targets",
+    srcs = [
+        "targets/auxiliary.go",
+        "targets/device.go",
+        "targets/emu_net_allowlist.go",
+        "targets/emu_net_proxy.go",
+        "targets/emu_net_proxy_log.go",
+        "targets/emulator.go",
+        "targets/errors.go",
+        "targets/gce.go",
+        "targets/ip.go",
+        "targets/target.go",
+    ],
+    embedsrcs = ["targets/emu_net_allowlist/allowlist.txt"],
+    importpath = "go.fuchsia.dev/fuchsia/tools/botanist/targets",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":botanist_lib",
+        ":constants",
+        "//src/sys/pkg/lib/repo",
+        "//third_party/golibs:github.com/creack/pty",
+        "//third_party/golibs:github.com/kr/pretty",
+        "//third_party/golibs:golang.org/x/crypto/ssh",
+        "//third_party/golibs:golang.org/x/net/dns/dnsmessage",
+        "//third_party/golibs:golang.org/x/sync/errgroup",
+        "//tools/build",
+        "//tools/lib/ffxutil",
+        "//tools/lib/iomisc",
+        "//tools/lib/jsonutil",
+        "//tools/lib/logger",
+        "//tools/lib/osmisc",
+        "//tools/lib/productbundle",
+        "//tools/lib/retry",
+        "//tools/lib/serial",
+        "//tools/lib/serial:constants",
+        "//tools/lib/subprocess",
+        "//tools/lib/syslog",
+        "//tools/net/mdns",
+        "//tools/net/netboot",
+        "//tools/net/netutil",
+        "//tools/net/sshutil",
+        "//tools/testing/testrunner:constants",
+    ],
+)
+
+# The botanist binary is only built in Bazel.
+# @bazel2gn:skip
+go_library(
+    name = "main",
+    srcs = [
+        "cmd/main.go",
+        "cmd/run.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/botanist/main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":botanist_lib",
+        ":constants",
+        ":targets",
+        "//third_party/golibs:github.com/google/subcommands",
+        "//third_party/golibs:golang.org/x/sync/errgroup",
+        "//tools/lib/color",
+        "//tools/lib/environment",
+        "//tools/lib/ffxutil",
+        "//tools/lib/flagmisc",
+        "//tools/lib/jsonutil",
+        "//tools/lib/logger",
+        "//tools/lib/osmisc",
+        "//tools/lib/retry",
+        "//tools/lib/serial",
+        "//tools/lib/streams",
+        "//tools/lib/subprocess",
+        "//tools/lib/syslog",
+        "//tools/net/sshutil",
+        "//tools/testing/runtests",
+        "//tools/testing/testrunner:constants",
+        "//tools/testing/testrunner:lib",
+    ],
+)
+
+go_library(
+    name = "constants",
+    srcs = [
+        "constants/constants.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/botanist/constants",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+)
+
+# @bazel2gn:skip
+go_binary_host_tool(
+    name = "botanist",
+    embed = [":main"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# The botanist binary is only built in Bazel.
+# @bazel2gn:skip
+host_go_test(
+    name = "botanist_cmd_tests",
+    srcs = ["cmd/run_test.go"],
+    embed = [":main"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_go_test(
+    name = "botanist_lib_tests",
+    srcs = [
+        "common_test.go",
+        "phase_test.go",
+        "pipeline_test.go",
+        "pkg_test.go",
+        "session_test.go",
+    ],
+    embed = [":botanist_lib"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//tools/lib/color"],
+)
+
+host_go_test(
+    name = "botanist_repo_tests",
+    srcs = [
+        "repo/config_test.go",
+    ],
+    embed = [":repo"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_go_test(
+    name = "botanist_targets_tests",
+    srcs = [
+        "targets/auxiliary_test.go",
+        "targets/device_test.go",
+        "targets/emu_net_proxy_adversarial_test.go",
+        "targets/emu_net_proxy_fuzz_test.go",
+        "targets/emu_net_proxy_test.go",
+        "targets/emulator_test.go",
+        "targets/gce_test.go",
+        "targets/target_test.go",
+    ],
+    embed = [":targets"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
+)

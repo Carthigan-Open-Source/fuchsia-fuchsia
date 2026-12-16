@@ -1,0 +1,17 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+bazel_fuchsia_package("package") {
+  package_name = "fake-netstack"
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}
+
+bazel_fuchsia_package("fake-netstack-pkg") {
+  bazel_config = "fuchsia_platform"
+  package_name = "netstack"
+  testonly = true
+}

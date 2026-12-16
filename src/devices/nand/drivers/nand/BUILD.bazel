@@ -1,0 +1,97 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "nand-dml",
+    dml = "meta/nand.dml",
+    driver_name = "nand",
+)
+
+driver_bind_bytecode(
+    name = "nand-bind",
+    bind_output = "nand.bindbc",
+    dml = ":nand-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "nand.cc",
+        "read_cache.cc",
+    ],
+    hdrs = [
+        "nand.h",
+        "read_cache.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//src/lib/ddk:ddk_metadata",
+    ],
+    visibility = ["//src/devices/nand/drivers/nand/tests:__pkg__"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.rawnand:fuchsia.hardware.rawnand_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
+        "//src/devices/lib/dev-operation",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "nand-driver",
+    output_name = "nand",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "nand-component",
+    component_name = "nand",
+    dml = ":nand-dml",
+    visibility = [
+        "//src/devices/block/drivers/ftl/tests:__pkg__",
+        "//src/devices/nand/drivers/ram-nand:__pkg__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
+    deps = [
+        ":nand-bind",
+        ":nand-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "nand",
+    archive = "@gn_targets//src/devices/nand/drivers/nand:package",
+    drivers = [
+        "meta/nand.cm",
+    ],
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/devices/nand:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)

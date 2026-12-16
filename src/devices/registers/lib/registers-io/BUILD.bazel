@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "registers-io",
+    srcs = ["registers-io.cc"],
+    hdrs = ["include/lib/registers/registers-io.h"],
+    includes = ["include"],
+    public_configs = [":include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_test_binary(
+    name = "registers-io-test-bin",
+    srcs = ["registers-io-test.cc"],
+    gn_output_name = "registers-io-test",
+    deps = [
+        ":registers-io",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/devices/registers/testing/fake-registers",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/hwreg",
+    ],
+)
+
+fx_unittest_package(
+    name = "registers-io-test",
+    unit_tests = [":registers-io-test-bin"],
+)

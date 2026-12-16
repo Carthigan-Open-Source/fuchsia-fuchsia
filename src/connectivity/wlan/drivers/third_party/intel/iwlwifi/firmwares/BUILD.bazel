@@ -1,0 +1,36 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@rules_fuchsia//fuchsia:defs.bzl",
+    "fuchsia_package_resource",
+)
+
+package(default_applicable_licenses = ["//build/prebuilt/connectivity/wlan/firmware/intel/iwlwifi:license"])
+
+fuchsia_package_resource(
+    name = "iwlwifi-firmware-iwlwifi-7265D-29",
+    src = "//build/prebuilt/connectivity/wlan/firmware/intel/iwlwifi:iwlwifi-7265D-29",
+    dest = "lib/firmware/iwlwifi/iwlwifi-7265D-29.ucode",
+)
+
+fuchsia_package_resource(
+    name = "iwlwifi-firmware-iwlwifi-8265-31",
+    src = "//build/prebuilt/connectivity/wlan/firmware/intel/iwlwifi:iwlwifi-8265-31",
+    dest = "lib/firmware/iwlwifi/iwlwifi-8265-31.ucode",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:__pkg__"],
+)
+
+fuchsia_package_resource(
+    name = "iwlwifi-firmware-iwlwifi-9260-th-b0-jf-b0-43",
+    src = "//build/prebuilt/connectivity/wlan/firmware/intel/iwlwifi:iwlwifi-9260-th-b0-jf-b0-43",
+    dest = "lib/firmware/iwlwifi/iwlwifi-9260-th-b0-jf-b0-43.ucode",
+)
+
+fuchsia_package_resource(
+    name = "iwlwifi-firmware-iwlwifi-QuZ-a0-hr-b0-71",
+    src = "//build/prebuilt/connectivity/wlan/firmware/intel/iwlwifi:iwlwifi-QuZ-a0-hr-b0-71",
+    dest = "lib/firmware/iwlwifi/iwlwifi-QuZ-a0-hr-b0-71.ucode",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:__pkg__"],
+)

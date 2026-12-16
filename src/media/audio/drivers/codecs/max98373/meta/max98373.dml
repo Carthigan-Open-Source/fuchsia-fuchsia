@@ -1,0 +1,29 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "max98373",
+    program: {
+        compat: "driver/max98373.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        { service: "fuchsia.hardware.gpio.Service" },
+        { service: "fuchsia.hardware.i2c.Service" },
+        {
+            name: "irq000",
+            service: "fuchsia.hardware.interrupt.Service",
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            primary: true,
+            bind: {
+                acpi: {
+                    bus_type: "fuchsia.acpi.BUS_TYPE.I2C",
+                    hid: "MX98373",
+                },
+            },
+        },
+    ],
+}

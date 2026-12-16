@@ -1,0 +1,40 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "a311d-hw.constants.dml" ],
+    children: [
+        {
+            name: "clock-controller-ff63c000",
+            url: "fuchsia-pkg://fuchsia.com/vim3-clk#meta/vim3-clk.cm",
+            compatible: "amlogic,g12b-clk",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#clock-controller-ff63c000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "hhi",
+                        address: "a311d_hw.HIU_BASE",
+                        size: "a311d_hw.HIU_LENGTH",
+                    },
+                    {
+                        name: "apb",
+                        address: "a311d_hw.DOS_BASE",
+                        size: "a311d_hw.DOS_LENGTH",
+                    },
+                    {
+                        name: "msr",
+                        address: "a311d_hw.MSR_CLK_BASE",
+                        size: "a311d_hw.MSR_CLK_LENGTH",
+                    },
+                ],
+            },
+        },
+    ],
+}

@@ -1,0 +1,102 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/gnss-service.core-shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "bin",
+    srcs = [
+        "gnss_service.cc",
+        "gnss_service.h",
+        "main.cc",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.location.gnss:fuchsia.location.gnss_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "gnss_service_packaged_bin",
+    binary = ":bin",
+    binary_name = "gnss_service_bin",
+)
+
+fx_component_manifest(
+    name = "gnss_service_manifest",
+    component_name = "gnss_service",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/gnss-service.cml",
+)
+
+fx_component(
+    name = "gnss_service_component",
+    compiled_manifest = ":gnss_service_manifest",
+    deps = [":gnss_service_packaged_bin"],
+)
+
+fx_package(
+    name = "gnss_service",
+    components = [":gnss_service_component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "unittests",
+    testonly = True,
+    srcs = [
+        "gnss_service.cc",
+        "gnss_service.h",
+        "gnss_unittest.cc",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.location.gnss:fuchsia.location.gnss_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async-testing",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_unittest_package(
+    name = "gnss-unittests",
+    unit_tests = [":unittests"],
+)

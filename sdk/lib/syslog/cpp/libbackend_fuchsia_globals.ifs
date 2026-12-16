@@ -1,0 +1,11 @@
+--- !ifs-v1
+IfsVersion:      3.0
+SoName:          libbackend_fuchsia_globals.so
+Symbols:
+  - { Name: FuchsiaLogForEachTag, Type: Func }
+  - { Name: FuchsiaLogGetCurrentThreadKoid, Type: Func }
+  - { Name: FuchsiaLogGetGlobalLogger, Type: Func }
+  - { Name: FuchsiaLogGetGlobalMinSeverity, Type: Func }
+  - { Name: FuchsiaLogInitGlobalLogger, Type: Func }
+  - { Name: FuchsiaLogWrite, Type: Func }
+...

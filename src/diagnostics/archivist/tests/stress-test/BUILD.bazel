@@ -1,0 +1,106 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_test_environment.bzl",
+    "fx_test_environment_variant",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "actor-bin",
+    testonly = True,
+    srcs = ["actor/main.rs"],
+    crate_name = "actor",
+    crate_root = "actor/main.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//src/lib/diagnostics/reader",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/sys/test_runners/stress_test/actor",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+fx_packaged_binary(
+    name = "actor-bin_packaged",
+    testonly = True,
+    binary = ":actor-bin",
+    binary_name = "actor",
+)
+
+fx_component_manifest(
+    name = "actor-manifest",
+    testonly = True,
+    component_name = "actor",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/stress_test/actor:default.shard.cml",
+    ],
+    manifest = "meta/actor.cml",
+)
+
+fx_component(
+    name = "actor",
+    testonly = True,
+    compiled_manifest = ":actor-manifest",
+    deps = [":actor-bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "test-manifest",
+    testonly = True,
+    component_name = "test",
+    includes = ["//sdk/lib/syslog:use.shard"],
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "test",
+    compiled_manifest = ":test-manifest",
+)
+
+fx_package(
+    name = "archivist-stress-test-package",
+    package_name = "archivist-stress-test",
+    testonly = True,
+    components = [
+        ":actor",
+        "//src/diagnostics/archivist:archivist-for-embedding-component",
+    ],
+    test_components = [":test"],
+)
+
+fx_test_environment_variant(
+    name = "emu_stress_env",
+    base = "//build/testing/environments:emu_env",
+    env_tags = ["stress-tests"],
+)
+
+fx_test(
+    name = "archivist-stress-test",
+    environments = [":emu_stress_env"],
+    max_log_severity = "ERROR",
+    package = ":archivist-stress-test-package",
+)

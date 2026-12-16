@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "bin",
+    srcs = ["validator_puppet.cc"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fidl",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/vfs/cpp",
+        "//src/diagnostics/validator/inspect/fidl:validate_hlcpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "inspect_validator_cpp_puppet",
+)
+
+fx_component_manifest(
+    name = "inspect-validator-cpp-puppet_manifest",
+    testonly = True,
+    # `component_name` must be "puppet" so `children: url: "#meta/puppet.cm"` in
+    # //src/diagnostics/validator/inspect/meta/validator.shard.cml can find it.
+    component_name = "puppet",
+    includes = ["//src/diagnostics/validator/inspect/meta:puppet.shard"],
+    manifest = "meta/inspect-validator-cpp-puppet.cml",
+)
+
+fx_component(
+    name = "inspect-validator-cpp-puppet",
+    testonly = True,
+    compiled_manifest = ":inspect-validator-cpp-puppet_manifest",
+    deps = [":bin_packaged"],
+)
+
+# LINT.IfChange
+fx_package(
+    name = "cpp",
+    package_name = "cpp_puppet",
+    testonly = True,
+    components = [":inspect-validator-cpp-puppet"],
+)
+
+# LINT.ThenChange(BUILD.gn)

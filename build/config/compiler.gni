@@ -1,0 +1,165 @@
+# Copyright 2018 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/config/compilation_modes.gni")
+import("//build/toolchain/toolchain_environment.gni")
+
+declare_args() {
+  # Global override for the "foo_optimize" args.
+  optimize = false
+}
+
+# Preserve the verbatim build argument for specialized logic to consult.
+optimize_build_argument = optimize
+
+# Compute the actual "optimize" value to use for each toolchain based on its
+# environment.
+#
+# Low-level environments (`is_kernel`, `user.basic`, `user.libc`) share two
+# policies for the global `optimize` build argument that differ from general
+# userland and host toolchains:
+#  * Except for `kernel` itself (whose `kernel_switchset()` selects `optimize`
+#    directly), global `optimize` overrides are restricted to a subset of modes
+#    so these environments stay optimized.
+#  * When an uninstrumented variant is selected, an explicit `optimize`
+#    override meant for instrumentation (`coverage`, `profile`, `sanitizer`) is
+#    ignored so the environment keeps its `compilation_mode` setting
+#    (`compilation_settings.{kernel,user}_optimize`).
+
+_restrict_optimize_override = false
+_ignore_instrumentation_optimize = false
+
+# Kernel and related toolchains
+if (is_kernel) {
+  _optimize = compilation_settings.kernel_optimize
+  if (toolchain_environment == "kernel") {
+    assert(optimize != false, "kernel_switchset() always sets optimize")
+    # `kernel_switchset()` sets `optimize` directly; applied below.
+  } else {
+    _restrict_optimize_override = true
+  }
+  _ignore_instrumentation_optimize = true
+
+  # The low-level `user.*` toolchains need to optimize for performance over size
+  # and so are separately controlled vs. the default toolchain.
+} else if (toolchain_environment == "user.libc" ||
+           toolchain_environment == "user.basic") {
+  _optimize = compilation_settings.user_optimize
+  _restrict_optimize_override = true
+  _ignore_instrumentation_optimize = true
+
+  # Host and linux toolchains
+} else if (is_host || toolchain_environment == "linux") {
+  _optimize = compilation_settings.host_optimize
+  # Fuchsia
+} else if (is_fuchsia || toolchain_environment == "bionic") {
+  _optimize = compilation_settings.fuchsia_optimize
+  # Anything else isn't categorized correctly, and should be a failure.
+} else {
+  assert(
+      false,
+      "uncategorized toolchain: $current_toolchain environment: $toolchain_environment")
+}
+
+# Apply the global override for the optimization level to use, if set.  For
+# `toolchain_environment == "kernel"`, `kernel_switchset()` always sets
+# `optimize` directly (leaving `_restrict_optimize_override` false).
+_apply_optimize_override = optimize != false
+
+# When an uninstrumented variant is selected for a low-level environment
+# (`is_kernel`, `user.basic`, `user.libc`), ignore an explicit `optimize`
+# override meant for instrumentation (`coverage`, `profile`, `sanitizer`) so
+# the environment keeps its `compilation_mode` setting.
+if (_ignore_instrumentation_optimize && !toolchain_variant.instrumented &&
+    (optimize == "coverage" || optimize == "profile" ||
+     optimize == "sanitizer")) {
+  _apply_optimize_override = false
+}
+
+if (_apply_optimize_override) {
+  if (_restrict_optimize_override) {
+    # Only use the following optimize modes with restricted low-level
+    # environments (non-`kernel` `is_kernel`, `user.basic`, `user.libc`).
+    if (optimize == "coverage" || optimize == "minimal" ||
+        optimize == "profile" || optimize == "sanitizer" ||
+        optimize == "size_lto" || optimize == "size_thinlto") {
+      _optimize = optimize
+    } else {
+      _optimize = "moderate"
+    }
+  } else {
+    _optimize = optimize
+  }
+}
+
+# Now set the value that will actually be used in GN
+optimize = _optimize
+
+# LINT.IfChange(debuginfo)
+declare_args() {
+  # * `none` means no debugging information
+  # * `backtrace` means sufficient debugging information to symbolize backtraces
+  # * `debug` means debugging information suited for debugging
+  debuginfo = "debug"
+}
+
+_debuginfo_valid = [
+  "none",
+  "backtrace",
+  "debug",
+]
+
+# LINT.ThenChange(
+#   //build/bazel/config/bazel_args.gni:debuginfo,
+#   //build/bazel/config/select/debuginfo/BUILD.bazel:debuginfo,
+#   //build/bazel/config/variables/BUILD.bazel:debuginfo,
+# )
+
+assert(_debuginfo_valid + [ debuginfo ] - [ debuginfo ] != _debuginfo_valid,
+       "`debuginfo=\"...\"` must be one of $_debuginfo_valid")
+
+declare_args() {
+  # LINT.IfChange(dwarf_version)
+  # Explicitly specify DWARF version used.
+  dwarf_version = 5
+
+  # TODO(https://fxbug.dev/42101274): Use DWARF 4 for the kernel proper and physboot
+  # until the GDB used by kernel developers fully supports DWARF 5.
+  if (is_kernel) {
+    dwarf_version = 4
+  }
+
+  # LINT.ThenChange(
+  #   //build/bazel/config/bazel_args.gni:dwarf_version |
+  #   //build/bazel/config/variables/BUILD.bazel:dwarf_version)
+}
+
+assert(dwarf_version >= 2 && dwarf_version <= 5,
+       "`dwarf_version=\"...\"` must be between 2 and 5")
+
+if (is_gcc) {
+  # TODO(https://fxbug.dev/42076979): GCC doesn't yet support zstd.
+  default_compress_debuginfo = "zlib"
+} else {
+  default_compress_debuginfo = "zstd"
+}
+
+declare_args() {
+  # LINT.IfChange(compress_debuginfo)
+  # Enable compression of debug sections.
+  compress_debuginfo = default_compress_debuginfo
+  # LINT.ThenChange(
+  #   //build/bazel/config/bazel_args.gni:compress_debuginfo |
+  #   //build/bazel/config/variables/BUILD.bazel:compress_debuginfo)
+}
+
+_compress_debuginfo_valid = [
+  "none",
+  "zlib",
+  "zstd",
+]
+
+assert(_compress_debuginfo_valid + [ compress_debuginfo ] -
+           [ compress_debuginfo ] != _compress_debuginfo_valid,
+       "`compress_debuginfo=\"...\"` must be one of $_compress_debuginfo_valid")

@@ -1,0 +1,66 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Keep in sync with GN config("schema_path").
+# LINT.IfChange(schema_path)
+# build_flags() definitions are hand-ported rather than synced by bazel2gn.
+# @bazel2gn:skip
+build_flags(
+    name = "schema_path",
+    defines = select({
+        "@platforms//os:fuchsia": ['STORAGE_VOLUME_IMAGE_SCHEMA_PATH="pkg/data/schema/"'],
+        "//conditions:default": ['STORAGE_VOLUME_IMAGE_SCHEMA_PATH="schema/"'],
+    }),
+)
+# LINT.ThenChange(BUILD.gn:schema_path)
+
+fx_cc_library(
+    name = "schema",
+    srcs = ["schema.cc"],
+    hdrs = ["schema.h"],
+    build_flags = [":schema_path"],
+    implementation_deps = ["//src/storage/volume_image/utils:path"],
+    visibility = ["//src/storage/volume_image:__subpackages__"],
+    alwayslink = True,
+)
+
+# Keep schema JSON file list in sync with BUILD.gn.
+# LINT.IfChange(schema_json)
+host_test_data_files(
+    name = "schema_json",
+    testonly = True,
+    srcs = [
+        "address_descriptor.schema.json",
+        "blob_manifest.schema.json",
+        "volume_descriptor.schema.json",
+        "volume_image.schema.json",
+    ],
+    dest_dir = "schema",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+# LINT.ThenChange(BUILD.gn:schema_json)
+
+fx_cc_library(
+    name = "schema-test",
+    testonly = True,
+    srcs = ["schema_test.cc"],
+    data = select({
+        "//build/bazel/platforms:is_host_os": [":schema_json"],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        ":schema",
+        "//src/lib/json_parser",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/storage/volume_image:__pkg__"],
+    alwayslink = True,
+)

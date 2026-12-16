@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "sysdev-dml",
+    disable_autobind = True,
+    dml = "meta/sysdev.dml",
+    driver_name = "sysdev",
+)
+
+driver_bind_bytecode(
+    name = "sysdev-bind",
+    dml = ":sysdev-dml",
+)
+
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "sysdev-driver",
+    srcs = [
+        "sysdev.cc",
+        "sysdev.h",
+    ],
+    output_name = "sysdev",
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "sysdev",
+    component_name = "sysdev",
+    dml = ":sysdev-dml",
+    visibility = [
+        "//src/devices/block/drivers/ftl/tests:__pkg__",
+        "//src/devices/tests:__pkg__",
+    ],
+    deps = [
+        ":sysdev-bind",
+        ":sysdev-driver",
+    ],
+)

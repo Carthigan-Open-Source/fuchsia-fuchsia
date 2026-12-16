@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//src/lib/fostr/build:fostr_fidl.bzl", "fostr_fidl")
+
+package(default_applicable_licenses = ["//:license"])
+
+fostr_fidl(
+    name = "fuchsia.images",
+    fidl_target = "//sdk/fidl/fuchsia.images",
+    visibility = [
+        "//src/lib/fostr/fidl/fuchsia.media:__pkg__",
+    ],
+    deps = [
+        "//src/lib/fostr/fidl/fuchsia.sysmem",
+        "//src/lib/fostr/fidl/fuchsia.sysmem2",
+    ],
+)

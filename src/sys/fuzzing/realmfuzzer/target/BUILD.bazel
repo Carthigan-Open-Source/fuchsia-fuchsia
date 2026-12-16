@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "default.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    shard = "default.shard.cml",
+    visibility = [
+        "//src/sys/fuzzing/realmfuzzer/adapters:__pkg__",
+        "//src/sys/fuzzing/realmfuzzer/tests:__pkg__",
+    ],
+)
+
+# Linking this source set into a target automatically connects to the engine.
+# See `:no_hooks` for a source set more suitable for testing.
+# Fuchsia-only: headers include Zircon/FIDL headers and depend on `:no_hooks`.
+fx_cc_library(
+    name = "instrumented",
+    srcs = ["instrumented-process.cc"],
+    hdrs = ["instrumented-process.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer/tests:__pkg__"],
+    deps = [":no_hooks"],
+    alwayslink = True,
+)
+
+# Version of the `target` library that does not install hooks, and can be used
+# for testing.
+# Fuchsia-only: headers unguardedly include Zircon/FIDL headers and Fuchsia deps.
+fx_cc_library(
+    name = "no_hooks",
+    srcs = [
+        "module.cc",
+        "process.cc",
+        "weak-symbols.h",
+    ],
+    hdrs = [
+        "module.h",
+        "process.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/debug:backtrace-request",
+        "//third_party/github.com/simdutf/simdutf",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__subpackages__"],
+    deps = [
+        "//src/lib/fxl",
+        "//src/sys/fuzzing/common",
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "main-wrapper",
+    testonly = True,
+    srcs = ["main-wrapper.cc"],
+    visibility = ["//visibility:private"],
+    alwayslink = True,
+)
+
+# Note: Fuchsia-only target matching platform-only :no_hooks and engine-lib deps.
+fx_cc_library(
+    name = "unittests",
+    testonly = True,
+    srcs = [
+        "module-unittest.cc",
+        "process-unittest.cc",
+    ],
+    implementation_deps = [
+        ":no_hooks",
+        "//src/sys/fuzzing/common/testing",
+        "//src/sys/fuzzing/realmfuzzer/engine:engine-lib",
+        "//src/sys/fuzzing/realmfuzzer/testing",
+        "@com_google_googletest//:gtest",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing/realmfuzzer:__subpackages__"],
+    alwayslink = True,
+)

@@ -1,0 +1,89 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef SRC_UI_SCENIC_LIB_FLATLAND_RENDERER_NULL_RENDERER_H_
+#define SRC_UI_SCENIC_LIB_FLATLAND_RENDERER_NULL_RENDERER_H_
+
+#include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <lib/fit/thread_checker.h>
+
+#include <unordered_map>
+
+#include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
+#include "src/ui/scenic/lib/flatland/buffers/buffer_collection.h"
+#include "src/ui/scenic/lib/flatland/flatland_types.h"
+#include "src/ui/scenic/lib/flatland/renderer/renderer.h"
+
+namespace flatland {
+
+using allocation::BufferCollectionUsage;
+
+// A renderer implementation used for validation. It does everything a standard
+// renderer implementation does except for actually rendering.
+//
+// `ImportBufferCollection()`, `ReleaseBufferCollection()`, and `ImportBufferImage()` accept only
+// `kRenderTarget` and `kReadback`; `kClientImage` aborts via `FX_CHECK` and is imported through
+// `CreateGpuCollection()` / `CreateGpuImage()` via `ImageImporterImpl`
+// (image_import/DESIGN.md#renderer-contract).
+class NullRenderer final : public Renderer {
+ public:
+  ~NullRenderer() override;
+
+  fit::result<ImportImageError, std::unique_ptr<GpuCollection>> CreateGpuCollection(
+      allocation::GlobalBufferCollectionId collection_id,
+      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) override;
+
+  fit::result<ImportImageError, std::unique_ptr<GpuImage>> CreateGpuImage(
+      const allocation::ImageMetadata& metadata, GpuCollection& collection,
+      uint64_t per_buffer_bytes) override;
+
+  // `Renderer`:
+  fpromise::promise<> ImportBufferCollection(
+      allocation::GlobalBufferCollectionId collection_id,
+      fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, BufferCollectionUsage usage,
+      std::optional<fuchsia_math::SizeU> size) override;
+
+  // `Renderer`:
+  void ReleaseBufferCollection(allocation::GlobalBufferCollectionId collection_id,
+                               BufferCollectionUsage usage) override;
+
+  // `Renderer`:
+  fpromise::promise<> ImportBufferImage(const allocation::ImageMetadata& metadata,
+                                        BufferCollectionUsage usage) override;
+
+  // `Renderer`:
+  void ReleaseBufferImage(allocation::GlobalImageId image_id) override;
+
+  // |Renderer|.
+  void Render(const allocation::ImageMetadata& render_target, std::span<const ResolvedLayer> layers,
+              const RenderArgs& render_args) override;
+
+  // |Renderer|.
+  void SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
+                                const fidl::Array<float, 3>& preoffsets,
+                                const fidl::Array<float, 3>& postoffsets) override;
+
+  // |Renderer|.
+  fuchsia_images2::PixelFormat ChoosePreferredRenderTargetFormat(
+      const std::vector<fuchsia_images2::PixelFormat>& available_formats) const override;
+
+  // |Renderer|.
+  bool SupportsRenderInProtected() const override;
+
+  // |Renderer|.
+  bool RequiresRenderInProtected(std::span<const ResolvedLayer> layers) const override;
+
+ private:
+  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo>&
+  GetBufferCollectionInfosFor(BufferCollectionUsage usage);
+
+  fit::thread_checker thread_checker_;
+  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> render_target_map_;
+  std::unordered_map<allocation::GlobalBufferCollectionId, BufferCollectionInfo> readback_map_;
+};
+
+}  // namespace flatland
+
+#endif  // SRC_UI_SCENIC_LIB_FLATLAND_RENDERER_NULL_RENDERER_H_

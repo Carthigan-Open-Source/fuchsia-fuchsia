@@ -1,0 +1,715 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "$id": "https://fuchsia.googlesource.com/fuchsia/+/refs/heads/main/src/devices/tools/dmlc/dml.schema.json",
+    "title": "DriverManifestLanguage",
+    "description": "Draft-07 JSON Schema for Driver Manifest Language (DML) files (.dml). DML is a unified declarative manifest language for Fuchsia Driver Framework v2 (DFv2) compiled by dmlc into Component Manifests (.cml), Bind rules (.bind), FIDL board configurations, and C++/Rust metadata parsers.",
+    "type": "object",
+    "properties": {
+        "name": {
+            "type": "string",
+            "description": "The name of the driver or board component. Used as default for generated CML, bind files, composite names, and driver binary paths."
+        },
+        "composite_name": {
+            "type": "string",
+            "description": "Driver manifest only: optional override for the generated composite bind rule name. If omitted, defaults to 'name'."
+        },
+        "include": {
+            "type": "array",
+            "description": "List of DML shards (.shard.dml, .constants.dml) or CML shards (.shard.cml) to merge into this manifest. Paths may be relative to the including file, relative to an --includepath search directory (such as //sdk/lib, e.g. 'driver/dml/pci.constants.dml'), or '//'-prefixed relative to --includeroot. For driver manifests, '.dml' entries are loaded as constant shards and stripped from the generated CML, while 'syslog/client.shard.cml' (always), 'inspect/client.shard.cml' (unless 'include_inspect: false'), and '//sdk/lib/driver/compat/compat.shard.cml' (when 'program.compat' is set) are automatically included.",
+            "items": {
+                "type": "string"
+            },
+            "default": []
+        },
+        "include_inspect": {
+            "type": "boolean",
+            "description": "Driver manifest only: whether the generated CML includes 'inspect/client.shard.cml' (default: true). 'syslog/client.shard.cml' is always included.",
+            "default": true
+        },
+        "constants": {
+            "$ref": "#/definitions/ConstantMap",
+            "description": "Named compile-time constants (integers, strings, or booleans, optionally grouped into nested namespaces) referenced directly by name ('name' or 'namespace.name') in data and bind fields. Constants may be defined inline or imported from '.constants.dml' files listed in 'include'. In board manifests, constants are merged order-independently across included shards."
+        },
+        "program": {
+            "$ref": "#/definitions/Program",
+            "description": "Execution parameters, binary paths, driver dispatcher options, and bind rules for the driver component."
+        },
+        "use": {
+            "type": "array",
+            "description": "Capabilities used by the driver, parent node specifications for composite drivers, and hardware dependencies.",
+            "items": {
+                "$ref": "#/definitions/UseEntry"
+            },
+            "default": []
+        },
+        "capabilities": {
+            "type": "array",
+            "description": "Driver manifest only: capabilities provided by this driver (services, protocols, and metadata definitions).",
+            "items": {
+                "$ref": "#/definitions/CapabilityEntry"
+            },
+            "default": []
+        },
+        "expose": {
+            "type": "array",
+            "description": "Driver manifest only: capabilities exposed by this driver to the framework or parent component.",
+            "items": {
+                "$ref": "#/definitions/ExposeEntry"
+            },
+            "default": []
+        },
+        "facets": {
+            "type": "object",
+            "description": "Optional CML facets section (e.g. fuchsia.dash.launcher-tool-urls)."
+        },
+        "children": {
+            "type": "array",
+            "description": "Board manifest: list of child devices and drivers to be bound or instantiated by the board driver.",
+            "items": {
+                "$ref": "#/definitions/BoardChild"
+            },
+            "default": []
+        },
+        "offer": {
+            "type": "array",
+            "description": "Board manifest: service capability routes, parameters, and pin/channel constraints offered between board nodes and children.",
+            "items": {
+                "$ref": "#/definitions/BoardOffer"
+            },
+            "default": []
+        },
+        "metadata_mappings": {
+            "type": "array",
+            "description": "Board manifest: rules for aggregating configuration metadata across board children into structured FIDL metadata.",
+            "items": {
+                "$ref": "#/definitions/MetadataMapping"
+            },
+            "default": []
+        },
+        "iommus": {
+            "type": "array",
+            "description": "Board manifest: list of IOMMUs registered with the platform bus.",
+            "items": {
+                "$ref": "#/definitions/BoardIommu"
+            },
+            "default": []
+        }
+    },
+    "definitions": {
+        "ConstantValue": {
+            "description": "A leaf constant value (integer, string, or boolean).",
+            "oneOf": [
+                {
+                    "type": "integer"
+                },
+                {
+                    "type": "string"
+                },
+                {
+                    "type": "boolean"
+                }
+            ]
+        },
+        "ConstantMap": {
+            "type": "object",
+            "description": "Mapping of constant identifiers to scalar values or non-empty nested constant namespaces.",
+            "patternProperties": {
+                "^[A-Za-z_][A-Za-z0-9_]*$": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/definitions/ConstantValue"
+                        },
+                        {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/ConstantMap"
+                                },
+                                {
+                                    "minProperties": 1
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "additionalProperties": false
+        },
+        "PropertyValue": {
+            "description": "A node property or bind rule literal value (string, integer, or boolean).",
+            "oneOf": [
+                {
+                    "type": "string"
+                },
+                {
+                    "type": "integer"
+                },
+                {
+                    "type": "boolean"
+                }
+            ]
+        },
+        "RuleValue": {
+            "description": "A bind rule match expression: exact value or accept array.",
+            "oneOf": [
+                {
+                    "type": "string"
+                },
+                {
+                    "type": "integer"
+                },
+                {
+                    "type": "boolean"
+                },
+                {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/PropertyValue"
+                    }
+                }
+            ]
+        },
+        "PciBind": {
+            "type": "object",
+            "description": "PCI bus bind rules matching vendor, device, class, subclass, and interface.",
+            "properties": {
+                "vid": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "PCI Vendor ID (e.g. '0x1234' or 'fuchsia.pci.VID.INTEL'). Matches fuchsia.pci.VID."
+                },
+                "did": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "PCI Device ID (e.g. '0x0042'). Matches fuchsia.pci.DID."
+                },
+                "class": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "PCI Base Class Code (e.g. 'fuchsia.pci.CLASS.GENERIC_SYSTEM_PERIPHERAL' or '0x01'). Matches fuchsia.pci.CLASS."
+                },
+                "subclass": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "PCI Subclass Code (e.g. '0x05'). Matches fuchsia.pci.SUBCLASS."
+                },
+                "interface": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "PCI Programming Interface Code (e.g. '0x01'). Matches fuchsia.pci.INTERFACE."
+                }
+            },
+            "additionalProperties": false
+        },
+        "UsbBind": {
+            "type": "object",
+            "description": "USB bus bind rules matching vendor, product, class, subclass, and protocol.",
+            "properties": {
+                "vid": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "USB Vendor ID (e.g. 'fuchsia.usb.VID.GOOGLE' or '0x1234'). Matches fuchsia.usb.VID."
+                },
+                "pid": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "USB Product ID (e.g. '0x5678'). Matches fuchsia.usb.PID."
+                },
+                "class": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "USB Device/Interface Class Code (e.g. 'fuchsia.usb.CLASS.MASS_STORAGE' or '0x01'). Matches fuchsia.usb.CLASS."
+                },
+                "subclass": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "USB Subclass Code (e.g. '0x02'). Matches fuchsia.usb.SUBCLASS."
+                },
+                "protocol": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "USB Protocol Code (e.g. 0). Matches fuchsia.usb.PROTOCOL."
+                }
+            },
+            "additionalProperties": false
+        },
+        "AcpiBind": {
+            "type": "object",
+            "description": "ACPI bus bind rules matching hardware ID (HID), compatible ID (first CID), and bus type.",
+            "properties": {
+                "hid": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "ACPI Hardware ID string (e.g. 'PNP0C0A'). Matches fuchsia.acpi.HID."
+                },
+                "first_cid": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "ACPI First Compatible ID string (e.g. 'PNP0C0B'). Matches fuchsia.acpi.FIRST_CID."
+                },
+                "bus_type": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "ACPI Bus Type (e.g. 'fuchsia.acpi.BUS_TYPE.PCI' or 'fuchsia.acpi.BUS_TYPE.I2C'). Matches fuchsia.acpi.BUS_TYPE."
+                }
+            },
+            "additionalProperties": false
+        },
+        "DmlBind": {
+            "type": "object",
+            "description": "Hardware and service bind rules for non-composite drivers or specific parent nodes of composite drivers.",
+            "properties": {
+                "protocol": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "fuchsia.BIND_PROTOCOL match expression (e.g. 'fuchsia.usb.BIND_PROTOCOL.INTERFACE', 1, or an accept array)."
+                },
+                "service": {
+                    "type": "string",
+                    "description": "fuchsia.Service match string (e.g. 'fuchsia.hardware.pci.Service')."
+                },
+                "compat": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "Devicetree/OpenFirmware compatible string (fuchsia.COMPATIBLE). Supports string or array for 'accept'."
+                },
+                "node_name": {
+                    "$ref": "#/definitions/RuleValue",
+                    "description": "Explicit node name rule (fuchsia.NAME). Supports string or array for 'accept' in non-composite program.bind. On composite parents in 'use', only allowed as the sole bind constraint with a single string matching the parent's 'name'."
+                },
+                "pci": {
+                    "$ref": "#/definitions/PciBind"
+                },
+                "usb": {
+                    "$ref": "#/definitions/UsbBind"
+                },
+                "acpi": {
+                    "$ref": "#/definitions/AcpiBind"
+                },
+                "one_of": {
+                    "type": "array",
+                    "description": "Conditional branching alternative bind rules (emits 'if ... else if ... else ...'). Requires at least two alternatives; nesting is not supported.",
+                    "items": {
+                        "$ref": "#/definitions/DmlBind"
+                    },
+                    "minItems": 2
+                },
+                "rules": {
+                    "type": "object",
+                    "description": "Arbitrary bind rules matching property names to values or accept arrays. Only valid for properties without a first-class shorthand field; dmlc rejects shorthand properties in 'rules'.",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/RuleValue"
+                    }
+                }
+            },
+            "additionalProperties": false
+        },
+        "Program": {
+            "type": "object",
+            "description": "Execution parameters, binary paths, driver dispatcher options, and bind rules for the driver component.",
+            "properties": {
+                "runner": {
+                    "type": "string",
+                    "description": "Component runner name (default: 'driver')."
+                },
+                "binary": {
+                    "type": "string",
+                    "description": "Path to driver shared library (e.g. 'driver/my_driver.so'). Defaults to 'driver/<name>.so'."
+                },
+                "compat": {
+                    "type": "string",
+                    "description": "Path to DFv1 compatibility driver shared library (e.g. 'driver/my_compat.so'). Automatically includes '//sdk/lib/driver/compat/compat.shard.cml' in the generated CML unless already listed in 'include'."
+                },
+                "colocate": {
+                    "type": [
+                        "string",
+                        "boolean"
+                    ],
+                    "description": "Whether to colocate the driver in its parent's driver host ('true' or true)."
+                },
+                "default_dispatcher_opts": {
+                    "type": "array",
+                    "description": "Options for the driver default dispatcher (e.g. ['allow_sync_calls']).",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "bind": {
+                    "$ref": "#/definitions/DmlBind",
+                    "description": "Structured bind rules for non-composite drivers. Note: string bind file paths are not supported."
+                },
+                "driver_name": {
+                    "type": "string",
+                    "description": "Driver name override, typically used in board manifests."
+                },
+                "service_connect_validation": {
+                    "type": "boolean",
+                    "description": "Whether to enable service connect validation (default: false).",
+                    "default": false
+                }
+            }
+        },
+        "UseEntry": {
+            "type": "object",
+            "description": "Capability consumption and composite parent node specification.",
+            "properties": {
+                "service": {
+                    "type": "string",
+                    "description": "FIDL service name (e.g. 'fuchsia.hardware.gpio.Service')."
+                },
+                "protocol": {
+                    "type": [
+                        "string",
+                        "array"
+                    ],
+                    "description": "FIDL protocol name, or array of protocol names."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Name of the parent node in a composite driver or capability instance name."
+                },
+                "availability": {
+                    "type": "string",
+                    "enum": [
+                        "required",
+                        "optional",
+                        "same_as_target",
+                        "transitional"
+                    ],
+                    "description": "Availability of the capability or parent node ('required' or 'optional')."
+                },
+                "primary": {
+                    "type": "boolean",
+                    "description": "Marks this use entry as the primary parent node of a composite driver."
+                },
+                "bind": {
+                    "$ref": "#/definitions/DmlBind",
+                    "description": "Inline bind rules for this composite parent node."
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Standard CML source of capability (e.g. 'parent', 'framework', or a child node name)."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Standard CML namespace path to install the capability."
+                },
+                "as": {
+                    "type": "string",
+                    "description": "Standard CML alias name for the capability in the driver's namespace."
+                },
+                "rights": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Standard CML directory rights."
+                },
+                "subdir": {
+                    "type": "string",
+                    "description": "Standard CML directory subdirectory."
+                }
+            }
+        },
+        "DevfsClassName": {
+            "type": "string",
+            "description": "Recognized '/dev/class/<name>' directory name listed in '//src/devices/bin/driver_manager/devfs/class_names.h'.",
+            "enum": [
+                "acpi",
+                "adc",
+                "audio-composite",
+                "audio-input",
+                "audio-output",
+                "battery",
+                "clock-impl",
+                "codec",
+                "cpu-ctrl",
+                "dai",
+                "devfs_service_test",
+                "display-coordinator",
+                "goldfish-address-space",
+                "goldfish-control",
+                "goldfish-pipe",
+                "goldfish-sync",
+                "gpio",
+                "hrtimer",
+                "i2c",
+                "input",
+                "light",
+                "media-codec",
+                "midi",
+                "ot-radio",
+                "power",
+                "power-sensor",
+                "radar",
+                "registers",
+                "rtc",
+                "sdio",
+                "securemem",
+                "serial",
+                "skip-block",
+                "spi",
+                "temperature",
+                "test",
+                "test-asix-function",
+                "thermal",
+                "tpm",
+                "usb-device",
+                "usb-tester",
+                "virtual-bus-test"
+            ]
+        },
+        "CapabilityEntry": {
+            "type": "object",
+            "description": "Capability declaration exposed by this driver, a devfs_class capability, or a driver_config/service constraint schema definition.",
+            "properties": {
+                "service": {
+                    "type": [
+                        "string",
+                        "array"
+                    ],
+                    "description": "FIDL service name or list of services."
+                },
+                "protocol": {
+                    "type": [
+                        "string",
+                        "array"
+                    ],
+                    "description": "FIDL protocol name or list of protocols."
+                },
+                "devfs_class": {
+                    "description": "One or more '/dev/class/<name>' directories this driver is allowed to publish nodes under, validated against '//src/devices/bin/driver_manager/devfs/class_names.h'. Lowered by dmlc into 'program.devfs_class_names' in the generated CML and stripped from CML 'capabilities'. Must be non-empty and must not be combined with other keys in the same capability entry.",
+                    "oneOf": [
+                        {
+                            "$ref": "#/definitions/DevfsClassName"
+                        },
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": true,
+                            "items": {
+                                "$ref": "#/definitions/DevfsClassName"
+                            }
+                        }
+                    ]
+                },
+                "driver_config": {
+                    "type": "string",
+                    "description": "Driver config schema identifier for generating C++/Rust types and parsers (e.g. 'fuchsia.buttons.GpioButtonsMetadata')."
+                },
+                "properties": {
+                    "type": "object",
+                    "description": "Property schema map for a driver_config capability entry."
+                },
+                "constraints": {
+                    "type": "object",
+                    "description": "Constraint schema map for a service capability entry."
+                },
+                "defs": {
+                    "type": "object",
+                    "description": "Reusable nested type definitions referenced by driver_config properties or service constraints."
+                },
+                "required": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Required property or constraint field names."
+                }
+            }
+        },
+        "ExposeEntry": {
+            "type": "object",
+            "description": "Capability exposition declaration.",
+            "properties": {
+                "service": {
+                    "type": [
+                        "string",
+                        "array"
+                    ],
+                    "description": "FIDL service name or array of service names."
+                },
+                "protocol": {
+                    "type": [
+                        "string",
+                        "array"
+                    ],
+                    "description": "FIDL protocol name or array of protocol names."
+                },
+                "from": {
+                    "type": "string",
+                    "description": "Source of capability (typically 'self')."
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Destination of capability (e.g. 'parent' or 'framework')."
+                },
+                "as": {
+                    "type": "string",
+                    "description": "Alias name under which the capability is exposed."
+                }
+            }
+        },
+        "BoardChild": {
+            "type": "object",
+            "description": "Child device or driver node declared in a board manifest.",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Topological name of the child device/node."
+                },
+                "id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional numerical ID for the device node."
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Component URL for the driver to bind to this child (e.g. 'fuchsia-pkg://...')."
+                },
+                "compatible": {
+                    "type": "string",
+                    "description": "Devicetree/platform compatible string for this child."
+                },
+                "disabled": {
+                    "type": "boolean",
+                    "description": "Whether this device node is disabled by default unless enabled at runtime."
+                },
+                "driver_host": {
+                    "type": "string",
+                    "description": "Optional driver host colocation identifier (e.g. '#gpio', '#usb')."
+                },
+                "publish_priority": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional priority for publishing this device. Devices with a higher priority are published first."
+                },
+                "metadata": {
+                    "type": "array",
+                    "description": "Static metadata payloads attached to this child node.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {
+                                "type": "string",
+                                "description": "Metadata type identifier."
+                            },
+                            "data": {
+                                "type": "array",
+                                "items": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 255
+                                },
+                                "description": "Raw byte array payload."
+                            }
+                        },
+                        "required": [
+                            "id"
+                        ]
+                    },
+                    "default": []
+                }
+            },
+            "required": [
+                "name"
+            ]
+        },
+        "BoardOffer": {
+            "type": "object",
+            "description": "Capability routing and hardware constraints between board children and controllers.",
+            "properties": {
+                "from": {
+                    "type": "string",
+                    "description": "Source node reference (e.g. '#gpio-controller' or 'parent')."
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Destination node reference (e.g. '#adc-buttons')."
+                },
+                "service": {
+                    "type": "string",
+                    "description": "FIDL service being offered."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Instance or capability name."
+                },
+                "constraints": {
+                    "type": "object",
+                    "description": "Board-specific hardware constraints (e.g. pin: 92, channel: 2, states: [...])."
+                }
+            },
+            "required": [
+                "to"
+            ]
+        },
+        "MetadataMapping": {
+            "type": "object",
+            "description": "Rule for aggregating child device properties into board-level FIDL metadata dictionaries.",
+            "properties": {
+                "metadata_id": {
+                    "type": "string",
+                    "description": "FIDL metadata identifier string."
+                },
+                "aggregations": {
+                    "type": "array",
+                    "description": "Aggregation rules for this metadata ID.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "service": {
+                                "type": "string",
+                                "description": "FIDL service name being aggregated."
+                            },
+                            "field": {
+                                "type": "string",
+                                "description": "Target struct field in the metadata."
+                            },
+                            "use_node_name": {
+                                "type": "boolean",
+                                "description": "Whether to key the dictionary entry by the child node name.",
+                                "default": false
+                            }
+                        },
+                        "required": [
+                            "service",
+                            "field"
+                        ]
+                    }
+                }
+            },
+            "required": [
+                "metadata_id",
+                "aggregations"
+            ]
+        },
+        "BoardIommu": {
+            "type": "object",
+            "description": "IOMMU declaration registered with the platform bus.",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Unique identifier or name of the IOMMU."
+                },
+                "arm_smmu": {
+                    "type": "object",
+                    "description": "ARM SMMU configuration.",
+                    "properties": {
+                        "base_address": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Base register address for the ARM SMMU."
+                        }
+                    },
+                    "required": [
+                        "base_address"
+                    ]
+                },
+                "stub_iommu": {
+                    "type": "object",
+                    "description": "Stub IOMMU configuration."
+                }
+            },
+            "required": [
+                "name"
+            ],
+            "oneOf": [
+                {
+                    "required": [
+                        "arm_smmu"
+                    ]
+                },
+                {
+                    "required": [
+                        "stub_iommu"
+                    ]
+                }
+            ]
+        }
+    }
+}

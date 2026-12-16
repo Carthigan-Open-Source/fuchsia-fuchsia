@@ -1,0 +1,32 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // This manifest shard provides the minimal set of ambient capabilities for isolated testing
+    // with Netstack and DNS resolver. It provides the common rules for services that Netstack and
+    // DNS resolver need and their interdependencies.
+    //
+    // It assumes the package it is included in subpackages netstack
+    // (`package-for-tests`) and dns-resolver (`package`).
+    include: [ "//src/connectivity/network/meta/isolated-network-offers.shard.cml" ],
+    children: [
+        {
+            name: "netstack",
+            url: "netstack#meta/netstack3.cm",
+        },
+        {
+            name: "dns_resolver",
+            url: "dns-resolver#meta/dns_resolver.cm",
+        },
+    ],
+    offer: [
+        {
+            dictionary: "diagnostics",
+            from: "parent",
+            to: [
+                "#dns_resolver",
+                "#netstack",
+            ],
+        },
+    ],
+}

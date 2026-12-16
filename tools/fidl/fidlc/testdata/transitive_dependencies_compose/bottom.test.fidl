@@ -1,0 +1,11 @@
+library test.bottom;
+
+type Foo = struct {
+    a int32;
+};
+
+closed protocol Bottom {
+    strict GetFoo() -> (struct {
+        foo Foo;
+    });
+};

@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "gpt",
+    srcs = ["gpt.cc"],
+    copts = [
+        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+        "-Wno-vla-cxx-extension",
+    ],
+    # Uses Fuchsia-only Zircon, component incoming, and FIDL headers/dependencies.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/block/bin:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/storage/gpt",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/lib/block_client/cpp:remote_rebindable_block_device",
+        "//src/zircon/lib/zircon",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zx",
+    ],
+)

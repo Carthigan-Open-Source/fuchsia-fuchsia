@@ -1,0 +1,29 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "realtek-8111",
+    include: [ "driver/dml/pci.constants.dml" ],
+    program: {
+        compat: "driver/realtek-8111.so",
+    },
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    vid: "pci.VID.REALTEK",
+                    did: "pci.DID.RTL8111",
+                    interface: "1",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+}

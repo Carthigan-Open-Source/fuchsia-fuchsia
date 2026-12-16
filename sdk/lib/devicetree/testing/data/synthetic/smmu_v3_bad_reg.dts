@@ -1,0 +1,35 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/dts-v1/;
+
+// Two SMMUv3 nodes: the first has a malformed `reg` property (one cell where
+// the parent requires one address cell and one size cell) and must be skipped
+// on both passes; the second is well-formed and must still be emitted.
+/ {
+    interrupt-parent = <0x8001>;
+    #address-cells = <0x01>;
+    #size-cells = <0x01>;
+
+    some-interrupt-controller {
+      #interrupt-cells = <0x03>;
+      compatible = "arm,gic-v3";
+      phandle = <0x8001>;
+      interrupt-controller;
+    };
+
+    test-smmu@9050000 {
+      compatible = "arm,smmu-v3";
+      reg = <0x9050000>;
+      interrupt-names = "eventq", "gerror";
+      interrupts = <0x00 0x4a 0x01 0x00 0x4d 0x01>;
+    };
+
+    test-smmu@a000000 {
+      compatible = "arm,smmu-v3";
+      reg = <0xa000000 0x20000>;
+      interrupt-names = "eventq", "gerror";
+      interrupts = <0x00 0x4a 0x01 0x00 0x4d 0x01>;
+    };
+};

@@ -1,0 +1,7 @@
+Name: vim3
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/prebuilt/third_party/firmware/vim3
+Revision: u-boot:8e7ac1835c7d1d9a54fca2fa5b4a3a139b887fd6
+Security Critical: yes
+
+License: BSD-2-Clause, BSD-3-Clause, GPL-2.0, ISC, LGPL-2.0, LGPL-2.1
+License File: LICENSE

@@ -1,0 +1,536 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+import("//build/components.gni")
+import("//build/fuzz.gni")
+import("//build/rust/rustc_binary.gni")
+import("//build/test.gni")
+import("//build/testing/boot_tests/kernel_zbi_test.gni")
+import("//build/testing/boot_tests/zbi_test_executable.gni")
+import("//build/testing/environments.gni")
+import("//zircon/kernel/params.gni")
+import("../libc.gni")
+
+group("test") {
+  testonly = true
+  deps = [ ":tests" ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//sdk/lib/c/test/..." ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bazel_tests",
+    ":libc-fuzzers",
+    ":libc-tests",
+    "sanitizer:tests",
+  ]
+}
+
+group("bootfs-tests") {
+  testonly = true
+  deps = [ "sanitizer:bootfs-tests" ]
+}
+
+group("boot_tests") {
+  testonly = true
+  deps = [ ":boot-libc-unittests" ]
+}
+
+# We want to run these tests on every kind of hardware as well as emulators.
+libc_test_specs = {
+  environments = all_fuchsia_envs
+}
+
+# This includes additional environments that other standalone tests that
+# depend on libc will run, but which cannot go in libc_test_specs because
+# they can't all run a full system for component tests.
+boot_test_specs = {
+  forward_variables_from(libc_test_specs, "*")
+
+  environments += kernel_test_environments
+  environments -= kernel_test_environments
+  environments += kernel_test_environments
+}
+
+libc_component_tests = [
+  "../dlfcn:dlfcn-abi-tests",
+  "../scudo:scudo-unittests",
+  "../setjmp:setjmp-tests",
+  "../rust:zx-libc_test",
+]
+libc_test_manifests = []
+
+fdio_config = [ "//build/config/fuchsia:fdio_config" ]
+
+libc_component_tests += [ ":noop-test" ]
+
+# The same code but built as a static PIE to exercise the static libc.a case.
+libc_component_tests += [ ":static-pie-noop-test" ]
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:static migrate
+test("static-pie-noop-test") {
+  configs += fdio_config
+  configs -= fdio_config
+  configs += [ "//build/config:standalone" ]
+  ldflags = [ "-Wl,-z,stack-size=0x40000" ]
+  deps = [
+    ":noop-test.common",
+    "..:static",
+  ]
+
+  # The static libc.a doesn't handle the setup needed for things like ASan.
+  exclude_toolchain_tags = [ "uses-shadow" ]
+}
+
+libc_component_tests += [ ":rust-static-pie-noop-test" ]
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:static migrate
+rustc_binary("rust-static-pie-noop-test") {
+  testonly = true
+  edition = "2024"
+  source_root = "src/main.rs"
+  sources = [ source_root ]
+  deps = [ "//src/sys/testing/elftest" ]
+
+  # Quite a lot that can't be propagated back to us from ..:static has to be
+  # done for Rust, even more than for C++ as in static-pie-noop-test.
+  configs += fdio_config
+  configs -= fdio_config
+  configs += [ "//build/config:standalone" ]
+  deps += [ "..:static" ]
+
+  # static_rust_standard_library is propagated, but this has to be removed too.
+  configs -= [ "//build/config/fuchsia:dynamic_rust_standard_library" ]
+
+  # The static libc.a doesn't handle the setup needed for things like ASan.
+  exclude_toolchain_tags = [ "uses-shadow" ]
+}
+
+libc_component_tests += [
+  ":default-stack-size-default",
+  ":default-stack-size-phdr",
+]
+
+# A static PIE using custom <zircon/startup.h> functions.  It expects a bespoke
+# bootstrap protocol sent by the test harness below.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:static migrate
+executable("static-pie-custom-startup-test") {
+  testonly = true
+
+  configs += fdio_config
+  configs -= fdio_config
+  configs += [
+    "//build/config:standalone",
+    "//build/config/sanitizers:no_sanitizers",
+  ]
+  ldflags = [ "-Wl,-z,stack-size=0x40000" ]
+
+  sources = [
+    "custom-startup-test.h",
+    "static-pie-custom-startup-test.cc",
+  ]
+  deps = [
+    "..:static",
+    "//zircon/system/ulib/zx",
+  ]
+  friend = [ ":custom-startup-test" ]
+
+  exclude_toolchain_tags = [ "uses-shadow" ]
+}
+
+# A gtest component that packs up that test static PIE and launches it via the
+# system program launcher, but interposing the test's bespoke protocol.
+libc_component_tests += [ ":custom-startup-test" ]
+libc_test_manifests += [ "custom-startup-test" ]
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:static migrate
+test("custom-startup-test") {
+  sources = [ "custom-startup-test.cc" ]
+  deps = [
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+    "//sdk/lib/fdio",
+    "//sdk/lib/fit",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gmock",
+    "//zircon/system/ulib/fbl",
+  ]
+
+  # This is really data_deps, but using deps lets the friend logic work.
+  deps += [ ":static-pie-custom-startup-test" ]
+}
+
+libc_component_tests += [
+  ":posix-clocks-test",
+  ":pthread-detach-idempotent-test",
+  ":atexit-test",
+  ":gwp-asan-test",
+]
+libc_test_manifests += [ "gwp-asan-test" ]
+
+if (current_cpu == "arm64") {
+  libc_component_tests += [ ":ldso-xom-test" ]
+
+  # LINT.IfChange(execute-only)
+  config("execute-only") {
+    ldflags = [ "-Wl,--execute-only" ]
+  }
+
+  # LINT.ThenChange(BUILD.bazel:execute-only)
+}
+
+libc_component_tests += [ ":last-thread-exit-test" ]
+libc_test_manifests += [ "last-thread-exit-test" ]
+
+# This set of tests serve as a good smoke test for libc itself and essential
+# kernel support that affect the libc tests, before expecting any of the more
+# demanding core-tests to necessarily work when libc might be suspect.
+zbi_test_executable("libc-unittests-standalone") {
+  deps = [
+    "..:unittests",
+    "//src/zircon/testing/standalone-test",
+  ]
+}
+
+kernel_zbi_test("boot-libc-unittests") {
+  deps = [ ":libc-unittests-standalone" ]
+
+  forward_variables_from(boot_test_specs, "*")
+
+  # TODO(https://fxbug.dev/42076755) Remove timeout when llvm-libc functions are optimized.
+  if (target_cpu == "riscv64") {
+    timeout = 1200
+  }
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:unittests migrate
+test("libc-unittests") {
+  deps = [ "..:unittests" ]
+}
+
+libc_test_components = [ ":libc-unittests-test" ]
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:unittests migrate
+fuchsia_unittest_component("libc-unittests-test") {
+  deps = [ ":libc-unittests" ]
+}
+
+foreach(test_label, libc_component_tests) {
+  test = get_label_info(test_label, "name")
+  libc_test_components += [ ":libc-$test" ]
+
+  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c/dlfcn:dlfcn-abi-tests, //sdk/lib/c/scudo:scudo-unittests, //sdk/lib/c/setjmp:setjmp-tests, //sdk/lib/c:static migrate
+  fuchsia_unittest_component("libc-$test") {
+    deps = [ test_label ]
+    if (libc_test_manifests + [ test ] - [ test ] != libc_test_manifests) {
+      manifest = "$test.cml"
+    }
+  }
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //sdk/lib/c:unittests migrate
+fuchsia_test_package("libc-tests") {
+  test_components = libc_test_components
+  test_specs = libc_test_specs
+}
+
+libc_cpp_fuzzer_targets = [ "../threads:thread-storage-fuzzer" ]
+
+libc_cpp_fuzzer_components = []
+foreach(fuzzer_label, libc_cpp_fuzzer_targets) {
+  fuzzer = get_label_info(fuzzer_label, "name")
+  libc_cpp_fuzzer_components += [ ":libc-$fuzzer" ]
+
+  fuchsia_fuzzer_component("libc-$fuzzer") {
+    deps = [
+      ":libc-$fuzzer.cml",
+      fuzzer_label,
+    ]
+    manifest = "$target_gen_dir/$target_name.cml"
+  }
+
+  generated_file("libc-$fuzzer.cml") {
+    visibility = [ ":*" ]
+    testonly = true
+    outputs = [ "$target_gen_dir/$target_name" ]
+    output_conversion = "json"
+    contents = {
+      include = [ "//src/sys/fuzzing/libfuzzer/default.shard.cml" ]
+      program = {
+        args = [ "test/$fuzzer" ]
+      }
+    }
+  }
+}
+
+fuchsia_fuzzer_package("libc-fuzzers") {
+  # Note we can add rust fuzzers here but we don't have any at the moment.
+  cpp_fuzzer_components = libc_cpp_fuzzer_components
+}
+
+template("executable_with_backtrace") {
+  executable(target_name) {
+    forward_variables_from(invoker, "*")
+
+    # Enable frame pointer for backtrace.
+    configs += [
+      "//build/config:frame_pointers",
+      "//build/config:default_frame_pointers",
+    ]
+    configs -= [ "//build/config:default_frame_pointers" ]
+  }
+}
+
+executable_with_backtrace("gwp-asan-test-use-after-free") {
+  testonly = true
+  sources = [ "gwp-asan-test-use-after-free.cc" ]
+}
+
+executable_with_backtrace("gwp-asan-test-double-free") {
+  testonly = true
+  sources = [ "gwp-asan-test-double-free.cc" ]
+}
+
+executable_with_backtrace("gwp-asan-test-invalid-free") {
+  testonly = true
+  sources = [ "gwp-asan-test-invalid-free.cc" ]
+}
+
+executable_with_backtrace("gwp-asan-test-buffer-overflow") {
+  testonly = true
+  sources = [ "gwp-asan-test-buffer-overflow.cc" ]
+}
+
+executable_with_backtrace("gwp-asan-test-buffer-underflow") {
+  testonly = true
+  sources = [ "gwp-asan-test-buffer-underflow.cc" ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("unittest") {
+  testonly = true
+  public = [ "unittest.h" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/c/*",
+  ]
+  public_deps = [ "//src/zircon/lib/zircon:headers" ]
+}
+
+source_set("safe-zero-construction") {
+  testonly = true
+  public = [ "safe-zero-construction.h" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/c/*",
+  ]
+  public_deps = [ ":unittest" ]
+}
+
+cc_test_executable("noop-test") {
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  deps = [ ":noop-test.common" ]
+  testonly = true
+  emit_tool_path = false
+}
+
+source_set("noop-test.common") {
+  testonly = true
+  sources = [ "noop-test.cc" ]
+  deps = [ "//src/sys/testing/elftest" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/ld/test/*",
+  ]
+}
+
+cc_test_executable("default-stack-size-default") {
+  sources = [ "default-stack-size-test.cc" ]
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  deps = [
+    "//sdk/lib/fdio",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zxtest:zxtest-streams",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("default-stack-size-phdr") {
+  sources = [ "default-stack-size-test.cc" ]
+  defines = [ "STACK_TEST_EXPECTED_SIZE=1114112" ]
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  ldflags = [ "-Wl,-z,stack-size=1114112" ]
+  deps = [
+    "//sdk/lib/fdio",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zxtest:zxtest-streams",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("posix-clocks-test") {
+  sources = [ "posix-clocks.cc" ]
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  deps = [
+    "//sdk/lib/fdio",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/zxtest:zxtest-streams",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("pthread-detach-idempotent-test") {
+  sources = [ "pthread_detach_idempotent.cc" ]
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  deps = [
+    "//sdk/lib/fdio",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/zxtest:zxtest-streams",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("atexit-test") {
+  sources = [ "atexit.cc" ]
+  if (is_fuchsia) {
+    configs += [ "//build/config:all_source" ]
+  }
+  if (is_fuchsia) {
+    configs -= [ "//build/config/fuchsia:fdio_config" ]
+  } else {
+    configs -= []
+  }
+  deps = [
+    "//sdk/lib/fdio",
+    "//zircon/system/ulib/zxtest:zxtest-streams",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+cc_test_executable("gwp-asan-test") {
+  sources = [ "gwp-asan-test.cc" ]
+  if (toolchain_variant.tags + [ "asan" ] - [ "asan" ] !=
+      toolchain_variant.tags &&
+      toolchain_variant.tags + [ "hwasan" ] - [ "hwasan" ] ==
+      toolchain_variant.tags) {
+    defines = [ "HAS_GWP_ASAN=false" ]
+  } else if (toolchain_variant.tags + [ "hwasan" ] - [ "hwasan" ] !=
+             toolchain_variant.tags) {
+    defines = [ "HAS_GWP_ASAN=false" ]
+  } else {
+    defines = [ "HAS_GWP_ASAN=true" ]
+  }
+  deps = [
+    "//sdk/lib/c/scudo:gwp-asan-common",
+    "//sdk/lib/fdio",
+    "//sdk/lib/fit",
+    "//src/lib/elf-search",
+    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/zxtest:zxtest-streams",
+  ]
+  testonly = true
+  emit_tool_path = false
+  data_deps = [ ":gwp-asan-test-use-after-free" ]
+  metadata = {
+    distribution_entries = [
+      {
+        source = rebase_path("$root_out_dir/gwp-asan-test", root_build_dir)
+        destination = "test/gwp-asan-test"
+        label = get_label_info(":gwp-asan-test", "label_with_toolchain")
+      },
+    ]
+  }
+}
+if (current_cpu == "arm64") {
+  shared_library("xom-test-lib") {
+    testonly = true
+    sources = [ "xom-test-lib.c" ]
+    configs += [ ":execute-only" ]
+  }
+}
+if (current_cpu == "arm64") {
+  cc_test_executable("ldso-xom-test") {
+    sources = [ "ldso-xom-test.c" ]
+    configs += [ ":execute-only" ]
+    deps = [
+      ":xom-test-lib",
+      "//zircon/system/ulib/zxtest:zxtest-streams",
+    ]
+    testonly = true
+    emit_tool_path = false
+  }
+}
+
+cc_test_executable("last-thread-exit-test") {
+  sources = [ "last-thread-exit-test.cc" ]
+  deps = [ "//src/lib/fxl/test:gtest_main" ]
+  testonly = true
+  emit_tool_path = false
+  metadata = {
+    distribution_entries = [
+      {
+        source =
+            rebase_path("$root_out_dir/last-thread-exit-test", root_build_dir)
+        destination = "test/last-thread-exit-test"
+        label = get_label_info(":last-thread-exit-test", "label_with_toolchain")
+      },
+    ]
+  }
+}

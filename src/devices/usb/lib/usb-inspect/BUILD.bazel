@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "usb-inspect",
+    srcs = ["usb-inspect.cc"],
+    hdrs = [
+        "include/usb-inspect/usb-inspect.h",
+        "include/usb-inspect/usb-inspect-test-helper.h",
+    ],
+    includes = ["include"],
+    public_configs = [":usb_inspect_config"],
+    # Headers and sources unconditionally include Zircon and USB descriptor headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/ethernet/drivers/rndis-function:__pkg__",
+        "//src/connectivity/ethernet/drivers/usb-cdc-function:__pkg__",
+        "//src/developer/adb/bin/adb:__pkg__",
+        "//src/developer/adb/drivers/usb-adb-function:__pkg__",
+        "//src/developer/remote-control/usb/vsock-usb:__pkg__",
+        "//src/devices/usb/drivers/usb-peripheral:__pkg__",
+        "//src/firmware/drivers/usb-fastboot-function:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "usb-inspect-test-bin",
+    srcs = ["tests/usb-inspect-test.cc"],
+    gn_output_name = "usb-inspect-cpp-test",
+    deps = [
+        ":usb-inspect",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/inspect",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "usb-inspect-test",
+    binary = ":usb-inspect-test-bin",
+)
+
+fx_package(
+    name = "usb-inspect-tests",
+    testonly = True,
+    test_components = [":usb-inspect-test"],
+)
+
+fx_test(
+    name = "usb-inspect-tests_test",
+    package = ":usb-inspect-tests",
+)

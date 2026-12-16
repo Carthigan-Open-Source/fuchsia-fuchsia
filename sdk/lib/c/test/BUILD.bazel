@@ -1,0 +1,195 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "unittest",
+    testonly = True,
+    hdrs = ["unittest.h"],
+    visibility = ["//sdk/lib/c:__subpackages__"],
+    deps = ["//src/zircon/lib/zircon:headers"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "safe-zero-construction",
+    testonly = True,
+    hdrs = ["safe-zero-construction.h"],
+    visibility = ["//sdk/lib/c:__subpackages__"],
+    deps = [":unittest"],
+    alwayslink = True,
+)
+
+# noop-test is a basic test that verifies that C library initialization
+# and process startup work correctly. Same as "hello world" without
+# a printed output.
+#
+# This is particularly useful to verify that a variant works correctly
+# (i.e. all runtime dependencies are installed and loaded properly).
+fx_cc_test_binary(
+    name = "noop-test",
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [":noop-test.common"],
+)
+
+fx_cc_library(
+    name = "noop-test.common",
+    testonly = True,
+    srcs = ["noop-test.cc"],
+    aspect_hints = ["//src/sys/testing/elftest"],
+    visibility = ["//sdk/lib/ld/test:__subpackages__"],
+    alwayslink = True,
+)
+
+# This uses the compiled-in default stack size.
+fx_cc_test_binary(
+    name = "default-stack-size-default",
+    srcs = ["default-stack-size-test.cc"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zxtest:zxtest-streams",
+    ],
+)
+
+# This uses an arbitrary, non-default stack size. It needs to be an even
+# multiple of page size, since specified sizes are always rounded up.
+fx_cc_test_binary(
+    name = "default-stack-size-phdr",
+    srcs = ["default-stack-size-test.cc"],
+    defines = ["STACK_TEST_EXPECTED_SIZE=1114112"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    # 0x110000
+    linkopts = ["-Wl,-z,stack-size=1114112"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zxtest:zxtest-streams",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "posix-clocks-test",
+    srcs = ["posix-clocks.cc"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest:zxtest-streams",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "pthread-detach-idempotent-test",
+    srcs = ["pthread_detach_idempotent.cc"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest:zxtest-streams",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "atexit-test",
+    srcs = ["atexit.cc"],
+    build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config:all_source"],
+        "//conditions:default": [],
+    }),
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zxtest:zxtest-streams",
+    ],
+)
+
+# Keep GN runtime data_deps on the unmigrated :gwp-asan-test-use-after-free helper
+# executable until the executable_with_backtrace targets are migrated, and preserve
+# GN test() install path (test/gwp-asan-test) expected by gwp-asan-test.cml.
+# @bazel2gn:raw_attribute:data_deps = [ ":gwp-asan-test-use-after-free" ]
+# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/gwp-asan-test", root_build_dir) destination = "test/gwp-asan-test" label = get_label_info(":gwp-asan-test", "label_with_toolchain") } ] }
+fx_cc_test_binary(
+    name = "gwp-asan-test",
+    srcs = ["gwp-asan-test.cc"],
+    # Whether GWP-ASan is enabled.
+    defines = select({
+        "//build/bazel/config/variant_features:asan_true": ["HAS_GWP_ASAN=false"],
+        "//build/bazel/config/variant_features:hwasan_true": ["HAS_GWP_ASAN=false"],
+        "//conditions:default": ["HAS_GWP_ASAN=true"],
+    }),
+    deps = [
+        "//sdk/lib/c/scudo:gwp-asan-common",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/lib/elf-search",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest:zxtest-streams",
+    ],
+)
+
+# LINT.IfChange(execute-only)
+# build_flags() definitions are hand-ported rather than synced by bazel2gn.
+# @bazel2gn:skip
+build_flags(
+    name = "execute-only",
+    testonly = True,
+    ldflags = ["-Wl,--execute-only"],
+)
+# LINT.ThenChange(BUILD.gn:execute-only)
+
+fx_cc_shared_library(
+    name = "xom-test-lib",
+    testonly = True,
+    srcs = ["xom-test-lib.c"],
+    build_flags = [":execute-only"],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+)
+
+fx_cc_test_binary(
+    name = "ldso-xom-test",
+    srcs = ["ldso-xom-test.c"],
+    build_flags = [":execute-only"],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+    deps = [
+        ":xom-test-lib",
+        "//zircon/system/ulib/zxtest:zxtest-streams",
+    ],
+)
+
+# Preserve GN test() install path (test/last-thread-exit-test) expected by
+# last-thread-exit-test.cml.
+# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/last-thread-exit-test", root_build_dir) destination = "test/last-thread-exit-test" label = get_label_info(":last-thread-exit-test", "label_with_toolchain") } ] }
+fx_cc_test_binary(
+    name = "last-thread-exit-test",
+    srcs = ["last-thread-exit-test.cc"],
+    deps = ["//src/lib/fxl/test:gtest_main"],
+)

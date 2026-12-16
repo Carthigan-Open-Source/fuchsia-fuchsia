@@ -1,0 +1,118 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    constants: {
+        // Shared USB bind constants. VID, CLASS, and SUBCLASS mirror
+        // //src/devices/bind/fuchsia.usb; class-specific subclass and protocol
+        // constants follow the USB-IF Defined Class Codes, and GOOGLE_*
+        // constants cover Google vendor-specific USB interfaces.
+        // Device-specific PIDs are intentionally omitted so drivers define them
+        // inline.
+        usb: {
+            VID: {
+                FTDI: 0x0403,
+                CYPRESS: 0x04b4,
+                ASIX: 0x0b95,
+                REALTEK: 0x0bda,
+                ATHEROS: 0x0cf3,
+                SIERRA: 0x1199,
+                RALINK: 0x148f,
+                GOOGLE: 0x18d1,
+                INTEL: 0x8087,
+            },
+            CLASS: {
+                AUDIO: 0x01,
+                COMM: 0x02,
+                HID: 0x03,
+                PHYSICAL: 0x05,
+                IMAGE: 0x06,
+                PRINTER: 0x07,
+                MASS_STORAGE: 0x08,
+                HUB: 0x09,
+
+                // Preserves fuchsia.usb.bind verbatim (0x10 rather than 0x0a).
+                CDC_DATA: 0x10,
+                SMART_CARD: 0x0b,
+                CONTENT_SECURITY: 0x0d,
+                VIDEO: 0x0e,
+                PERSONAL_HEALTHCARE: 0x0f,
+                AUDIO_VIDEO: 0x10,
+                BILLBOARD: 0x11,
+                USB_C_BRIDGE: 0x12,
+                DIAGNOSTIC: 0xdc,
+                WIRELESS: 0xe0,
+                MISC: 0xef,
+                APPLICATION_SPECIFIC: 0xfe,
+                VENDOR_SPECIFIC: 0xff,
+            },
+            SUBCLASS: { VENDOR_SPECIFIC: 0xff },
+            AUDIO_SUBCLASS: {
+                AUDIO_CONTROL: 0x01,
+                AUDIO_STREAMING: 0x02,
+                MIDI_STREAMING: 0x03,
+            },
+            COMM_SUBCLASS: {
+                LINE: 0x01,
+                ABSTRACT: 0x02,
+                TELEPHONE: 0x03,
+                CHANNEL: 0x04,
+                CAPI: 0x05,
+                ETHERNET: 0x06,
+                ATM: 0x07,
+                HANDSET: 0x08,
+                MGMT: 0x09,
+                DIRECT: 0x0a,
+                OBEX: 0x0b,
+                EMU: 0x0c,
+                CTRL: 0x0d,
+            },
+            GOOGLE_SUBCLASS: {
+                ADB: 0x42,
+                FASTBOOT: 0x42,
+                VSOCK_BRIDGE: 0x43,
+            },
+            GOOGLE_PROTOCOL: {
+                XHCI_COMPLIANCE_TESTER: 0x00,
+                ADB: 0x01,
+                FASTBOOT: 0x03,
+                VSOCK_BRIDGE: 0x00,
+            },
+            MASS_STORAGE_SUBCLASS: {
+                RBC: 0x01,
+                MMC: 0x02,
+                SFF_8070i: 0x05,
+                SCSI: 0x06,
+            },
+            MASS_STORAGE_PROTOCOL: { BULK_ONLY: 0x50 },
+            MISC_SUBCLASS: {
+                SYNC: 0x01,
+                CABLE_BASED_ASSOCIATION_FRAMEWORK: 0x03,
+                RNDIS: 0x04,
+                USB3_VISION: 0x05,
+                STEP: 0x06,
+                COMMAND_INTERFACE: 0x07,
+            },
+            MISC_PROTOCOL: {
+                RNDIS_ETHERNET: 0x01,
+                RNDIS_WIFI: 0x02,
+                RNDIS_WIMAX: 0x03,
+                RNDIS_WWAN: 0x04,
+                RNDIS_RAW_IPV4: 0x05,
+                RNDIS_RAW_IPV6: 0x06,
+                RNDIS_GPRS: 0x07,
+            },
+            VIDEO_SUBCLASS: {
+                VIDEO_CONTROL: 0x01,
+                VIDEO_STREAMING: 0x02,
+                VIDEO_INTERFACE_COLLECTION: 0x03,
+            },
+            VIDEO_PROTOCOL: { UNDEFINED: 0x00 },
+            WIRELESS_SUBCLASS: { MISC: 0x01 },
+            WIRELESS_PROTOCOL: {
+                BLUETOOTH: 0x01,
+                MISC_RNDIS: 0x03,
+            },
+        },
+    },
+}

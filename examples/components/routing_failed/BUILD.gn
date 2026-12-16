@@ -1,0 +1,25 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+group("components-routing-failed-example") {
+  testonly = true
+  deps = [
+    ":components-routing-failed-example-cpp",
+    ":components-routing-failed-example-rust",
+  ]
+}
+
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-failed-example-rust") {
+  bazel_config = "fuchsia_platform"
+  testonly = true
+}
+
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-failed-example-cpp") {
+  bazel_config = "fuchsia_platform"
+  testonly = true
+}

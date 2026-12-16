@@ -1,0 +1,148 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+import("//sdk/lib/c/experimental.gni")
+
+group("tests") {
+  testonly = true
+
+  deps = [
+    ":bazel_tests",
+    "agents:tests",
+    "analytics:tests",
+    "android:tests",
+    "async-utils:tests",
+    "backoff:backoff_tests",
+    "bitrs:tests",
+    "buf-read-ext:tests",
+    "captive-thread:tests",
+    "chunked-compression:tests",
+    "cmdline:tests",
+    "cobalt:tests",
+    "collections/packed:tests",
+    "collections/smallvec-litemap:tests",
+    "collections/sorted-vec-map:tests",
+    "containers/cpp:tests",
+    "ddk:tests",
+    "ddktl:tests",
+    "debug:tests",
+    "depfile:depfile_test($host_toolchain)",
+    "detect-stall:tests",
+    "diagnostics:tests",
+    "digest:tests",
+    "directed_graph:tests",
+    "driver_symbols:tests",
+    "elf-search:tests",
+    "elfldltl:tests",
+    "elflib:tests",
+    "error/clonable_error:tests",
+    "fake-clock:tests",
+    "fdio:tests",
+    "fdomain/client:tests",
+    "fdomain/container:tests",
+    "fdomain/local:tests",
+    "fidl:tests",
+    "fidl_codec:tests",
+    "files:tests",
+    "fostr:tests",
+    "fsl:tests",
+    "fuchsia:tests",
+    "fuchsia-async:tests",
+    "fuchsia-component:tests",
+    "fuchsia-component-test:tests",
+    "fuchsia-cprng:tests",
+    "fuchsia-fs:tests",
+    "fuchsia-hyper:tests",
+    "fuchsia-lockfile:tests",
+    "fuchsia-rcu:tests",
+    "fuchsia-rcu-collections:tests",
+    "fuchsia-rseq:tests",
+    "fuchsia-runtime:tests",
+    "fuchsia-sync:tests",
+    "fuchsia-url:tests",
+    "fxl:tests",
+    "gcs:tests($host_toolchain)",
+    "http-sse:tests",
+    "http-uri-ext:tests",
+    "icu:tests",
+    "icu_data:tests",
+    "injectable-time:tests",
+    "intl:tests",
+    "json_parser:tests",
+    "kalloc:tests",
+    "kstring:tests",
+    "ksync:tests",
+    "lazy_init:tests",
+    "line-editor:tests",
+    "line_input:tests",
+    "llvm-profdata:tests",
+    "loader_service:tests",
+    "lockdep:tests",
+    "mapped-clock:tests",
+    "mdns:tests",
+    "metrics_buffer:tests",
+    "mpmc:tests",
+    "mundane:tests",
+    "network:tests",
+    "pkg_url:pkg_url_unittests",
+    "process:tests",
+    "process_builder:tests",
+    "pty:tests",
+    "regio:tests",
+    "replace-with:tests",
+    "rust_url:tests",
+    "scoped_task:tests",
+    "security:tests",
+    "shared-buffer:tests",
+    "stdbind:tests",
+    "structured_ui:tests",
+    "tempfile-ext:tests",
+    "test_diagnostics:tests",
+    "test_util:tests",
+    "testing:tests",
+    "trace:tests",
+    "transfer_manifest:tests",
+    "trivial-allocator:tests",
+    "ubsan-custom:tests",
+    "ui:tests",
+    "unwinder:tests",
+    "usb_rs:tests($host_toolchain)",
+    "utf8_path:tests",
+    "utf_conversion:tests",
+    "uuid:tests",
+    "versioning:tests",
+    "vmo_store:tests",
+    "vulkan:tests",
+    "watch_handler:tests",
+    "webpki-roots-fuchsia:webpki-roots-fuchsia_tests",
+    "zbitl:tests",
+    "zxdump:tests",
+  ]
+}
+
+group("boot_tests") {
+  testonly = true
+
+  deps = [ "elfldltl:boot_tests" ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/lib/..." ]
+  exclude_tests = [
+    # Run by //build:tests instead.
+    "//src/lib/fostr/build/tests/...",
+
+    # Host tests, run by //src/lib/assembly's own suite through
+    # //bundles/buildbot/host instead.
+    "//src/lib/assembly/...",
+  ]
+
+  # With the new libc, only the hand-written GN copy of this test package runs,
+  # because it links against it. The Bazel test package doesn't support it.
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  if (experimental_libc_opt_in) {
+    exclude_tests += [ "//src/lib/ffl:ffl-rust-test-pkg" ]
+  }
+}

@@ -1,0 +1,53 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "imx227",
+    composite_name: "imx227_sensor",
+    program: {
+        compat: "driver/imx227.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+    },
+    use: [
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "clock-sensor",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "gpio-reset",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        {
+            name: "mipicsi",
+            service: "fuchsia.hardware.mipicsi.Service",
+            primary: true,
+        },
+        {
+            name: "gpio-vana",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "gpio-vdig",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "pdev",
+            bind: { compat: "sony,imx227" },
+        },
+    ],
+}

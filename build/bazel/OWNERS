@@ -1,0 +1,9 @@
+# Bazel owners may differ from //build owners so do not inherit.
+set noparent
+
+file:/build/bazel/BAZEL_OWNERS
+
+# Temporary owner for go/git-clone-fuchsia on-demand prebuilt migrations.
+# Reassess once the migration completes (or by 2027-03-01).
+per-file toplevel.BUILD.bazel = jcecil@google.com
+per-file rules/cipd_prebuilt.bzl,scripts/fetch_cipd_prebuilt.py,scripts/fetch_cipd_prebuilt_test.py = jcecil@google.com

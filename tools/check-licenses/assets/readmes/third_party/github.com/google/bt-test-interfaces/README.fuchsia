@@ -1,0 +1,7 @@
+Name: github.com google bt-test-interfaces
+URL: https://fuchsia.googlesource.com/third_party/github.com/google/bt-test-interfaces
+Revision: 71dbcfc62dd40af7cc9047670d612ddb1cd74036
+Security Critical: no
+
+License: Apache-2.0
+License File: src/LICENSE

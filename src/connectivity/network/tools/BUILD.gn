@@ -1,0 +1,20 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("tools") {
+  testonly = true
+  deps = [
+    "sockscripter:host($host_toolchain)",
+    "//src/lib/testing/expectation/tool:list_test_expectations",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    "sockscripter:tests",
+    "//third_party/libpcap:bazel_tests",
+    "//third_party/tcpdump/tests",
+  ]
+}

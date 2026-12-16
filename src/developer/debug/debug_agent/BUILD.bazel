@@ -1,0 +1,664 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/debug_agent.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "zircon_utils",
+    srcs = ["zircon_utils.cc"],
+    hdrs = ["zircon_utils.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/developer/debug/zxdump_collector:__subpackages__",
+    ],
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "align.cc",
+        "automation_handler.cc",
+        "automation_instruction_executor.cc",
+        "breakpoint.cc",
+        "component_manager.cc",
+        "debug_agent.cc",
+        "debugged_job.cc",
+        "debugged_process.cc",
+        "debugged_thread.cc",
+        "elf_utils.cc",
+        "filter.cc",
+        "general_registers.cc",
+        "hardware_breakpoint.cc",
+        "job_handle.cc",
+        "module_list.cc",
+        "process_breakpoint.cc",
+        "process_handle.cc",
+        "remote_api_adapter.cc",
+        "software_breakpoint.cc",
+        "system_interface.cc",
+        "unwind.cc",
+        "watchpoint.cc",
+        # OS-independent architecture specific files.
+    ] + select({
+        "@platforms//cpu:x86_64": [
+            "arch_x64.cc",
+            "debug_registers_x64.cc",
+        ],
+        "@platforms//cpu:arm64": [
+            "arch_arm64.cc",
+            "debug_registers_arm64.cc",
+        ],
+        # TODO(https://fxbug.dev/42074048): Implement this
+        "//conditions:default": [],
+    }) + select({
+        "@platforms//os:fuchsia": [
+            "backtrace_utils.cc",
+            "debug_agent_server.cc",
+            "minidump_iterator.cc",
+            "process_info_iterator.cc",
+            "test_realm.cc",
+            "zircon_arch.cc",
+            "zircon_binary_launcher.cc",
+            "zircon_component_manager.cc",
+            "zircon_exception_handle.cc",
+            "zircon_job_handle.cc",
+            "zircon_limbo_provider.cc",
+            "zircon_process_handle.cc",
+            "zircon_suspend_handle.cc",
+            "zircon_system_interface.cc",
+            "zircon_thread_handle.cc",
+        ],
+        "@platforms//os:linux": [
+            "aligned_chunk.cc",
+            "linux_binary_launcher.cc",
+            "linux_component_manager.cc",
+            "linux_exception_handle.cc",
+            "linux_job_handle.cc",
+            "linux_process_handle.cc",
+            "linux_system_interface.cc",
+            "linux_task.cc",
+            "linux_thread_handle.cc",
+            "linux_utils.cc",
+            "posix/file_descriptor_shuffle.cc",
+        ],
+        "//conditions:default": [],
+    }) + select({
+        # Fuchsia architecture-specific files.
+        "//build/bazel/platforms:is_fuchsia_x64": ["zircon_arch_x64.cc"],
+        "//build/bazel/platforms:is_fuchsia_arm64": ["zircon_arch_arm64.cc"],
+        # TODO(https://fxbug.dev/42074048): Implement this
+        "//build/bazel/platforms:is_linux_x64": ["linux_arch_x64.cc"],
+        "//build/bazel/platforms:is_linux_arm64": ["linux_arch_arm64.cc"],
+        # TODO(https://fxbug.dev/42074048): Implement this:
+        "//conditions:default": [],
+    }),
+    hdrs = [
+        "align.h",
+        "arch.h",
+        "arch_types.h",
+        "automation_handler.h",
+        "automation_instruction_executor.h",
+        "binary_launcher.h",
+        "breakpoint.h",
+        "component_manager.h",
+        "debug_agent.h",
+        "debug_agent_observer.h",
+        "debug_registers.h",
+        "debugged_job.h",
+        "debugged_process.h",
+        "debugged_thread.h",
+        "elf_utils.h",
+        "exception_handle.h",
+        "filter.h",
+        "general_registers.h",
+        "hardware_breakpoint.h",
+        "job_exception_channel_type.h",
+        "job_exception_observer.h",
+        "job_handle.h",
+        "limbo_provider.h",
+        "module_list.h",
+        "process_breakpoint.h",
+        "process_handle.h",
+        "process_handle_observer.h",
+        "remote_api.h",
+        "remote_api_adapter.h",
+        "software_breakpoint.h",
+        "stdio_handles.h",
+        "suspend_handle.h",
+        "system_interface.h",
+        "thread_handle.h",
+        "time.h",
+        "unwind.h",
+        "watchpoint.h",
+        "watchpoint_info.h",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "backtrace_utils.h",
+            "debug_agent_server.h",
+            "minidump_iterator.h",
+            "process_info_iterator.h",
+            "test_realm.h",
+            "zircon_arch.h",
+            "zircon_binary_launcher.h",
+            "zircon_component_manager.h",
+            "zircon_exception_handle.h",
+            "zircon_job_handle.h",
+            "zircon_limbo_provider.h",
+            "zircon_process_handle.h",
+            "zircon_suspend_handle.h",
+            "zircon_system_interface.h",
+            "zircon_thread_handle.h",
+        ],
+        "@platforms//os:linux": [
+            "aligned_chunk.h",
+            "linux_arch.h",
+            "linux_binary_launcher.h",
+            "linux_component_manager.h",
+            "linux_exception_handle.h",
+            "linux_job_handle.h",
+            "linux_limbo_provider.h",
+            "linux_process_handle.h",
+            "linux_suspend_handle.h",
+            "linux_system_interface.h",
+            "linux_task.h",
+            "linux_task_observer.h",
+            "linux_thread_handle.h",
+            "linux_utils.h",
+            "posix/dir_reader_linux.h",
+            "posix/eintr_wrapper.h",
+            "posix/file_descriptor_shuffle.h",
+        ],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        "//src/lib/unwinder",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/component/incoming/cpp",
+            "//sdk/lib/stdcompat",
+            "//src/developer/debug/zxdump_collector/lib",
+            "//src/lib/debug:backtrace-request-utils",
+            "//src/lib/diagnostics/fidl_log_message_parser",
+            "//zircon/system/ulib/sync:sync-cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    # @bazel2gn:skip
+    target_compatible_with = select({
+        "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//src/developer/debug/debug_agent/integration_tests:__pkg__",
+        "//src/developer/debug/zxdb:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/developer/debug/ipc",
+        "//src/developer/debug/shared",
+        "//src/lib/containers/cpp",
+        "//src/lib/elflib",
+        "//src/lib/unwinder:headers",
+        "//zircon/system/public",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest_prod",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            ":zircon_utils",
+            "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+            "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+            "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_cpp",
+            "//sdk/fidl/fuchsia.exception:fuchsia.exception_cpp",
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+            "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+            "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
+            "//sdk/fidl/fuchsia.test.manager:fuchsia.test.manager_cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+            "//sdk/lib/component/outgoing/cpp",
+            "//sdk/lib/syslog/cpp",
+            "//src/lib/fxl",
+            "//src/lib/process",
+            # TODO(https://fxbug.dev/584376026): Crashpad defines top-level Bazel targets rather than per-subdirectory packages.
+            "//third_party/crashpad:minidump",  # @bazel2gn:path_overwrite://third_party/crashpad/src/minidump
+            # TODO(https://fxbug.dev/584376026): Crashpad defines top-level Bazel targets rather than per-subdirectory packages.
+            "//third_party/crashpad:snapshot",  # @bazel2gn:path_overwrite://third_party/crashpad/src/snapshot
+            # TODO(https://fxbug.dev/584376026): Crashpad defines top-level Bazel targets rather than per-subdirectory packages.
+            "//third_party/crashpad:util",  # @bazel2gn:path_overwrite://third_party/crashpad/src/util
+            "//zircon/system/ulib/inspector",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_binary(
+    name = "bin",
+    srcs = ["main.cc"],
+    gn_output_name = "debug_agent",
+    deps = [
+        ":debug_agent_config",
+        ":lib",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/developer/debug/shared",
+        "//zircon/system/public",
+    ],
+)
+
+fx_cc_library(
+    name = "launcher",
+    srcs = ["launcher.cc"],
+    hdrs = ["launcher.h"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "@com_google_googletest//:gtest_prod",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "debug_agent_launcher",
+    srcs = ["main_launcher.cc"],
+    deps = [
+        ":launcher",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_component_manifest(
+    name = "debug_agent_manifest",
+    component_name = "debug_agent",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/debug_agent.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "debug_agent_config",
+    cm_label = ":debug_agent_manifest",
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "debug_agent",
+)
+
+fx_component(
+    name = "debug_agent_component",
+    compiled_manifest = ":debug_agent_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_packaged_binary(
+    name = "debug_agent_launcher_packaged",
+    binary = ":debug_agent_launcher",
+    binary_name = "debug_agent_launcher",
+)
+
+fx_component_manifest(
+    name = "debug_agent_launcher_manifest",
+    component_name = "debug_agent_launcher",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/debug_agent_launcher.cml",
+)
+
+fx_component(
+    name = "debug_agent_launcher_component",
+    compiled_manifest = ":debug_agent_launcher_manifest",
+    deps = [
+        ":debug_agent_component",
+        ":debug_agent_launcher_packaged",
+    ],
+)
+
+# Keep the GN fuchsia_package("debug_agent") above the sentinel because it
+# preserves the empty riscv64 group and manual include_helper_executables flag.
+# @bazel2gn:skip
+fx_package(
+    name = "debug_agent",
+    components = [
+        ":debug_agent_component",
+        ":debug_agent_launcher_component",
+    ],
+    target_compatible_with = select({
+        "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_binary(
+    name = "zxdb_test_app",
+    srcs = ["zxdb_test_app.cc"],
+    # zxdb_test_app includes Zircon syscall headers and is only compatible with
+    # Fuchsia.
+    # @bazel2gn:skip
+    target_compatible_with = select({
+        "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+        "//conditions:default": ["@platforms//os:fuchsia"],
+    }),
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+# Common functionality used by tests.
+fx_cc_library(
+    name = "test_lib",
+    testonly = True,
+    srcs = [
+        "failing_write_stream.cc",
+        "local_stream_backend.cc",
+        "mock_component_manager.cc",
+        "mock_debug_agent_harness.cc",
+        "mock_job_handle.cc",
+        "mock_limbo_provider.cc",
+        "mock_process.cc",
+        "mock_process_handle.cc",
+        "mock_system_interface.cc",
+        "mock_thread.cc",
+        "mock_thread_handle.cc",
+    ],
+    hdrs = [
+        "failing_write_stream.h",
+        "local_stream_backend.h",
+        "mock_component_manager.h",
+        "mock_debug_agent_harness.h",
+        "mock_exception_handle.h",
+        "mock_job_handle.h",
+        "mock_limbo_provider.h",
+        "mock_process.h",
+        "mock_process_handle.h",
+        "mock_stream_backend.h",
+        "mock_suspend_handle.h",
+        "mock_system_interface.h",
+        "mock_thread.h",
+        "mock_thread_handle.h",
+    ],
+    implementation_deps = ["//src/developer/debug/shared/logging"],
+    visibility = ["//src/developer/debug/debug_agent/integration_tests:__pkg__"],
+    deps = [
+        ":lib",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/debug/ipc",
+        "//src/developer/debug/shared",
+        "//src/developer/debug/shared:test_support",
+        "//src/lib/fxl",
+        "//zircon/system/public",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "launcher_tests",
+    srcs = ["launcher_unittest.cc"],
+    gn_output_name = "debug_agent_launcher_unit_tests",
+    deps = [
+        ":launcher",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# Transitively #includes headers from dependencies without declaring direct
+# dependencies on them, and allow dependents to #include transitive public_deps
+# headers.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false and
+# check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_test_binary(
+    name = "unit_tests",
+    srcs = [
+        "align_unittest.cc",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "automation_instruction_executor_unittest.cc",
+            "breakpoint_unittest.cc",
+            "debug_agent_server_unittest.cc",
+            "debug_agent_unittest.cc",
+            "debugged_job_unittest.cc",
+            "debugged_process_unittest.cc",
+            "debugged_thread_breakpoint_unittest.cc",
+            "debugged_thread_unittest.cc",
+            "elf_utils_unittest.cc",
+            "filter_unittest.cc",
+            "hardware_breakpoint_unittest.cc",
+            "job_debugger_exception_live_unittest.cc",
+            "job_debugger_exception_test_helpers.h",
+            "job_debugger_exception_unittest.cc",
+            "minidump_iterator_unittest.cc",
+            "process_info_iterator_unittest.cc",
+            "software_breakpoint_unittest.cc",
+            "system_interface_unittest.cc",
+            "test_utils.h",
+            "time_zircon_unittest.cc",
+            "unwind_unittest.cc",
+            "watchpoint_unittest.cc",
+            "zircon_job_handle_unittest.cc",
+            "zircon_limbo_provider_unittest.cc",
+            "zircon_process_handle_unittest.cc",
+            "zircon_system_interface_unittest.cc",
+            "zircon_thread_handle_unittest.cc",
+            "zircon_utils_unittest.cc",
+        ],
+        "@platforms//os:linux": [
+            "aligned_chunk_unittest.cc",
+            "elf_utils_unittest.cc",
+            "linux_process_handle_unittest.cc",
+            "linux_utils_unittest.cc",
+            "posix/file_descriptor_shuffle_unittest.cc",
+        ],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/platforms:is_fuchsia_x64": [
+            "arch_x64_unittest.cc",
+            "debug_registers_x64_unittest.cc",
+        ],
+        "//build/bazel/platforms:is_fuchsia_arm64": [
+            "arch_arm64_unittest.cc",
+            "debug_registers_arm64_unittest.cc",
+        ],
+        # TODO(https://fxbug.dev/42074048): Implement this.
+        "//conditions:default": [],
+    }),
+    gn_output_name = "debug_agent_unit_tests",
+    deps = [
+        ":lib",
+        ":test_lib",
+        "//src/lib/elflib",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            ":zircon_utils",
+            "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+            "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+            "//sdk/fidl/fuchsia.exception:fuchsia.exception_cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+            "//sdk/lib/component/incoming/cpp",
+            "//sdk/lib/component/outgoing/cpp",
+            "//src/developer/debug/debug_agent/testing:runtime_dir_helper",
+            # Only include these here in the Fuchsia build because on the host build
+            # they're included in the zxdb_unit_tests.
+            "//src/developer/debug/ipc:tests",
+            "//src/developer/debug/shared",
+            "//src/developer/debug/shared:test_support",
+            "//src/developer/debug/shared:tests",
+            "//src/developer/debug/shared/logging",
+            "//src/lib/debug:backtrace-request",
+            "//src/lib/fxl",
+            "//src/lib/unwinder:headers",
+            "//src/storage/lib/vfs/cpp",
+            "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/sync:sync-cpp",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+host_test(
+    name = "unit_tests_host_test",
+    binary = ":unit_tests",
+)
+
+fx_unittest_package(
+    name = "debug_agent_launcher_unit_tests",
+    unit_tests = [":launcher_tests"],
+)
+
+fx_packaged_binary(
+    name = "unit_tests_packaged",
+    testonly = True,
+    binary = ":unit_tests",
+    binary_name = "debug_agent_unit_tests",
+    install_root = "test/",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component_manifest(
+    name = "debug_agent_unit_tests_manifest",
+    testonly = True,
+    component_name = "debug_agent_unit_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/debug_agent_unit_tests.cml",
+)
+
+fx_test_component(
+    name = "debug_agent_unit_tests_component",
+    compiled_manifest = ":debug_agent_unit_tests_manifest",
+    deps = [":unit_tests_packaged"],
+)
+
+fx_package(
+    name = "debug_agent_unit_tests",
+    testonly = True,
+    test_components = [":debug_agent_unit_tests_component"],
+)
+
+fx_test(
+    name = "debug_agent_unit_tests_test",
+    package = ":debug_agent_unit_tests",
+    # @bazel2gn:skip
+    target_compatible_with = select({
+        "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    # required for accessing RootJob.
+    test_type = "system",
+)
+
+fx_packaged_binary(
+    name = "integration_tests_packaged",
+    testonly = True,
+    binary = "//src/developer/debug/debug_agent/integration_tests",
+    binary_name = "debug_agent_integration_tests",
+    install_root = "test/",
+)
+
+fx_packaged_binary(
+    name = "load_so_exe_packaged",
+    testonly = True,
+    binary = "//src/developer/debug/debug_agent/test_data:load_so_exe",
+    binary_name = "load_so_exe",
+)
+
+fx_component_manifest(
+    name = "debug_agent_integration_tests_manifest",
+    testonly = True,
+    component_name = "debug_agent_integration_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/debug_agent_integration_tests.cml",
+)
+
+fx_test_component(
+    name = "debug_agent_integration_tests_component",
+    compiled_manifest = ":debug_agent_integration_tests_manifest",
+    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
+    # The self-named path_overwrite on integration_tests_packaged suppresses unwrapping so GN uses
+    # renamed_binary("integration_tests_packaged") above the sentinel.
+    deps = [
+        ":integration_tests_packaged",  # @bazel2gn:path_overwrite::integration_tests_packaged
+        ":load_so_exe_packaged",  # @bazel2gn:path_overwrite://src/developer/debug/debug_agent/test_data:load_so_exe
+    ],
+)
+
+fx_package(
+    name = "debug_agent_integration_tests",
+    testonly = True,
+    test_components = [":debug_agent_integration_tests_component"],
+)
+
+fx_test(
+    name = "debug_agent_integration_tests_test",
+    package = ":debug_agent_integration_tests",
+    # @bazel2gn:skip
+    target_compatible_with = select({
+        "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    # required for accessing RootJob.
+    test_type = "system",
+)

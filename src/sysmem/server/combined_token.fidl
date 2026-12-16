@@ -1,0 +1,303 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+@available(added=HEAD)
+library fuchsia.sysmem2.internal;
+
+using fuchsia.sysmem2;
+using zx;
+
+// Sysmem serves CombinedBufferCollectionToken to back both
+// fuchsia.sysmem.BufferCollectionToken and
+// fuchsia.sysmem2.BufferCollectionToken.  We do this to keep the sysmem(1) and
+// sysmem2 token client interfaces separate, while also avoiding any need for
+// pointless token conversion messages / channel replacements.
+//
+// This applies to sysmem(1) and sysmem2 tokens (from a client's point of view).
+// We may revisit how we do this if we end up adding a third token protocol that
+// has stateful aspects that differ more from how sysmem(1) and sysmem2 tokens
+// work (for example).
+//
+// It might be nice if there were a way in FIDL to compose two protocols with
+// same-named messages, but (understandably) that's not presently supported in
+// any way (that I know of) other than the message-by-message way below.  The
+// logical intent here is this (with fictitious attribute to (pretend to) avoid
+// the name conflicts that occur if one actually tries to fidlgen this):
+//
+// protocol CombinedBufferCollectionToken {
+//    @message-name-disambiguator(prefix="", suffix="V1")
+//    compose fuchsia.sysmem.BufferCollectionToken;
+//    @message-name-disambiguator(prefix="", suffix="V2")
+//    compose fuchsia.sysmem2.BufferCollectionToken;
+//};
+//
+// Instead, we'll keep this in sync manually (at least for now):
+
+const MAX_COUNT_DUPLICATES_V1 uint32 = 64;
+const MAX_COUNT_DUPLICATES_V2 uint32 = 64;
+const MAX_COUNT_CREATE_CHILDREN_V1 uint32 = 64;
+
+open protocol CombinedBufferCollectionToken {
+    // LINT.IfChange(v1_node_token)
+    // `fuchsia.sysmem/Node` methods, with de-conflicted names.
+    @selector("fuchsia.sysmem/Node.Sync")
+    strict SyncV1() -> ();
+    @selector("fuchsia.sysmem/Node.Close")
+    strict CloseV1();
+    @selector("fuchsia.sysmem/Node.SetName")
+    strict SetNameV1(struct {
+        priority uint32;
+        name string:64;
+    });
+    @selector("fuchsia.sysmem/Node.SetDebugClientInfo")
+    strict SetDebugClientInfoV1(struct {
+        name string:64;
+        id uint64;
+    });
+    @selector("fuchsia.sysmem/Node.SetDebugTimeoutLogDeadline")
+    strict SetDebugTimeoutLogDeadlineV1(struct {
+        deadline zx.Time;
+    });
+    @selector("fuchsia.sysmem/Node.SetVerboseLogging")
+    strict SetVerboseLoggingV1();
+    @selector("fuchsia.sysmem/Node.GetNodeRef")
+    strict GetNodeRefV1() -> (resource struct {
+        node_ref zx.Handle:EVENT;
+    });
+    @selector("fuchsia.sysmem/Node.IsAlternateFor")
+    strict IsAlternateForV1(resource struct {
+        node_ref zx.Handle:EVENT;
+    }) -> (struct {
+        is_alternate bool;
+    }) error zx.Status;
+    // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem/collection.fidl:v1_node)
+
+    // LINT.IfChange(v1_token)
+    /// Uses `zx.Handle:<CHANNEL, zx.DEFAULT_CHANNEL_RIGHTS>` because
+    /// `fuchsia.sysmem2.internal` is `@available(added=HEAD)` and cannot
+    /// reference `fuchsia.sysmem` protocols marked `removed=NEXT`.
+    ///
+    /// Uses `uint32` (wire-identical to `zx.Rights`) for attenuation masks
+    /// because sysmem's FIDL contract permits bitmasks such as `0xFFFFFFFF`
+    /// and `0xFFFFFFFF & ~ZX_RIGHT_WRITE`, whereas Rust FIDL's `zx::Rights`
+    /// decoder rejects unknown bits on strict bits types.
+    @selector("fuchsia.sysmem/BufferCollectionToken.DuplicateSync")
+    strict DuplicateSyncV1(struct {
+        rights_attenuation_masks vector<uint32>:MAX_COUNT_DUPLICATES_V1;
+    }) -> (resource struct {
+        tokens vector<zx.Handle:<CHANNEL, zx.DEFAULT_CHANNEL_RIGHTS>>:MAX_COUNT_DUPLICATES_V1;
+    });
+    /// Uses raw `CHANNEL` and `uint32` mask; see `DuplicateSyncV1`.
+    @selector("fuchsia.sysmem/BufferCollectionToken.Duplicate")
+    strict DuplicateV1(resource struct {
+        rights_attenuation_mask uint32;
+        token_request zx.Handle:<CHANNEL, zx.DEFAULT_CHANNEL_RIGHTS>;
+    });
+    @selector("fuchsia.sysmem/BufferCollectionToken.SetDispensable")
+    strict SetDispensableV1();
+    /// Uses raw `CHANNEL`; see `DuplicateSyncV1`.
+    @selector("fuchsia.sysmem/BufferCollectionToken.CreateBufferCollectionTokenGroup")
+    strict CreateBufferCollectionTokenGroupV1(resource struct {
+        group_request zx.Handle:<CHANNEL, zx.DEFAULT_CHANNEL_RIGHTS>;
+    });
+    // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem/collection.fidl:v1_token)
+
+    // LINT.IfChange(v2_node)
+    // `fuchsia.sysmem2/Node` methods, with de-conflicted names.
+    @selector("fuchsia.sysmem2/Node.Sync")
+    flexible SyncV2() -> ();
+    @selector("fuchsia.sysmem2/Node.Release")
+    flexible ReleaseV2();
+    @selector("fuchsia.sysmem2/Node.SetName")
+    flexible SetNameV2(table {
+        1: priority uint32;
+        2: name string:64;
+    });
+    @selector("fuchsia.sysmem2/Node.SetDebugClientInfo")
+    flexible SetDebugClientInfoV2(table {
+        1: name string:fuchsia.sysmem2.MAX_CLIENT_NAME_LENGTH;
+        2: id uint64;
+    });
+    @selector("fuchsia.sysmem2/Node.SetDebugTimeoutLogDeadline")
+    flexible SetDebugTimeoutLogDeadlineV2(table {
+        1: deadline zx.Time;
+    });
+    @selector("fuchsia.sysmem2/Node.SetVerboseLogging")
+    flexible SetVerboseLoggingV2();
+    @selector("fuchsia.sysmem2/Node.GetNodeRef")
+    flexible GetNodeRefV2() -> (resource table {
+        1: node_ref zx.Handle:EVENT;
+    });
+    @selector("fuchsia.sysmem2/Node.IsAlternateFor")
+    flexible IsAlternateForV2(resource table {
+        1: node_ref zx.Handle:EVENT;
+    }) -> (table {
+        1: is_alternate bool;
+    }) error fuchsia.sysmem2.Error;
+    @selector("fuchsia.sysmem2/Node.GetBufferCollectionId")
+    flexible GetBufferCollectionIdV2() -> (table {
+        1: buffer_collection_id uint64;
+    });
+    @selector("fuchsia.sysmem2/Node.SetWeak")
+    flexible SetWeakV2();
+    @selector("fuchsia.sysmem2/Node.SetWeakOk")
+    flexible SetWeakOkV2(resource table {
+        1: for_child_nodes_also bool;
+    });
+    @selector("fuchsia.sysmem2/Node.AttachNodeTracking")
+    flexible AttachNodeTrackingV2(resource table {
+        1: server_end zx.Handle:EVENTPAIR;
+    });
+    // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem2/collection.fidl:v2_node)
+
+    // LINT.IfChange(v2_token)
+    /// Uses `uint32` (wire-identical to `zx.Rights`) for attenuation masks;
+    /// see `DuplicateSyncV1`.
+    @selector("fuchsia.sysmem2/BufferCollectionToken.DuplicateSync")
+    flexible DuplicateSyncV2(table {
+        1: rights_attenuation_masks vector<uint32>:MAX_COUNT_DUPLICATES_V2;
+    }) -> (resource table {
+        1: tokens vector<client_end:fuchsia.sysmem2.BufferCollectionToken>:MAX_COUNT_DUPLICATES_V2;
+    });
+    /// Uses `uint32` (wire-identical to `zx.Rights`) for attenuation mask;
+    /// see `DuplicateSyncV1`.
+    @selector("fuchsia.sysmem2/BufferCollectionToken.Duplicate")
+    flexible DuplicateV2(resource table {
+        1: rights_attenuation_mask uint32;
+        2: token_request server_end:fuchsia.sysmem2.BufferCollectionToken;
+    });
+    @selector("fuchsia.sysmem2/BufferCollectionToken.SetDispensable")
+    flexible SetDispensableV2();
+    @selector("fuchsia.sysmem2/BufferCollectionToken.CreateBufferCollectionTokenGroup")
+    flexible CreateBufferCollectionTokenGroupV2(resource table {
+        1: group_request server_end:fuchsia.sysmem2.BufferCollectionTokenGroup;
+    });
+    // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem2/collection.fidl:v2_token)
+};
+
+// Server-side wire views of `fuchsia.sysmem2/BufferCollection`,
+// `fuchsia.sysmem2/BufferCollectionTokenGroup`, and
+// `fuchsia.sysmem/BufferCollectionTokenGroup` that accept raw `uint32` rights
+// attenuation masks (wire-identical to `zx.Rights`).
+//
+// `fuchsia.sysmem2`'s documented API explicitly permits `0xFFFFFFFF` and
+// computed masks such as `0xFFFFFFFF & ~ZX_RIGHT_WRITE` for
+// `rights_attenuation_mask(s)`, which C++ FIDL accepts because `zx_rights_t`
+// is `uint32_t`, whereas Rust FIDL enforces strict-bits decoding on
+// `zx.Rights` and fails the channel with `InvalidBitsValue` when unspecified
+// high bits are set.
+
+// LINT.IfChange(v2_collection)
+/// Server-side wire view of `fuchsia.sysmem2/BufferCollection` accepting raw
+/// `uint32` rights attenuation masks.
+open protocol ServerBufferCollectionV2 {
+    compose fuchsia.sysmem2.Node;
+
+    @selector("fuchsia.sysmem2/BufferCollection.SetConstraints")
+    flexible SetConstraints(resource table {
+        1: constraints fuchsia.sysmem2.BufferCollectionConstraints;
+        2: must_match_vmo zx.Handle:VMO;
+    });
+
+    @selector("fuchsia.sysmem2/BufferCollection.WaitForAllBuffersAllocated")
+    flexible WaitForAllBuffersAllocated() -> (resource table {
+        1: buffer_collection_info fuchsia.sysmem2.BufferCollectionInfo;
+    }) error fuchsia.sysmem2.Error;
+
+    @selector("fuchsia.sysmem2/BufferCollection.CheckAllBuffersAllocated")
+    flexible CheckAllBuffersAllocated() -> () error fuchsia.sysmem2.Error;
+
+    @selector("fuchsia.sysmem2/BufferCollection.AttachToken")
+    flexible AttachToken(resource table {
+        1: rights_attenuation_mask uint32;
+        2: token_request server_end:fuchsia.sysmem2.BufferCollectionToken;
+    });
+
+    @selector("fuchsia.sysmem2/BufferCollection.AttachLifetimeTracking")
+    flexible AttachLifetimeTracking(resource table {
+        1: server_end zx.Handle:EVENTPAIR;
+        2: buffers_remaining uint32;
+    });
+};
+// LINT.ThenChange(//sdk/fidl/fuchsia.sysmem2/collection.fidl:v2_collection)
+
+// LINT.IfChange(v2_token_group)
+/// Server-side wire view of `fuchsia.sysmem2/BufferCollectionTokenGroup`
+/// accepting raw `uint32` rights attenuation masks.
+open protocol ServerBufferCollectionTokenGroupV2 {
+    compose fuchsia.sysmem2.Node;
+
+    @selector("fuchsia.sysmem2/BufferCollectionTokenGroup.CreateChild")
+    flexible CreateChild(resource table {
+        1: token_request server_end:fuchsia.sysmem2.BufferCollectionToken;
+        2: rights_attenuation_mask uint32;
+    });
+
+    @selector("fuchsia.sysmem2/BufferCollectionTokenGroup.CreateChildrenSync")
+    flexible CreateChildrenSync(table {
+        1: rights_attenuation_masks vector<uint32>:fuchsia.sysmem2.MAX_COUNT_CREATE_CHILDREN;
+    }) -> (resource table {
+        1: tokens
+                vector<client_end:fuchsia.sysmem2.BufferCollectionToken>:fuchsia.sysmem2.MAX_COUNT_CREATE_CHILDREN;
+    });
+
+    @selector("fuchsia.sysmem2/BufferCollectionTokenGroup.AllChildrenPresent")
+    flexible AllChildrenPresent();
+};
+// LINT.ThenChange(//sdk/fidl/fuchsia.sysmem2/collection.fidl:v2_token_group)
+
+/// Server-side wire view of `fuchsia.sysmem/BufferCollectionTokenGroup`
+/// accepting raw `uint32` rights attenuation masks.
+closed protocol ServerBufferCollectionTokenGroupV1 {
+    // LINT.IfChange(v1_node_group)
+    // `fuchsia.sysmem/Node` methods composed into `BufferCollectionTokenGroup`.
+    @selector("fuchsia.sysmem/Node.Sync")
+    strict Sync() -> ();
+    @selector("fuchsia.sysmem/Node.Close")
+    strict Close();
+    @selector("fuchsia.sysmem/Node.SetName")
+    strict SetName(struct {
+        priority uint32;
+        name string:64;
+    });
+    @selector("fuchsia.sysmem/Node.SetDebugClientInfo")
+    strict SetDebugClientInfo(struct {
+        name string:64;
+        id uint64;
+    });
+    @selector("fuchsia.sysmem/Node.SetDebugTimeoutLogDeadline")
+    strict SetDebugTimeoutLogDeadline(struct {
+        deadline zx.Time;
+    });
+    @selector("fuchsia.sysmem/Node.SetVerboseLogging")
+    strict SetVerboseLogging();
+    @selector("fuchsia.sysmem/Node.GetNodeRef")
+    strict GetNodeRef() -> (resource struct {
+        node_ref zx.Handle:EVENT;
+    });
+    @selector("fuchsia.sysmem/Node.IsAlternateFor")
+    strict IsAlternateFor(resource struct {
+        node_ref zx.Handle:EVENT;
+    }) -> (struct {
+        is_alternate bool;
+    }) error zx.Status;
+    // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem/collection.fidl:v1_node)
+
+    // LINT.IfChange(v1_token_group)
+    // `fuchsia.sysmem/BufferCollectionTokenGroup` methods with raw `uint32`
+    // rights masks.
+    @selector("fuchsia.sysmem/BufferCollectionTokenGroup.CreateChild")
+    strict CreateChild(resource table {
+        1: token_request zx.Handle:<CHANNEL, zx.DEFAULT_CHANNEL_RIGHTS>;
+        2: rights_attenuation_mask uint32;
+    });
+    @selector("fuchsia.sysmem/BufferCollectionTokenGroup.CreateChildrenSync")
+    strict CreateChildrenSync(struct {
+        rights_attenuation_masks vector<uint32>:MAX_COUNT_CREATE_CHILDREN_V1;
+    }) -> (resource struct {
+        tokens vector<zx.Handle:<CHANNEL, zx.DEFAULT_CHANNEL_RIGHTS>>:MAX_COUNT_CREATE_CHILDREN_V1;
+    });
+    @selector("fuchsia.sysmem/BufferCollectionTokenGroup.AllChildrenPresent")
+    strict AllChildrenPresent();
+    // LINT.ThenChange(//sdk/fidl/fuchsia.sysmem/collection.fidl:v1_token_group)
+};

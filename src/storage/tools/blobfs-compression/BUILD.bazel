@@ -1,0 +1,63 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "common",
+    srcs = ["common.cc"],
+    hdrs = ["blobfs-compression.h"],
+    implementation_deps = ["//src/storage/blobfs"],
+    visibility = ["//src/storage/tools/blobfs-compression/test:__pkg__"],
+    deps = [
+        "//src/lib/chunked-compression",
+        "//src/storage/blobfs:delivery_blob",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+fx_cc_binary(
+    name = "blobfs-compression",
+    srcs = ["main.cc"],
+    # https://fxbug.dev/42056285: Optimizing for speed saves a considerable amount of
+    # time when constructing blobfs images with a large number of blobs.
+    build_flags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": [
+            "//build/config:optimize_speed",
+            "//build/config/lto:lto-if-compatible",
+        ],
+    }),
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["//build/config:default_optimize"],
+    }),
+    exclude_toolchain_tags = [
+        # TODO(https://fxbug.dev/42130760): blobfs performs poorly when built with asan
+        "asan",
+        # TODO(https://fxbug.dev/42137263): blobfs performs poorly when built with profile
+        "profile",
+        # TODO(https://fxbug.dev/42137263): blobfs performs poorly when built with coverage
+        "coverage",
+    ],
+    visibility = [
+        "//bundles/tools/public_host_tools:__pkg__",
+        "//src/storage/tools:__pkg__",
+        "//src/sys/pkg/lib/fuchsia-pkg-testing:__pkg__",
+        "//src/sys/pkg/lib/isolated-swd:__pkg__",
+        "//src/sys/pkg/tests/isolated-ota:__pkg__",
+    ],
+    deps = [
+        ":common",
+        "//src/lib/digest",
+        "//src/lib/fxl:fxl_cli",
+        "//src/storage/blobfs:delivery_blob",
+    ] + select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["//zircon/system/public"],
+    }),
+)

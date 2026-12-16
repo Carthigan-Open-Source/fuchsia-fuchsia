@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "buf-read-ext",
+    srcs = ["src/lib.rs"],
+    crate_name = "buf_read_ext",
+    edition = "2024",
+    visibility = ["//:__subpackages__"],
+    with_unit_tests = True,
+)
+
+wrap_host_rust_test(
+    name = "buf-read-ext_host_test",
+    binary_name = "buf-read-ext_test",
+)
+
+fx_unittest_package(
+    name = "buf-read-ext-tests",
+    unit_tests = [":buf-read-ext_test"],
+)

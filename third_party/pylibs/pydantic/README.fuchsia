@@ -1,0 +1,21 @@
+Name: pydantic
+URL: https://github.com/pydantic/pydantic
+Version: 2.13.5
+Revision: 001dea020e0809844e5b17666432c9135a976f46
+Security Critical: no
+
+License: MIT
+License File: src/LICENSE
+License File: src/pydantic-core/LICENSE
+
+Description:
+  Data validation using Python type hints.
+
+  The version of pydantic is generally pinned to the version that is compatible with pydantic_core,
+  which is provided as a Python wheel via CIPD:
+  https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/3pp/python/wheels/pydantic_core-cp314.
+
+  This package is pinned to a particular version in //manifests/third_party/pylibs/requirements.in and
+  then running //manifests/third_party/pylibs/update-pylibs.sh. pydantic_core must then also be
+  updated in //manifests/prebuilts to a compatible version. See
+  //build/prebuilt/third_party/pydantic-core/BUILD.gn for details about updating pydantic_core.

@@ -1,0 +1,13 @@
+{
+    "policy_exceptions": {
+        "AllFilesAndFoldersMustBeIncludedInAProject": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "third_party/golibs/vendor"
+                ]
+            }
+        ]
+    }
+}

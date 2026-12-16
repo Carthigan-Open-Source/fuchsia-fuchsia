@@ -1,0 +1,56 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/570694755): Verify whether i2c-channel-legacy should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "i2c-channel-legacy",
+    hdrs = ["i2c-channel.h"],
+    # i2c-channel.h includes unguarded Zircon, DDK, and FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/camera:__subpackages__",
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/media:__subpackages__",
+        "//src/ui:__subpackages__",
+    ],
+    deps = [
+        # <lib/i2c-channel-legacy/i2c-channel.h> has
+        # #includes <fidl/fuchsia.hardware.i2c/cpp/wire.h>
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        # <lib/i2c-channel-legacy/i2c-channel.h> has #include <lib/ddk/driver.h>
+        "//src/lib/ddk",
+        # <lib/i2c-channel-legacy/i2c-channel.h> has #include <zircon/types.h>
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "i2c-channel-legacy-test-bin",
+    srcs = ["i2c-channel-legacy-test.cc"],
+    gn_output_name = "i2c-channel-legacy-test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":i2c-channel-legacy",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/devices/i2c/testing/fake-i2c",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "i2c-channel-legacy-test",
+    unit_tests = [":i2c-channel-legacy-test-bin"],
+)

@@ -1,0 +1,404 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "annotation_map",
+    hdrs = ["annotation_map.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":errors",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:errors",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "constants",
+    hdrs = ["constants.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/utils:storage_size",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "crash_register",
+    srcs = ["crash_register.cc"],
+    hdrs = ["crash_register.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotation_map",
+        ":product",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/developer/forensics/feedback:constants",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/utils:errors",
+        "//third_party/rapidjson",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "crash_reporter",
+    srcs = [
+        "crash_reporter.cc",
+        "product_quotas.cc",
+    ],
+    hdrs = [
+        "crash_reporter.h",
+        "product_quotas.h",
+    ],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils/cobalt",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":crash_register",
+        ":crash_reporter_internal",
+        ":crash_server",
+        ":filing_result",
+        ":log_tags",
+        ":product",
+        ":queue",
+        ":report_id",
+        ":report_util",
+        ":reporting_policy_watcher",
+        ":snapshot_collector",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/developer/forensics/feedback:config",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:utc_clock_ready_watcher",
+        "//src/developer/forensics/utils:utc_time_provider",
+        "//src/lib/timekeeper",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "crash_reporter_internal",
+    hdrs = ["crash_reporter_internal.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "crash_server",
+    srcs = ["crash_server.cc"],
+    hdrs = ["crash_server.h"],
+    implementation_deps = [
+        "//src/developer/forensics/feedback:constants",
+        "//src/developer/forensics/utils:sized_data",
+        "//src/lib/fsl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":log_tags",
+        ":report",
+        ":sized_data_reader",
+        ":snapshot",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//third_party/crashpad:net",
+        "//third_party/mini_chromium:base",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "errors",
+    hdrs = ["errors.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:errors",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "filing_result",
+    srcs = ["filing_result.cc"],
+    hdrs = ["filing_result.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit-promise",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "item_location",
+    srcs = ["item_location.cc"],
+    hdrs = ["item_location.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "log_tags",
+    srcs = ["log_tags.cc"],
+    hdrs = ["log_tags.h"],
+    implementation_deps = ["//src/lib/fxl"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":report_id",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "product",
+    srcs = ["product.cc"],
+    hdrs = ["product.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//src/developer/forensics/utils:errors"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "program_shortname",
+    srcs = ["program_shortname.cc"],
+    hdrs = ["program_shortname.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "queue",
+    srcs = ["queue.cc"],
+    hdrs = ["queue.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":crash_server",
+        ":filing_result",
+        ":log_tags",
+        ":report",
+        ":report_id",
+        ":reporting_policy_watcher",
+        ":store",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/lib/backoff",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "report",
+    srcs = ["report.cc"],
+    hdrs = ["report.h"],
+    implementation_deps = ["//src/developer/forensics/feedback_data:constants"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotation_map",
+        ":program_shortname",
+        ":report_id",
+        ":snapshot",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:sized_data",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "report_id",
+    hdrs = ["report_id.h"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "report_util",
+    srcs = [
+        "dart_module_parser.cc",
+        "report_util.cc",
+    ],
+    hdrs = [
+        "dart_module_parser.h",
+        "report_util.h",
+    ],
+    implementation_deps = [
+        ":annotation_map",
+        ":constants",
+        ":errors",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:regexp",
+        "//src/lib/files",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//src/lib/uuid",
+        "//third_party/re2",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":crash_register",
+        ":product",
+        ":program_shortname",
+        ":report",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/utils:errors",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "reporting_policy_watcher",
+    srcs = ["reporting_policy_watcher.cc"],
+    hdrs = ["reporting_policy_watcher.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/backoff",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "sized_data_reader",
+    srcs = ["sized_data_reader.cc"],
+    hdrs = ["sized_data_reader.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/utils:sized_data",
+        "//third_party/crashpad:util",
+        "//third_party/mini_chromium:base",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "snapshot",
+    srcs = ["snapshot.cc"],
+    hdrs = ["snapshot.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/utils:sized_data",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "snapshot_collector",
+    srcs = ["snapshot_collector.cc"],
+    hdrs = ["snapshot_collector.h"],
+    implementation_deps = [
+        ":errors",
+        ":report_util",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/uuid",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotation_map",
+        ":constants",
+        ":queue",
+        ":store",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/feedback_data:data_provider",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/timekeeper",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "store",
+    srcs = [
+        "report_store.cc",
+        "report_store_metadata.cc",
+        "snapshot_persistence.cc",
+        "snapshot_persistence_metadata.cc",
+        "snapshot_store.cc",
+    ],
+    hdrs = [
+        "report_store.h",
+        "report_store_metadata.h",
+        "snapshot_persistence.h",
+        "snapshot_persistence_metadata.h",
+        "snapshot_store.h",
+    ],
+    implementation_deps = [
+        ":constants",
+        ":report_util",
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "//third_party/rapidjson",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotation_map",
+        ":item_location",
+        ":log_tags",
+        ":report",
+        ":report_id",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/crash_reports/info",
+        "//src/developer/forensics/utils:storage_size",
+    ],
+    alwayslink = True,
+)

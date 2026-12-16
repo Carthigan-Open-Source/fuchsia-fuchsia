@@ -1,0 +1,108 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("pkg") {
+  testonly = true
+  deps = [
+    "bin",
+    "lib",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  public_deps = [
+    ":bazel_tests",
+    ":non_hermetic_tests($target_toolchain)",
+    "lib:tests",
+    "//src/sys/lib/fidl-fuchsia-pkg-ext:tests",
+    "//src/sys/lib/fidl-fuchsia-pkg-rewrite-ext:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/sys/pkg/..." ]
+  exclude_tests = [
+    # Run by their own suites, which //bundles/buildbot/core:no_e2e_dep
+    # doesn't include, unlike this suite.
+    "//src/sys/pkg/bin/...",
+    "//src/sys/pkg/lib/context-authenticator/...",
+    "//src/sys/pkg/testing/mock-crash-reporter/...",
+    "//src/sys/pkg/testing/mock-health-verification/...",
+    "//src/sys/pkg/testing/mock-installer/...",
+    "//src/sys/pkg/testing/mock-metrics/...",
+    "//src/sys/pkg/testing/mock-paver/...",
+    "//src/sys/pkg/testing/mock-reboot/...",
+    "//src/sys/pkg/testing/mock-resolver/...",
+    "//src/sys/pkg/testing/mock-space/...",
+    "//src/sys/pkg/tests/far/...",
+
+    # Host tests, run by :bazel_host_tests instead.
+    "//src/sys/pkg/lib/fuchsia-repo/...",
+    "//src/sys/pkg/lib/package-tool/...",
+  ]
+}
+
+if (is_fuchsia) {
+  group("hermetic_tests") {
+    testonly = true
+    public_deps = [
+      ":bazel_tests",
+      "bin:hermetic_tests",
+      "lib:hermetic_tests",
+      "testing:hermetic_tests",
+      "tests:hermetic_tests",
+    ]
+  }
+
+  group("non_hermetic_tests") {
+    testonly = true
+    public_deps = [
+      "bin:non_hermetic_tests",
+      "lib:non_hermetic_tests",
+      "tests:non_hermetic_tests",
+    ]
+  }
+}
+
+if (is_host) {
+  bazel_test_suite("bazel_host_tests") {
+    tests = [
+      "//src/sys/pkg/bin/package-tool/...",
+      "//src/sys/pkg/lib/fuchsia-merkle:fuchsia-merkle_host_test",
+      "//src/sys/pkg/lib/fuchsia-merkle/verification/...",
+      "//src/sys/pkg/lib/fuchsia-repo/...",
+      "//src/sys/pkg/lib/package-tool/...",
+      "//src/sys/pkg/lib/sse/...",
+      "//src/sys/pkg/scripts/gen_eager_package_config/...",
+    ]
+  }
+
+  group("host_tests") {
+    testonly = true
+    public_deps = [
+      ":bazel_host_tests",
+      "bin:host_tests",
+      "lib:host_tests",
+      "testing:host_tests",
+    ]
+  }
+}
+
+group("all_tests") {
+  testonly = true
+  public_deps = [
+    ":hermetic_tests($target_toolchain)",
+    ":host_tests($host_toolchain)",
+    ":non_hermetic_tests($target_toolchain)",
+    ":tests",
+  ]
+}
+
+group("e2e_tests") {
+  testonly = true
+  public_deps = [ "tests:e2e_tests" ]
+}

@@ -1,0 +1,377 @@
+// Copyright 2017 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/camera/drivers/usb_video/usb_video_stream.h"
+
+#include <fidl/fuchsia.sysmem2/cpp/hlcpp_conversion.h>
+#include <fuchsia/hardware/usb/cpp/banjo.h>
+#include <lib/async/cpp/task.h>
+#include <lib/driver/compat/cpp/banjo_client.h>
+#include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/logging/cpp/logger.h>
+#include <lib/fidl/cpp/binding.h>
+#include <lib/fidl/cpp/binding_set.h>
+#include <lib/fit/defer.h>
+#include <lib/sysmem-version/sysmem-version.h>
+#include <lib/zircon-internal/align.h>
+#include <lib/zx/vmar.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zircon/assert.h>
+
+#include <algorithm>
+#include <limits>
+#include <memory>
+
+#include <fbl/algorithm.h>
+#include <fbl/auto_lock.h>
+
+#include "src/camera/drivers/usb_video/descriptors.h"
+namespace camera::usb_video {
+
+UsbVideoStream::UsbVideoStream()
+    : fdf::DriverBase2(kDriverName),
+      unbind_task_(this),
+      control_binding_(this),
+      stream_binding_(this) {
+  fidl_dispatch_loop_ = std::make_unique<async::Loop>(&kAsyncLoopConfigNoAttachToCurrentThread);
+  fidl_dispatch_loop_->StartThread();
+}
+
+UsbVideoStream::~UsbVideoStream() {
+  if (fidl_dispatch_loop_) {
+    fidl_dispatch_loop_->Shutdown();
+  }
+}
+
+zx::result<> UsbVideoStream::Start(fdf::DriverContext context) {
+  std::shared_ptr<fdf::Namespace> incoming = context.take_incoming();
+  zx::result<ddk::UsbProtocolClient> usb_client =
+      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
+  if (usb_client.is_error()) {
+    fdf::error("Failed to connect to usb banjo protocol: {}", usb_client);
+    return usb_client.take_error();
+  }
+  usb_protocol_t usb;
+  usb_client->GetProto(&usb);
+
+  zx::result<fidl::ClientEnd<fuchsia_hardware_usb::Usb>> usb_fidl =
+      incoming->Connect<fuchsia_hardware_usb::UsbService::Device>();
+  if (usb_fidl.is_error()) {
+    fdf::error("Failed to connect to usb fidl service: {}", usb_fidl);
+    return usb_fidl.take_error();
+  }
+
+  usb_desc_iter_t iter;
+  if (zx_status_t status = usb_desc_iter_init(&usb, &iter); status != ZX_OK) {
+    return zx::error(status);
+  }
+
+  auto streams_or = LoadStreamingSettings(&iter);
+  // Release iterator regardless of whether parsing succeeded.
+  usb_desc_iter_release(&iter);
+  if (streams_or.is_error()) {
+    fdf::error("Failed to load stream settings.");
+    return streams_or.take_error();
+  }
+  // Parsed all descriptors successfully.
+  usb_state_.emplace(usb, std::move(*streams_or));
+  if (zx_status_t status = usb_state_->Init(*usb_fidl, dispatcher()); status != ZX_OK) {
+    fdf::error("Failed to initialize usb endpoint client: {}", zx_status_get_string(status));
+    usb_state_.reset();
+    return zx::error(status);
+  }
+
+  fuchsia_hardware_camera::Service::InstanceHandler handler({
+      .device = [this, dispatcher = fidl_dispatch_loop_->dispatcher()](
+                    fidl::ServerEnd<fuchsia_hardware_camera::Device> server_end) {
+        async::PostTask(dispatcher,
+                        [this, dispatcher, server_end = std::move(server_end)]() mutable {
+                          bindings_.AddBinding(dispatcher, std::move(server_end), this,
+                                               fidl::kIgnoreBindingClosure);
+                        });
+      },
+  });
+  zx::result add_result =
+      outgoing()->AddService<fuchsia_hardware_camera::Service>(std::move(handler));
+  if (add_result.is_error()) {
+    fdf::error("Failed to advertise camera service");
+    if (usb_state_.has_value()) {
+      usb_state_->Close();
+      usb_state_.reset();
+    }
+    return add_result.take_error();
+  }
+
+  fdf::info("Adding UsbVideoStream");
+  return zx::ok();
+}
+
+void UsbVideoStream::Stop(fdf::StopCompleter completer) {
+  fbl::AutoLock lock(&lock_);
+  if (!usb_state_.has_value()) {
+    // Start never completed, so there is nothing to unwind.
+    completer(zx::ok());
+    return;
+  }
+  unbind_callback_ = [completer = std::move(completer)]() mutable { completer(zx::ok()); };
+  unbind_task_.Post(fidl_dispatch_loop_->dispatcher());
+}
+
+void UsbVideoStream::GetChannel(GetChannelRequestView request,
+                                GetChannelCompleter::Sync& completer) {
+  fbl::AutoLock lock(&lock_);
+  fdf::debug("Getting Channel");
+  if (unbind_callback_.has_value()) {
+    fdf::error("Request for camera control after Unbind has been called.");
+    completer.Close(ZX_ERR_ACCESS_DENIED);
+    return;
+  }
+  if (control_binding_.is_bound()) {
+    fdf::error("Camera Control already running");
+    completer.Close(ZX_ERR_ACCESS_DENIED);
+    return;
+  }
+  control_binding_.Bind(std::move(request->ch), fidl_dispatch_loop_->dispatcher());
+}
+
+void UsbVideoStream::GetDeviceInfo(GetDeviceInfoCallback callback) {
+  fdf::debug("Received GetDeviceInfo call");
+  // This is just a conversion from the format internal to the device driver
+  // to the FIDL DeviceInfo struct.
+  const auto& usb_device_info = usb_state_->GetDeviceInfo();
+  fuchsia::camera::DeviceInfo camera_device_info;
+  camera_device_info.vendor_name = usb_device_info.manufacturer;
+  camera_device_info.vendor_id = usb_device_info.vendor_id;
+  camera_device_info.product_name = usb_device_info.product_name;
+  camera_device_info.product_id = usb_device_info.product_id;
+
+  camera_device_info.output_capabilities = fuchsia::camera::CAMERA_OUTPUT_STREAM;
+  camera_device_info.max_stream_count = 1;
+  callback(std::move(camera_device_info));
+}
+
+void UsbVideoStream::GetFormats(uint32_t index, GetFormatsCallback callback) {
+  ZX_ASSERT(usb_state_.has_value());
+  const auto& uvc_formats = usb_state_->GetUvcFormats();
+  std::vector<fuchsia::camera::VideoFormat> formats;
+  while ((index < uvc_formats.size()) &&
+         (formats.size() < fuchsia::camera::MAX_FORMATS_PER_RESPONSE)) {
+    formats.push_back(uvc_formats[index].ToFidl());
+    ++index;
+  }
+  ZX_ASSERT(uvc_formats.size() <= std::numeric_limits<uint32_t>::max());
+  callback(std::move(formats), static_cast<uint32_t>(uvc_formats.size()), ZX_OK);
+}
+
+// Fidl call:
+void UsbVideoStream::CreateStream(fuchsia::sysmem::BufferCollectionInfo buffer_collection,
+                                  fuchsia::camera::FrameRate frame_rate,
+                                  fidl::InterfaceRequest<fuchsia::camera::Stream> stream,
+                                  zx::eventpair stream_token) {
+  fbl::AutoLock lock(&lock_);
+  // Check the current state:
+  if (stream_binding_.is_bound()) {
+    fdf::error("CreateStream called while currently streaming!");
+    return;
+  }
+  // messages on the stream channel will not be processed until this function completes.
+  stream_token_ = std::move(stream_token);
+  stream_binding_.Bind(std::move(stream), fidl_dispatch_loop_->dispatcher());
+  auto status = CreateStream(std::move(buffer_collection), frame_rate);
+  if (status != ZX_OK) {
+    CloseStreamOnError(status, "create stream");
+    control_binding_.Unbind();  // Close the channel on error.
+  } else {
+    stream_binding_.set_error_handler([this](zx_status_t status) { OnStreamingShutdown(); });
+  }
+}
+
+// Internal implementation:
+zx_status_t UsbVideoStream::CreateStream(fuchsia::sysmem::BufferCollectionInfo buffer_collection,
+                                         fuchsia::camera::FrameRate frame_rate) {
+  fuchsia::camera::VideoFormat video_format{.format = buffer_collection.format.image,
+                                            .rate = frame_rate};
+
+  // Try setting the format on the device.
+  if (zx_status_t status = usb_state_->SetFormat(video_format); status != ZX_OK) {
+    fdf::error("setting format failed, err: {}", zx_status_get_string(status));
+    return status;
+  }
+
+  if (usb_state_->MaxFrameSize() > buffer_collection.vmo_size) {
+    fdf::error("buffer provided {} is less than max size {}.", buffer_collection.vmo_size,
+               usb_state_->MaxFrameSize());
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  if (buffer_collection.buffer_count > std::size(buffer_collection.vmos)) {
+    fdf::error("buffer count {} exceeds max {}", buffer_collection.buffer_count,
+               std::size(buffer_collection.vmos));
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  // Clear any previous frame state.
+  current_frame_ = nullptr;
+  frame_number_ = 0;
+  // Now to set the buffers:
+  {
+    zx::unowned_vmo vmos[std::size(buffer_collection.vmos)];
+    for (size_t i = 0; i < buffer_collection.buffer_count; ++i) {
+      vmos[i] = buffer_collection.vmos[i].borrow();
+    }
+    if (zx_status_t status = buffers_.Init(cpp20::span(vmos, buffer_collection.buffer_count));
+        status != ZX_OK) {
+      fdf::error("Failed to initialize VmoPool, err: {}", zx_status_get_string(status));
+      return status;
+    }
+    for (uint32_t i = 0; i < buffers_.total_buffers(); ++i) {
+      if (buffers_.buffer_size(i) < usb_state_->MaxFrameSize()) {
+        fdf::error("VMO {} physical size {} is less than max frame size {}", i,
+                   buffers_.buffer_size(i), usb_state_->MaxFrameSize());
+        return ZX_ERR_INVALID_ARGS;
+      }
+    }
+  }
+  if (zx_status_t status = buffers_.MapVmos(); status != ZX_OK) {
+    fdf::error("Failed to map vmos, err: {}", zx_status_get_string(status));
+    return status;
+  }
+
+  // Now tell the usb state to start streaming, but set the "pause" mode
+  // so we won't send any frames.
+  is_streaming_ = false;
+  return usb_state_->StartStreaming(
+      fit::bind_member(this, &UsbVideoStream::PostRequestCompleteTask));
+}
+
+void UsbVideoStream::CloseStreamOnError(zx_status_t status, const char* call) {
+  if (status != ZX_OK) {
+    fdf::error("Failed to {}: status {}. Closing stream channel.", call,
+               zx_status_get_string(status));
+    SetStreaming(false);
+    stream_binding_.Unbind();
+    OnStreamingShutdown();
+  }
+}
+
+zx_status_t UsbVideoStream::SetStreaming(bool stream) {
+  // This cannot be called unless our state is either STREAMING or READY.
+  ZX_ASSERT(stream_binding_.is_bound());
+  if (stream == is_streaming_) {
+    fdf::error("{} streaming was called when streaming was already {}!", stream ? "Start" : "Stop",
+               stream ? "started" : "stopped");
+    return ZX_ERR_BAD_STATE;
+  }
+  is_streaming_ = stream;
+  if (is_streaming_ && on_streaming_started_for_test_) {
+    fit::closure cb = std::move(on_streaming_started_for_test_);
+    cb();
+  }
+  return ZX_OK;
+}
+
+void UsbVideoStream::HandleUnbind(async_dispatcher_t* dispatcher, async::TaskBase* task,
+                                  zx_status_t status) {
+  fit::callback<void()> callback;
+  {
+    fbl::AutoLock lock(&lock_);
+    if (control_binding_.is_bound()) {
+      control_binding_.Unbind();
+    }
+    if (stream_binding_.is_bound()) {
+      stream_binding_.Unbind();
+    }
+    OnStreamingShutdown();
+    callback = std::move(*unbind_callback_);
+  }
+  if (usb_state_.has_value()) {
+    usb_state_->Close();
+  }
+  // This may destroy |this|, so nothing below may touch any member.
+  callback();
+}
+
+zx_status_t UsbVideoStream::FrameRelease(uint32_t buffer_id) {
+  // This cannot be called unless our state is either STREAMING or READY.
+  ZX_ASSERT(stream_binding_.is_bound());
+  return buffers_.ReleaseBuffer(buffer_id);
+}
+
+// Ensures that current_frame_ exists, and is backed by a buffer if one is available.
+void UsbVideoStream::CheckCurrentFrame() {
+  if (!current_frame_) {
+    std::optional<fzl::VmoPool::Buffer> buffer = buffers_.LockBufferForWrite();
+    if (!buffer) {
+      fdf::error("no available buffers to store image data!");
+      // If no buffers, we still need to track the data stream from the camera.
+      // Initialize current_frame_ with an invalid buffer.
+      buffer = fzl::VmoPool::Buffer();
+    }
+    current_frame_ = std::make_unique<VideoFrame>(std::move(*buffer), *usb_state_, frame_number_++);
+  }
+}
+
+void UsbVideoStream::PostRequestCompleteTask(std::vector<uint8_t> data) {
+  const uint64_t generation = stream_generation_.load(std::memory_order_acquire);
+  async::PostTask(
+      fidl_dispatch_loop_->dispatcher(),
+      [this, data = std::move(data), generation]() mutable { RequestComplete(data, generation); });
+}
+
+void UsbVideoStream::RequestComplete(std::span<const uint8_t> data, uint64_t stream_generation) {
+  if (stream_generation != stream_generation_.load(std::memory_order_acquire)) {
+    return;
+  }
+  // Check the current state:
+  if (!stream_binding_.is_bound()) {
+    fdf::error("Received usb request but we are no longer streaming!");
+    return;
+  }
+
+  CheckCurrentFrame();
+  auto status = current_frame_->ProcessPayload(data);
+  // ZX_ERR_STOP and ZX_ERR_NEXT both indicate that the current frame is complete.
+  if (status == ZX_ERR_STOP || status == ZX_ERR_NEXT) {
+    fdf::debug("Process payload returned {}, the the frame is complete.",
+               zx_status_get_string(status));
+    // VideoFrame::Release handles the case of frame errors, or if we didn't have a buffer.
+    // The only reason result would not be valid is if there was a logical issue with the frame,
+    // in which case we should not send it.
+    auto result = current_frame_->Release();
+    if (result.is_ok()) {
+      if (is_streaming_) {
+        fdf::debug("Sending frame {}", current_frame_->FrameNumber());
+        stream_binding_.events().OnFrameAvailable(result.value());
+      } else {
+        // If we are in the READY (paused) state, just don't send the message.
+        // We do need to release the buffer though, if it was valid.
+        if (result->frame_status != fuchsia::camera::FrameStatus::ERROR_BUFFER_FULL) {
+          buffers_.ReleaseBuffer(result->buffer_id);
+        }
+      }
+    }  // if result.is_ok()
+    // Now that the frame is done, delete it. It no longer owns the buffer.
+    current_frame_ = nullptr;
+    // If we received ZX_ERR_NEXT, this request actually contains the first bit of data
+    // for the next frame.
+    if (status == ZX_ERR_NEXT) {
+      fdf::debug("reprocess request, because new frame.");
+      // make another VideoFrame to populate current_frame_:
+      CheckCurrentFrame();
+      // need to re-process request:
+      zx_status_t next_status = current_frame_->ProcessPayload(data);
+      // This is the first frame, and one request is not allowed to span two frames,
+      // So we should never get ZX_ERR_NEXT here.
+      ZX_ASSERT(next_status != ZX_ERR_NEXT);
+      // We can ignore other return codes. Even if this was somehow a tiny frame,
+      // and we got ZX_ERR_STOP, the next request will return ZX_ERR_NEXT, and process it
+      // correctly.
+    }
+  }  // if current frame is complete
+}
+
+}  // namespace camera::usb_video
+
+FUCHSIA_DRIVER_EXPORT2(camera::usb_video::UsbVideoStream);

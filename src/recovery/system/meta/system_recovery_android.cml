@@ -1,0 +1,148 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/recovery/system/meta/shards/system_recovery.shard.cml",
+        "//src/recovery/system/meta/shards/ui.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/system_recovery_android",
+        forward_stderr_to: "log",
+        forward_stdout_to: "log",
+    },
+    children: [
+        {
+            name: "pkg-recovery",
+            url: "#meta/pkg.cm",
+        },
+    ],
+    capabilities: [
+        {
+            directory: "system-blob-exec",
+            rights: [
+                "execute",
+                "rw*",
+            ],
+            path: "/blob",
+        },
+        {
+            protocol: [
+                "fuchsia.fxfs.BlobCreator",
+                "fuchsia.recovery.android.Updater",
+                "fuchsia.storage.block.Mapper",
+                "fuchsia.storage.mapping.MappingProvider",
+            ],
+        },
+    ],
+    use: [
+        {
+            protocol: [
+                "fuchsia.diagnostics.ArchiveAccessor.logs",
+                "fuchsia.hardware.adb.StateController",
+                "fuchsia.hardware.power.statecontrol.Admin",
+                "fuchsia.paver.Paver",
+            ],
+        },
+        {
+            protocol: [
+                "fuchsia.component.Binder.pre_recovery",
+                "fuchsia.fshost.Recovery",
+                "fuchsia.sysinfo.SysInfo",
+            ],
+            availability: "optional",
+        },
+        {
+            service: "fuchsia.hardware.usb.peripheral.Service",
+            availability: "optional",
+        },
+        {
+            directory: "build-info",
+            from: "parent",
+            rights: [ "r*" ],
+            path: "/config/build-info",
+        },
+        {
+            directory: "block",
+            from: "parent",
+            rights: [ "r*" ],
+            path: "/block",
+        },
+        {
+            protocol: "fuchsia.update.installer.Installer",
+            from: "#pkg-recovery",
+        },
+        {
+            protocol: "fuchsia.sys2.LifecycleController",
+            from: "framework",
+        },
+        {
+            config: "fuchsia.recovery.android.VerticalMargin",
+            key: "vertical_margin",
+            availability: "optional",
+            type: "uint16",
+            default: 0,
+        },
+        {
+            config: "fuchsia.recovery.android.TouchScreenEnabled",
+            key: "touch_screen_enabled",
+            availability: "optional",
+            type: "bool",
+            default: false,
+        },
+    ],
+    offer: [
+        {
+            directory: [
+                "build-info",
+                "config-data",
+            ],
+            from: "parent",
+            to: "#pkg-recovery",
+        },
+        {
+            protocol: [
+                "fuchsia.metrics.MetricEventLoggerFactory",
+                "fuchsia.net.http.Loader",
+                "fuchsia.paver.Paver",
+                "fuchsia.pkg.http.Client",
+                "fuchsia.update.CommitStatusProvider",
+            ],
+            from: "parent",
+            to: "#pkg-recovery",
+        },
+        {
+            directory: "system-blob-exec",
+            from: "self",
+            as: "blob-exec",
+            to: "#pkg-recovery",
+            dependency: "weak",
+        },
+        {
+            protocol: [
+                "fuchsia.fxfs.BlobCreator",
+                "fuchsia.storage.block.Mapper",
+                "fuchsia.storage.mapping.MappingProvider",
+            ],
+            from: "self",
+            to: "#pkg-recovery",
+            dependency: "weak",
+        },
+        {
+            config: [
+                "fuchsia.pkgcache.UseDriverBlobPaging",
+                "fuchsia.system-updater.ManifestPublicKeys",
+                "fuchsia.system.base_merkle",
+            ],
+            from: "parent",
+            to: "#pkg-recovery",
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.recovery.android.Updater",
+            from: "self",
+        },
+    ],
+}

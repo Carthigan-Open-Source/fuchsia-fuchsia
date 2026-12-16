@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "BUILD.bazel",
+        "BUILD.gn",
+        "README.md",
+        "meta/my_driver_rust.dml",
+        "src/lib.rs",
+    ],
+    visibility = ["//tools/create/goldens:__pkg__"],
+)
+
+fuchsia_prebuilt_package(
+    name = "my_driver_rust",
+    archive = "@gn_targets//tools/create/goldens/my-driver-rust:pkg",
+    drivers = [
+        "meta/my_driver_rust.cm",
+    ],
+    visibility = [
+        "//boards:__subpackages__",
+        "//bundles/assembly:__subpackages__",
+        "//products:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
+)

@@ -1,0 +1,67 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The GN build uses the `fuchsia_component_manifest("echo_manifest")` target
+# defined above the bazel2gn sentinel in BUILD.gn instead, because
+# `fuchsia_structured_config_values("values_from_gn")` calls
+# `get_target_outputs(":echo_manifest")`.
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "echo_manifest",
+    testonly = True,
+    component_name = "echo_config",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/echo_config.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "echo_config_lib",
+    testonly = True,
+    cm_label = ":echo_manifest",
+)
+
+rustc_binary(
+    name = "echo_config_bin",
+    testonly = True,
+    srcs = ["src/echo_config.rs"],
+    crate_root = "src/echo_config.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":echo_config_lib",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "echo_config_bin_packaged_bin",
+    testonly = True,
+    binary = ":echo_config_bin",
+    binary_name = "echo_config_bin",
+)
+
+fx_component(
+    name = "echo_config",
+    testonly = True,
+    compiled_manifest = ":echo_manifest",
+    deps = [":echo_config_bin_packaged_bin"],
+)

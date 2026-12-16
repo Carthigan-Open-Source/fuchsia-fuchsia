@@ -1,0 +1,32 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// Core realm shard that starts gce-netboot-fetcher eagerly at boot. Added to
+// the core realm by the `gce_netboot_fetcher` assembly input bundle.
+{
+    children: [
+        {
+            name: "gce-netboot-fetcher",
+            url: "fuchsia-pkg://fuchsia.com/gce-netboot-fetcher#meta/gce-netboot-fetcher.cm",
+            startup: "eager",
+        },
+    ],
+    offer: [
+        {
+            protocol: "fuchsia.posix.socket.Provider",
+            from: "#network",
+            to: "#gce-netboot-fetcher",
+        },
+        {
+            protocol: "fuchsia.paver.Paver",
+            from: "#paver",
+            to: "#gce-netboot-fetcher",
+        },
+        {
+            protocol: "fuchsia.hardware.power.statecontrol.Admin",
+            from: "parent",
+            to: "#gce-netboot-fetcher",
+        },
+    ],
+}

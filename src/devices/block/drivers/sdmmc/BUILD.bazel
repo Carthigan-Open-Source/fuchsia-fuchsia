@@ -1,0 +1,256 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//tools/power_config/build:power_config.bzl", "power_config")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "sdmmc-dml",
+    dml = "meta/sdmmc.dml",
+    driver_name = "sdmmc",
+)
+
+dml_parser_cc_library(
+    name = "sdmmc-metadata",
+    dml = ":sdmmc-dml",
+)
+
+driver_bind_bytecode(
+    name = "sdmmc-bind",
+    bind_output = "sdmmc.bindbc",
+    dml = ":sdmmc-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Transitively #includes headers from //src/lib/ddk:ddk without a direct
+# dependency.
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false and check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library(
+    name = "sdmmc-driver-source",
+    srcs = [
+        "mmc.cc",
+        "sd.cc",
+        "sdio-controller-device.cc",
+        "sdio-function-device.cc",
+        "sdmmc-block-device.cc",
+        "sdmmc-device.cc",
+        "sdmmc-partition-device.cc",
+        "sdmmc-root-device.cc",
+        "sdmmc-rpmb-device.cc",
+    ],
+    hdrs = [
+        "sdio-controller-device.h",
+        "sdio-function-device.h",
+        "sdmmc-block-device.h",
+        "sdmmc-device.h",
+        "sdmmc-partition-device.h",
+        "sdmmc-root-device.h",
+        "sdmmc-rpmb-device.h",
+        "sdmmc-types.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        ":sdmmc-metadata",
+        "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_c",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/block/lib/common",
+        "//src/lib/backoff",
+        "//tools/power_config/lib/cpp",
+        "//zircon/system/ulib/pretty",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    deps = [
+        ":sdmmc-config",
+        "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_cpp",
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.hardware.cqhci:fuchsia.hardware.cqhci_cpp",
+        "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp",
+        "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/power/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
+        "//src/devices/block/lib/sdio",
+        "//src/devices/block/lib/sdmmc",
+        "//src/devices/lib/dev-operation",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/storage/lib/block_server:block_server_cc",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "sdmmc-driver",
+    srcs = ["driver-export.cc"],
+    output_name = "sdmmc",
+    deps = [
+        ":sdmmc-driver-source",
+        "//sdk/lib/driver/component/cpp",
+    ],
+)
+
+driver_component(
+    name = "sdmmc",
+    dml = ":sdmmc-dml",
+    visibility = ["//src/devices/block:__pkg__"],
+    deps = [
+        ":sdmmc-bind",
+        ":sdmmc-driver",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "sdmmc",
+    components = [":sdmmc"],
+    package_repository_name = "fuchsia.com",
+    resources = [":sdio-power-config"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "sdmmc-config",
+    cm_label = ":sdmmc-dml_manifest",
+)
+
+power_config(
+    name = "sdio-power-config",
+    src = "sdio_power_config.json5",
+    output_name = "sdio_power_config.fidl",
+)
+
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# Includes headers from visibility-restricted internal targets or transitive
+# public_deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false and check_includes = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "fake-sdmmc-device",
+    srcs = ["fake-sdmmc-device.cc"],
+    hdrs = ["fake-sdmmc-device.h"],
+    implementation_deps = [
+        "//src/devices/block/lib/sdio",
+        "//src/devices/block/lib/sdmmc",
+        "//zircon/system/ulib/fzl",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/lib/vmo_store",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "sdmmc-block-test-bin",
+    srcs = ["sdmmc-block-device-test.cc"],
+    build_flags = ["//build/config:all_source"],
+    gn_output_name = "sdmmc-block-test",
+    deps = [
+        ":fake-sdmmc-device",
+        ":sdmmc-driver-source",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/power/cpp/testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/storage/lib/block_client/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "sdmmc-block-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":sdmmc-block-test-bin"],
+)
+
+fx_cc_test_binary(
+    name = "sdio-controller-test-bin",
+    srcs = ["sdio-controller-device-test.cc"],
+    gn_output_name = "sdio-controller-test",
+    deps = [
+        ":fake-sdmmc-device",
+        ":sdmmc-driver-source",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "sdio-controller-test",
+    max_log_severity = "ERROR",
+    resources = [":sdio-power-config"],
+    unit_tests = [":sdio-controller-test-bin"],
+)

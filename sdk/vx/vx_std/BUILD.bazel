@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "vx_std",
+    srcs = [
+        "src/collections/hash_map.rs",
+        "src/collections/hash_set.rs",
+        "src/collections/key.rs",
+        "src/collections/mod.rs",
+        "src/collections/raw_bytes_map.rs",
+        "src/collections/raw_table.rs",
+        "src/collections/raw_u64_map.rs",
+        "src/lib.rs",
+        "src/prelude.rs",
+        "src/process.rs",
+    ],
+    crate_name = "vx_std",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_alloc",
+        "//sdk/vx/vx_core",
+    ],
+)
+
+host_rustc_test(
+    name = "vx_std_test",
+    srcs = ["tests/vx_std_test.rs"],
+    crate_root = "tests/vx_std_test.rs",
+    edition = "2024",
+    deps = [":vx_std"],
+)

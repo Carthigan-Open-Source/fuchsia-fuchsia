@@ -1,0 +1,176 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+
+	"go.fuchsia.dev/fuchsia/tools/lib/flagmisc"
+	"go.fuchsia.dev/fuchsia/tools/lib/osmisc"
+	"go.fuchsia.dev/fuchsia/tools/testing/tefmocheck"
+)
+
+func usage() {
+	fmt.Printf(`tefmocheck [flags]
+
+Reads inputs from [flags] and writes a JSON formatted summary to stdout.
+The summary contains a synthetic test for each supported failure mode.
+`)
+}
+
+func main() {
+	help := flag.Bool("help", false, "Whether to show Usage and exit.")
+	flag.Usage = usage
+	swarmingSummaryPath := flag.String("swarming-summary-json", "", "Path to the Swarming task summary file. Required.")
+	swarmingHost := flag.String("swarming-host", "", "Swarming server host. Optional.")
+	inputSummaryPath := flag.String("test-summary-json", "", "Path to test summary file. Optional.")
+	swarmingOutputPath := flag.String("swarming-output", "", "Path to a file containing the stdout and stderr of the Swarming task. Optional.")
+	var syslogPaths flagmisc.StringsValue
+	flag.Var(&syslogPaths, "syslog", "Repeated flag, path to a file containing the syslog. Optional.")
+	var serialLogPaths flagmisc.StringsValue
+	flag.Var(&serialLogPaths, "serial-log", "Repeated flag, path to a file containing the serial log. Optional.")
+	outputsDir := flag.String("outputs-dir", "", "If set, will produce text output files for the produced tests in this dir. Optional.")
+	jsonOutput := flag.String("json-output", "", "Output summary.json to this path.")
+	var checksConfigPaths flagmisc.StringsValue
+	flag.Var(&checksConfigPaths, "checks-config", "Repeated flag, path to a file containing FailureModeChecks to load. Optional.")
+	exonerationConfigPath := flag.String("exoneration-config", "", "Path to a JSON file configuring LUCI Analysis test stability exoneration. Optional.")
+	flag.Parse()
+
+	if *help || flag.NArg() > 0 || *swarmingSummaryPath == "" {
+		flag.Usage()
+		flag.PrintDefaults()
+		if *help {
+			return
+		}
+		os.Exit(64)
+	}
+
+	swarmingSummary, err := tefmocheck.LoadSwarmingTaskSummary(*swarmingSummaryPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	swarmingSummary.Host = *swarmingHost
+
+	inputSummary, err := tefmocheck.LoadTestSummary(*inputSummaryPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Serial logs are intentionally kept monolithic rather than split per-test by
+	// time window. In bringup and early-boot test environments (such as runtests
+	// executing over a serial console), buffered UART output from an earlier test
+	// can interleave with the invocation of a subsequent test. Splitting serial
+	// logs by time windows can sever exception blocks (e.g. [===LSAN EXCEPT BLOCK
+	// START===] in lsan-test) across test boundaries, causing spurious failures
+	// attributed to later tests.
+	var serialLogs [][]byte
+	for _, serialLogPath := range serialLogPaths {
+		serialLog, err := os.ReadFile(serialLogPath)
+		if err != nil {
+			log.Fatalf("failed to read serial log from %s: %v", serialLogPath, err)
+		}
+		serialLogs = append(serialLogs, serialLog)
+	}
+
+	var swarmingOutput []byte
+	var swarmingOutputPerTest []tefmocheck.TestLog
+	if *swarmingOutputPath != "" {
+		swarmingOutput, err = os.ReadFile(*swarmingOutputPath)
+		if err != nil {
+			log.Fatalf("failed to read swarming output from %s: %v", *swarmingOutputPath, err)
+		}
+		swarmingOutputPerTest, err = tefmocheck.SplitTestLogs(swarmingOutput, filepath.Base(*swarmingOutputPath), *outputsDir, inputSummary.Tests)
+		if err != nil {
+			log.Fatalf("failed to split swarming output into per-test logs: %s", err)
+		}
+	}
+
+	logBaseNameCounts := make(map[string]int)
+	syslogs, syslogsPerTest, err := tefmocheck.ReadAndSplitLogs(syslogPaths, inputSummary, *outputsDir, logBaseNameCounts)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// inputSummary is empty if -test-summary-json is not specified. This happens
+	// when the recipe detects no summary.json exists.
+	if *outputsDir != "" && *inputSummaryPath != "" {
+		allPerTestLogs := append([][]tefmocheck.TestLog{swarmingOutputPerTest}, syslogsPerTest...)
+		if err := tefmocheck.RecordTestOutputFiles(inputSummary, allPerTestLogs, *outputsDir); err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	testingOutputs := tefmocheck.TestingOutputs{
+		TestSummary:           inputSummary,
+		SwarmingSummary:       swarmingSummary,
+		SerialLogs:            serialLogs,
+		SwarmingOutput:        swarmingOutput,
+		SwarmingOutputPerTest: swarmingOutputPerTest,
+		Syslogs:               syslogs,
+		SyslogsPerTest:        syslogsPerTest,
+	}
+
+	// These should be ordered from most specific to least specific. If an earlier
+	// check finds a failure mode, we skip emitting top-level check tests for later
+	// checks, though all matching checks are recorded in FailureReason.Errors.
+	checks := []tefmocheck.FailureModeCheck{}
+
+	// Parse FailureModeChecks from external sources if provided.
+	for _, configPath := range checksConfigPaths {
+		checksFromFile, err := tefmocheck.LoadChecksFromFile(configPath)
+		if err != nil {
+			// If a configuration file is explicitly requested, failing to load it
+			// must be a fatal error.
+			log.Fatalf("failed to load checks from %s: %v", configPath, err)
+		}
+		checks = append(checks, checksFromFile...)
+	}
+
+	checks = append(checks, tefmocheck.DefaultChecks()...)
+
+	if *exonerationConfigPath != "" {
+		exonerationCfg, err := tefmocheck.LoadExonerationConfig(*exonerationConfigPath)
+		if err != nil {
+			log.Printf("Warning: failed to load exoneration config from %s (leaving failing tests un-exonerated): %v", *exonerationConfigPath, err)
+			if inputSummary != nil {
+				inputSummary.ExonerationError = err.Error()
+			}
+		} else if err := tefmocheck.ApplyStabilityExoneration(context.Background(), exonerationCfg, &testingOutputs); err != nil {
+			log.Printf("Warning: LUCI Analysis stability check failed (leaving failing tests un-exonerated): %v", err)
+			if inputSummary != nil {
+				inputSummary.ExonerationError = err.Error()
+			}
+		}
+	}
+
+	checkTests, failureMode, err := tefmocheck.RunChecks(checks, &testingOutputs, *outputsDir)
+	if err != nil {
+		log.Fatalf("failed to run checks: %v", err)
+	}
+
+	inputSummary.Tests = append(inputSummary.Tests, checkTests...)
+	inputSummary.FailureMode = failureMode
+	outFile := os.Stdout
+	if *jsonOutput != "" {
+		outFile, err = osmisc.CreateFile(*jsonOutput)
+		if err != nil {
+			log.Fatalf("failed to create output file: %s", err)
+		}
+	}
+	summaryBytes, err := json.MarshalIndent(inputSummary, "", "  ")
+	if err != nil {
+		log.Fatalf("failed to marshal output test summary: %s", err)
+	}
+	summaryBytes = append(summaryBytes, []byte("\n")...) // Terminate output with new line.
+	if _, err := outFile.Write(summaryBytes); err != nil {
+		log.Fatalf("failed to write summary: %s", err)
+	}
+}

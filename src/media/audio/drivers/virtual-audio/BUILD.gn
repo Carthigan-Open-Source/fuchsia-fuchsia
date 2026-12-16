@@ -1,0 +1,11 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be found
+# in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Bridged in GN because `//src/media/audio/drivers:drivers` still consumes
+# this package.
+bazel_fuchsia_package("virtual-audio") {
+  bazel_config = "fuchsia_platform"
+}

@@ -1,0 +1,114 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-hrtimer-dml",
+    dml = "meta/aml-hrtimer.dml",
+    driver_name = "aml-hrtimer",
+)
+
+driver_bind_bytecode(
+    name = "aml-hrtimer-bind",
+    bind_output = "aml-hrtimer.bindbc",
+    dml = ":aml-hrtimer-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "aml-hrtimer-config",
+    cm_label = ":aml-hrtimer-dml_manifest",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-hrtimer.cc",
+        "aml-hrtimer-server.cc",
+    ],
+    hdrs = [
+        "aml-hrtimer.h",
+        "aml-hrtimer-regs.h",
+        "aml-hrtimer-server.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
+    deps = [
+        ":aml-hrtimer-config",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.hrtimer:fuchsia.hardware.hrtimer_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-hrtimer-driver",
+    output_name = "aml-hrtimer",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "aml-hrtimer",
+    dml = ":aml-hrtimer-dml",
+    visibility = ["//src/devices/hrtimer:__pkg__"],
+    deps = [
+        ":aml-hrtimer-bind",
+        ":aml-hrtimer-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "aml-hrtimer-test",
+    srcs = ["unit-tests.cc"],
+    build_flags = ["//build/config:all_source"],
+    deps = [
+        ":aml-hrtimer-config",
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit-promise",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/inspect",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-hrtimer-test-package",
+    package_name = "aml-hrtimer-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-hrtimer-test"],
+)

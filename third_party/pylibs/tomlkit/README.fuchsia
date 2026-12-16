@@ -1,0 +1,11 @@
+Name: tomlkit
+URL: https://github.com/sdispater/tomlkit
+Version: 0.15.0
+Revision: 8694e4d3323df68eb325bf3d5ab7caa66f8c206a
+Security Critical: no
+
+License: MIT
+License File: src/LICENSE
+
+Description:
+  Style-preserving TOML library for Python.

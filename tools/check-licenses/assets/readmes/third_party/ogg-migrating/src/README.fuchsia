@@ -1,0 +1,10 @@
+Name: ogg
+URL: https://fuchsia.googlesource.com/third_party/ogg
+Revision: 32acc2e0fc076b2b2fa71e8780051f645cef9bef
+Security Critical: yes
+
+License: BSD-3-Clause
+License File: COPYING
+
+Description:
+  Ogg bitstream and framing library.

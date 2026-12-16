@@ -1,0 +1,17 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+import("//zircon/vdso/vdso.gni")
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/zircon/tests/next-vdso/..." ]
+}
+
+group("tests") {
+  testonly = true
+  if (!exclude_testonly_syscalls) {
+    deps = [ ":bazel_tests" ]
+  }
+}

@@ -1,0 +1,44 @@
+[
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.intl.test/RealmFactory.CreateRealm3",
+        "strictness": "flexible",
+        "ordinal": "2390585149719931120",
+        "direction": "two_way",
+        "request": "fuchsia.intl.test/RealmFactoryCreateRealm3Request",
+        "response": "fuchsia.intl.test/RealmFactory_CreateRealm3_Response",
+        "error": "fuchsia.testing.harness/OperationError"
+    },
+    {
+        "kind": "protocol",
+        "name": "fuchsia.intl.test/RealmFactory",
+        "openness": "open",
+        "transport": "channel"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.intl.test/RealmFactoryCreateRealm3Request.dictionary",
+        "ordinal": "2",
+        "type": "zx/Handle:EVENTPAIR"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.intl.test/RealmFactoryCreateRealm3Request.options",
+        "ordinal": "1",
+        "type": "fuchsia.intl.test/RealmOptions"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.intl.test/RealmFactoryCreateRealm3Request",
+        "resourceness": "resource"
+    },
+    {
+        "kind": "table",
+        "name": "fuchsia.intl.test/RealmOptions",
+        "resourceness": "resource"
+    },
+    {
+        "kind": "library",
+        "name": "fuchsia.intl.test"
+    }
+]

@@ -1,0 +1,21 @@
+{
+  "name": "dump",
+  "description": "Inspect a trace file on the host.",
+  "examples": [],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    }
+  ],
+  "notes": [
+    "These commands read a trace file on the host and don't need a target. With `ffx --machine json`, they write JSON instead of text: one object per line for each record with `data`, an object with the results and any parse warnings with `category-stats` and `fidl`, and the report with `check`. With `json-pretty`, the `data` objects aren't separated by newlines."
+  ],
+  "commands": [],
+  "positionals": [],
+  "error_codes": []
+}

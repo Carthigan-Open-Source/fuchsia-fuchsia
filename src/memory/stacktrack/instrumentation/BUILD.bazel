@@ -1,0 +1,175 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Note: Fuchsia-only target matching platform-only arch backtrace headers via target_compatible_with.
+fx_cc_library(
+    name = "unwind",
+    srcs = ["src/unwind.cc"],
+    implementation_deps = ["//zircon/kernel/lib/arch"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    alwayslink = True,
+)
+
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+rustc_staticlib(
+    name = "core",
+    srcs = [
+        "src/lib.rs",
+        "src/profiler.rs",
+        "src/recursion_guard.rs",
+        "src/unwind.rs",
+    ],
+    dynamic_libstd = False,
+    edition = "2024",
+    link_deps = [":unwind"],
+    output_name = "stacktrack_instrumentation_core",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.memory.stacktrack.process:fuchsia.memory.stacktrack.process_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-runtime",
+        "//src/memory/stacktrack/lib/stacktrack_vmo",
+    ],
+)
+
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+rustc_test(
+    name = "core_test",
+    srcs = [
+        "src/lib.rs",
+        "src/profiler.rs",
+        "src/recursion_guard.rs",
+        "src/unwind.rs",
+    ],
+    crate_name = "stacktrack_instrumentation_core_staticlib_test",
+    edition = "2024",
+    link_deps = [":unwind"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.memory.stacktrack.process:fuchsia.memory.stacktrack.process_rust",
+        "//sdk/lib/c/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-runtime",
+        "//src/memory/stacktrack/lib/stacktrack_vmo",
+    ],
+)
+
+fx_unittest_package(
+    name = "tests",
+    package_name = "stacktrack-instrumentation-tests",
+    unit_tests = [":core_test"],
+)
+
+# Note: Fuchsia-only target matching Zircon syscall headers via target_compatible_with.
+fx_cc_library(
+    name = "hooks",
+    srcs = ["src/hooks.c"],
+    implementation_deps = [":core"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Bazel helper script wrapper for `:linker_directives`; GN uses toolchain_utils_action("linker_directives") above the sentinel.
+# @bazel2gn:skip
+py_binary(
+    name = "generate_linker_directives",
+    srcs = ["generate_linker_directives.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# bazel2gn does not translate genrule; GN keeps toolchain_utils_action("linker_directives") above the sentinel.
+# @bazel2gn:skip
+genrule(
+    name = "linker_directives",
+    srcs = [":hooks"],
+    outs = [
+        "linker_directives.retain",
+        "linker_directives.undefined",
+    ],
+    cmd = "set -- $(execpaths :hooks); " + " ".join([
+        "$(execpath :generate_linker_directives)",
+        "$(execpath @prebuilt_clang//:bin/llvm-nm)",
+        "$(execpath linker_directives.retain)",
+        "$(execpath linker_directives.undefined)",
+        "\"$$1\"",
+        "stacktrack_bind_with_channel",
+        "stacktrack_bind_with_fdio",
+    ]),
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    tools = [
+        ":generate_linker_directives",
+        "@prebuilt_clang//:bin/llvm-nm",
+    ],
+)
+
+fx_cc_library_headers(
+    name = "instrumentation.headers",
+    hdrs = ["include/stacktrack/bind.h"],
+)
+
+cml_shard(
+    name = "collector.shard",
+    shard = "collector.shard.cml",
+    visibility = ["//src/memory/stacktrack/example:__pkg__"],
+)
+
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+# GN links `:linker_directives` via `deps` and `target_gen_dir` ldflags, whereas Bazel passes `additional_linker_inputs` and `execpath`.
+# @bazel2gn:raw_attribute:deps += [ ":linker_directives" ]
+# @bazel2gn:raw_attribute:ldflags = [ "-Wl,--retain-symbols-file=" + rebase_path("${target_gen_dir}/linker_directives.retain", root_build_dir), "-Wl,@" + rebase_path("${target_gen_dir}/linker_directives.undefined", root_build_dir) ]
+fx_cc_shared_library(
+    name = "instrumentation",
+    srcs = ["src/bind_with_fdio.cc"],
+    # GN passes generated ldflags paths from `deps = [ ":linker_directives" ]` instead of `additional_linker_inputs`.
+    # @bazel2gn:skip
+    additional_linker_inputs = [
+        ":linker_directives.retain",
+        ":linker_directives.undefined",
+    ],
+    implementation_deps = [
+        ":core",
+        ":hooks",
+        ":unwind",
+        "//sdk/fidl/fuchsia.memory.stacktrack.process:fuchsia.memory.stacktrack.process_cpp",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
+    ],
+    shared_lib_name = "libstacktrack_instrumentation.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # GN sets `ldflags` via the `raw_attribute` annotation above instead of Bazel `execpath`.
+    # @bazel2gn:skip
+    user_link_flags = [
+        # File containing symbols to be exported, one per line.
+        "-Wl,--retain-symbols-file=$(execpath :linker_directives.retain)",
+        # Response file containing --undefined=SYMBOL directives.
+        "-Wl,@$(execpath :linker_directives.undefined)",
+    ],
+    visibility = ["//src/memory/stacktrack:__subpackages__"],
+    deps = [":instrumentation.headers"],
+)
+
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+rustc_library(
+    name = "rust",
+    srcs = ["bindings.rs"],
+    crate_name = "stacktrack",
+    crate_root = "bindings.rs",
+    edition = "2024",
+    link_deps = [":instrumentation"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/rust/zx"],
+)

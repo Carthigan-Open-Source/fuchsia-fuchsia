@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "thread_lockup_detector",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/kernel/core:__pkg__"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-rcu",
+        "//src/lib/fuchsia-runtime",
+        "//src/starnix/lib/starnix_sync",
+        "//third_party/rust_crates/vendor:pin-project",
+    ],
+)
+
+# Use the test-flavored lint config rather than production lints for unit tests.
+rustc_test(
+    name = "thread_lockup_detector_test",
+    crate = ":thread_lockup_detector",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_package(
+    name = "thread_lockup_detector_tests",
+    unit_tests = [":thread_lockup_detector_test"],
+)

@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Exported for //tools/integration/fint:proto_lib, which builds the generated
+# Go protobuf sources from the parent package.
+exports_files(
+    [
+        "build_artifacts.pb.go",
+        "context.pb.go",
+        "set_artifacts.pb.go",
+        "static.pb.go",
+    ],
+    visibility = ["//tools/integration/fint:__pkg__"],
+)
+
+# Host-only Python library consumed on host by //tools/integration/fint:build_lib.
+py_library(
+    name = "proto",
+    srcs = [
+        "__init__.py",
+        "build_artifacts_pb2.py",
+        "context_pb2.py",
+        "static_pb2.py",
+    ],
+    pyi_srcs = [
+        "build_artifacts_pb2.pyi",
+        "context_pb2.pyi",
+        "static_pb2.pyi",
+    ],
+    # Skip type-checking protoc-generated *_pb2.py(i) sources; dependents still
+    # consume pyi_srcs for type checking.
+    tags = ["no-pyrefly"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/integration/fint:__pkg__"],
+    deps = ["@com_google_protobuf//:protobuf_python"],
+)

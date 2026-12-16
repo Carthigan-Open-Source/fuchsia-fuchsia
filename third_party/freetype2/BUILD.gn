@@ -1,0 +1,116 @@
+# Copyright 2017 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# LINT.IfChange
+config("freetype_config") {
+  include_dirs = [ "src/include" ]
+}
+
+config("freetype_warnings") {
+  cflags = [
+    "-Wno-conversion",
+    "-Wno-implicit-fallthrough",
+    "-Wno-macro-redefined",
+    "-Wno-unused-function",
+    "-Wno-unused-variable",
+  ]
+}
+
+config("freetype_config_for_rust_host") {
+  # Without `-fPIC`, we get the error:
+  # > ld.lld: error: can't create dynamic relocation R_X86_64_64 against local symbol in readonly
+  # > segment
+  cflags = [ "-fPIC" ]
+}
+
+template("freetype_library") {
+  target(invoker.library_type, target_name) {
+    forward_variables_from(invoker, "*")
+    if (!defined(rust_host)) {
+      rust_host = false
+    }
+    shared_lib = library_type == "shared_library"
+    sources = [
+      "src/src/autofit/autofit.c",
+      "src/src/base/ftbase.c",
+      "src/src/base/ftbbox.c",
+      "src/src/base/ftbdf.c",
+      "src/src/base/ftbitmap.c",
+      "src/src/base/ftdebug.c",
+      "src/src/base/ftfstype.c",
+      "src/src/base/ftgasp.c",
+      "src/src/base/ftglyph.c",
+      "src/src/base/ftinit.c",
+      "src/src/base/ftmm.c",
+      "src/src/base/ftstroke.c",
+      "src/src/base/ftsynth.c",
+      "src/src/base/ftsystem.c",
+      "src/src/base/fttype1.c",
+      "src/src/gzip/ftgzip.c",
+      "src/src/lzw/ftlzw.c",
+      "src/src/psaux/psaux.c",
+      "src/src/pshinter/pshinter.c",
+      "src/src/psnames/psnames.c",
+      "src/src/sfnt/sfnt.c",
+      "src/src/smooth/smooth.c",
+
+      # Font Drivers. Drivers need to be enabled in ftmodule.h explicitly.
+      "src/src/cff/cff.c",  # OpenType, (.cff, .cef)
+      "src/src/truetype/truetype.c",  # TrueType
+    ]
+    defines = [
+      "FT2_BUILD_LIBRARY",
+      "DARWIN_NO_CARBON",
+
+      # Long directory name to avoid accidentally using wrong headers.
+      "FT_CONFIG_MODULES_H=<freetype-fuchsia-config/ftmodule.h>",
+      "FT_CONFIG_OPTIONS_H=<freetype-fuchsia-config/ftoption.h>",
+    ]
+    if (shared_lib) {
+      defines += [
+        "FT_EXPORT(x)=extern __attribute__(( visibility( \"default\" ) )) x",
+        "FT_EXPORT_DEF(x)=extern __attribute__(( visibility( \"default\" ) )) x",
+        "FT_EXPORT_VAR(x)=extern __attribute__(( visibility( \"default\" ) )) x",
+      ]
+    } else {
+      # Reduce visibility of symbols.
+      defines += [ "FT_EXPORT(x)=x" ]
+    }
+    configs += [ ":freetype_warnings" ]
+    if (!rust_host) {
+      defines += [ "FT_CONFIG_OPTION_USE_PNG" ]
+    }
+    public_configs = [ ":freetype_config" ]
+    if (rust_host) {
+      public_configs += [
+        ":freetype_config_for_rust_host",
+        ":freetype_warnings",
+      ]
+    }
+    if (rust_host) {
+      deps = [ "//third_party/zlib:zlib_for_rust_host" ]
+    } else {
+      deps = [
+        "//third_party/libpng",
+        "//third_party/zlib",
+      ]
+    }
+  }
+}
+
+freetype_library("freetype2") {
+  # Shared libs are disabled in host toolchain.
+  if (current_toolchain == host_toolchain) {
+    library_type = "source_set"
+  } else {
+    library_type = "shared_library"
+  }
+}
+
+# TODO(https://fxbug.dev/42111830): Remove workaround for Rust host_toolchain
+freetype_library("freetype2_for_rust_host") {
+  library_type = "static_library"
+  rust_host = true
+}
+# LINT.ThenChange(BUILD.bazel)

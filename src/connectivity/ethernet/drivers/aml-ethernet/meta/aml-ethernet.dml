@@ -1,0 +1,63 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml_eth_bind",
+    composite_name: "aml_eth",
+    program: {
+        compat: "driver/aml-ethernet.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        {
+            service: "fuchsia.hardware.ethernet.board.Service",
+            constraints: {
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+            },
+        },
+        {
+            driver_config: "fuchsia.hardware.ethernet.board.Metadata",
+            properties: {
+                // At most one consumer: the device can only carry one `fuchsia.ID`.
+                consumers: {
+                    type: "vector",
+                    element: { ref: "fuchsia.hardware.ethernet.board.Service/constraints" },
+                    max_count: "MAX",
+                },
+            },
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,ethernet-phy" },
+        },
+        {
+            name: "gpio-int",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        { service: "fuchsia.hardware.i2c.Service" },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.ethernet.board.Service",
+            from: "self",
+        },
+    ],
+}

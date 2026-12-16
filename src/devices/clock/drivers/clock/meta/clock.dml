@@ -1,0 +1,51 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "clock",
+    program: {
+        bind: { service: "fuchsia.hardware.clockimpl.Service" },
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+    },
+    capabilities: [
+        {
+            service: "fuchsia.hardware.clock.Service",
+            constraints: {
+                id: { type: "uint32" },
+                clock_id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+            },
+            required: [ "clock_id" ],
+        },
+        { service: "fuchsia.hardware.clock.DebugService" },
+        {
+            driver_config: "fuchsia.hardware.clockimpl.ClockIdsMetadata",
+            properties: {
+                clock_nodes: {
+                    type: "vector",
+                    max_count: "MAX",
+                    element: { ref: "fuchsia.hardware.clock.Service/constraints" },
+                },
+            },
+        },
+    ],
+    use: [
+        { service: "fuchsia.hardware.clockimpl.Service" },
+        { service: "fuchsia.hardware.clockimpl.ClockIdsMetadata" },
+        { service: "fuchsia.hardware.clockimpl.InitMetadata" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.clock.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.clock.DebugService",
+            from: "self",
+        },
+    ],
+}

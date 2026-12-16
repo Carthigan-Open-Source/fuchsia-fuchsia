@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tools used by the platform Bazel package rules."""
+
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TRANSITIONAL: Merges BootFS files packages for `merge_bootfs_files_packages()`.
+py_binary(
+    name = "merge_bootfs_files_packages",
+    srcs = ["merge_bootfs_files_packages.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/packages:__subpackages__"],
+)
+
+host_py_test(
+    name = "merge_bootfs_files_packages_test",
+    testonly = True,
+    srcs = [
+        "merge_bootfs_files_packages.py",
+        "merge_bootfs_files_packages_test.py",
+    ],
+    main = "merge_bootfs_files_packages_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Runs the ELF and structured config validations of `build_fuchsia_package()`.
+py_binary(
+    name = "validate_package",
+    srcs = ["validate_package.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/packages:__subpackages__"],
+    deps = ["//build/python/modules/elf"],
+)

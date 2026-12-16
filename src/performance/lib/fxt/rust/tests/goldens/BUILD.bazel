@@ -1,0 +1,61 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "fxt_pretty_printer",
+    testonly = True,
+    srcs = ["src/pretty_printer.rs"],
+    crate_root = "src/pretty_printer.rs",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//src/performance/lib/fxt/rust",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)
+
+genrule(
+    name = "convert_simple_trace_to_txt",
+    testonly = True,
+    srcs = ["//src/performance/trace2json/test_data:simple_trace.fxt"],
+    outs = ["simple_trace.txt"],
+    cmd = "$(execpath :fxt_pretty_printer) --input $(execpath //src/performance/trace2json/test_data:simple_trace.fxt) --output $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":fxt_pretty_printer"],
+)
+
+genrule(
+    name = "convert_example_benchmark_to_txt",
+    testonly = True,
+    srcs = ["//src/performance/trace2json/test_data:example_benchmark.fxt"],
+    outs = ["example_benchmark.txt"],
+    cmd = "$(execpath :fxt_pretty_printer) --input $(execpath //src/performance/trace2json/test_data:example_benchmark.fxt) --output $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":fxt_pretty_printer"],
+)
+
+genrule(
+    name = "convert_perfetto_golden_to_txt",
+    testonly = True,
+    srcs = ["data/perfetto_golden.fxt"],
+    outs = ["perfetto_golden.txt"],
+    cmd = "$(execpath :fxt_pretty_printer) --input $(execpath data/perfetto_golden.fxt) --output $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":fxt_pretty_printer"],
+)
+
+golden_test(
+    name = "goldens",
+    goldens = {
+        "simple_trace.golden.txt": ":convert_simple_trace_to_txt",
+        "example_benchmark.golden.txt": ":convert_example_benchmark_to_txt",
+        "perfetto_golden.golden.txt": ":convert_perfetto_golden_to_txt",
+    },
+)

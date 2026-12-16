@@ -1,0 +1,570 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "component_context",
+    testonly = True,
+    srcs = ["component_context.cc"],
+    hdrs = ["component_context.h"],
+    implementation_deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl:fxl_cli",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = [
+        "//src/lib/intl/intl_property_provider_impl:__pkg__",
+        "//src/lib/intl/time_zone_info:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/sys/cpp",
+        "//src/lib/testing/loop_fixture",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "run_test",
+    testonly = True,
+    srcs = ["run_test.cc"],
+    hdrs = ["run_test.h"],
+    implementation_deps = [
+        ":integration_test_utils",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//src/lib/fxl:fxl_cli",
+        "//src/performance/lib/test_utils",
+        "//src/performance/trace:options",
+    ],
+    deps = [
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "integration_test_utils",
+    testonly = True,
+    srcs = ["integration_test_utils.cc"],
+    hdrs = ["integration_test_utils.h"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/fxl:fxl_cli",
+        "//zircon/system/ulib/trace",
+        "@rapidjson",
+    ],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/performance/trace:options",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/trace-reader",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Same as "integration_test_utils" except uses trace-with-static-engine.
+# This is done in order to ensure trace-engine-static is used.
+fx_cc_library(
+    name = "integration_test_utils_with_trace_with_static_engine",
+    testonly = True,
+    srcs = ["integration_test_utils.cc"],
+    hdrs = ["integration_test_utils.h"],
+    defines = ["USE_STATIC_ENGINE"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/fxl:fxl_cli",
+        "//zircon/system/ulib/trace:trace-with-static-engine",
+        "@rapidjson",
+    ],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/performance/trace:options",
+        "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
+        "//zircon/system/ulib/trace-reader",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "trace_integration_tests",
+    testonly = True,
+    srcs = ["trace_integration_tests.cc"],
+    deps = [
+        ":integration_test_utils",
+        ":run_test",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl:fxl_cli",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/fxl/test:test_settings",
+        "//src/performance/lib/test_utils",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_binary(
+    name = "basic_integration_test_app",
+    testonly = True,
+    srcs = [
+        "basic_integration_tests.cc",
+        "basic_integration_tests.h",
+        "fill_buffer_and_alert_integration_test.cc",
+        "fill_buffer_integration_test.cc",
+        "integration_test_main.cc",
+        "simple_integration_test.cc",
+    ],
+    deps = [
+        ":integration_test_utils",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl:fxl_cli",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_shared_library(
+    name = "self_contained_provider",
+    testonly = True,
+    srcs = ["self_contained_provider.cc"],
+    hdrs = ["self_contained_provider.h"],
+    implementation_deps = [
+        ":integration_test_utils_with_trace_with_static_engine",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl:fxl_cli",
+        "//zircon/system/ulib/trace:trace-with-static-engine",
+        "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
+    ],
+)
+
+fx_cc_binary(
+    name = "two_providers_two_engines_test_app",
+    testonly = True,
+    srcs = [
+        "integration_test_main.cc",
+        "two_providers_two_engines.cc",
+    ],
+    deps = [
+        ":integration_test_utils",
+        ":self_contained_provider",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl:fxl_cli",
+        "//src/performance/trace:options",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_binary(
+    name = "return_child_result_tests",
+    testonly = True,
+    srcs = ["return_child_result_tests.cc"],
+    deps = [
+        ":integration_test_utils",
+        ":run_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/performance/lib/test_utils",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_binary(
+    name = "detach_tests",
+    testonly = True,
+    srcs = ["detach_tests.cc"],
+    deps = [
+        ":integration_test_utils",
+        ":run_test",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_binary(
+    name = "shared_provider_app",
+    testonly = True,
+    srcs = ["shared_provider.cc"],
+    deps = [
+        ":integration_test_utils",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl:fxl_cli",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-provider:trace-provider-so",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_binary(
+    name = "shared_provider_integration_tests",
+    testonly = True,
+    srcs = ["shared_provider_integration_tests.cc"],
+    deps = [
+        ":integration_test_utils",
+        ":run_test",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/trace-reader",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_binary(
+    name = "provider_destruction_app",
+    testonly = True,
+    srcs = ["provider_destruction.cc"],
+    deps = [
+        ":integration_test_utils",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl:fxl_cli",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_binary(
+    name = "provider_destruction_tests",
+    testonly = True,
+    srcs = ["provider_destruction_tests.cc"],
+    deps = [
+        ":integration_test_utils",
+        ":run_test",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/trace-reader",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_binary(
+    name = "trace_tests_bin",
+    testonly = True,
+    gn_output_name = "trace_tests",
+    deps = ["//src/lib/fxl/test:gtest_main"],
+)
+
+fx_cc_binary(
+    name = "return_1234",
+    testonly = True,
+    srcs = ["return_1234.cc"],
+)
+
+rustc_test(
+    name = "list_categories_tests",
+    srcs = ["list_categories_tests.rs"],
+    crate_root = "list_categories_tests.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-runtime",
+    ],
+)
+
+fx_cc_binary(
+    name = "run_awhile",
+    testonly = True,
+    srcs = ["run_awhile.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+fx_packaged_binary(
+    name = "trace_tests_bin_packaged_bin",
+    testonly = True,
+    binary = ":trace_tests_bin",
+    binary_name = "trace_tests",
+)
+
+fx_packaged_binary(
+    name = "detach_tests_packaged_bin",
+    testonly = True,
+    binary = ":detach_tests",
+    binary_name = "detach_tests",
+)
+
+fx_packaged_binary(
+    name = "provider_destruction_tests_packaged_bin",
+    testonly = True,
+    binary = ":provider_destruction_tests",
+    binary_name = "provider_destruction_tests",
+)
+
+fx_packaged_binary(
+    name = "return_child_result_tests_packaged_bin",
+    testonly = True,
+    binary = ":return_child_result_tests",
+    binary_name = "return_child_result_tests",
+)
+
+fx_packaged_binary(
+    name = "list_categories_tests_packaged_bin",
+    testonly = True,
+    binary = ":list_categories_tests",
+    binary_name = "list_categories_tests",
+)
+
+fx_packaged_binary(
+    name = "shared_provider_integration_tests_packaged_bin",
+    testonly = True,
+    binary = ":shared_provider_integration_tests",
+    binary_name = "shared_provider_integration_tests",
+)
+
+fx_packaged_binary(
+    name = "basic_integration_test_app_packaged_bin",
+    testonly = True,
+    binary = ":basic_integration_test_app",
+    binary_name = "basic_integration_test_app",
+)
+
+fx_packaged_binary(
+    name = "trace_integration_tests_packaged_bin",
+    testonly = True,
+    binary = ":trace_integration_tests",
+    binary_name = "trace_integration_tests",
+)
+
+fx_packaged_binary(
+    name = "two_providers_two_engines_test_app_packaged_bin",
+    testonly = True,
+    binary = ":two_providers_two_engines_test_app",
+    binary_name = "two_providers_two_engines_test_app",
+)
+
+fx_packaged_binary(
+    name = "provider_destruction_app_packaged_bin",
+    testonly = True,
+    binary = ":provider_destruction_app",
+    binary_name = "provider_destruction_app",
+)
+
+fx_packaged_binary(
+    name = "return_1234_packaged_bin",
+    testonly = True,
+    binary = ":return_1234",
+    binary_name = "return_1234",
+)
+
+fx_packaged_binary(
+    name = "run_awhile_packaged_bin",
+    testonly = True,
+    binary = ":run_awhile",
+    binary_name = "run_awhile",
+)
+
+fx_packaged_binary(
+    name = "shared_provider_app_packaged_bin",
+    testonly = True,
+    binary = ":shared_provider_app",
+    binary_name = "shared_provider_app",
+)
+
+fx_packaged_binary(
+    name = "trace_packaged_bin",
+    testonly = True,
+    binary = "//src/performance/trace:bin",
+    binary_name = "trace",
+)
+
+fx_component_manifest(
+    name = "trace_tests_manifest",
+    testonly = True,
+    component_name = "trace_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/trace_tests.cml",
+)
+
+fx_test_component(
+    name = "trace_tests_component",
+    compiled_manifest = ":trace_tests_manifest",
+    deps = [":trace_tests_bin_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "detach_tests_manifest",
+    testonly = True,
+    component_name = "detach_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/detach_tests.cml",
+)
+
+fx_test_component(
+    name = "detach_tests_component",
+    compiled_manifest = ":detach_tests_manifest",
+    deps = [":detach_tests_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "provider_destruction_tests_manifest",
+    testonly = True,
+    component_name = "provider_destruction_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/provider_destruction_tests.cml",
+)
+
+fx_test_component(
+    name = "provider_destruction_tests_component",
+    compiled_manifest = ":provider_destruction_tests_manifest",
+    deps = [":provider_destruction_tests_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "return_child_result_tests_manifest",
+    testonly = True,
+    component_name = "return_child_result_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/return_child_result_tests.cml",
+)
+
+fx_test_component(
+    name = "return_child_result_tests_component",
+    compiled_manifest = ":return_child_result_tests_manifest",
+    deps = [":return_child_result_tests_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "list_categories_tests_manifest",
+    testonly = True,
+    component_name = "list_categories_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/list_categories_tests.cml",
+)
+
+fx_test_component(
+    name = "list_categories_tests_component",
+    compiled_manifest = ":list_categories_tests_manifest",
+    deps = [":list_categories_tests_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "shared_provider_integration_tests_manifest",
+    testonly = True,
+    component_name = "shared_provider_integration_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/shared_provider_integration_tests.cml",
+)
+
+fx_test_component(
+    name = "shared_provider_integration_tests_component",
+    compiled_manifest = ":shared_provider_integration_tests_manifest",
+    deps = [":shared_provider_integration_tests_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "trace_integration_tests_manifest",
+    testonly = True,
+    component_name = "trace_integration_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/trace_integration_tests.cml",
+)
+
+fx_test_component(
+    name = "trace_integration_tests_component",
+    compiled_manifest = ":trace_integration_tests_manifest",
+    deps = [
+        ":basic_integration_test_app_packaged_bin",
+        ":trace_integration_tests_packaged_bin",
+        ":two_providers_two_engines_test_app_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "trace_tests",
+    components = [
+        "//src/performance/trace_manager:component_hermetic",
+    ],
+    resources = [
+        ":provider_destruction_app_packaged_bin",
+        ":return_1234_packaged_bin",
+        ":run_awhile_packaged_bin",
+        ":shared_provider_app_packaged_bin",
+        # bazel2gn requires fx_packaged_binary to wrap a same-package binary;
+        # reference the cross-package binary directly in GN.
+        ":trace_packaged_bin",  # @bazel2gn:path_overwrite://src/performance/trace:bin
+    ],
+    test_components = [
+        ":detach_tests_component",
+        ":list_categories_tests_component",
+        ":provider_destruction_tests_component",
+        ":return_child_result_tests_component",
+        ":shared_provider_integration_tests_component",
+        ":trace_integration_tests_component",
+        ":trace_tests_component",
+    ],
+)
+
+fx_test(
+    name = "trace_tests_test",
+    max_log_severity = "ERROR",
+    package = ":trace_tests",
+)

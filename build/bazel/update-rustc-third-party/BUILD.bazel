@@ -1,0 +1,141 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
+load("@rules_cc//cc/toolchains:cc_toolchain.bzl", "cc_toolchain")
+load("@rules_license//rules:license.bzl", "license")
+load("@rules_rust//crate_universe:defs.bzl", "crates_vendor", "render_config")
+load("@rules_rust//rust:toolchain.bzl", "rust_stdlib_filegroup", "rust_toolchain")
+load("//:crate_annotations.bzl", "CRATE_ANNOTATIONS")
+load(":cc_toolchain_config.bzl", "cc_toolchain_config")
+
+# Referenced by //third_party/rust_crates/BUILD.bazel for package licenses.
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-2-Clause"],
+    license_text = "LICENSE",
+    visibility = ["//third_party/rust_crates:__subpackages__"],
+)
+
+crates_vendor(
+    name = "crates_vendor",
+    annotations = CRATE_ANNOTATIONS,
+    bazel = "//:bazel",
+    buildifier = "//:buildifier",
+    cargo_bazel = "//:cargo-bazel",
+    cargo_lockfile = "//third_party/rust_crates:Cargo.lock",
+    manifests = ["//third_party/rust_crates:Cargo.toml"],
+    mode = "local",
+    render_config = render_config(
+        # We don't generate cargo_toml_env_vars because these targets require
+        # extra Rust dependencies to run cargo, which we don't provide in our
+        # main Bazel workspaces.
+        #
+        # See https://github.com/bazelbuild/rules_rust/issues/3335.
+        generate_cargo_toml_env_vars = False,
+        generate_rules_license_metadata = True,
+        regen_command = "fx update-rustc-third-party",
+    ),
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-fuchsia",
+        "aarch64-unknown-fuchsia",
+        "riscv64gc-unknown-fuchsia",
+    ],
+    vendor_path = "third_party/rust_crates/vendor",
+)
+
+# rules_rust's _symlink_sysroot_tree preserves workspace-relative paths under the
+# generated sysroot, so `lib/` must sit at workspace root for rustc to locate
+# librustc_driver-*.so and lib/rustlib/... relative to bin/rustc.
+filegroup(
+    name = "rustc_lib",
+    srcs = glob(["lib/*.so"]),
+)
+
+rust_stdlib_filegroup(
+    name = "rust_stdlib_linux_x64",
+    srcs = glob(["lib/rustlib/x86_64-unknown-linux-gnu/lib/*"]),
+)
+
+rust_toolchain(
+    name = "rust_toolchain_linux_x64",
+    binary_ext = "",
+    cargo = "//:rust_toolchain/bin/cargo",
+    dylib_ext = ".so",
+    exec_triple = "x86_64-unknown-linux-gnu",
+    extra_exec_rustc_flags = ["-Cdefault-linker-libraries"],
+    extra_rustc_flags = ["-Cdefault-linker-libraries"],
+    rust_doc = "//:rust_toolchain/bin/rustdoc",
+    rust_std = "//:rust_stdlib_linux_x64",
+    rustc = "//:rust_toolchain/bin/rustc",
+    rustc_lib = ":rustc_lib",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [
+        "-lpthread",
+        "-ldl",
+    ],
+    target_triple = "x86_64-unknown-linux-gnu",
+)
+
+# Link-only C++ toolchain files for building the pure-Rust `cargo-gnaw` binary
+# (stages Clang/LLD/compiler-rt and Linux sysroot libraries without C/C++
+# headers). Explicit depth-bounded globs avoid `**` (disallowed by SHAC's
+# `bazel_no_recursive_glob` check).
+filegroup(
+    name = "clang_toolchain_files",
+    srcs = glob(
+        [
+            "clang_toolchain/bin/*",
+            "clang_toolchain/lib/clang/*/lib/x86_64-unknown-linux-gnu/*",
+            "clang_toolchain/lib/x86_64-unknown-linux-gnu/*",
+            "linux_sysroot/etc/ld.so.conf.d/*",
+            "linux_sysroot/lib/x86_64-linux-gnu/*",
+            "linux_sysroot/lib64/*",
+            "linux_sysroot/usr/lib/x86_64-linux-gnu/*",
+            "linux_sysroot/usr/lib/x86_64-linux-gnu/*/*",
+            "linux_sysroot/usr/lib/x86_64-linux-gnu/*/*/*",
+        ],
+        exclude_directories = 1,
+    ),
+)
+
+filegroup(
+    name = "empty",
+)
+
+cc_toolchain_config(
+    name = "cc_toolchain_linux_x64_config",
+)
+
+cc_toolchain(
+    name = "cc_toolchain_linux_x64_impl",
+    all_files = ":clang_toolchain_files",
+    ar_files = ":clang_toolchain_files",
+    as_files = ":empty",
+    compiler_files = ":empty",
+    dwp_files = ":clang_toolchain_files",
+    linker_files = ":clang_toolchain_files",
+    objcopy_files = ":clang_toolchain_files",
+    strip_files = ":clang_toolchain_files",
+    toolchain_config = ":cc_toolchain_linux_x64_config",
+    toolchain_identifier = "update_rustc_third_party_clang_linux_x64",
+)
+
+toolchain(
+    name = "cc_toolchain_linux_x64",
+    exec_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_CONSTRAINTS,
+    toolchain = ":cc_toolchain_linux_x64_impl",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)
+
+toolchain(
+    name = "toolchain_linux_x64",
+    exec_compatible_with = HOST_CONSTRAINTS,
+    target_compatible_with = HOST_CONSTRAINTS,
+    toolchain = ":rust_toolchain_linux_x64",
+    toolchain_type = "@rules_rust//rust:toolchain",
+)

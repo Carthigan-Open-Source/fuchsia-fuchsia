@@ -1,0 +1,22 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be found
+# in the LICENSE file.
+
+source_set("chipset") {
+  sources = [ "firmware.cc" ]
+  public = [
+    "chipset_regs.h",
+    "firmware.h",
+  ]
+  deps = [
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:debug",
+    "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/zircon/lib/zircon",
+  ]
+  public_deps = [
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zx",
+  ]
+  friend = [ "test/*" ]
+}

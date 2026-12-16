@@ -1,0 +1,8 @@
+Name: modinv
+URL: https://github.com/rust-num/num-bigint
+Revision: 4024df9670d408934984c68a5c4faed2e6a3e923
+Security Critical: no
+
+License: Apache-2.0, MIT
+License File: LICENSE-APACHE
+License File: LICENSE-MIT

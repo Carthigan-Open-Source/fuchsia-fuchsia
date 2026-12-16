@@ -1,0 +1,11 @@
+[
+    // Products that wish to limit the use of /bootstrap/pkg-cache's full_resolver for resolving
+    // components should use a custom instance of this allowlist with an entry like:
+    //{
+    //    scheme: "fuchsia-pkg",
+    //    moniker: "/bootstrap/pkg-cache",
+    //    resolver: "full_resolver",
+    //    components: [
+    //    ],
+    //},
+]

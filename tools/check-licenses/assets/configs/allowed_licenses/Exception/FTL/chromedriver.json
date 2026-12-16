@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "FTL": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved FTL license usage for chromedriver projects",
+                "paths": [
+                    "prebuilt/third_party/chromedriver_latest/linux-x64"
+                ]
+            }
+        ]
+    }
+}

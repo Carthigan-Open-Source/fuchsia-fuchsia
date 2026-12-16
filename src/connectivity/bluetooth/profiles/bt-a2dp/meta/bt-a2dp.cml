@@ -1,0 +1,108 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/connectivity/bluetooth/profiles/bt-a2dp/meta/bt-a2dp.shard.cml",
+        "inspect/offer.shard.cml",
+    ],
+    program: {
+        binary: "bin/bt_a2dp",
+    },
+    children: [
+        {
+            name: "bt-avrcp-target",
+            url: "fuchsia-pkg://fuchsia.com/bt-avrcp-target#meta/bt-avrcp-target.cm",
+        },
+    ],
+    use: [
+        // enable sink, allowing peers to stream audio to be played on this device
+        {
+            config: "fuchsia.bluetooth.EnableSink",
+            key: "enable_sink",
+            type: "bool",
+            availability: "optional",
+            default: true,
+        },
+
+        // MediaSession domain when publishing the media info from a connected peer
+        {
+            config: "fuchsia.bluetooth.Domain",
+            key: "domain",
+            type: "string",
+            max_size: 20,
+            availability: "optional",
+            default: "Bluetooth",
+        },
+
+        // Where to source audio to send to peers
+        // Source types available:
+        //  - audio_out - (Default) add an audio output to the system
+        //  - big_ben - generated a set of tones which approximate the Westminster Quarters.
+        //  - none - source is disabled, and will not be available to peers
+        {
+            config: "fuchsia.bluetooth.SourceType",
+            key: "source_type",
+            type: "string",
+            max_size: 10,
+            availability: "optional",
+            default: "audio_out",
+        },
+
+        // enable avrcp-target, allowing media info to be relayed to peers from local MediaSessions
+        {
+            config: "fuchsia.bluetooth.EnableAvrcpTarget",
+            key: "enable_avrcp_target",
+            type: "bool",
+            availability: "optional",
+            default: true,
+        },
+
+        // attempt to use AAC. If an AAC encoder / decoder is not available, this has no effect.
+        {
+            config: "fuchsia.bluetooth.EnableAac",
+            key: "enable_aac",
+            type: "bool",
+            availability: "optional",
+            default: true,
+        },
+
+        // duration for to wait in milliseconds before assuming role of the initiator.
+        // If a signaling channel has not been established by this time,
+        // create the signaling channel, configure, open and start the stream.
+        // Defaults to 500 milliseconds. Set to 0 to disable initiation.
+        //
+        // NOTE: This must be low enough to prevent peers from timing out while waiting for
+        // initiation. The true delay from the peer's perspective is experimentally 100-500ms larger
+        // than the value here.
+        {
+            config: "fuchsia.bluetooth.InitiatorDelay",
+            key: "initiator_delay",
+            type: "uint32",
+            availability: "optional",
+            default: 500,
+        },
+
+        // channel mode requested for the signaling channel
+        // options: ["basic", "etrm"]
+        {
+            config: "fuchsia.bluetooth.ChannelMode",
+            key: "channel_mode",
+            type: "string",
+            max_size: 5,
+            availability: "optional",
+            default: "basic",
+        },
+
+        // Automatic flush timeout in milliseconds for A2DP source L2CAP media transport channels.
+        // Valid values are 0 (disable automatic flushing) or 1..=1279 (HCI maximum).
+        // Defaults to 100 milliseconds.
+        {
+            config: "fuchsia.bluetooth.SourceFlushTimeout",
+            key: "source_flush_timeout",
+            type: "uint32",
+            availability: "optional",
+            default: 100,
+        },
+    ],
+}

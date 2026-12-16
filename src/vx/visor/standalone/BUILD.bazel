@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Standalone `PT_INTERP`-free process bootstrap, FLS startup context, and teardown."""
+
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "visor_standalone",
+    srcs = [
+        "src/abi_exports.rs",
+        "src/lib.rs",
+        "src/reloc.rs",
+        "src/runtime.rs",
+        "src/startup.rs",
+    ],
+    crate_name = "visor_standalone",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//examples/components/routing/vx:__subpackages__",
+        "//src/developer/build_info:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_core",
+        "//sdk/vx/vx_processargs",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+        "//src/vx/visor/abi",
+        "//src/vx/visor/heap",
+        "//src/vx/visor/region",
+    ],
+)
+
+alias(
+    name = "standalone",
+    actual = ":visor_standalone",
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//examples/components/routing/vx:__subpackages__",
+        "//src/developer/build_info:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
+)

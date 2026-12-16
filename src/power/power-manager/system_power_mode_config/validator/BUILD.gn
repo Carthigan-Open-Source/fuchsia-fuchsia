@@ -1,0 +1,19 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_host_tool.gni")
+
+if (is_host) {
+  bazel_host_tool("validator") {
+    bazel_target = ":validator"
+    bazel_output_path =
+        "{{BAZEL_TARGET_OUT_DIR}}/system_power_mode_config_validator"
+    output_name = "system_power_mode_config_validator"
+    visibility = [
+      ":*",
+      "//src/power/power-manager/system_power_mode_config/*",
+      "//vendor/google/*",
+    ]
+  }
+}

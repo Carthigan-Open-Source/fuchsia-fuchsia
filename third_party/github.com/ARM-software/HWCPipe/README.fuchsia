@@ -1,0 +1,8 @@
+Name: HWCPipe
+URL: https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe
+Upstream Git: https://github.com/ARM-software/HWCPipe
+Revision: 94b0784edae07fc80d03567bb2c5addde397e184
+Security Critical: no
+
+License: MIT
+License File: src/LICENSE

@@ -1,0 +1,51 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Composite shared library exercising the `private:fx_cc_shared_library.bzl` macro."""
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load(
+    "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
+    "fx_cc_shared_library",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+build_flags(
+    name = "fx_shlib_flags",
+    defines = ["FX_SHLIB_BUILD_FLAGS_DEFINE=5"],
+    ldflags = ["-Wl,-z,relro"],
+)
+
+# Empty target used to verify `aspect_hints` forwarding.
+filegroup(
+    name = "test_aspect_hint",
+    srcs = [],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)
+
+fx_cc_shared_library(
+    name = "fx_shlib",
+    srcs = [
+        "fx_shlib.cc",
+        "include/fx_shlib/internal.h",
+        "unreferenced.cc",
+    ],
+    hdrs = ["include/fx_shlib/fx_shlib.h"],
+    additional_linker_inputs = ["fx_shlib.ld"],
+    allow_use_in_gn = True,
+    aspect_hints = [":test_aspect_hint"],
+    build_flags = [":fx_shlib_flags"],
+    defines = ["FX_SHLIB_PUBLIC_DEFINE=10"],
+    implementation_deps = ["//build/bazel/rules/cc/tests/src/mid_shlib"],
+    includes = ["include"],
+    local_defines = ["FX_SHLIB_LOCAL_DEFINE=20"],
+    user_link_flags = ["-Wl,--version-script=$(execpath fx_shlib.ld)"],
+    visibility = ["//build/bazel/rules/cc/tests:__subpackages__"],
+    deps = [
+        "//build/bazel/rules/cc/tests/src/shared_lib",
+        "//build/bazel/rules/cc/tests/src/static_lib",
+        "//src/zircon/lib/zircon",
+    ],
+)

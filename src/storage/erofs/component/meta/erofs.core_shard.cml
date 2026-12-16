@@ -1,0 +1,21 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    children: [
+        {
+            name: "erofs",
+            url: "fuchsia-pkg://fuchsia.com/erofs#meta/erofs.cm",
+            environment: "#core-env",
+        },
+    ],
+    offer: [
+        {
+            protocol: "fuchsia.memory.attribution.PagerStatsSink",
+            from: "#memory_monitor2",
+            to: "#erofs",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+    ],
+}

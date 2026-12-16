@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ti-tca6408a-dml",
+    dml = "meta/ti-tca6408a.dml",
+    driver_name = "ti-tca6408a",
+)
+
+driver_bind_bytecode(
+    name = "ti-tca6408a-bind",
+    bind_output = "ti-tca6408a.bindbc",
+    dml = ":ti-tca6408a-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["ti-tca6408a.cc"],
+    hdrs = ["ti-tca6408a.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//src/lib/ddk",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ti-tca6408a-driver",
+    output_name = "ti-tca6408a",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "ti-tca6408a",
+    dml = ":ti-tca6408a-dml",
+    visibility = ["//src/devices/gpio:__pkg__"],
+    deps = [
+        ":ti-tca6408a-bind",
+        ":ti-tca6408a-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "ti-tca6408a-test-bin",
+    srcs = ["ti-tca6408a-test.cc"],
+    gn_output_name = "ti-tca6408a-test",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/i2c/testing/fake-i2c",
+        "//src/lib/ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "ti-tca6408a-test",
+    unit_tests = [":ti-tca6408a-test-bin"],
+)

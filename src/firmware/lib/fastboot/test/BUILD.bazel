@@ -1,0 +1,63 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "utils",
+    srcs = ["test-transport.cc"],
+    public_configs = ["//src/firmware/lib/fastboot:include"],
+    visibility = ["//src/firmware/gigaboot/cpp/tests:__pkg__"],
+    deps = [
+        "//src/firmware/lib/fastboot:fastboot-base",
+        "//src/firmware/lib/fastboot:test-transport-headers",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "fastboot-test",
+    srcs = [
+        "fastboot-test.cc",
+        "fastboot-test.h",
+        "flash-blob-test.cc",
+        "sparse-format-test.cc",
+    ],
+    deps = [
+        ":utils",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_cpp_testing",
+        "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp_testing",
+        "//sdk/fidl/fuchsia.paver:fuchsia.paver_cpp_testing",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/firmware/lib/fastboot:lib",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/lib/block_server:fake_block_server_cc",
+        "//src/storage/lib/vfs/cpp",
+        "//src/storage/testing:fake-paver",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "fastboot-test-package",
+    package_name = "fastboot-test",
+    unit_tests = [":fastboot-test"],
+)

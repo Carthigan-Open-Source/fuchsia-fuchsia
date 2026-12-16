@@ -1,0 +1,7 @@
+Name: openthread
+URL: https://github.com/openthread/openthread
+Revision: 71eee399475a8fd5eec38fbb511fbb5eff4dffc0
+Security Critical: yes
+
+License: BSD-3-Clause
+License File: LICENSE

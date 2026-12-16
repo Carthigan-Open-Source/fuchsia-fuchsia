@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The out-of-tree built bt-host package archives, taken directly from CIPD.
+# Note that the archives do not have a `.far` extension.
+cipd_prebuilt_file(
+    name = "arm64",
+    path = "//prebuilt/connectivity/bluetooth/bt-host/arm64/bt-host",
+    visibility = ["//src/connectivity/bluetooth/core/bt-host:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "riscv64",
+    path = "//prebuilt/connectivity/bluetooth/bt-host/riscv64/bt-host",
+    visibility = ["//src/connectivity/bluetooth/core/bt-host:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "x64",
+    path = "//prebuilt/connectivity/bluetooth/bt-host/x64/bt-host",
+    visibility = ["//src/connectivity/bluetooth/core/bt-host:__pkg__"],
+)

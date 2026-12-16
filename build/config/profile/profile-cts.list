@@ -1,0 +1,6 @@
+default:skip
+# Include SDK sources
+source:../../sdk/*
+source:../../zircon/system/ulib/*
+# Include generated FIDL bindings
+source:fidling/*

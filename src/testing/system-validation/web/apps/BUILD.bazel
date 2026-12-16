@@ -1,0 +1,152 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Note: Demo apps should only depend on Fuchsia SDK or third_party code.
+# (i.e from //sdk/..., or //zircon/..., or //third_party/...)
+fx_cc_binary(
+    name = "bin",
+    srcs = ["web_view.cc"],
+    data = [":javascripts"],
+    gn_output_name = "web_view_bin",
+    deps = [
+        ":web_view_config_lib",
+        "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
+        "//sdk/fidl/fuchsia.web:fuchsia.web_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "web_view_bin",
+)
+
+resource(
+    name = "javascripts",
+    srcs = [
+        "data/dynamic_elements.js",
+        "data/simple_audio.js",
+        "data/simple_png.js",
+        "data/simple_video.js",
+    ],
+    outputs = ["data/javascripts/{{source_file_part}}"],
+)
+
+cml_shard(
+    name = "meta/web_view.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/chromium/web_engine/meta/shards:context_provider_create_base.shard",
+        "//src/chromium/web_engine/meta/shards:context_provider_create_with_audio.shard",
+        "//src/chromium/web_engine/meta/shards:context_provider_create_with_network.shard",
+        "//src/chromium/web_engine/meta/shards:context_provider_create_with_view.shard",
+        "//src/chromium/web_engine/meta/shards:context_provider_create_with_vulkan.shard",
+    ],
+    shard = "meta/web_view.shard.cml",
+)
+
+fx_component_manifest(
+    name = "simple_png_web_view_manifest",
+    component_name = "web_view",
+    includes = [":meta/web_view.shard"],
+    manifest = "meta/simple_png_web_view.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "web_view_config_lib",
+    cm_label = ":simple_png_web_view_manifest",
+)
+
+fx_component(
+    name = "simple_png_web_view_component",
+    compiled_manifest = ":simple_png_web_view_manifest",
+    visibility = ["//src/testing/system-validation/web:__pkg__"],
+    deps = [
+        ":bin_packaged",
+        ":javascripts",
+    ],
+)
+
+fx_component_manifest(
+    name = "simple_video_web_view_manifest",
+    component_name = "web_view",
+    includes = [":meta/web_view.shard"],
+    manifest = "meta/simple_video_web_view.cml",
+)
+
+fx_component(
+    name = "simple_video_web_view_component",
+    compiled_manifest = ":simple_video_web_view_manifest",
+    visibility = ["//src/testing/system-validation/web:__pkg__"],
+    deps = [
+        ":bin_packaged",
+        ":javascripts",
+    ],
+)
+
+fx_component_manifest(
+    name = "simple_audio_web_view_manifest",
+    component_name = "web_view",
+    includes = [":meta/web_view.shard"],
+    manifest = "meta/simple_audio_web_view.cml",
+)
+
+fx_component(
+    name = "simple_audio_web_view_component",
+    compiled_manifest = ":simple_audio_web_view_manifest",
+    visibility = ["//src/testing/system-validation/web:__pkg__"],
+    deps = [
+        ":bin_packaged",
+        ":javascripts",
+    ],
+)
+
+fx_component_manifest(
+    name = "dynamic_element_web_view_manifest",
+    component_name = "web_view",
+    includes = [":meta/web_view.shard"],
+    manifest = "meta/dynamic_element_web_view.cml",
+)
+
+fx_component(
+    name = "dynamic_element_web_view_component",
+    compiled_manifest = ":dynamic_element_web_view_manifest",
+    visibility = ["//src/testing/system-validation/web:__pkg__"],
+    deps = [
+        ":bin_packaged",
+        ":javascripts",
+    ],
+)
+
+fx_package(
+    name = "simple_png_web_view",
+    components = [":simple_png_web_view_component"],
+)
+
+fx_package(
+    name = "dynamic_element_web_view",
+    components = [":dynamic_element_web_view_component"],
+)

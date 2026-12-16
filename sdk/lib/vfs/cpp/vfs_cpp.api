@@ -1,0 +1,10 @@
+{
+  "pkg/vfs_cpp/include/lib/vfs/cpp/composed_service_dir.h": "bb35fb8ecf74ee4c6f672c40bbd17d5c",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/lazy_dir.h": "51c75ba04c519d037fa6de868b60aaa4",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/node.h": "a41bdbd2035a5c31fa712f632947515d",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/pseudo_dir.h": "ace97a5fd56e44bbaff6034715a115f8",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/pseudo_file.h": "d7a8ea8cea2cc20b1df1dfb84a26b2c3",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/remote_dir.h": "43766c82c148f95de98707aa85bf33ec",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/service.h": "084369486c26766b74fa98bbb6eb0a46",
+  "pkg/vfs_cpp/include/lib/vfs/cpp/vmo_file.h": "1da48fff9cf8d34f286994d3330d9484"
+}

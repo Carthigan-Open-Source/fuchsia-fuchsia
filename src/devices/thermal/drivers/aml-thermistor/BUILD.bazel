@@ -1,0 +1,113 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-thermistor-dml",
+    component_name = "aml-thermistor",
+    dml = "meta/aml-thermistor.dml",
+    driver_name = "aml-aml-thermistor",
+)
+
+driver_bind_bytecode(
+    name = "aml-thermistor-bind",
+    bind_output = "aml-aml-thermistor.bindbc",
+    dml = ":aml-thermistor-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-thermistor.cc",
+        "thermistor-channel.cc",
+    ],
+    hdrs = [
+        "aml-thermistor.h",
+        "thermistor-channel.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.adc:fuchsia.hardware.adc_cpp",
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/thermal/cpp",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-thermistor-driver",
+    defines = ["_ALL_SOURCE"],
+    output_name = "aml-thermistor",
+    deps = [":common"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-thermistor-component",
+    component_name = "aml-thermistor",
+    dml = ":aml-thermistor-dml",
+    deps = [
+        ":aml-thermistor-bind",
+        ":aml-thermistor-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-thermistor",
+    archive = "@gn_targets//src/devices/thermal/drivers/aml-thermistor:package",
+    drivers = [
+        "meta/aml-thermistor.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-thermistor-test-bin",
+    srcs = ["aml-thermistor-test.cc"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.adc:fuchsia.hardware.adc_cpp",
+        # aml-thermistor-test.cc includes <fidl/fuchsia.hardware.adc/cpp/test_base.h>.
+        "//sdk/fidl/fuchsia.hardware.adc:fuchsia.hardware.adc_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//src/devices/lib/thermal/cpp",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-thermistor-test",
+    unit_tests = [":aml-thermistor-test-bin"],
+)

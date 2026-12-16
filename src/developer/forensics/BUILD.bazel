@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["forensics.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+# Kept above the GN sentinel because `:exceptions` remains in GN (blocked on
+# unmigrated `unified_binary` deps) and references `:exceptions_manifest` via
+# `cm_label` (`get_target_outputs()` cannot forward-reference below the sentinel).
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "exceptions_manifest",
+    component_name = "exceptions",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network/lib/net_interfaces:client.shard",
+    ],
+    manifest = "//src/developer/forensics/exceptions:meta/exceptions.cml",
+)
+
+###############################################################################
+# CONFIGS
+###############################################################################
+fuchsia_structured_config_cpp_elf_lib(
+    name = "exceptions_config",
+    cm_label = ":exceptions_manifest",
+    visibility = ["//src/developer/forensics/exceptions:__pkg__"],
+)

@@ -1,0 +1,19 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "metadata_sender_test_driver",
+    program: {
+        compat: "driver/metadata_sender_test_driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.test.Metadata" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.test.Metadata",
+            from: "self",
+        },
+    ],
+}

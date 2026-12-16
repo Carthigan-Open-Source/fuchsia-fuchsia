@@ -1,0 +1,36 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "cr50-spi",
+    program: {
+        compat: "driver/cr50-spi-driver.so",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.tpmimpl.Service" },
+    ],
+    use: [
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            primary: true,
+            bind: {
+                acpi: {
+                    bus_type: "fuchsia.acpi.BUS_TYPE.SPI",
+                    first_cid: "google,cr50",
+                },
+            },
+        },
+        {
+            name: "irq000",
+            service: "fuchsia.hardware.interrupt.Service",
+        },
+        { service: "fuchsia.hardware.spi.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.tpmimpl.Service",
+            from: "self",
+        },
+    ],
+}

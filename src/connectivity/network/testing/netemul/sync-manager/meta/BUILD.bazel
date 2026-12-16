@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "sync-manager.cml",
+        "sync-test.cml",
+    ],
+    visibility = ["//src/connectivity/network/testing/netemul/sync-manager:__pkg__"],
+)
+
+cml_shard(
+    name = "client.shard",
+    shard = "client.shard.cml",
+    visibility = [
+        "//src/connectivity/network:__subpackages__",
+        "//src/connectivity/weave/tests/weave_ip_forward:__pkg__",
+    ],
+)

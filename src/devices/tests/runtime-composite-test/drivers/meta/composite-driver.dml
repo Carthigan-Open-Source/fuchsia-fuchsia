@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "composite-driver",
+    program: {
+        compat: "driver/runtime-composite-composite-driver.so",
+        colocate: "true",
+    },
+    use: [
+        { service: "fuchsia.runtime.composite.test.Service" },
+        {
+            name: "test_primary",
+            primary: true,
+            bind: {
+                protocol: "composite.test.lib.BIND_PROTOCOL.VALUE_1",
+                usb: { vid: "composite.test.lib.VID.VALUE" },
+            },
+        },
+        {
+            name: "child_a",
+            bind: { protocol: "composite.test.lib.BIND_PROTOCOL.VALUE_2" },
+        },
+    ],
+}

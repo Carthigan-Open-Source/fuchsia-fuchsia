@@ -1,0 +1,63 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_library(
+    name = "verify_multi_build_configs_lib",
+    testonly = True,
+    srcs = [
+        "verify_build_commands.py",
+        "verify_multi_build_configs.py",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//build/bazel/scripts:build_utils",
+        "//build/bazel/scripts:workspace_utils",
+        "//build/beads/scripts:compare_utils",
+        "//build/beads/scripts:flags_differences",
+    ],
+)
+
+host_py_test(
+    name = "verify_multi_build_configs_test",
+    testonly = True,
+    srcs = ["verify_multi_build_configs_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":verify_multi_build_configs_lib",
+        "//build/beads/scripts:compare_utils",
+    ],
+)
+
+filegroup(
+    name = "beads_host_binaries",
+    testonly = True,
+    srcs = [
+        "//build/beads/verifications/cc:beads_cc_example_bin",
+        "//build/beads/verifications/cc:beads_cc_example_shlib",
+        "//build/beads/verifications/rust:beads_rust_example_bin",
+        "//build/beads/verifications/rust:beads_rust_example_bin_with_linker_args",
+        "//build/beads/verifications/rust:beads_rust_example_cdylib",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "beads_fuchsia_binaries",
+    testonly = True,
+    srcs = [
+        "//build/beads/verifications/cc:beads_cc_example_bin",
+        "//build/beads/verifications/cc:beads_cc_example_shlib",
+        "//build/beads/verifications/rust:beads_rust_example_bin",
+        "//build/beads/verifications/rust:beads_rust_example_cdylib",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

@@ -1,0 +1,5 @@
+Name: broadcom
+URL: https://fuchsia.googlesource.com/fuchsia
+Revision: HEAD
+Security Critical: no
+First Party: yes

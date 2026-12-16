@@ -1,0 +1,98 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "network-device-dml",
+    dml = "meta/network-device.dml",
+    driver_name = "network-device",
+)
+
+driver_bind_bytecode(
+    name = "network-device_bind",
+    bind_output = "network-device.bindbc",
+    dml = ":network-device-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "src",
+    srcs = ["network_device.cc"],
+    hdrs = ["network_device.h"],
+    implementation_deps = [
+        "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/connectivity/network/drivers/network-device/device:device_driver",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "network-device-driver",
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    output_name = "network-device",
+    deps = [":src"],
+)
+
+driver_component(
+    name = "network-device",
+    dml = ":network-device-dml",
+    visibility = [
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/network:__pkg__",
+        "//src/connectivity/network/drivers:__pkg__",
+        "//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__",
+    ],
+    deps = [
+        ":network-device-driver",
+        ":network-device_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "network-device",
+    components = [":network-device"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "driver-test",
+    srcs = ["network_device_test.cc"],
+    gn_output_name = "network-device-test",
+    tags = ["manual"],
+    deps = [
+        ":src",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/connectivity/network/drivers/network-device/device:test_util_driver",
+        "//src/connectivity/network/drivers/network-device/mac:test_util_driver",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "network-device-test",
+    unit_tests = [":driver-test"],
+)

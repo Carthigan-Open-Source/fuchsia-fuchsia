@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "pci-sdhci-dml",
+    dml = "meta/pci-sdhci.dml",
+    driver_name = "pci-sdhci",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "pci-sdhci-bind",
+    bind_output = "pci-sdhci.bindbc",
+    dml = ":pci-sdhci-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+cc_driver(
+    name = "pci-sdhci-driver",
+    srcs = [
+        "pci-sdhci.cc",
+        "pci-sdhci.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "pci-sdhci",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.sdhci:fuchsia.hardware.sdhci_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+driver_component(
+    name = "pci-sdhci",
+    dml = ":pci-sdhci-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/devices/block:__pkg__",
+    ],
+    deps = [
+        ":pci-sdhci-bind",
+        ":pci-sdhci-driver",
+    ],
+)

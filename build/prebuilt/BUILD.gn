@@ -1,0 +1,137 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/licenses/generated_licenses_spdx.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
+import("//build/python/python_host_test.gni")
+import("//build/testing/host_test_data.gni")
+
+cipd_prebuilt("cipd_prebuilt_test") {
+  testonly = true
+  paths = [ "//prebuilt/third_party/gn/${host_platform}/gn" ]
+}
+
+# Verify that downstream targets in both default and host toolchains can consume
+# the output staged by `cipd_prebuilt()` under
+# `${cipd_prebuilt_root}/prebuilt/...`.
+action("verify_cipd_prebuilt_test") {
+  testonly = true
+  script = "//build/scripts/run_and_stamp.sh"
+  deps = [ ":cipd_prebuilt_test" ]
+  inputs =
+      [ "${cipd_prebuilt_root}/prebuilt/third_party/gn/${host_platform}/gn" ]
+  outputs = [ "$target_gen_dir/${target_name}.stamp" ]
+  args = [
+    rebase_path(outputs[0], root_build_dir),
+    "test",
+    "-x",
+    rebase_path(inputs[0], root_build_dir),
+  ]
+}
+
+if (is_host) {
+  # Verify that `host_test_data()` consuming a staged `cipd_prebuilt()` path
+  # without explicit `outputs` records only the staged path under
+  # `${cipd_prebuilt_root}/prebuilt/...` (and not a nonexistent source-tree
+  # `//prebuilt/...` path) in `test_runtime_deps`.
+  host_test_data("cipd_prebuilt_host_test_data_test") {
+    testonly = true
+    deps = [ ":cipd_prebuilt_test" ]
+    sources =
+        [ "${cipd_prebuilt_root}/prebuilt/third_party/gn/${host_platform}/gn" ]
+  }
+
+  generated_file("cipd_prebuilt_runtime_deps_test") {
+    testonly = true
+    deps = [ ":cipd_prebuilt_host_test_data_test" ]
+    outputs = [ "$target_gen_dir/${target_name}.deps.json" ]
+    data_keys = [ "test_runtime_deps" ]
+    walk_keys = [ "test_runtime_deps_barrier" ]
+    rebase = root_build_dir
+    output_conversion = "json"
+  }
+
+  action("verify_cipd_prebuilt_host_test_data_test") {
+    testonly = true
+    script = "//build/scripts/run_and_stamp.sh"
+    deps = [ ":cipd_prebuilt_runtime_deps_test" ]
+    inputs = get_target_outputs(":cipd_prebuilt_runtime_deps_test")
+    outputs = [ "$target_gen_dir/${target_name}.stamp" ]
+    args = [
+      rebase_path(outputs[0], root_build_dir),
+      "sh",
+      "-c",
+      "grep -qF \"\$1\" \"\$3\" && ! grep -qF \"\$2\" \"\$3\"",
+      "--",
+      rebase_path(
+          "${cipd_prebuilt_root}/prebuilt/third_party/gn/${host_platform}/gn",
+          root_build_dir),
+      rebase_path("//prebuilt/third_party/gn/${host_platform}/gn",
+                  root_build_dir),
+      rebase_path(inputs[0], root_build_dir),
+    ]
+  }
+
+  host_test_data("fetch_cipd_prebuilt_script_data") {
+    testonly = true
+    visibility = [ ":*" ]
+    sources = [ "fetch_cipd_prebuilt.sh" ]
+    outputs =
+        [ "${target_out_dir}/fetch_cipd_prebuilt_sh_test/{{source_file_part}}" ]
+  }
+
+  python_host_test("fetch_cipd_prebuilt_sh_test") {
+    main_source = "fetch_cipd_prebuilt_sh_test.py"
+    test_data_deps = [ ":fetch_cipd_prebuilt_script_data" ]
+  }
+}
+
+if (host_os == "linux" && current_toolchain == default_toolchain) {
+  # Verify that `cipd_prebuilt_license()` stages its license file before
+  # `generated_licenses_spdx()` runs, attributes the license to the
+  # `cipd_prebuilt_license()` target rather than legacy `README.fuchsia`
+  # fallback, and emits a canonical `prebuilt/...` crossRef URL without leaking
+  # the build output directory.
+  generated_licenses_spdx("cipd_prebuilt_license_spdx_test") {
+    testonly = true
+    target = "//build/prebuilt/third_party/tzres"
+    spdx_root_package_name = "cipd_prebuilt_license_test"
+    output = "${target_out_dir}/${target_name}.spdx.json"
+    debug_hints = true
+    generate_stub = false
+  }
+
+  action("verify_cipd_prebuilt_license_test") {
+    testonly = true
+    script = "//build/scripts/run_and_stamp.sh"
+    deps = [ ":cipd_prebuilt_license_spdx_test" ]
+    inputs = [ "${target_out_dir}/cipd_prebuilt_license_spdx_test.spdx.json" ]
+    outputs = [ "$target_gen_dir/${target_name}.stamp" ]
+    args = [
+      rebase_path(outputs[0], root_build_dir),
+      "sh",
+      "-c",
+      "grep -qF \"\$1\" \"\$4\" && grep -qF \"\$2\" \"\$4\" && ! grep -qF \"\$3\" \"\$4\"",
+      "--",
+      "https://cs.opensource.google/fuchsia/fuchsia/+/main:prebuilt/third_party/tzres/LICENSE",
+      "From //build/prebuilt/third_party/tzres:license(",
+      "gen/prebuilt/",
+      rebase_path(inputs[0], root_build_dir),
+    ]
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":fetch_cipd_prebuilt_sh_test($host_toolchain)",
+    ":verify_cipd_prebuilt_host_test_data_test($host_toolchain)",
+    ":verify_cipd_prebuilt_test($default_toolchain)",
+    ":verify_cipd_prebuilt_test($host_toolchain)",
+    "on_demand_migration:tests",
+  ]
+  if (host_os == "linux") {
+    deps += [ ":verify_cipd_prebuilt_license_test($default_toolchain)" ]
+  }
+}

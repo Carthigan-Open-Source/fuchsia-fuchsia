@@ -1,0 +1,32 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "intel-rtc",
+    program: {
+        compat: "driver/intel-rtc.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            primary: true,
+            bind: {
+                one_of: [
+                    {
+                        acpi: { hid: "PNP0B00" },
+                    },
+                    {
+                        acpi: { first_cid: "PNP0B00" },
+                    },
+                ],
+            },
+        },
+        {
+            name: "irq000",
+            service: "fuchsia.hardware.interrupt.Service",
+        },
+    ],
+}

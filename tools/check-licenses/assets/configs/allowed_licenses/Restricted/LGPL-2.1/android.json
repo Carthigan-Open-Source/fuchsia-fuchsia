@@ -1,0 +1,14 @@
+{
+    "allowed_licenses": {
+        "LGPL-2.1": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved LGPL-2.1 license usage for android projects",
+                "paths": [
+                    "prebuilt/third_party/android/aemu/release-gfxstream/linux-x64",
+                    "prebuilt/third_party/android/aemu/release/linux-x64"
+                ]
+            }
+        ]
+    }
+}

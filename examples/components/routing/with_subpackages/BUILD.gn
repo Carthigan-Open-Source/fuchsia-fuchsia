@@ -1,0 +1,28 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+group("subpackaged-echo-realm") {
+  testonly = true
+
+  deps = [
+    ":subpackaged_echo_realm_cpp",
+    ":subpackaged_echo_realm_rust",
+  ]
+}
+
+# Kept for //examples/components/routing:components-routing-example in GN.
+bazel_fuchsia_package("subpackaged_echo_realm_rust") {
+  bazel_config = "fuchsia_platform"
+  testonly = true
+}
+
+# Kept for //examples/components/routing:components-routing-example in GN.
+bazel_fuchsia_package("subpackaged_echo_realm_cpp") {
+  bazel_config = "fuchsia_platform"
+  testonly = true
+}

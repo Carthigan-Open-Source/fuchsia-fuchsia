@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+alias(
+    name = "src",
+    actual = ":driver_entry",
+    visibility = ["//src/graphics/drivers/msd-virtio-gpu:__pkg__"],
+)
+
+fx_cc_library(
+    name = "driver_entry",
+    srcs = ["driver_entry.cc"],
+    implementation_deps = [
+        ":msd_impl",
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/graphics/magma/lib/magma/platform:bus_mapper",
+        "//src/graphics/magma/lib/magma_service/sys_driver",
+        "//src/graphics/magma/lib/magma_service/sys_driver:magma_driver_base",
+    ],
+    visibility = ["//src/graphics/drivers/msd-virtio-gpu:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "msd_impl",
+    srcs = [
+        "msd_virtio_device.cc",
+        "msd_virtio_driver.cc",
+        "virtio_gpu_control.cc",
+    ],
+    hdrs = [
+        "msd_virtio_device.h",
+        "msd_virtio_driver.h",
+        "virtio_gpu_control.h",
+    ],
+    implementation_deps = [
+        "//src/graphics/drivers/msd-virtio-gpu:headers",
+        "//src/graphics/lib/virtio:virtio-spec",
+    ],
+    tags = ["assert_no_deps=//zircon/system/ulib/trace-engine:trace-engine-static"],
+    visibility = ["//src/graphics/drivers/msd-virtio-gpu/tests/unit_tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.gpu.virtio:fuchsia.gpu.virtio_cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//src/graphics/magma:msd",
+        "//src/graphics/magma/lib/magma/platform:logger",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-vthread",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

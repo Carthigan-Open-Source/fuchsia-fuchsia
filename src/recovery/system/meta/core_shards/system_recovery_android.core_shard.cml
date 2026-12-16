@@ -1,0 +1,113 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/recovery/system/meta/core_shards/base.shard.cml",
+        "//src/recovery/system/meta/core_shards/ui.shard.cml",
+    ],
+    children: [
+        {
+            name: "system_recovery",
+            url: "fuchsia-pkg://fuchsia.com/system_recovery_android#meta/system_recovery_android.cm",
+            startup: "eager",
+        },
+    ],
+    offer: [
+        {
+            protocol: "fuchsia.hardware.adb.StateController",
+            from: "#adb",
+            to: "#system_recovery",
+        },
+        {
+            // Displays current-session recovery logs on-screen in the recovery UI
+            // (https://fxbug.dev/585253525). Restricted by security policy in
+            // //src/security/policy/component_manager_policy_userdebug.json5 and
+            // //src/security/policy/component_manager_policy_eng.json5.
+            protocol: "fuchsia.diagnostics.ArchiveAccessor.logs",
+            from: "parent",
+            to: "#system_recovery",
+        },
+        {
+            protocol: [
+                "fuchsia.hardware.power.statecontrol.Admin",
+                "fuchsia.sysinfo.SysInfo",
+            ],
+            from: "parent",
+            to: "#system_recovery",
+        },
+        {
+            protocol: "fuchsia.paver.Paver",
+            from: "#paver",
+            to: "#system_recovery",
+        },
+        {
+            protocol: [ "fuchsia.fshost.Recovery" ],
+            from: "parent",
+            to: "#system_recovery",
+            availability: "optional",
+        },
+        {
+            service: "fuchsia.hardware.usb.peripheral.Service",
+            from: "parent",
+            to: "#system_recovery",
+            availability: "optional",
+        },
+        {
+            protocol: [
+                "fuchsia.net.http.Loader",
+                "fuchsia.pkg.http.Client",
+            ],
+            from: "#network",
+            to: "#system_recovery",
+        },
+        {
+            protocol: "fuchsia.metrics.MetricEventLoggerFactory",
+            from: "#cobalt",
+            to: "#system_recovery",
+        },
+        {
+            protocol: "fuchsia.update.CommitStatusProvider",
+            from: "#system-update",
+            to: "#system_recovery",
+        },
+        {
+            config: [
+                "fuchsia.pkgcache.UseDriverBlobPaging",
+                "fuchsia.recovery.android.TouchScreenEnabled",
+                "fuchsia.recovery.android.VerticalMargin",
+                "fuchsia.recovery.DisplayRotation",
+                "fuchsia.system-updater.ManifestPublicKeys",
+            ],
+            from: "parent",
+            to: "#system_recovery",
+            availability: "same_as_target",
+        },
+        {
+            config: "fuchsia.system.base_merkle",
+            from: "parent/boot_args",
+            to: "#system_recovery",
+        },
+        {
+            directory: [ "build-info" ],
+            from: "parent",
+            to: "#system_recovery",
+        },
+        {
+            directory: "block",
+            from: "parent",
+            to: "#system_recovery",
+        },
+        {
+            // Optional product/board sibling that needs exclusive access to storage before
+            // system_recovery reads `/block/misc` or runs factory reset. Must be a lazy,
+            // run-to-exit component exposing `fuchsia.component.Binder` from `framework`.
+            protocol: "fuchsia.component.Binder",
+            from: "#pre_recovery",
+            as: "fuchsia.component.Binder.pre_recovery",
+            to: "#system_recovery",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+    ],
+}

@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "LGPL-2.1": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved LGPL-2.1 license usage for chromedriver projects",
+                "paths": [
+                    "prebuilt/third_party/chromedriver_latest/linux-x64"
+                ]
+            }
+        ]
+    }
+}

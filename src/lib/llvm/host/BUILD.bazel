@@ -1,0 +1,399 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(":llvm_host_library.bzl", "llvm_host_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+_VISIBILITY = ["//src/developer/debug/zxdb:__subpackages__"]
+
+llvm_host_library(
+    name = "LLVMAArch64CodeGen",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAArch64Desc",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAArch64Disassembler",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAArch64Info",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAArch64Utils",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMARMCodeGen",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMARMDesc",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMARMDisassembler",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMARMInfo",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMARMUtils",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAggressiveInstCombine",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAnalysis",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAsmParser",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMAsmPrinter",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMBinaryFormat",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMBitReader",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMBitWriter",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMBitstreamReader",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMCFGuard",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMCGData",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMCodeGen",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMCodeGenTypes",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMCore",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMCoroutines",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDebugInfoBTF",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDebugInfoCodeView",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDebugInfoDWARF",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDebugInfoDWARFLowLevel",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDebugInfoGSYM",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDebugInfoMSF",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDebugInfoPDB",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMDemangle",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMExecutionEngine",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMFrontendAtomic",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMFrontendDirective",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMFrontendHLSL",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMFrontendOffloading",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMFrontendOpenMP",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMGlobalISel",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMHipStdPar",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMIRPrinter",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMIRReader",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMInstCombine",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMInstrumentation",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMLinker",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMMC",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMMCDisassembler",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMMCJIT",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMMCParser",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMObjCARCOpts",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMObject",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMObjectYAML",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMOption",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMOrcShared",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMOrcTargetProcess",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMPasses",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMProfileData",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMRISCVCodeGen",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMRISCVDesc",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMRISCVDisassembler",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMRISCVInfo",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMRemarks",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMRuntimeDyld",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMSandboxIR",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMScalarOpts",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMSelectionDAG",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMSupport",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMSymbolize",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMTarget",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMTargetParser",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMTextAPI",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMTransformUtils",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMVectorize",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMX86CodeGen",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMX86Desc",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMX86Disassembler",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMX86Info",
+    visibility = _VISIBILITY,
+)
+
+llvm_host_library(
+    name = "LLVMipo",
+    visibility = _VISIBILITY,
+)

@@ -1,0 +1,7 @@
+Name: gigaboot
+URL: https://fuchsia.googlesource.com/fuchsia
+Revision: HEAD
+Security Critical: yes
+
+License: BSD-2-Clause
+License File: LICENSE

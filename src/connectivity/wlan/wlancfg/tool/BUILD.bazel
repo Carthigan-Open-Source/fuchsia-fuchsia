@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_packaged_binary(
+    name = "donut_bin",
+    binary = "//src/connectivity/wlan/wlancfg/tool/cli:bin",
+    binary_name = "donut",
+)
+
+fx_package(
+    name = "donut",
+    resources = [":donut_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

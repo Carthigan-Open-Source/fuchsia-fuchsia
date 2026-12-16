@@ -1,0 +1,98 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "namespace",
+    srcs = ["namespace.cc"],
+    hdrs = ["namespace.h"],
+    deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "namespace-dfv1",
+    srcs = ["namespace-dfv1.cc"],
+    hdrs = ["namespace-dfv1.h"],
+    implementation_deps = ["//zircon/system/ulib/fbl"],
+    deps = [
+        ":namespace",
+        "//src/lib/ddk",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "namespace-dfv1-tests-bin",
+    srcs = ["namespace-dfv1-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":namespace-dfv1",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//src/devices/testing/mock-ddk",
+        "//src/graphics/display/lib/driver-framework-migration-utils/namespace/testing:test.display.namespace_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "namespace-dfv1-tests",
+    unit_tests = [":namespace-dfv1-tests-bin"],
+)
+
+fx_cc_library(
+    name = "namespace-dfv2",
+    srcs = ["namespace-dfv2.cc"],
+    hdrs = ["namespace-dfv2.h"],
+    implementation_deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fdio",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+    ],
+    deps = [
+        ":namespace",
+        "//sdk/lib/driver/incoming/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "namespace-dfv2-tests-bin",
+    srcs = ["namespace-dfv2-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":namespace-dfv2",
+        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/graphics/display/lib/driver-framework-migration-utils/namespace/testing:test.display.namespace_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "namespace-dfv2-tests",
+    unit_tests = [":namespace-dfv2-tests-bin"],
+)

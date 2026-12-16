@@ -1,0 +1,112 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtio_pmem-dml",
+    component_name = "virtio_pmem",
+    dml = "meta/virtio-pmem.dml",
+    driver_name = "virtio-pmem",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "virtio_pmem_bind",
+    bind_output = "virtio-pmem.bindbc",
+    dml = ":virtio_pmem-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+fx_cc_library(
+    name = "pmem_lib",
+    srcs = ["pmem.cc"],
+    hdrs = [
+        "pmem.h",
+        "virtio/pmem.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.virtio.pmem:fuchsia.hardware.virtio.pmem_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/public",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "driver",
+    srcs = ["pmem_driver.cc"],
+    output_name = "virtio_pmem",
+    deps = [
+        ":pmem_lib",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    ],
+)
+
+driver_component(
+    name = "component",
+    component_name = "virtio_pmem",
+    dml = ":virtio_pmem-dml",
+    visibility = ["//src/devices/misc:__pkg__"],
+    deps = [
+        ":driver",
+        ":virtio_pmem_bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in //boards/pkvm.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "package",
+    archive = "@gn_targets//src/devices/misc/drivers/virtio-pmem:package",
+    drivers = [
+        "meta/virtio_pmem.cm",
+    ],
+    visibility = ["//boards/pkvm:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "pmem_tests_bin",
+    srcs = ["pmem_tests.cc"],
+    gn_output_name = "pmem_tests",
+    deps = [
+        ":pmem_lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/fake-resource",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "pmem_tests",
+    unit_tests = [":pmem_tests_bin"],
+)

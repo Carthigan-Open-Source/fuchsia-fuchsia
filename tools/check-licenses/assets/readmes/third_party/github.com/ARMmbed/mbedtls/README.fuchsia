@@ -1,0 +1,9 @@
+Name: mbedtls
+URL: https://fuchsia.googlesource.com/third_party/github.com/ARMmbed/mbedtls/
+Upstream Git: https://github.com/Mbed-TLS/mbedtls
+Revision: 2a1d9332d55d1270084232e42df08fdb08129f1b
+Security Critical: yes
+
+License: Apache-2.0
+License File: LICENSE
+License File: apache-2.0.txt

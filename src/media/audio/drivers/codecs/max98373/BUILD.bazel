@@ -1,0 +1,133 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "max98373-dml",
+    dml = "meta/max98373.dml",
+    driver_name = "max98373",
+)
+
+driver_bind_bytecode(
+    name = "max98373-bind",
+    bind_output = "max98373.bindbc",
+    dml = ":max98373-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "max98373-driver",
+    srcs = [
+        "max98373.cc",
+        "max98373.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "max98373",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "max98373-component",
+    dml = ":max98373-dml",
+    deps = [
+        ":max98373-bind",
+        ":max98373-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "max98373",
+    archive = "@gn_targets//src/media/audio/drivers/codecs/max98373:package",
+    drivers = [
+        "meta/max98373.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "max98373-test",
+    srcs = [
+        "max98373.cc",
+        "max98373.h",
+        "max98373-test.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
+        "//src/devices/lib/acpi",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "max98373-test-component",
+    binary = ":max98373-test",
+    component_name = "max98373-test",
+)
+
+fx_package(
+    name = "max98373-test-package",
+    package_name = "max98373-test",
+    test_components = [":max98373-test-component"],
+)
+
+fx_test(
+    name = "max98373-test-package_test",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    package = ":max98373-test-package",
+    parallel = 4,
+)

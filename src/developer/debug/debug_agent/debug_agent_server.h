@@ -1,0 +1,127 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUG_AGENT_SERVER_H_
+#define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUG_AGENT_SERVER_H_
+
+#include <fidl/fuchsia.debugger/cpp/fidl.h>
+#include <lib/zx/socket.h>
+
+#include <atomic>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <vector>
+
+#include "src/developer/debug/debug_agent/debug_agent_observer.h"
+#include "src/developer/debug/ipc/protocol.h"
+#include "src/developer/debug/shared/result.h"
+#include "src/developer/debug/shared/status.h"
+#include "src/lib/fxl/memory/weak_ptr.h"
+
+namespace debug_agent {
+
+class DebugAgent;
+class ProcessHandle;
+
+class DebugAgentServer : public fidl::Server<fuchsia_debugger::DebugAgent>,
+                         public DebugAgentObserver {
+ public:
+  static DebugAgentServer* BindServer(async_dispatcher_t* dispatcher,
+                                      fidl::ServerEnd<fuchsia_debugger::DebugAgent> server_end,
+                                      fxl::WeakPtr<DebugAgent> debug_agent);
+
+  DebugAgentServer(fxl::WeakPtr<DebugAgent> agent, async_dispatcher_t* dispatcher);
+  ~DebugAgentServer() override;
+
+  // fidl::Server<fuchsia_debugger::DebugAgent> implementation.
+  void GetAttachedProcesses(GetAttachedProcessesRequest& request,
+                            GetAttachedProcessesCompleter::Sync& completer) override;
+  void Connect(ConnectRequest& request, ConnectCompleter::Sync& completer) override;
+  void AttachTo(AttachToRequest& request, AttachToCompleter::Sync& completer) override;
+  void GetProcessInfo(GetProcessInfoRequest& request,
+                      GetProcessInfoCompleter::Sync& completer) override;
+  void GetMinidumps(GetMinidumpsRequest& request, GetMinidumpsCompleter::Sync& completer) override;
+  void Dump(DumpRequest& request, DumpCompleter::Sync& completer) override;
+
+  void OnUnboundFn(DebugAgentServer* impl, fidl::UnbindInfo info,
+                   fidl::ServerEnd<fuchsia_debugger::DebugAgent> server_end);
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_debugger::DebugAgent> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override;
+
+  // DebugAgentObserver implementation. For right now we only care about process starting
+  // and exception notifications.
+  void OnNotification(const debug_ipc::NotifyProcessStarting& notify) override;
+  void OnNotification(const debug_ipc::NotifyException& notify) override;
+  void OnNotification(const debug_ipc::NotifyComponentStarting& notify) override;
+  void OnNotification(const debug_ipc::NotifyFilterCreated& notify) override;
+
+ private:
+  // The test fixture is a friend so that we can access the private methods that are doing all the
+  // work directly without having to mock out the FIDL primitives.
+  friend class DebugAgentServerTest;
+
+  using AddFilterResult =
+      debug::Result<debug_ipc::UpdateFilterReply, fuchsia_debugger::FilterError>;
+
+  // Convert |fidl_filter| to a debug_ipc equivalent, then add that to DebugAgent's set of filters.
+  AddFilterResult AddFilter(const fuchsia_debugger::Filter& fidl_filter);
+  // Adds |filter| to our list of known filters.
+  void AddDebugIpcFilter(const debug_ipc::Filter& filter);
+  // Synchronizes our internal list of filters with the DebugAgent.
+  debug_ipc::UpdateFilterReply SynchronizeDebugIpcFilters();
+
+  // Attempt to attach to all given FilterMatches, some may fail, which is not reported as an error.
+  // If any of the FilterMatch identifiers does not correspond to one of our filters, take no
+  // action. The number of successful attaches is returned.
+  uint32_t AttachToFilterMatches(const std::vector<debug_ipc::FilterMatch>& filter_matches) const;
+  debug::Status AttachWithConfig(zx_koid_t koid, const debug_ipc::AttachConfig& config) const;
+
+  using GetMatchingProcessesResult =
+      debug::Result<std::vector<std::unique_ptr<ProcessHandle>>, fuchsia_debugger::FilterError>;
+
+  // Returns owned ProcessHandles for attached processes and processes under attached jobs that
+  // match |filter|, or all such processes if |filter| is omitted. This does not mutate
+  // DebugAgent's filters or attachment state.
+  GetMatchingProcessesResult GetMatchingProcesses(
+      std::optional<fuchsia_debugger::Filter> filter) const;
+
+  // Dump support ----------------------------------------------------------------------------
+  //
+  // Dump resolves the target and duplicates its kernel handle on the message loop thread, then
+  // runs StreamZxdump on a worker thread so the message loop stays responsive to root-job
+  // exceptions, component events, and other FIDL requests while a large dump streams.
+
+  struct DumpWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  // Resolves |target| (a koid or a component filter) to a single process or job koid.
+  zx::result<zx_koid_t> ResolveDumpTargetKoid(const fuchsia_debugger::DumpTarget& target) const;
+
+  // Finds the task for |koid| and starts StreamZxdump on a worker thread. The worker thread
+  // replies to |completer| once streaming finishes.
+  void StartDumpForKoid(zx_koid_t koid, zx::socket socket, DumpCompleter::Async completer);
+
+  // Joins and clears |dump_worker_| if the previous dump thread has finished.
+  void ReapFinishedDumpWorker();
+
+  // -------------------------------------------------------------------------------------------
+
+  std::map<debug_ipc::Filter::Identifier, debug_ipc::Filter> filters_;
+
+  std::optional<fidl::ServerBindingRef<fuchsia_debugger::DebugAgent>> binding_ref_;
+
+  fxl::WeakPtr<DebugAgent> debug_agent_;
+  async_dispatcher_t* dispatcher_;
+  std::optional<DumpWorker> dump_worker_;
+
+  // Must be the last member.
+  fxl::WeakPtrFactory<DebugAgentServer> weak_factory_{this};
+};
+
+}  // namespace debug_agent
+
+#endif  // SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUG_AGENT_SERVER_H_

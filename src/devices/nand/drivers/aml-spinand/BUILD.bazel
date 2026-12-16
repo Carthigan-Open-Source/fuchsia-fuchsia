@@ -1,0 +1,75 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-spinand-dml",
+    dml = "meta/aml-spinand.dml",
+    driver_name = "aml-spinand",
+)
+
+driver_bind_bytecode(
+    name = "aml-spinand-bind",
+    bind_output = "aml-spinand.bindbc",
+    dml = ":aml-spinand-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-spifc.cc",
+        "aml-spinand.cc",
+    ],
+    hdrs = [
+        "aml-spifc.h",
+        "aml-spinand.h",
+        "flash-chips.h",
+        "spi-op.h",
+        "spifc-regs.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.rawnand:fuchsia.hardware.rawnand_banjo_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-spinand-driver",
+    output_name = "aml-spinand",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver",
+    ],
+)
+
+driver_component(
+    name = "aml-spinand",
+    dml = ":aml-spinand-dml",
+    visibility = ["//src/devices/nand:__pkg__"],
+    deps = [
+        ":aml-spinand-bind",
+        ":aml-spinand-driver",
+    ],
+)

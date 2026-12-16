@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Keep manually synchronized with BUILD.gn.
+
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = [":license"])
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-3-Clause"],
+    license_text = "src/COPYING",
+    package_name = "glog",
+)
+
+# LINT.IfChange
+fx_cc_library(
+    name = "glog",
+    srcs = [
+        "src/src/base/commandlineflags.h",
+        "src/src/base/googleinit.h",
+        "src/src/base/mutex.h",
+        "src/src/config.h",
+        "src/src/demangle.cc",
+        "src/src/demangle.h",
+        "src/src/logging.cc",
+        "src/src/raw_logging.cc",
+        "src/src/signalhandler.cc",
+        "src/src/stacktrace.h",
+        "src/src/stacktrace_generic-inl.h",
+        "src/src/stacktrace_libunwind-inl.h",
+        "src/src/stacktrace_powerpc-inl.h",
+        "src/src/stacktrace_x86-inl.h",
+        "src/src/stacktrace_x86_64-inl.h",
+        "src/src/symbolize.cc",
+        "src/src/symbolize.h",
+        "src/src/utilities.cc",
+        "src/src/utilities.h",
+        "src/src/vlog_is_on.cc",
+    ],
+    hdrs = [
+        "src/src/glog/log_severity.h",
+        "src/src/glog/logging.h",
+        "src/src/glog/raw_logging.h",
+        "src/src/glog/stl_logging.h",
+        "src/src/glog/vlog_is_on.h",
+    ],
+    copts = [
+        "-Wno-conversion",
+        "-Wno-extra-semi",
+    ],
+    cxxopts = select({
+        "@platforms//os:linux": ["-Wno-sign-compare"],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        "//third_party/gflags",
+    ],
+    includes = ["src/src"],
+    local_defines = select({
+        "@platforms//os:linux": ["HAVE_SYSCALL_H"],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "@cobalt//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

@@ -1,0 +1,14 @@
+ffx/trace.golden
+ffx/trace/dump.golden
+ffx/trace/dump/category-stats.golden
+ffx/trace/dump/check.golden
+ffx/trace/dump/data.golden
+ffx/trace/dump/fidl.golden
+ffx/trace/list-categories.golden
+ffx/trace/list-category-groups.golden
+ffx/trace/list-providers.golden
+ffx/trace/start.golden
+ffx/trace/status.golden
+ffx/trace/stop.golden
+ffx/trace/symbolize.golden
+ffx/trace/upload.golden

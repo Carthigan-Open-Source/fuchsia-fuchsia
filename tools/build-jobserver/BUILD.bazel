@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "build_jobserver_tests",
+    srcs = [
+        "jobserver.py",
+        "jobserver_test.py",
+    ],
+    main = "jobserver_test.py",
+    target_compatible_with = ["@platforms//os:linux"],
+)

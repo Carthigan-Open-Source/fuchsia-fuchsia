@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Engineering-only wire contract for the driver-lab driver. Local to the
+# driver for now; graduates to an internal-category SDK library once the
+# contract stabilizes.
+fidl_library(
+    name = "fuchsia.driver.lab",
+    srcs = ["driver_lab.fidl"],
+    visibility = [
+        "//src/devices/driver-lab:__pkg__",
+        "//tools/driver-lab:__pkg__",
+    ],
+)

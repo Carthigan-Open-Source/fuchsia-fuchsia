@@ -1,0 +1,70 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_source_library_zx(
+    name = "pci",
+    srcs = [
+        "pio.cc",
+        "root_host.cc",
+    ],
+    hdrs = [
+        "include/lib/pci/pciroot.h",
+        "include/lib/pci/pio.h",
+        "include/lib/pci/root_host.h",
+    ],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    includes = ["include"],
+    visibility = [
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/graphics:__subpackages__",
+        "//zircon/system/ulib/acpica:__pkg__",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/region-alloc",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "pci-roothost",
+    srcs = [
+        "pciroot-test.cc",
+        "root_host-test.cc",
+    ],
+    deps = [
+        ":pci",
+        "//sdk/banjo/fuchsia.hardware.pciroot:fuchsia.hardware.pciroot_banjo_cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/testing/fake-msi",
+        "//src/devices/testing/fake-resource",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/region-alloc",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "pci-roothost-test",
+    unit_tests = [":pci-roothost"],
+)

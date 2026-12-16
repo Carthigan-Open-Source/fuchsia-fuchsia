@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/rust/rustc_test.gni")
+
+rustc_test("bin") {
+  name = "usb_adb_integration_test"
+  edition = "2024"
+  source_root = "src/main.rs"
+  sources = [
+    "src/fakes.rs",
+    "src/main.rs",
+  ]
+  deps = [
+    "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+    "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
+    "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_rust",
+    "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
+    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+    "//sdk/lib/driver_test_realm/realm_builder/rust",
+    "//sdk/rust/zx",
+    "//src/developer/adb/testing/fidl:fuchsia.testing.adb_rust",
+    "//src/developer/adb/testing/usb-adb-testing",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-component-test",
+    "//src/lib/fuchsia-fs",
+    "//src/sys/lib/cm_rust",
+    "//src/sys/pkg/testing/mock-reboot",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:tempfile",
+  ]
+}
+
+fuchsia_test_component("usb-adb-integration-test-component") {
+  component_name = "usb-adb-integration-test"
+  manifest = "meta/usb-adb-integration-test.cml"
+  deps = [ ":bin" ]
+}
+
+fuchsia_test_package("usb-adb-integration-test") {
+  test_components = [ ":usb-adb-integration-test-component" ]
+  deps = [
+    "//src/developer/adb/bin/adb:adb-component",
+    "//src/developer/adb/bin/adb-file-sync:adb-file-sync-component",
+    "//src/developer/adb/bin/adb-reboot:adb-reboot-component",
+    "//src/developer/adb/bin/adb-shell:adb-shell-component",
+    "//src/developer/adb/testing/usb-adb-testing:package_deps",
+  ]
+  test_specs = {
+    log_settings = {
+      # The host-side ADB client and the USB stack log errors when the device
+      # disconnects from the bus during an adb reset.
+      max_severity = "ERROR"
+    }
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":usb-adb-integration-test" ]
+}

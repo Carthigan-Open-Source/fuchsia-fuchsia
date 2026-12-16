@@ -1,0 +1,100 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "iouring",
+    srcs = [
+        "io_uring.rs",
+        "lib.rs",
+        "syscalls.rs",
+    ],
+    crate_name = "starnix_modules_iouring",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/kernel/syscall_loop:__pkg__"],
+    deps = [
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/kernel_mapped_vmo",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_syscalls",
+        "//src/starnix/lib/starnix_types",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:static_assertions",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "iouring_test",
+    crate = ":iouring",
+    crate_name = "starnix_modules_iouring_lib_test",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "iouring_test_packaged_bin",
+    testonly = True,
+    binary = ":iouring_test",
+    binary_name = "starnix_modules_iouring_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix-iouring-tests-manifest",
+    testonly = True,
+    component_name = "starnix-iouring-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_iouring_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix-iouring-tests-component",
+    compiled_manifest = ":starnix-iouring-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":iouring_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+    ],
+)
+
+fx_package(
+    name = "starnix-iouring-tests-package",
+    package_name = "starnix-iouring-tests",
+    test_components = [":starnix-iouring-tests-component"],
+)
+
+fx_test(
+    name = "starnix-iouring-tests",
+    package = ":starnix-iouring-tests-package",
+)

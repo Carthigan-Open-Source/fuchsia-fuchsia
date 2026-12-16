@@ -1,0 +1,111 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "nelson-brownout-protection-dml",
+    dml = "meta/nelson-brownout-protection.dml",
+    driver_name = "nelson-brownout-protection",
+)
+
+driver_bind_bytecode(
+    name = "nelson-brownout-protection-bind",
+    dml = ":nelson-brownout-protection-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "nelson-brownout-protection-driver",
+    srcs = [
+        "nelson-brownout-protection.cc",
+        "nelson-brownout-protection.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    output_name = "nelson-brownout-protection",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.sensor:fuchsia.hardware.power.sensor_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "nelson-brownout-protection-component",
+    component_name = "nelson-brownout-protection",
+    dml = ":nelson-brownout-protection-dml",
+    visibility = ["//src/devices/power:__pkg__"],
+    deps = [
+        ":nelson-brownout-protection-bind",
+        ":nelson-brownout-protection-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "nelson-brownout-protection",
+    archive = "@gn_targets//src/devices/power/drivers/nelson-brownout-protection:package",
+    drivers = [
+        "meta/nelson-brownout-protection.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "nelson-brownout-protection-test-bin",
+    srcs = [
+        "nelson-brownout-protection.cc",
+        "nelson-brownout-protection.h",
+        "nelson-brownout-protection-test.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    gn_output_name = "nelson-brownout-protection-test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.sensor:fuchsia.hardware.power.sensor_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "nelson-brownout-protection-test",
+    unit_tests = [":nelson-brownout-protection-test-bin"],
+)

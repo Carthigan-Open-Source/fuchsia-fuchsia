@@ -1,0 +1,240 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "optee-dml",
+    dml = "meta/optee.dml",
+    driver_name = "optee",
+)
+
+driver_bind_bytecode(
+    name = "optee-bind",
+    bind_output = "optee.bindbc",
+    dml = ":optee-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "tee_smc",
+    hdrs = ["tee-smc.h"],
+    visibility = ["//src/graphics/drivers/aml-gpu:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "optee_lib",
+    srcs = [
+        "optee-client.cc",
+        "optee-controller.cc",
+        "optee-message.cc",
+        "optee-util.cc",
+        "shared-memory.cc",
+    ],
+    hdrs = [
+        "optee-client.h",
+        "optee-controller.h",
+        "optee-message.h",
+        "optee-rpmb.h",
+        "optee-smc.h",
+        "optee-util.h",
+        "shared-memory.h",
+    ],
+    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+    # rather than builders.
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    includes = ["."],
+    public_configs = [":include"],
+    deps = [
+        ":tee_smc",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//sdk/fidl/fuchsia.tee.manager:fuchsia.tee.manager_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fidl",
+        "//sdk/lib/fit-promise",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+        "//src/security/lib/tee/tee-client-api:tee-client-api-headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/region-alloc",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "optee-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "optee",
+    deps = [":optee_lib"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "optee",
+    component_name = "optee",
+    dml = ":optee-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/devices/tee:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":optee-bind",
+        ":optee-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "optee-message-test-bin",
+    srcs = ["test/optee-message-test.cc"],
+    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+    # rather than builders.
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    gn_output_name = "optee-message-test",
+    deps = [
+        ":optee_lib",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "optee-controller-test-bin",
+    srcs = ["test/optee-controller-test.cc"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    gn_output_name = "optee-controller-test",
+    deps = [
+        ":optee_lib",
+        ":tee_smc",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/fake-resource/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_env",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/security/lib/tee/tee-client-api:tee-client-api-headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "optee-client-test-bin",
+    srcs = ["test/optee-client-test.cc"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    gn_output_name = "optee-client-test",
+    deps = [
+        ":optee_lib",
+        ":tee_smc",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//sdk/fidl/fuchsia.tee.manager:fuchsia.tee.manager_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/fake-resource",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/security/lib/tee/tee-client-api:tee-client-api-headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "optee-uuid-test-bin",
+    srcs = ["test/optee-uuid-test.cc"],
+    gn_output_name = "optee-uuid-test",
+    deps = [
+        ":optee_lib",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "optee-client-test",
+    binary = ":optee-client-test-bin",
+)
+
+fx_unittest_component(
+    name = "optee-controller-test",
+    binary = ":optee-controller-test-bin",
+)
+
+fx_unittest_component(
+    name = "optee-message-test",
+    binary = ":optee-message-test-bin",
+)
+
+fx_unittest_component(
+    name = "optee-uuid-test",
+    binary = ":optee-uuid-test-bin",
+)
+
+fx_package(
+    name = "optee-unittest_pkg",
+    package_name = "optee-unittest",
+    test_components = [
+        ":optee-client-test",
+        ":optee-controller-test",
+        ":optee-message-test",
+        ":optee-uuid-test",
+    ],
+)
+
+fx_test(
+    name = "optee-unittest",
+    max_log_severity = "ERROR",
+    package = ":optee-unittest_pkg",
+)

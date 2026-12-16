@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "range",
+    srcs = ["range.cc"],
+    hdrs = [
+        "interval-tree.h",
+        "range.h",
+    ],
+    visibility = [
+        "//src/storage/bin/fvm:__pkg__",
+        "//src/storage/fvm:__pkg__",
+        "//src/storage/gpt:__pkg__",
+        "//src/storage/lib:__subpackages__",
+        "//src/storage/minfs:__pkg__",
+    ],
+    deps = [
+        # Needed on host for <zircon/assert.h> and __zx_panic(); in GN,
+        # //zircon/system/public provides a legacy symlink to zircon/assert.h.
+        "//sdk/lib/zircon-assert",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
+    alwayslink = True,
+)

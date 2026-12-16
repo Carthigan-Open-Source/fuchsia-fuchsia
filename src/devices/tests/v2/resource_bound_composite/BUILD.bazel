@@ -1,0 +1,194 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.resourceboundcomposite.test",
+    testonly = True,
+    srcs = ["resourceboundcomposite.test.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+bind_library(
+    name = "fuchsia.resourceboundcompositebind.test",
+    src = "resourceboundcomposite.test.bind",
+)
+
+dml_outputs(
+    name = "root-dml",
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "root_bind",
+    bind_output = "root.bindbc",
+    dml = ":root-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "root_driver",
+    testonly = True,
+    srcs = ["root_driver.cc"],
+    output_name = "resourceboundcomposite_root",
+    deps = [
+        ":fuchsia.resourceboundcomposite.test_cpp",
+        ":fuchsia.resourceboundcompositebind.test_cpp",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "root",
+    testonly = True,
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":root_bind",
+        ":root_driver",
+    ],
+)
+
+dml_outputs(
+    name = "leaf-dml",
+    dml = "meta/leaf.dml",
+    driver_name = "leaf",
+)
+
+driver_bind_bytecode(
+    name = "leaf_bind",
+    bind_output = "leaf.bindbc",
+    dml = ":leaf-dml",
+    deps = [
+        ":fuchsia.resourceboundcompositebind.test",
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+cc_driver(
+    name = "leaf_driver",
+    testonly = True,
+    srcs = ["leaf_driver.cc"],
+    output_name = "resourceboundcomposite_leaf",
+    deps = [
+        ":fuchsia.resourceboundcomposite.test_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "leaf",
+    testonly = True,
+    dml = ":leaf-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":leaf_bind",
+        ":leaf_driver",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    crate_name = "resourceboundcomposite_test_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.resourceboundcomposite.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test:lib",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "resourceboundcomposite_test_bin",
+)
+
+fx_component_manifest(
+    name = "test_root_manifest",
+    testonly = True,
+    component_name = "test_root",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test_root.cml",
+)
+
+fx_test_component(
+    name = "test_root",
+    compiled_manifest = ":test_root_manifest",
+    test_type = "ctf",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "resourceboundcomposite_test_pkg",
+    testonly = True,
+    components = [
+        ":leaf",
+        ":root",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":test_root"],
+)
+
+fx_test(
+    name = "resourceboundcomposite_test",
+    package = ":resourceboundcomposite_test_pkg",
+)

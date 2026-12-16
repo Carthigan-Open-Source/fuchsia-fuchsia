@@ -1,0 +1,64 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "syslog/client.shard.cml" ],
+    program: {
+        runner: "elf",
+        binary: "bin/critical-services",
+    },
+    capabilities: [
+        { protocol: "fuchsia.power.button.Monitor" },
+    ],
+    use: [
+        {
+            directory: "input",
+            rights: [ "r*" ],
+            path: "/input",
+        },
+        {
+            protocol: [
+                "fuchsia.boot.WriteOnlyLog",
+                "fuchsia.exception.Handler",
+                "fuchsia.hardware.power.statecontrol.Admin",
+                "fuchsia.kernel.RootJob",
+            ],
+        },
+        {
+            // The storage stall watchdog's dump includes the log tail and storage Inspect data.
+            protocol: "fuchsia.diagnostics.ArchiveAccessor",
+            availability: "optional",
+        },
+        {
+            // The storage stall watchdog probes drivers via RunHealthCheck before snapshotting.
+            protocol: "fuchsia.driver.development.Manager",
+            availability: "optional",
+        },
+        {
+            config: "fuchsia.diagnostics.ExceptionHandlerAvailable",
+            key: "exception_handler_available",
+            type: "bool",
+        },
+        {
+            config: "fuchsia.diagnostics.StorageStallWatchdogEnabled",
+            key: "storage_stall_watchdog_enabled",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
+            // Test-only delay (in seconds) after which storage-watchdog simulates a stall; 0 disables it.
+            config: "fuchsia.diagnostics.StorageStallWatchdogSimulateStallSecs",
+            key: "storage_stall_watchdog_simulate_stall_secs",
+            type: "uint64",
+            availability: "optional",
+            default: 0,
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.power.button.Monitor",
+            from: "self",
+        },
+    ],
+}

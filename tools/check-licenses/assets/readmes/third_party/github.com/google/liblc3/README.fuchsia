@@ -1,0 +1,7 @@
+Name: github.com google liblc3
+URL: https://fuchsia.googlesource.com/third_party/github.com/google/liblc3
+Revision: 3d769309ffacb3c18b4a0bdd6b46544eb26bbfb2
+Security Critical: yes
+
+License: Apache-2.0
+License File: src/LICENSE

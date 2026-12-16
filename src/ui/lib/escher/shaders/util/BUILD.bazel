@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+_SHADER_UTILS_DEPS = [
+    "//sdk/lib/fit",
+    "//sdk/lib/syslog/cpp",
+    "//src/ui/lib/escher:hack_filesystem",
+    "//src/ui/lib/escher:shader_variant_args",
+]
+
+# Shader utilities with runtime GLSL compilation support.
+fx_cc_library(
+    name = "shader_utils_with_glslang",
+    srcs = ["spirv_file_util.cc"],
+    hdrs = ["spirv_file_util.h"],
+    # TODO(https://fxbug.dev/570694755): In GN, ESCHER_USE_RUNTIME_GLSL=1 is
+    # provided by //src/ui/lib/escher:use_runtime_glsl_config in public_configs.
+    # @bazel2gn:skip
+    defines = ["ESCHER_USE_RUNTIME_GLSL=1"],
+    public_configs = ["//src/ui/lib/escher:use_runtime_glsl_config"],
+    visibility = ["//src/ui/lib/escher:__pkg__"],
+    deps = _SHADER_UTILS_DEPS + ["//third_party/shaderc:libshaderc"],
+    alwayslink = True,
+)
+
+# Shader utilities without runtime GLSL compilation support.
+fx_cc_library(
+    name = "shader_utils_no_glslang",
+    srcs = ["spirv_file_util.cc"],
+    hdrs = ["spirv_file_util.h"],
+    visibility = ["//src/ui/lib/escher:__pkg__"],
+    deps = _SHADER_UTILS_DEPS,
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "shader_utils",
+    visibility = ["//src/ui/tools/paper_shader_compiler:__pkg__"],
+    deps = [":shader_utils_with_glslang"],
+    alwayslink = True,
+)

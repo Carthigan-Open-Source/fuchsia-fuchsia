@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "memory_pinning",
+    srcs = [
+        "src/lib.rs",
+        "src/shadow_process.rs",
+    ],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    test_deps = [
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+    visibility = ["//src/starnix/kernel/core:__pkg__"],
+    with_unit_tests = True,
+    deps = [
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_uapi",
+    ],
+)
+
+fx_packaged_binary(
+    name = "memory_pinning_lib_test_packaged_bin",
+    testonly = True,
+    binary = ":memory_pinning_test",
+    binary_name = "memory_pinning_lib_test",
+)
+
+fx_component_manifest(
+    name = "memory_pinning_tests-manifest",
+    testonly = True,
+    component_name = "memory_pinning_tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/memory_pinning_tests.cml",
+)
+
+fx_test_component(
+    name = "memory_pinning_tests-component",
+    compiled_manifest = ":memory_pinning_tests-manifest",
+    # Runs in the Starnix test realm, which provides the
+    # `starnix_unit_test_runner` used by `unit_test.shard.cml`.
+    test_type = "starnix",
+    deps = [":memory_pinning_lib_test_packaged_bin"],
+)
+
+fx_package(
+    name = "memory_pinning_tests-package",
+    package_name = "memory_pinning_tests",
+    test_components = [":memory_pinning_tests-component"],
+)
+
+fx_test(
+    name = "memory_pinning_tests",
+    package = ":memory_pinning_tests-package",
+)

@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "buffers",
+    srcs = [
+        "buffer_collection.cc",
+        "util.cc",
+    ],
+    hdrs = [
+        "buffer_collection.h",
+        "util.h",
+    ],
+    visibility = ["//src/ui/scenic/lib/flatland:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/scenic/lib/allocation",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

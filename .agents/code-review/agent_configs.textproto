@@ -1,0 +1,717 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Gerrit CL Review Agent configuration exposing Fuchsia in-tree skills via the
+# Code Review Agent Configuration Service (CRACS).
+#
+# Skills referenced without a "/" resolve under //.agents/skills/<name>/SKILL.md.
+# Skills containing a "/" resolve relative to the fuchsia repository root.
+#
+# Only the top-level default orchestrator entry ("fuchsia-code-review-agent")
+# carries the "code-review-agent" tag; the Gerrit CL Review Agent queries that
+# tag to load the gerrit_reviewer swarm, whose crcs_reviewer subagent then
+# queries untagged subsystem skills with automatic: true. On-demand entries
+# set automatic: false and omit "code-review-agent" so they run only when
+# manually triggered.
+
+# Default multi-perspective review agent for fuchsia CLs. Mirrors the
+# "turquoise-code-review-agent" entry in vendor/google; ids
+# must be unique across all repositories on a host (turquoise-internal serves
+# both fuchsia and vendor/google).
+configs: {
+  id: "fuchsia-code-review-agent"
+  display_name: "Code Review Agent"
+  description: "Default multi-perspective review agent for fuchsia."
+  tags: "code-review-agent"
+  # Use the baseline gerrit_reviewer subagent bundled with CRACS. Because this
+  # entry lists no skills, CRACS also attaches the default review skill; the
+  # subsystem skill entries below still apply to matching files.
+  use_default_subagents: true
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*"
+  }
+}
+
+configs: {
+  id: "fuchsia-rust-best-practices"
+  display_name: "Fuchsia Rust Best Practices"
+  description: "Fuchsia Rust coding conventions, edition 2024 rules, and official Rust rubric."
+  automatic: true
+  skills: "rust_best_practices"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.rs"
+  }
+}
+
+configs: {
+  id: "fuchsia-cpp-guidelines"
+  display_name: "Fuchsia C++ Guidelines"
+  description: "Fuchsia C++ safety, lifetime/nullability, concurrency, and Zircon container guidelines."
+  automatic: true
+  skills: "fuchsia-cpp-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.(c|cc|cpp|h|hpp)"
+  }
+}
+
+# TODO(https://fxbug.dev/595624787): Re-add `fuchsia-python-best-practices`
+# once review severity and exceptions separate blocking defects from
+# authoring-only style preferences.
+
+configs: {
+  id: "fuchsia-rust-driver-best-practices"
+  display_name: "Fuchsia Rust Driver Best Practices"
+  description: "Idiomatic patterns and standard libraries for Rust DFv2 drivers."
+  automatic: true
+  skills: "src/devices/skills/rust_driver_best_practices"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: "(.*/)?drivers/.*\\.rs"
+  }
+}
+
+configs: {
+  id: "fuchsia-driver-bind-devicetree"
+  display_name: "Fuchsia Driver Bind & Devicetree"
+  description: "Driver .bind rules and devicetree node bindings."
+  automatic: true
+  skills: "src/devices/skills/driver_bind_devicetree"
+  skills: "src/devices/skills/driver_bind_find_instance_name"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.bind"
+    path_regex: ".*\\.dtsi?(\\.S)?"
+  }
+}
+
+configs: {
+  id: "fuchsia-devicetree-schema"
+  display_name: "Fuchsia Devicetree Schema"
+  description: "Devicetree binding schema YAML files and devicetree source conventions."
+  automatic: true
+  skills: "src/devices/skills/devicetree_schema"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: "(.*/)?[^/]*devicetree[^/]*/.*\\.yaml"
+    path_regex: ".*\\.dtsi?(\\.S)?"
+  }
+}
+
+configs: {
+  id: "fuchsia-driver-structure-and-suspend"
+  display_name: "Fuchsia Driver Structure & Suspend/Resume"
+  description: "DFv2 driver directory layout, manifest/build conventions, and suspend/resume integration."
+  automatic: true
+  skills: "src/devices/skills/driver_file_structure"
+  skills: "src/devices/skills/fuchsia-suspendable"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: "(.*/)?drivers/.*\\.(rs|cc|h|cml)"
+  }
+}
+
+configs: {
+  id: "fuchsia-driver-developer-tools"
+  display_name: "Fuchsia Driver Developer Tools"
+  description: "In-driver fuchsia.driver.debug/Debug protocol and explore CLI tool conventions for DFv2 drivers."
+  automatic: true
+  skills: "src/devices/skills/driver_developer_tools"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: "src/devices/.*\\.(cml|rs|cc|h)"
+  }
+}
+
+configs: {
+  id: "fuchsia-usb-guidelines"
+  display_name: "Fuchsia USB & ADB Guidelines"
+  description: "USB, USB-VSOCK, FFX-over-USB, Type-C/TCPC, PHY, ADB, FunctionFS, and USB/ADB E2E driver and transport guidelines."
+  automatic: true
+  skills: "src/devices/usb/.agents/skills/usb-guidelines"
+  skills: "src/developer/adb/.agents/skills/adb-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "(src|sdk)/(.*/)?(([^/]*[-_.])?(usb|adb)|fusb302|functionfs)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/(devices/block/drivers/ums-function|connectivity/ethernet/drivers/rndis-function)/.*\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/testing/end_to_end/honeydew/honeydew/(transports/(fastboot|ffx)/.*\\.(py|gn)|device_classes/(android_device|tests/functional_tests/test_android_device)\\.py)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "(.*/)?(([^/]*[-_.])?(usb|tcpc)|fusb302)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|cml|bind|dml|py|gn|gni|bazel|bzl)"
+  }
+  exclude_filters: {
+    path_regex: "(docs|tools|src/tests/end_to_end/power)/.*"
+    path_regex: "src/testing/end_to_end/honeydew/(honeydew/affordances/power|scripts)/.*"
+    path_regex: "(.*/)?\\.agents/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-usb-review-test-evidence"
+  display_name: "USB and ADB Commit Message Test Evidence"
+  description: "Checks USB, USB-VSOCK, FFX-over-USB, and ADB CL commit messages for on-device or remote E2E verification evidence."
+  automatic: true
+  skills: "src/devices/usb/.agents/skills/usb-review-test-evidence"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "(src|sdk)/(.*/)?(([^/]*[-_.])?(usb|adb)|fusb302|functionfs)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/(devices/block/drivers/ums-function|connectivity/ethernet/drivers/rndis-function)/.*\\.(c|cc|cpp|h|hpp|rs|fidl|cml|bind|dml|py|gn|gni|bazel|bzl)"
+    path_regex: "src/testing/end_to_end/honeydew/honeydew/(transports/fastboot/.*\\.(py|gn)|device_classes/(android_device|tests/functional_tests/test_android_device)\\.py)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "(.*/)?(([^/]*[-_.])?(usb|tcpc)|fusb302)[^/]*(/.*)?\\.(c|cc|cpp|h|hpp|rs|cml|bind|dml|py|gn|gni|bazel|bzl)"
+  }
+  exclude_filters: {
+    path_regex: "(docs|tools|sdk/banjo|src/tests/end_to_end/power|src/starnix/tests/syscalls)/.*"
+    path_regex: "src/testing/end_to_end/honeydew/(honeydew/affordances/power|scripts)/.*"
+    path_regex: "((sdk|src/(camera|connectivity|firmware|lib|media|testing|ui)|src/developer/(ffx|lib|remote-control)|src/developer/adb/(bin|drivers|testing)|src/devices/(block|power|serial)|src/devices/usb/(bin|drivers|lib|testing|usb-policy)|src/starnix/(modules|tools))/|(.*/)?(drivers|usb/(bin|lib))/)(.*/)?(test|fake[-_]device|test[_-][^/]+|.*[_-](test|unittest|tests)([_-](fixture|harness|helper))?)\\.(c|cc|cpp|h|hpp|rs)"
+    path_regex: "(.*/)?(tests/unit_tests/.*|(drivers|usb/lib)/.*/tests?/.*)|.*/src/tests(\\.rs|/.*)"
+    path_regex: "(src/(devices|developer|starnix)|(.*/)?(([^/]*[-_.])?(usb|tcpc)|fusb302)[^/]*)/(.*/)?testing/.*"
+    path_regex: "src/tests/end_to_end/usb/lib/([^/]*|testusb/.*|zero_function/.*)_test\\.py"
+    path_regex: "(.*/)?\\.agents/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-lacewing-e2e-tests"
+  display_name: "Fuchsia Lacewing E2E Test Guidelines"
+  description: "Hardware/driver E2E test layering, GN setup gating, FIDL capability discovery, sticky override cleanup, timeouts, deadlines, and cancellations in Lacewing end-to-end tests."
+  automatic: true
+  skills: "src/tests/end_to_end/.agents/skills/lacewing-hardware-e2e-tests"
+  skills: "src/testing/end_to_end/.agents/skills/lacewing-timeouts-deadlines-cancellations"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/(tests|testing)/end_to_end/.*\\.(py|gn|gni)"
+    path_regex: "src/connectivity/wlan/tests/.*\\.(py|gn|gni)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "(tests/end_to_end|testing/lacewing)/.*\\.(py|gn|gni)"
+  }
+}
+
+configs: {
+  id: "fuchsia-lacewing-framework-guidelines"
+  display_name: "Fuchsia Lacewing Framework Guidelines"
+  description: "Honeydew, gHoneydew, FuchsiaBaseTest, Mobly Driver, FuchsiaDevice Mobly controller, and python_mobly_test.gni/.bzl code placement (affordances, transports, device classes, auxiliary devices, and Mobly controllers), sync-by-default rules, and Honeydew conventions."
+  automatic: true
+  skills: "src/testing/end_to_end/.agents/skills/lacewing-framework-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/testing/end_to_end/.*\\.(py|gn|gni|bazel|bzl)"
+    path_regex: "build/python/python_mobly_test\\.gni"
+    path_regex: "build/bazel/rules/host_tests/python_mobly_test\\.bzl"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "testing/lacewing/.*\\.(py|gn|gni|bazel|bzl)"
+  }
+  exclude_filters: {
+    path_regex: "(.*/)?(functional_tests(/.*|\\.py)|examples/.*)"
+  }
+}
+
+configs: {
+  id: "fuchsia-lacewing-e2e-guidelines"
+  display_name: "Fuchsia Lacewing E2E Guidelines"
+  description: "Guidelines for authoring and reviewing Fuchsia end-to-end tests written with the Lacewing framework."
+  automatic: true
+  skills: "src/testing/end_to_end/.agents/skills/lacewing-e2e-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/tests/end_to_end/.*\\.(py|gn|gni|bazel|bzl)"
+    path_regex: "src/testing/end_to_end/(.*/)?(functional_tests\\.py|(functional_tests|examples)/.*\\.(py|gn|gni|bazel|bzl))"
+    path_regex: "src/connectivity/wlan/tests/.*\\.(py|gn|gni|bazel|bzl)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "tests/end_to_end/.*\\.(py|gn|gni|bazel|bzl)"
+    path_regex: "testing/lacewing/(.*/)?(functional_tests\\.py|(functional_tests|examples)/.*\\.(py|gn|gni|bazel|bzl))"
+  }
+}
+
+configs: {
+  id: "fuchsia-doc-style"
+  display_name: "Fuchsia Documentation Style"
+  description: "Official Fuchsia documentation style guide and Markdown formatting standards."
+  automatic: true
+  skills: "docs/skills/edit-fuchsia-doc"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: "docs/.*\\.md"
+    path_regex: "docs/.*\\.yaml"
+  }
+  exclude_filters: {
+    path_regex: "docs/skills/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-skills-and-workflows"
+  display_name: "Fuchsia Skills & Workflows Review"
+  description: "Authoring and code review rubric for Fuchsia and Turquoise SKILL.md skills, saved dynamic workflows, and .agents discovery configurations."
+  automatic: true
+  skills: "docs/skills/fuchsia-skills-and-workflows"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: "(.*/)?SKILL\\.md"
+    path_regex: "(.*/)?skills/.+/(references|scripts|assets|examples)/.*"
+    path_regex: "(.*/)?(\\.agents|_agents)/(skills|workflows|code-review)/.*"
+    path_regex: "(.*/)?(\\.agents|_agents)/(skills|workflows|plugins|agents|rules)\\.json"
+  }
+}
+
+configs: {
+  id: "fuchsia-bazel-guidelines"
+  display_name: "Fuchsia Bazel Guidelines"
+  description: "Fuchsia BUILD.bazel, target visibility, platform/SDK boundaries, wrapper rules, host constraints, and test discovery conventions."
+  automatic: true
+  skills: "build/bazel/.agents/skills/fuchsia-bazel-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.(bazel|bzl)"
+  }
+  exclude_filters: {
+    # TODO(https://fxbug.dev/585597432): Remove this exception after tuning.
+    path_regex: "build/bazel_sdk/.*"
+    # Vendored upstream repositories and sources.
+    path_regex: "third_party/bazel_vendor/.*"
+    path_regex: "third_party/bazel_registries/.*"
+    path_regex: "third_party/(rust_crates|golibs)/vendor/.*"
+    path_regex: "third_party/.*/src/.*"
+    # In-tree generated files that do not yet conform to the style guide.
+    # TODO(https://fxbug.dev/587131950): Clean up generated files and remove these exclusions.
+    path_regex: "third_party/rust_crates/(ask2patch|empty|forks|intree)/.*"
+    path_regex: "third_party/boringssl/BUILD\\.generated.*\\.bzl"
+  }
+}
+
+configs: {
+  id: "fuchsia-bzl-file-guidelines"
+  display_name: "Fuchsia .bzl File Guidelines"
+  description: "Fuchsia Starlark .bzl load visibility, private symbol naming, and file naming conventions."
+  automatic: true
+  skills: "build/bazel/.agents/skills/fuchsia-bzl-file-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.bzl"
+  }
+  exclude_filters: {
+    # TODO(https://fxbug.dev/585597432): Remove this exception after tuning.
+    path_regex: "build/bazel_sdk/.*"
+    # Vendored upstream repositories and sources.
+    path_regex: "third_party/bazel_vendor/.*"
+    path_regex: "third_party/bazel_registries/.*"
+    path_regex: "third_party/(rust_crates|golibs)/vendor/.*"
+    path_regex: "third_party/.*/src/.*"
+    # In-tree generated files that do not yet conform to the style guide.
+    # TODO(https://fxbug.dev/587131950): Clean up generated files and remove these exclusions.
+    path_regex: "third_party/rust_crates/(ask2patch|empty|forks|intree)/.*"
+    path_regex: "third_party/boringssl/BUILD\\.generated.*\\.bzl"
+  }
+}
+
+configs: {
+  id: "fuchsia-bazel-rules-and-macros-guidelines"
+  display_name: "Fuchsia Bazel Rules & Macros Guidelines"
+  description: "Starlark rules, symbolic and legacy macros, configurable select() attributes, depset/args performance, and .bzl conventions."
+  automatic: true
+  skills: "build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.bzl"
+  }
+  exclude_filters: {
+    # TODO(https://fxbug.dev/585597432): Remove this exception after tuning.
+    path_regex: "build/bazel_sdk/(bazel_rules_fuchsia|tests)/.*"
+    # Vendored upstream repositories and sources.
+    path_regex: "third_party/bazel_vendor/.*"
+    path_regex: "third_party/bazel_registries/.*"
+    path_regex: "third_party/(rust_crates|golibs)/vendor/.*"
+    path_regex: "third_party/.*/src/.*"
+    # In-tree generated files that do not yet conform to the style guide.
+    # TODO(https://fxbug.dev/587131950): Clean up generated files and remove these exclusions.
+    path_regex: "third_party/rust_crates/(ask2patch|empty|forks|intree)/.*"
+    path_regex: "third_party/boringssl/BUILD\\.generated.*\\.bzl"
+  }
+}
+
+configs: {
+  id: "fuchsia-bazel-sdk-guidelines"
+  display_name: "Fuchsia Bazel SDK Guidelines"
+  description: "Fuchsia Bazel SDK repository boundaries, @fuchsia_rules_common layering, and intentional SDK style exceptions."
+  automatic: true
+  skills: "build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "build/bazel_sdk/.*\\.(bazel|bzl|BUILD\\.template)"
+  }
+}
+
+configs: {
+  id: "fuchsia-bazel-build-flags"
+  display_name: "Fuchsia Bazel Build Flags"
+  description: "Porting GN config() and compiler_config() targets to Bazel build_flags()."
+  automatic: true
+  skills: "port-gn-config-to-bazel-build-flags"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "build/config/.*\\.(gn|gni|bazel|bzl)"
+    path_regex: "build/bazel/config/.*\\.bzl"
+    path_regex: "build/bazel_sdk/fuchsia_rules_common/build_flags/.*\\.bzl"
+  }
+}
+
+configs: {
+  id: "fuchsia-assembly-bundles"
+  display_name: "Fuchsia Assembly Input Bundles"
+  description: "Maintaining Assembly Input Bundle Bazel targets and GN inputs bridge."
+  automatic: true
+  skills: "build/assembly/skills/update-assembly-bundles"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "bundles/assembly/.*\\.(bazel|bzl|gn|gni)"
+  }
+}
+
+configs: {
+  id: "fuchsia-assembly-config-schema-review"
+  display_name: "Fuchsia Assembly Config Schema Review"
+  description: "Product Assembly config_schema data modeling, serde defaults, WalkPaths, doc-comments, OOT compatibility, and testing rubric."
+  automatic: true
+  skills: "src/lib/assembly/.agents/skills/assembly-config-schema-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/lib/assembly/config_schema/.*\\.rs"
+  }
+}
+
+configs: {
+  id: "fuchsia-assembly-platform-config-review"
+  display_name: "Fuchsia Assembly Platform Configuration Review"
+  description: "Product Assembly platform_configuration subsystem ownership, boundaries, AIB/capability choices, gating, readability, and testing rubric."
+  automatic: true
+  skills: "src/lib/assembly/.agents/skills/assembly-platform-config-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/lib/assembly/platform_configuration/.*\\.rs"
+  }
+}
+
+configs: {
+  id: "fuchsia-wlan-review-api"
+  display_name: "Fuchsia WLAN FIDL API Review"
+  description: "WLAN FIDL API review guidelines and layer stability boundaries."
+  automatic: true
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-api"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "sdk/fidl/fuchsia\\.wlan\\..*\\.fidl"
+    path_regex: "src/connectivity/wlan/.*\\.fidl"
+    path_regex: "src/connectivity/wlan/(.*/)?FIDL\\.md"
+  }
+}
+
+configs: {
+  id: "fuchsia-wlan-review-stack"
+  display_name: "Fuchsia WLAN Stack & In-Tree Driver Review"
+  description: "WLAN stack and driver code review guidelines."
+  automatic: true
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-stack"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/wlan/.*\\.(rs|c|cc|h|cml|bazel|bzl|gn|gni)"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/wlan/tests/.*\\.(bazel|bzl|gn|gni|py)"
+  }
+}
+
+configs: {
+  id: "fuchsia-wlan-review-e2e"
+  display_name: "Fuchsia WLAN E2E & Honeydew Review"
+  description: "WLAN end-to-end test and Honeydew affordance code review guidelines."
+  automatic: true
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-e2e"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/wlan/tests/.*\\.(py|gn|gni)"
+    path_regex: "src/testing/end_to_end/.*wlan.*/.*\\.(py|gn|gni)"
+    path_regex: "src/testing/end_to_end/mobly_controller/(.*access_point|attenuator|iperf)/.*\\.(py|gn|gni)"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "tests/end_to_end/wlan/.*\\.(py|gn|gni)"
+  }
+}
+
+configs: {
+  id: "fuchsia-wlan-review-simplification"
+  display_name: "Fuchsia WLAN Code Simplification"
+  description: "WLAN Rust and Python simplification suggestions: WLAN crate, test helper, and affordance reuse, state shape, and focused tests."
+  automatic: true
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-simplification"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/wlan/.*\\.rs"
+    path_regex: "src/connectivity/wlan/tests/.*\\.py"
+    path_regex: "src/testing/end_to_end/.*wlan.*/.*\\.py"
+    path_regex: "src/testing/end_to_end/mobly_controller/(.*access_point|attenuator|iperf)/.*\\.py"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "tests/end_to_end/wlan/.*\\.py"
+  }
+}
+
+configs: {
+  id: "fuchsia-wlan-review-commit-message"
+  display_name: "Fuchsia WLAN Commit Message Review"
+  description: "WLAN commit message intent, supporting context links, and diff alignment."
+  automatic: true
+  skills: "src/connectivity/wlan/.agents/skills/wlan-review-commit-message"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "sdk/fidl/fuchsia\\.wlan\\..*"
+    path_regex: "src/connectivity/wlan/.*"
+    path_regex: "src/testing/end_to_end/.*wlan.*/.*"
+    path_regex: "src/testing/end_to_end/mobly_controller/(.*access_point|attenuator|iperf)/.*"
+  }
+  include_filters: {
+    project: "vendor/google"
+    path_regex: "(bundles/buildbot|connectivity|drivers|tests/end_to_end)/wlan/.*"
+    path_regex: "starnix/android/hal/wifi.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-devicetree-visitor"
+  display_name: "Fuchsia Devicetree Visitor"
+  description: "Devicetree visitor C++ implementation and guidelines."
+  automatic: true
+  skills: "src/devices/skills/devicetree_visitor"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "sdk/lib/driver/devicetree/.*\\.(cc|h)"
+  }
+}
+
+configs: {
+  id: "fuchsia-netstack-review-architecture"
+  display_name: "Netstack Review: Architecture"
+  description: "Netstack3 architecture guidelines."
+  automatic: true
+  skills: "src/connectivity/network/.agents/skills/netstack-review-architecture"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/network/.*"
+    path_regex: "src/connectivity/lib/.*"
+    path_regex: "src/lib/network/.*"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/network/\\.agents/.*"
+    path_regex: "src/connectivity/lib/at-commands/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-netstack-review-security"
+  display_name: "Netstack Review: Security"
+  description: "Netstack security guidelines."
+  automatic: true
+  skills: "src/connectivity/network/.agents/skills/netstack-review-security"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/network/.*"
+    path_regex: "src/connectivity/lib/.*"
+    path_regex: "src/lib/network/.*"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/network/\\.agents/.*"
+    path_regex: "src/connectivity/lib/at-commands/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-netstack-review-performance"
+  display_name: "Netstack Review: Performance"
+  description: "Netstack performance guidelines."
+  automatic: true
+  skills: "src/connectivity/network/.agents/skills/netstack-review-performance"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/network/.*"
+    path_regex: "src/connectivity/lib/.*"
+    path_regex: "src/lib/network/.*"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/network/\\.agents/.*"
+    path_regex: "src/connectivity/lib/at-commands/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-netstack-review-rust"
+  display_name: "Netstack Review: Rust"
+  description: "Netstack Rust guidelines."
+  automatic: true
+  skills: "src/connectivity/network/.agents/skills/netstack-review-rust"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/network/.*\\.rs"
+    path_regex: "src/connectivity/lib/.*\\.rs"
+    path_regex: "src/lib/network/.*\\.rs"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/lib/at-commands/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-netstack-review-linux-conformance"
+  display_name: "Netstack Review: Linux Conformance"
+  description: "Netstack Linux conformance guidelines."
+  automatic: true
+  skills: "src/connectivity/network/.agents/skills/netstack-review-linux-conformance"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/network/.*"
+    path_regex: "src/connectivity/lib/.*"
+    path_regex: "src/lib/network/.*"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/network/\\.agents/.*"
+    path_regex: "src/connectivity/lib/at-commands/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-netstack-review-tests"
+  display_name: "Netstack Review: Tests"
+  description: "Netstack test guidelines."
+  automatic: true
+  skills: "src/connectivity/network/.agents/skills/netstack-review-tests"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/connectivity/network/.*"
+    path_regex: "src/connectivity/lib/.*"
+    path_regex: "src/lib/network/.*"
+  }
+  exclude_filters: {
+    path_regex: "src/connectivity/network/\\.agents/.*"
+    path_regex: "src/connectivity/lib/at-commands/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-fxfs-versioning"
+  display_name: "Fuchsia Fxfs On-Disk Versioning"
+  description: "Fxfs on-disk versioning, migration macros, type fingerprints, and golden images."
+  automatic: true
+  skills: "src/storage/.agent/skills/fxfs-versioning"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/storage/fxfs/.*\\.(rs|gn)"
+  }
+}
+
+configs: {
+  id: "fuchsia-honeydew-affordances"
+  display_name: "Fuchsia Honeydew Affordances"
+  description: "Honeydew FFX and FIDL affordance architecture and GN wiring."
+  # Keep automatic: false (on-demand only): fuchsia-lacewing-framework-guidelines
+  # is the calibrated automatic review rubric for all Honeydew CLs. These two
+  # skills are long step-by-step authoring templates without review severity or
+  # "Do not flag" guardrails; enabling automatic: true would run two extra
+  # subagents on every Honeydew CL (including bug fixes, refactors, and
+  # transports), adding review latency, false positives, and duplicate comments.
+  # Both skills remain intact for interactive authoring and manual review.
+  automatic: false
+  skills: "src/testing/end_to_end/.agents/skills/ffx-to-honeydew-affordance"
+  skills: "src/testing/end_to_end/.agents/skills/fidl-to-honeydew-affordance"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/testing/end_to_end/honeydew/.*\\.(py|gn)"
+  }
+}
+
+configs: {
+  id: "fuchsia-zircon-syscall-struct-versioning"
+  display_name: "Zircon Syscall Struct Versioning"
+  description: "Rules for evolving Zircon syscall ABI structs with versioned (_vN) structs and topics."
+  automatic: true
+  skills: "zircon-syscall-struct-versioning"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "zircon/system/public/zircon/.*\\.h"
+    path_regex: "zircon/vdso/.*\\.fidl"
+    path_regex: "sdk/rust/zx-types/.*\\.rs"
+  }
+}
+
+configs: {
+  id: "fuchsia-zircon-cpp-to-rust"
+  display_name: "Fuchsia Zircon C++ to Rust Porting"
+  description: "Zircon C++ to Rust porting rubric."
+  automatic: true
+  skills: "zircon/skills/cpp-to-rust-rubric"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "zircon/.*\\.rs"
+    path_regex: "zircon/.*_ffi\\.(cc|h)"
+    path_regex: "src/lib/(ffl|kalloc|kprint|kstring|ksync|lazy_init|zr)/.*\\.rs"
+  }
+}
+
+configs: {
+  id: "fuchsia-zircon-cpp-to-rust-dispatcher"
+  display_name: "Fuchsia Zircon Dispatcher C++ to Rust Porting"
+  description: "Zircon kernel dispatcher facade objects, OpaqueRefCountedFacade, #[guarded] state, and FFI shim invariants."
+  automatic: true
+  skills: "zircon/skills/cpp-to-rust-dispatcher"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "zircon/kernel/(object|lib/syscalls)/.*"
+  }
+}
+
+configs: {
+  id: "starnix-guidelines"
+  display_name: "Starnix Review Guidelines"
+  description: "Starnix kernel coding guidelines, UAPI/ABI conformance, MemoryAccessor safety, and LockDep ordering."
+  automatic: true
+  skills: "starnix-guidelines"
+  include_filters: {
+    path_regex: "(.*/)?starnix/.*"
+  }
+}
+
+configs: {
+  id: "fuchsia-code-simplification"
+  display_name: "Fuchsia Code Simplification"
+  description: "On-demand review for dead branches, duplicated helpers, abstraction altitude, and localized clarity simplifications."
+  automatic: false
+  skills: "code-simplification"
+  include_filters: {
+    project: "fuchsia"
+    project: "vendor/google"
+    path_regex: ".*\\.(rs|c|cc|cpp|h|hpp|py|go|gn|gni|bzl|bazel|fidl|cml)"
+  }
+}

@@ -1,0 +1,55 @@
+Name: constant_time_eq
+URL: https://codeberg.org/cesarb/constant_time_eq
+Version: 0.6.1
+Security Critical: no
+License: Apache-2.0
+License File: LICENSE-APACHE
+Upstream Git: https://codeberg.org/cesarb/constant_time_eq
+Description:
+Compares two equal-sized byte strings in constant time.
+
+* What is this crate used for?
+
+Transitive host-only dependency of `zip` (OSRB https://fxbug.dev/590078980).
+
+* Are there any use restrictions? i.e. only for development hosts
+
+Host-only / development use per OSRB https://fxbug.dev/590078980.
+
+* What differs from upstream? Include a changelog if feasible.
+
+This is a subset/license-selected import of upstream `constant_time_eq` 0.6.1
+under Apache-2.0 only, per OSRB approval (https://fxbug.dev/590078980):
+
+- Omitted `LICENSE-CC0` and `LICENSE-MIT0`, retaining only `LICENSE-APACHE`.
+- Updated `license` in `Cargo.toml` and `Cargo.toml.orig` from
+  `"CC0-1.0 OR MIT-0 OR Apache-2.0"` to `"Apache-2.0"`.
+- Omitted `.cargo-checksum.json` because upstream files were omitted/modified.
+
+No Rust source files were modified.
+
+* Are there any restrictions to how it should be rolled?
+
+When rolling to a new upstream version:
+
+1. Comment out `constant_time_eq` in `[patch.crates-io]` in
+   `//third_party/rust_crates/Cargo.toml`.
+2. Run `fx update-rustc-third-party` to fetch the new release into `vendor/`.
+3. Replace the contents of `//third_party/rust_crates/forks/constant_time_eq/`
+   with the newly vendored crate, preserving `OWNERS` and `README.fuchsia`.
+4. Delete `LICENSE-CC0`, `LICENSE-MIT0`, and `.cargo-checksum.json`, and
+   update `license = "Apache-2.0"` in `Cargo.toml` and `Cargo.toml.orig`
+   (updating `Version:` in `README.fuchsia` as well).
+5. Delete the temporary `//third_party/rust_crates/vendor/constant_time_eq-*`
+   directory, uncomment `constant_time_eq` in `[patch.crates-io]`, run
+   `git restore third_party/rust_crates/Cargo.lock third_party/rust_crates/BUILD.gn`,
+   and re-run `fx update-rustc-third-party`.
+
+* Is there anything else which makes this dependency "special"?
+
+Upstream patching policy restriction (same policy as
+`//third_party/rust_crates/ask2patch/`): because upstream is multi-licensed
+with `CC0-1.0` and `MIT-0`, it does not fall under Google's standard upstream
+patching policy (https://opensource.google/docs/patching/). Googlers who wish
+to contribute patches upstream must first seek approval by filing a bug under
+the `OSRB` component.

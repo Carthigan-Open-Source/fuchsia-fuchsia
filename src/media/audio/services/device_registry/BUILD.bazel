@@ -1,0 +1,272 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_debug")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/audio_device_registry.core_shard.cml",
+        "meta/audio_device_registry.demand.core_shard.cml",
+        "meta/audio_device_registry.eager.core_shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# ## Components All components that use structured configuration must declare
+# the manifest separately to avoid a circular dependency.
+fx_component_manifest(
+    name = "device_registry_manifest",
+    component_name = "audio_device_registry",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/audio_device_registry.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "audio_device_registry_config",
+    cm_label = ":device_registry_manifest",
+)
+
+## Executables
+fx_cc_binary(
+    name = "device_registry_bin",
+    srcs = [
+        "main.cc",
+        "strings.h",
+    ],
+    gn_output_name = "audio_device_registry",
+    deps = [
+        ":audio_device_registry_config",
+        ":device_registry_lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/scheduler/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "device_registry_packaged_bin",
+    binary = ":device_registry_bin",
+    binary_name = "audio_device_registry",
+)
+
+fx_component(
+    name = "device_registry_comp",
+    compiled_manifest = ":device_registry_manifest",
+    visibility = [
+        "//src/connectivity/bluetooth/lib/fuchsia-audio-device:__pkg__",
+        "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:__pkg__",
+    ],
+    deps = [":device_registry_packaged_bin"],
+)
+
+## Source sets
+# Created to facilitate code sharing with the fakes+stub_adr in ./testing/
+fx_cc_library(
+    name = "common",
+    hdrs = [
+        "basic_types.h",
+        "logging.h",
+    ],
+    visibility = [
+        "//src/media/audio/services/device_registry/testing/fakes:__pkg__",
+        "//src/media/audio/services/device_registry/testing/stub_adr:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.audio.device:fuchsia.audio.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Created to facilitate direct unit-testing of the core classes and functions.
+fx_cc_library(
+    name = "device_registry_lib",
+    srcs = [
+        "audio_device_registry.cc",
+        "control_creator_server.cc",
+        "control_server.cc",
+        "device.cc",
+        "device_detector.cc",
+        "format_utils.cc",
+        "inspector.cc",
+        "logging.cc",
+        "observer_server.cc",
+        "packet_stream_server.cc",
+        "provider_server.cc",
+        "registry_server.cc",
+        "ring_buffer_server.cc",
+        "signal_processing_utils.cc",
+        "validate.cc",
+    ],
+    hdrs = [
+        "audio_device_registry.h",
+        "control_creator_server.h",
+        "control_notify.h",
+        "control_server.h",
+        "device.h",
+        "device_detector.h",
+        "device_presence_watcher.h",
+        "format_utils.h",
+        "inspector.h",
+        "observer_notify.h",
+        "observer_server.h",
+        "packet_stream_server.h",
+        "provider_server.h",
+        "registry_server.h",
+        "ring_buffer_server.h",
+        "signal_processing_utils.h",
+        "validate.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/sys/cpp",
+    ],
+    visibility = ["//src/media/audio/services/device_registry/testing/fakes:__pkg__"],
+    deps = [
+        ":common",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/lib/fsl",
+        "//src/media/audio/lib/clock",
+        "//src/media/audio/services/common",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/trace-provider",
+    ],
+    alwayslink = True,
+)
+
+# Created to share common test sources between the two unittest binaries.
+fx_cc_library(
+    name = "unittest_base",
+    testonly = True,
+    srcs = ["common_unittest.cc"],
+    hdrs = [
+        "adr_server_unittest_base.h",
+        "common_unittest.h",
+        "device_unittest.h",
+        "inspector_unittest.h",
+        "signal_processing_utils_unittest.h",
+    ],
+    deps = [
+        ":common",
+        ":device_registry_lib",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/media/audio/lib/clock",
+        "//src/media/audio/services/common/testing",
+        "//src/media/audio/services/device_registry/testing/fakes",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "device_registry_unittests_bin",
+    srcs = [
+        "audio_device_registry_unittest.cc",
+        "control_creator_server_unittest.cc",
+        "control_server_unittest.cc",
+        "device_detector_unittest.cc",
+        "device_unittest.cc",
+        "inspector_unittest.cc",
+        "observer_server_unittest.cc",
+        "packet_stream_server_unittest.cc",
+        "provider_server_unittest.cc",
+        "registry_server_unittest.cc",
+        "ring_buffer_server_unittest.cc",
+        "signal_processing_utils_unittest.cc",
+        "validate_unittest.cc",
+    ],
+    gn_output_name = "audio_services_device_registry_unittests",
+    deps = [
+        ":unittest_base",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp_testing",
+        "//src/storage/lib/vfs/cpp",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_unittest_package(
+    name = "audio_services_device_registry_unittests",
+    max_log_severity = "INFO",
+    parallel = 4,
+    unit_tests = [":device_registry_unittests_bin"],
+)
+
+fx_cc_test_binary(
+    name = "device_registry_warning_unittests_bin",
+    srcs = [
+        "audio_device_registry_warning_unittest.cc",
+        "control_creator_server_warning_unittest.cc",
+        "control_server_warning_unittest.cc",
+        "device_warning_unittest.cc",
+        "inspector_warning_unittest.cc",
+        "observer_server_warning_unittest.cc",
+        "packet_stream_server_warning_unittest.cc",
+        "provider_server_warning_unittest.cc",
+        "registry_server_warning_unittest.cc",
+        "ring_buffer_server_warning_unittest.cc",
+        "signal_processing_utils_warning_unittest.cc",
+        "validate_warning_unittest.cc",
+    ],
+    gn_output_name = "audio_services_device_registry_warning_unittests",
+    deps = [":unittest_base"],
+)
+
+# @bazel2gn:skip
+selects.config_setting_group(
+    name = "is_asan_or_coverage",
+    match_any = [
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:hwasan_true",
+        "//build/bazel/config/select/is_coverage:true",
+    ],
+)
+
+fx_unittest_package(
+    name = "audio_services_device_registry_warning_unittests",
+    # Only run warning unittests in debug, ASan, or coverage builds, matching
+    # the is_debug || is_asan || is_coverage gate in BUILD.gn group("tests").
+    # @bazel2gn:skip
+    build_only = False if is_debug else select({
+        ":is_asan_or_coverage": False,
+        "//conditions:default": True,
+    }),
+    max_log_severity = "WARN",
+    parallel = 4,
+    unit_tests = [":device_registry_warning_unittests_bin"],
+)

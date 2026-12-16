@@ -1,0 +1,91 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/python/python_host_test.gni")
+import("//build/python/python_library.gni")
+
+if (!is_host) {
+  group("fx") {
+    deps = []
+  }
+} else {
+  # Host tools required by fx commands.
+  #
+  # Generally, an fx command that depends on a host tool should compile that
+  # tool on-the-fly. However, this incurs a significant slowdown due to the
+  # latency of starting up ninja. Therefore, host tools called by commonly-used
+  # and latency-sensitive fx commands may be included here so they're latently
+  # available and get automatically rebuilt by every `fx build`.
+  group("fx") {
+    deps = [
+      "//src/developer/ffx:ffx_tool",
+      "//tools/net/device-finder:host",
+      "//tools/symbolizer",
+
+      # For `fx format-code`.
+      "//build/tools/formatjson5",
+      "//tools/cmc",
+      "//tools/fidl/fidlc:fidl-format",
+      "//tools/fidl/gidl-format",
+
+      # For `fx klog`.
+      "//tools/loglistener:host",
+
+      # For `fx lint`.
+      "//tools/fidl/fidlc:fidl-lint",
+      "//tools/staticanalysis/clippy-reporter",
+
+      # For `fx pretty_serial`.
+      "//tools/pretty_serial",
+
+      # For 'fx create'.
+      "//tools/create",
+
+      # For `fx bindc`.
+      "//tools/bindc:host",
+
+      # For `fx test`.
+      "//scripts/fxtest/python:install($host_toolchain)",
+
+      # For Python devshell tools
+      "//tools/devshell/python:install($host_toolchain)",
+
+      # For `fx disable_ctf_tests`
+      "//scripts/disable_ctf_tests",
+
+      # For `fx debug`.
+      "//scripts/debug:install",
+    ]
+  }
+
+  # Stage setting.py at build/scripts/python_forkserver/ for .pyz zipapps;
+  # //build and //build/scripts lack __init__.py so mypy must see setting.py
+  # via FUCHSIA_DIR on PYTHONPATH rather than in mypy's staging dir (see
+  # //tools/devshell/fx_cli:build_scripts_lock_utils_pyz_lib).
+  # //build/scripts/python_forkserver:setting still type-checks setting.py.
+  python_library("build_scripts_python_forkserver_setting_pyz_lib") {
+    testonly = true
+    visibility = [ ":*" ]
+    library_name = "build/scripts/python_forkserver"
+    source_root = "//build/scripts/python_forkserver"
+    sources = [ "setting.py" ]
+    enable_mypy = false
+  }
+
+  python_host_test("build_forkserver_test") {
+    main_source = "build_forkserver_test.py"
+    sources = [ "build_forkserver.py" ]
+    libraries = [ ":build_scripts_python_forkserver_setting_pyz_lib" ]
+  }
+}
+
+# Tests need to be in the default toolchain, because build_api_module only
+# collects metadata (into tests.json) from the default toolchain.
+group("tests") {
+  testonly = true
+  deps = [
+    ":build_forkserver_test($host_toolchain)",
+    "//tools/devshell/python:tests($host_toolchain)",
+  ]
+}

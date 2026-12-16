@@ -1,0 +1,16 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# //src/sys/test_manager/tests still references this package from GN. Its test,
+# like the other tests here, only runs in Bazel.
+# LINT.IfChange
+bazel_fuchsia_package("subpackaged_echo_integration_test_rust") {
+  bazel_config = "fuchsia_platform"
+  testonly = true
+}
+# LINT.ThenChange(BUILD.bazel)

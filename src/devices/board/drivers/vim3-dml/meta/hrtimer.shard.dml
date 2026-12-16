@@ -1,0 +1,80 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "a311d-hw.constants.dml" ],
+    children: [
+        {
+            name: "hrtimer-0",
+            url: "fuchsia-pkg://fuchsia.com/hrtimer#meta/hrtimer.cm",
+            compatible: "amlogic,hrtimer",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#hrtimer-0",
+            constraints: {
+                mmio: [
+                    {
+                        name: "timer",
+                        address: "a311d_hw.TIMER_BASE",
+                        size: "a311d_hw.TIMER_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "timer-a",
+                        number: "a311d_hw.TIMER_A_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "timer-b",
+                        number: "a311d_hw.TIMER_B_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "timer-c",
+                        number: "a311d_hw.TIMER_C_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "timer-d",
+                        number: "a311d_hw.TIMER_D_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "timer-f",
+                        number: "a311d_hw.TIMER_F_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "timer-g",
+                        number: "a311d_hw.TIMER_G_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "timer-h",
+                        number: "a311d_hw.TIMER_H_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "timer-i",
+                        number: "a311d_hw.TIMER_I_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                ],
+            },
+        },
+    ],
+}

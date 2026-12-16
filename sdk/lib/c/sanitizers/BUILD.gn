@@ -1,0 +1,192 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/config/zircon/levels.gni")
+import("../libc.gni")
+
+if (zircon_toolchain != false) {
+  libc_source_set("sanitizers") {
+    sources = [
+      "__asan_early_init.cc",
+      "__sanitizer_change_code_protection.cc",
+      "__sanitizer_fast_backtrace.cc",
+      "__sanitizer_fill_shadow.cc",
+      "__sanitizer_shadow_bounds.cc",
+      "hooks.cc",
+      "safestack.cc",
+    ]
+
+    libc_deps = [
+      ":backtrace",
+      ":debugdata",
+      ":memory-snapshot",
+      "../threads:thread-storage",
+    ]
+
+    deps = [
+      ":shadow.headers",
+      "//zircon/system/ulib/zircon-internal",
+      "//zircon/system/ulib/zx",
+      "//zircon/third_party/ulib/musl:musl_internal",
+    ]
+  }
+
+  # ASan and HWASan instrumentation turns memcpy, memmove, and memset calls
+  # (both explicit calls and those the compiler generates implicitly) into
+  # calls to __asan_* or __hwasan_* functions, which the sanitizer runtime DSO
+  # defines.  As with all the stubs in *-stubs.{c,cc}, every symbol the legacy
+  # libc.so's own instrumented code refers to needs a definition in libc.so
+  # itself.  These definitions just use libc's uninstrumented implementations.
+  #
+  # Once the dynamic linker has loaded the runtime DSO (a DT_NEEDED dependency
+  # of libc.so), it moves libc.so to the end of the symbol search order and
+  # relocates libc.so again.  So the runtime DSO's definitions take precedence
+  # and libc.so's own PLT entries for these symbols get redirected there.
+  #
+  # Symbol assignments in linker scripts always define STB_GLOBAL symbols,
+  # unlike the STB_WEAK definitions of all the other stubs.  That's harmless
+  # here because libc.so is last in the dynamic linker's search order, so the
+  # first STB_GLOBAL definition it finds is the runtime DSO's.  Other modules
+  # never link against these definitions, because they link against the
+  # libc.so link stub generated from libc.ifs, which has no such symbols.
+  musl_mem_aliases = []
+  foreach(sanitizer,
+          [
+            "asan",
+            "hwasan",
+          ]) {
+    if (toolchain_variant.tags + [ sanitizer ] - [ sanitizer ] !=
+        toolchain_variant.tags) {
+      foreach(func,
+              [
+                "memcpy",
+                "memmove",
+                "memset",
+              ]) {
+        musl_mem_aliases += [ "__${sanitizer}_$func = __unsanitized_$func;" ]
+      }
+    }
+  }
+
+  if (musl_mem_aliases != []) {
+    generated_file("musl-mem-aliases.ld") {
+      visibility = [ ":musl-glue" ]
+      outputs = [ "$target_gen_dir/$target_name" ]
+      output_conversion = "list lines"
+      contents = musl_mem_aliases
+    }
+  }
+
+  # This is linked only into the legacy libc.so, which needs it because that
+  # libc.so is also the dynamic linker and so must relocate itself before the
+  # sanitizer runtime DSO has been loaded.  In sanitizer variants, this
+  # provides stub definitions for everything in the sanitizer runtime that
+  # libc's own instrumented code refers to.  The new libc doesn't need any of
+  # this, since the sanitizer runtime DSO is always loaded and relocated before
+  # any of its code runs.  Nor does the static libc.a, since the sanitizer
+  # runtime is always linked in alongside it.  See the *-stubs.* files for
+  # details.
+  source_set("musl-glue") {
+    visibility = [ "..:libc.so" ]
+
+    sources = [
+      "asan-stubs.c",
+      "hwasan-stubs.cc",
+      "ubsan-stubs.cc",
+    ]
+
+    deps = [
+      "//zircon/system/ulib/zircon-internal",
+      "//zircon/third_party/ulib/musl:musl_internal",
+    ]
+
+    # There is no '#if __has_feature(coverage)', so this has to be excluded
+    # from the build entirely when not in use.  Each variant that includes
+    # some -fsanitize-coverage=... switches in its configs must use the
+    # "sancov" tag so this code can detect it.
+    if (toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
+        toolchain_variant.tags) {
+      deps += [ ":musl-sancov-stubs" ]
+    }
+
+    # In a source_set(), libs just propagate to the linking target that depends
+    # on it.  This input linker script must not be used in the link of any
+    # other libc (or test) target.
+    if (musl_mem_aliases != []) {
+      deps += [ ":musl-mem-aliases.ld" ]
+      libs = get_target_outputs(":musl-mem-aliases.ld")
+    }
+  }
+
+  source_set("shadow.headers") {
+    visibility = [ ":*" ]
+    public = [ "shadow.h" ]
+  }
+
+  libc_source_set("debugdata") {
+    visibility = [ ":*" ]
+    sources = [ "debugdata.cc" ]
+    deps = [
+      "//sdk/lib/ld:fuchsia-debugdata",
+      "//zircon/system/ulib/zx",
+      "//zircon/third_party/ulib/musl:musl_internal",
+    ]
+  }
+
+  # This code is only needed when compiling for sancov, but the file itself
+  # must be compiled without instrumentation of any kind.
+  source_set("musl-sancov-stubs") {
+    visibility = [ ":*" ]
+    sources = [ "sancov-stubs.cc" ]
+    configs += [ "//build/config/sanitizers:no_sanitizers" ]
+    deps = [ "//zircon/system/ulib/zircon-internal" ]
+  }
+}
+
+libc_source_set("memory-snapshot") {
+  sources = [ "memory-snapshot.cc" ]
+  deps = [
+    "..:weak",
+    "../dlfcn:dlfcn-abi",
+    "../ld:writable-segments",
+    "../threads:thread",
+    "//zircon/system/ulib/zx",
+    "//zircon/third_party/ulib/musl:musl_internal",
+  ]
+  libc_deps = [
+    "../threads:thread-list",
+    "../threads:thread-storage",
+  ]
+}
+
+libc_source_set("backtrace") {
+  sources = [ "backtrace.cc" ]
+  public = [ "backtrace.h" ]
+  libc_deps = [ "../threads:thread-storage" ]
+  deps = [
+    "//zircon/kernel/lib/arch",
+    "//zircon/third_party/ulib/musl:musl_internal",
+  ]
+
+  # Always compile with frame pointers so that BacktraceByFramePointer reliably
+  # has one for its own caller's frame to show up in the backtrace.
+  remove_configs = [ "//build/config:default_frame_pointers" ]
+  configs = [ "//build/config:frame_pointers" ]
+}
+
+libc_test("unittests") {
+  sources = [ "backtrace-tests.cc" ]
+  remove_configs = [ "//build/config:default_frame_pointers" ]
+  configs = [ "//build/config:frame_pointers" ]
+  deps = [
+    ":backtrace.testonly",
+    "//sdk/lib/ld/testing:ld-abi-testing",
+    "//src/lib/symbolizer-markup",
+  ]
+
+  # This is hack!  Approximate guess for whether the test framework and libc
+  # will have been compiled with frame pointers.
+  incomplete_fp = !is_debug || zx_assert_level == 0
+  defines = [ "INCOMPLETE_FRAME_POINTERS=$incomplete_fp" ]
+}

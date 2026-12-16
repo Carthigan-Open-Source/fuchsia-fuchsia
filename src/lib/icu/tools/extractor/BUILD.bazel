@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
+load("//build/bazel/rules/icu:third_party_icu_headers.bzl", "third_party_icu_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+third_party_icu_headers(
+    name = "icu_headers",
+    headers = [
+        "third_party/icu/source/common/unicode/putil.h",
+        "third_party/icu/source/common/unicode/strenum.h",
+        "third_party/icu/source/common/unicode/udata.h",
+        "third_party/icu/source/common/unicode/utypes.h",
+        "third_party/icu/source/i18n/unicode/timezone.h",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+cc_binary_host_tool(
+    name = "icu_data_extractor",
+    srcs = [
+        "command.h",
+        "common.cc",
+        "common.h",
+        "main.cc",
+        "tz_ids.cc",
+        "tz_ids.h",
+        "tz_version.cc",
+        "tz_version.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/icu:__pkg__"],
+    deps = [
+        ":icu_headers",
+        "//src/lib/files",
+        "//src/lib/fxl:fxl_cli",
+        "//src/lib/icu:lib",
+        "//zircon/system/ulib/fbl",
+    ],
+)

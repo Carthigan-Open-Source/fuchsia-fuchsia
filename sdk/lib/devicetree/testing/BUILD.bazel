@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "testing",
+    testonly = True,
+    srcs = ["loaded-dtb.cc"],
+    hdrs = ["include/lib/devicetree/testing/loaded-dtb.h"],
+    build_flags = ["//sdk/lib/devicetree/testing/data:data_path"],
+    data = ["//sdk/lib/devicetree/testing/data"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    visibility = [
+        "//sdk/lib/devicetree:__subpackages__",
+        "//src/firmware/phys:__subpackages__",
+        "//zircon/kernel/phys:__subpackages__",
+    ],
+    deps = ["//sdk/lib/devicetree"],
+    alwayslink = True,
+)

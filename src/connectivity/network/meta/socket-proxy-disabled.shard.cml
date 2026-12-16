@@ -1,0 +1,62 @@
+// Copyright 2024 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    children: [],
+    offer: [
+        {
+            protocol: [ "fuchsia.posix.socket.Provider" ],
+            from: "#netstack",
+            to: [
+                "#dhcp-client",
+                "#dhcpd",
+                "#dhcpv6-client",
+                "#dns-resolver",
+                "#google-http-client",
+                "#http-client",
+                "#netcfg",
+                "#reachability",
+            ],
+        },
+        {
+            protocol: [ "fuchsia.net.policy.socketproxy.SocketProviderConnector" ],
+            from: "#netcfg",
+            to: [
+                "#google-http-client",
+                "#http-client",
+            ],
+        },
+    ],
+    expose: [
+        {
+            protocol: [ "fuchsia.net.policy.properties.NetworkRegistry" ],
+            from: "void",
+            availability: "optional",
+        },
+        {
+            protocol: [ "fuchsia.net.policy.socketproxy.SocketProviderConnector" ],
+            from: "#netcfg",
+        },
+        {
+            protocol: [
+                "fuchsia.posix.socket.Provider",
+                "fuchsia.posix.socket.raw.Provider",
+            ],
+            from: "#netstack",
+        },
+        {
+            protocol: "fuchsia.posix.socket.Provider",
+            from: "#netstack",
+            as: "fuchsia.posix.socket.Provider_Unproxied",
+        },
+        {
+            protocol: "fuchsia.posix.socket.raw.Provider",
+            from: "#netstack",
+            as: "fuchsia.posix.socket.raw.Provider_Unproxied",
+        },
+        {
+            protocol: [ "fuchsia.net.reachability.Monitor" ],
+            from: "#reachability",
+        },
+    ],
+}

@@ -1,0 +1,147 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
+
+package(default_applicable_licenses = ["//:license"])
+
+metrics_registry(
+    name = "frame_metrics_registry",
+    generate_binarypb = False,
+    generate_cc = True,
+    namespace = "cobalt_registry",
+    # This must match the ID of our Cobalt project as specified in:
+    # third_party/cobalt_config/projects.yaml
+    project_id = 2820332838,
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/utils:__pkg__",
+    ],
+)
+
+fx_cc_library(
+    name = "frame_scheduler",
+    srcs = [
+        "constant_frame_predictor.cc",
+        "default_frame_scheduler.cc",
+        "frame_predictor.cc",
+        "frame_stats.cc",
+        "windowed_frame_predictor.cc",
+    ],
+    hdrs = [
+        "constant_frame_predictor.h",
+        "default_frame_scheduler.h",
+        "frame_predictor.h",
+        "frame_stats.h",
+        "windowed_frame_predictor.h",
+    ],
+    implementation_deps = [":frame_metrics_registry"],
+    # Unguarded Zircon headers and Fuchsia-only deps (//src/ui/scenic/lib/utils).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/flatland:__subpackages__",
+        "//src/ui/scenic/lib/scheduling:__subpackages__",
+    ],
+    deps = [
+        ":duration_predictors",
+        ":frame_scheduler_interface",
+        ":id",
+        ":vsync_timing",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+        "@cobalt//:buckets_config",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "frame_scheduler_interface",
+    hdrs = ["frame_scheduler.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic/lib:__subpackages__"],
+    deps = [
+        ":id",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "vsync_timing",
+    srcs = ["vsync_timing.cc"],
+    hdrs = ["vsync_timing.h"],
+    implementation_deps = ["//src/lib/fxl"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/lib/display:__pkg__",
+        "//src/ui/scenic/lib/flatland/engine:__pkg__",
+        "//src/ui/scenic/lib/scheduling:__subpackages__",
+    ],
+    deps = [
+        ":duration_predictors",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "duration_predictors",
+    srcs = [
+        "median_duration_predictor.cc",
+        "pessimistic_duration_predictor.cc",
+    ],
+    hdrs = [
+        "duration_predictor.h",
+        "median_duration_predictor.h",
+        "pessimistic_duration_predictor.h",
+    ],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/lib/flatland/image_import:__pkg__",
+        "//src/ui/scenic/lib/scheduling:__subpackages__",
+    ],
+    deps = ["//zircon/system/ulib/zx"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "present_helpers",
+    srcs = ["present2_helper.cc"],
+    hdrs = ["present2_helper.h"],
+    implementation_deps = [
+        "//sdk/lib/async-default",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/trace",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/lib/flatland:__pkg__",
+        "//src/ui/scenic/lib/scheduling:__subpackages__",
+    ],
+    deps = [
+        ":frame_scheduler_interface",
+        ":id",
+        "//sdk/fidl/fuchsia.scenic.scheduling:fuchsia.scenic.scheduling_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "id",
+    srcs = ["id.cc"],
+    hdrs = ["id.h"],
+    visibility = [
+        "//src/ui/scenic/lib/flatland:__pkg__",
+        "//src/ui/scenic/lib/scheduling:__subpackages__",
+    ],
+    alwayslink = True,
+)

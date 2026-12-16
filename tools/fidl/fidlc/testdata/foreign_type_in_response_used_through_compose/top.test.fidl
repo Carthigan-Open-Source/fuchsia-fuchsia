@@ -1,0 +1,7 @@
+library test.foreigntypeinresponseusedthroughcompose;
+
+using test.middle;
+
+closed protocol Top {
+    compose test.middle.Middle;
+};

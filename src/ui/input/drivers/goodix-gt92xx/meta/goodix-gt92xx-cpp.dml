@@ -1,0 +1,47 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "goodix-gt92xx",
+    composite_name: "gt92xx_touch",
+    program: {
+        compat: "driver/goodix-gt92xx-cpp.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        allowed_scheduler_roles: [ "fuchsia.ui.input.drivers.goodix-gt92xx.device" ],
+    },
+    capabilities: [
+        { service: "fuchsia.input.report.Service" },
+    ],
+    use: [
+        { protocol: "fuchsia.scheduler.RoleManager" },
+        {
+            name: "gpio-int",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "gpio-reset",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "pdev",
+            availability: "optional",
+            bind: { compat: "goodix,gt92xx" },
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.input.report.Service",
+            from: "self",
+        },
+    ],
+}

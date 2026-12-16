@@ -1,0 +1,142 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/args.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "bootpkg",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/fdio/rust:fdio",
+        "//src/sys/pkg/lib/far/rust:fuchsia-archive",
+        "//src/sys/pkg/lib/fuchsia-pkg",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)
+
+rustc_test(
+    name = "bootpkg_lib_test",
+    crate = ":lib",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//src/sys/pkg/lib/fuchsia-merkle",
+    ],
+)
+
+fx_unittest_package(
+    name = "bootpkg-lib-tests",
+    unit_tests = [":bootpkg_lib_test"],
+)
+
+rustc_binary(
+    name = "bootpkg",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/fdio/rust:fdio",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bootpkg_packaged",
+    binary = ":bootpkg",
+    binary_name = "bootpkg",
+)
+
+fx_package(
+    name = "package",
+    package_name = "bootpkg",
+    resources = [":bootpkg_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "bootpkg-test-bin",
+    srcs = ["test.cc"],
+    gn_output_name = "bootpkg-test",
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+# Installs the generated `cc_test_executable` at `test/bootpkg-test`, where
+# meta/bootpkg-test.cml expects it (GN `test()` installed it there before).
+fx_packaged_binary(
+    name = "bootpkg-test-renamed",
+    testonly = True,
+    binary = ":bootpkg-test-bin",
+    binary_name = "bootpkg-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "bootpkg-test_manifest",
+    testonly = True,
+    component_name = "bootpkg-test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/bootpkg-test.cml",
+)
+
+fx_test_component(
+    name = "bootpkg-test_component",
+    compiled_manifest = ":bootpkg-test_manifest",
+    test_type = "system",
+    deps = [
+        ":bootpkg-test-renamed",
+        ":bootpkg_packaged",
+    ],
+)
+
+fx_package(
+    name = "bootpkg-test_package",
+    package_name = "bootpkg-test",
+    testonly = True,
+    test_components = [":bootpkg-test_component"],
+)
+
+fx_test(
+    name = "bootpkg-test",
+    package = ":bootpkg-test_package",
+)

@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+emulator_test_product_bundle(
+    name = "test_product_bundle",
+)
+
+# These take >5m (the infra timeout) if they're all in one binary, so they
+# need to be split into multiple binaries.
+
+emulator_go_test(
+    name = "shell_default_test",
+    srcs = ["shell_default/shell_default_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)
+
+emulator_go_test(
+    name = "shell_disabled_test",
+    srcs = ["shell_disabled/shell_disabled_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)
+
+emulator_go_test(
+    name = "shell_enabled_test",
+    srcs = ["shell_enabled/shell_enabled_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)

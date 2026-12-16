@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library(
+    name = "cpp",
+    srcs = [
+        "element-description-builder.cc",
+        "power-support.cc",
+        "types.cc",
+        "wake-lease.cc",
+    ],
+    hdrs = [
+        "element-description-builder.h",
+        "power-support.h",
+        "suspend.h",
+        "types.h",
+        "wake-lease.h",
+    ],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_power_cpp",
+    implementation_deps = [
+        "//sdk/lib/driver/component/cpp",
+    ],
+    include_base = "//sdk",
+    public_configs = ["//sdk/config"],
+    stable = False,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fidl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)

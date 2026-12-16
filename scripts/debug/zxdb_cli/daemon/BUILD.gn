@@ -1,0 +1,306 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_py_host_tool.gni")
+import("//build/python/python_host_test.gni")
+import("//build/python/python_library.gni")
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":daemon_events_test($host_toolchain)",
+    ":daemon_test($host_toolchain)",
+    ":host_env_test($host_toolchain)",
+    ":target_discovery_test($host_toolchain)",
+    ":target_repo_test($host_toolchain)",
+    ":test_async_backtrace($host_toolchain)",
+    ":test_attach($host_toolchain)",
+    ":test_breakpoints($host_toolchain)",
+    ":test_detach($host_toolchain)",
+    ":test_diagnose_hang($host_toolchain)",
+    ":test_driver_list($host_toolchain)",
+    ":test_evaluate_and_console($host_toolchain)",
+    ":test_execution($host_toolchain)",
+    ":test_main($host_toolchain)",
+    ":test_process_inspection($host_toolchain)",
+    ":test_stack_trace($host_toolchain)",
+    ":test_start($host_toolchain)",
+    ":test_threads_and_state($host_toolchain)",
+    ":test_tracepoint($host_toolchain)",
+    ":test_variables($host_toolchain)",
+  ]
+  if (host_os == "linux") {
+    deps += [ ":debug_agent_bridge_test($host_toolchain)" ]
+  }
+}
+
+if (is_host) {
+  bazel_py_host_tool("daemon_bin") {
+    bazel_target = ":daemon_bin"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/zxdb-daemon.pyz"
+    host_tool_name = "zxdb-daemon"
+  }
+
+  group("install") {
+    public_deps = [ ":daemon_bin" ]
+
+    # Ensure native DSOs are staged so zxdb-daemon can load them at runtime
+    # when installed standalone.
+    deps =
+        [ "//build/prebuilt/third_party/pydantic-core:extract_pydantic_core" ]
+    if (is_linux) {
+      deps += [
+        "//src/developer/fuchsia-controller/cpp:libfuchsia_controller_internal",
+      ]
+    }
+  }
+
+  # Keep the GN host tests above the sentinel because bazel2gn does not
+  # translate host_py_test.
+  _daemon_tests = [
+    {
+      target_name = "daemon_test"
+      source = "tests/test_daemon.py"
+    },
+    {
+      target_name = "daemon_events_test"
+      source = "tests/test_events.py"
+    },
+    {
+      target_name = "host_env_test"
+      source = "tests/test_host_env.py"
+    },
+    {
+      target_name = "target_discovery_test"
+      source = "tests/test_target_discovery.py"
+    },
+    {
+      target_name = "target_repo_test"
+      source = "tests/test_target_repo.py"
+    },
+    {
+      target_name = "test_async_backtrace"
+      source = "handlers/tests/test_async_backtrace.py"
+    },
+    {
+      target_name = "test_attach"
+      source = "handlers/tests/test_attach.py"
+    },
+    {
+      target_name = "test_breakpoints"
+      source = "handlers/tests/test_breakpoints.py"
+    },
+    {
+      target_name = "test_detach"
+      source = "handlers/tests/test_detach.py"
+    },
+    {
+      target_name = "test_diagnose_hang"
+      source = "handlers/tests/test_diagnose_hang.py"
+    },
+    {
+      target_name = "test_driver_list"
+      source = "handlers/tests/test_driver_list.py"
+    },
+    {
+      target_name = "test_evaluate_and_console"
+      source = "handlers/tests/test_evaluate_and_console.py"
+    },
+    {
+      target_name = "test_execution"
+      source = "handlers/tests/test_execution.py"
+    },
+    {
+      target_name = "test_process_inspection"
+      source = "handlers/tests/test_process_inspection.py"
+    },
+    {
+      target_name = "test_stack_trace"
+      source = "handlers/tests/test_stack_trace.py"
+    },
+    {
+      target_name = "test_start"
+      source = "handlers/tests/test_start.py"
+    },
+    {
+      target_name = "test_threads_and_state"
+      source = "handlers/tests/test_threads_and_state.py"
+    },
+    {
+      target_name = "test_tracepoint"
+      source = "handlers/tests/test_tracepoint.py"
+    },
+    {
+      target_name = "test_variables"
+      source = "handlers/tests/test_variables.py"
+    },
+  ]
+
+  foreach(test, _daemon_tests) {
+    python_host_test(test.target_name) {
+      main_source = test.source
+      libraries = [
+        ":daemon_lib",
+        ":test_helpers",
+      ]
+
+      # Explicitly depend on native extension test_data targets so their DSOs
+      # are bundled together with the test at runtime.
+      test_data_deps =
+          [ "//build/prebuilt/third_party/pydantic-core:test_data" ]
+      if (is_linux) {
+        test_data_deps += [ "//src/developer/fuchsia-controller/tests:fuchsia_controller_host_test_data" ]
+      }
+    }
+  }
+
+  python_host_test("test_main") {
+    main_source = "tests/test_main.py"
+    libraries = [
+      ":daemon_lib",
+      ":main_lib",
+      ":test_helpers",
+    ]
+    test_data_deps = [ "//build/prebuilt/third_party/pydantic-core:test_data" ]
+    if (is_linux) {
+      test_data_deps += [ "//src/developer/fuchsia-controller/tests:fuchsia_controller_host_test_data" ]
+    }
+  }
+
+  if (is_linux) {
+    python_host_test("debug_agent_bridge_test") {
+      main_source = "tests/test_debug_agent_bridge.py"
+      libraries = [
+        ":daemon_lib",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+      ]
+      test_data_deps = [
+        "//build/prebuilt/third_party/pydantic-core:test_data",
+        "//src/developer/fuchsia-controller/tests:fuchsia_controller_host_test_data",
+      ]
+    }
+  }
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+if (is_host) {
+  python_library("daemon_lib") {
+    sources = [
+      "__init__.py",
+      "constants.py",
+      "daemon.py",
+      "debug_agent_bridge.py",
+      "debug_ipc_relay.py",
+      "driver_utils.py",
+      "fc_loader.py",
+      "ffx_utils.py",
+      "handlers/__init__.py",
+      "handlers/aspace.py",
+      "handlers/async_backtrace.py",
+      "handlers/attach.py",
+      "handlers/break_req.py",
+      "handlers/console.py",
+      "handlers/continue_req.py",
+      "handlers/detach.py",
+      "handlers/diagnose_hang.py",
+      "handlers/driver_list.py",
+      "handlers/evaluate.py",
+      "handlers/finish.py",
+      "handlers/frame_utils.py",
+      "handlers/get_state.py",
+      "handlers/handles.py",
+      "handlers/hello.py",
+      "handlers/mem_read.py",
+      "handlers/modules.py",
+      "handlers/next_req.py",
+      "handlers/pause.py",
+      "handlers/stack_trace.py",
+      "handlers/start.py",
+      "handlers/step_in.py",
+      "handlers/stop.py",
+      "handlers/threads.py",
+      "handlers/tracepoint.py",
+      "handlers/variables.py",
+      "handlers/wait_for_event.py",
+      "handlers/watch_req.py",
+      "host_env.py",
+      "socket_utils.py",
+      "state.py",
+      "target_discovery.py",
+      "target_repo.py",
+    ]
+    imports = [ ".." ]
+    visibility = [
+      ":*",
+      "//scripts/debug/zxdb_cli/tests:*",
+    ]
+    deps = []
+    deps += [
+      "//scripts/debug/zxdb_cli/shared:cleanup_lib",
+      "//scripts/debug/zxdb_cli/shared:protocol_lib",
+      "//scripts/debug/zxdb_cli/shared:session_lib",
+      "//scripts/lib/build_dir",
+      "//scripts/lib/ffx_cmd",
+      "//scripts/lib/package_server",
+      "//src/lib/debug/dap/python:lib",
+      "//src/lib/debug/dap/python/zxdb:zxdb_dap",
+      "//third_party/python_portpicker:portpicker",
+    ]
+    if (is_linux) {
+      deps += [
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+      ]
+    }
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("test_helpers") {
+    testonly = true
+    sources = [
+      "tests/__init__.py",
+      "tests/helpers.py",
+    ]
+    imports = [ ".." ]
+    deps = [ ":daemon_lib" ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
+  python_library("main_lib") {
+    testonly = true
+    sources = [ "main.py" ]
+    imports = [ ".." ]
+    deps = [ ":daemon_lib" ]
+    enable_mypy = true
+  }
+}

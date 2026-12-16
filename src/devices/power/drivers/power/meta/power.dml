@@ -1,0 +1,36 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "power",
+    program: {
+        colocate: "true",
+        compat: "driver/power.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { compat: "fuchsia,power-impl" },
+    },
+    capabilities: [
+        {
+            service: "fuchsia.hardware.power.Service",
+            constraints: {
+                domain: { type: "uint32" },
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                global_id: { type: "uint32" },
+            },
+            required: [ "domain" ],
+        },
+    ],
+    use: [
+        { service: "fuchsia.hardware.power.DomainMetadata" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.power.Service",
+            from: "self",
+        },
+    ],
+}

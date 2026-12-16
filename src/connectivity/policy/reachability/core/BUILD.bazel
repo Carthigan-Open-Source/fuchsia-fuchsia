@@ -1,0 +1,151 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/dig.rs",
+        "src/fetch.rs",
+        "src/inspect.rs",
+        "src/lib.rs",
+        "src/neighbor_cache.rs",
+        "src/ping.rs",
+        "src/route_table.rs",
+        "src/telemetry/convert.rs",
+        "src/telemetry/mod.rs",
+        "src/telemetry/processors/interface_aware_logger.rs",
+        "src/telemetry/processors/link_properties_state.rs",
+        "src/telemetry/processors/mod.rs",
+        "src/telemetry/testing/mod.rs",
+        "src/testutil.rs",
+        "src/watchdog.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "reachability_core",
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+        "//third_party/rust_crates/vendor:num-derive",
+    ],
+    visibility = [
+        "//src/connectivity/policy/reachability:__pkg__",
+        "//src/connectivity/policy/tests/integration/reachability:__pkg__",
+    ],
+    deps = [
+        ":network_policy_metrics_registry_rustlib",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//sdk/fidl/fuchsia.net.name:fuchsia.net.name_rust",
+        "//sdk/fidl/fuchsia.net.neighbor:fuchsia.net.neighbor_rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/lib/fidl_fuchsia_net_neighbor_ext",
+        "//src/connectivity/lib/net-declare",
+        "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/ping",
+        "//src/lib/cobalt/rust/builders",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/derive",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fake-clock/named-timer",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/network/fidl_fuchsia_net_ext",
+        "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
+        "//src/lib/network/fidl_fuchsia_net_routes_ext",
+        "//src/lib/windowed-stats",
+        "//third_party/cobalt/src/lib/client/rust:cobalt-client",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:num-traits",
+        "//third_party/rust_crates/vendor:socket2",
+        "//third_party/rust_crates/vendor:static_assertions",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":lib",
+    # Only used by bazel2gn, to keep the GN output_name of the test binary.
+    crate_name = "reachability_core_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
+        "//sdk/fidl/fuchsia.net.routes:fuchsia.net.routes_rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:test-case",
+        "//third_party/rust_crates/vendor:url",
+    ],
+)
+
+fx_packaged_binary(
+    name = "lib_test_packaged",
+    testonly = True,
+    binary = ":lib_test",
+    binary_name = "reachability_core_lib_test",
+)
+
+fx_component_manifest(
+    name = "reachability-core-lib-test-component_manifest",
+    testonly = True,
+    component_name = "reachability-core-lib-test-component",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/reachability_core_lib_test.cml",
+)
+
+fx_test_component(
+    name = "reachability-core-lib-test-component",
+    compiled_manifest = ":reachability-core-lib-test-component_manifest",
+    deps = [":lib_test_packaged"],
+)
+
+fx_package(
+    name = "reachability-core-lib-test-package",
+    package_name = "reachability-core-lib-test",
+    testonly = True,
+    subpackages = ["//src/connectivity/network/netstack3:package-for-tests"],
+    test_components = [":reachability-core-lib-test-component"],
+)
+
+fx_test(
+    name = "reachability-core-lib-test",
+    package = ":reachability-core-lib-test-package",
+)
+
+metrics_registry(
+    name = "network_policy_metrics_registry",
+    generate_rust = True,  # Generates a rust target with '_rustlib' appended
+    # This must match the ID of our Cobalt project as specified in:
+    # //third_party/cobalt_config/projects.yaml
+    project_id = 18,
+    visibility = ["//visibility:private"],
+)

@@ -1,0 +1,12 @@
+Name: PyPNG
+URL: https://gitlab.com/drj11/pypng
+Original URL: https://fuchsia.googlesource.com/third_party/gitlab.com/drj11/pypng
+Revision: f6899c489814c41c8a556681c0446e858b8d99c5
+Security Critical: no
+
+License: MIT
+License File: src/LICENCE
+
+Description:
+  PNG module for Python. PyPNG is written entirely in Python.
+  Revision found via GitOrigin-RevId from commits.

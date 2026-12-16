@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/sysmem.bootstrap_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fidl_library(
+    name = "fuchsia.sysmem2.internal",
+    srcs = ["combined_token.fidl"],
+    visibility = ["//src/sysmem:__subpackages__"],
+    deps = ["//sdk/fidl/fuchsia.sysmem2"],
+)

@@ -1,0 +1,15 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "test-bti",
+    program: {
+        compat: "driver/test-bti.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        host_restart_on_crash: "true",
+        bind: { compat: "fuchsia,test-bti" },
+    },
+    use: [
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+}

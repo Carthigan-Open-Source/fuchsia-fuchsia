@@ -1,0 +1,61 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "rust",
+    srcs = [
+        "src/descriptors.rs",
+        "src/lib.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "usb",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = [
+        "//src/connectivity/ethernet/drivers/usb-ncm-function:__pkg__",
+        "//src/devices/usb:__subpackages__",
+    ],
+    deps = [
+        # TODO(https://fxbug.dev/592716448): Revisit migrating from `_rust_common`
+        # to `_rust_next` once `fuchsia.hardware.usb.*` drivers move off legacy
+        # Rust FIDL bindings and `fuchsia.hardware.usb.descriptor_rust_next`
+        # compiles cleanly.
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_rust_common",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+# @bazel2gn:skip
+rustc_test(
+    name = "usb_rust_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":rust",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+)
+
+# @bazel2gn:skip
+wrap_host_rust_test(
+    name = "usb_rust_host_test",
+    binary_name = "usb_rust_test",
+)
+
+# @bazel2gn:skip
+fx_unittest_package(
+    name = "usb_rust_tests_test",
+    package_name = "usb-rust-tests",
+    unit_tests = [":usb_rust_test"],
+)

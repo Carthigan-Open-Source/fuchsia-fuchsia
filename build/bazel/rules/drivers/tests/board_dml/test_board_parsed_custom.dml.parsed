@@ -1,0 +1,35 @@
+platform_bus_nodes {
+  "clock" {
+    metadata {
+      id = "raw-test-id"
+      data {
+        custom_len = 4
+      }
+    }
+    property { fuchsia.COMPATIBLE = "fuchsia,test-clock" }
+  }
+
+}
+
+board_child_nodes {
+}
+
+composite_node_specs {
+  "clock" {
+    parent {
+      bind_rules {
+        Accept(fuchsia.Service, ["fuchsia.hardware.platform.device.Service"])
+        Accept(fuchsia.NAME, ["clock"])
+        Accept(fuchsia.COMPATIBLE, ["fuchsia,test-clock"])
+      }
+      properties {
+        property { fuchsia.COMPATIBLE = "fuchsia,test-clock" }
+        property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
+      }
+    }
+  }
+
+}
+
+iommus {
+}

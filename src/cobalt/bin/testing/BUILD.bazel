@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "stub_metric_event_logger_lib",
+    testonly = True,
+    srcs = ["stub_metric_event_logger.cc"],
+    hdrs = ["stub_metric_event_logger.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/cobalt/bin/system-metrics:__pkg__",
+        "//src/memory/legacy/monitor/tests:__pkg__",
+    ],
+    deps = [
+        ":log_metric_method",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "log_metric_method",
+    testonly = True,
+    srcs = ["log_metric_method.cc"],
+    hdrs = ["log_metric_method.h"],
+    visibility = ["//src/cobalt/bin/system-metrics:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fake_http_loader",
+    testonly = True,
+    hdrs = ["fake_http_loader.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/cobalt/bin/app:__pkg__",
+        "//src/cobalt/bin/utils:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_hlcpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//src/lib/callback",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

@@ -1,0 +1,1319 @@
+{
+  "name": "test.nullable",
+  "platform": "unversioned",
+  "available": {
+    "fuchsia": [
+      "HEAD"
+    ],
+    "test": [
+      "HEAD"
+    ]
+  },
+  "experiments": [
+    "output_index_json"
+  ],
+  "library_dependencies": [
+    {
+      "name": "zx",
+      "declarations": {
+        "zx/Rights": {
+          "kind": "bits",
+          "type_shape_v2": {
+            "inline_size": 4,
+            "alignment": 4,
+            "depth": 0,
+            "max_handles": 0,
+            "max_out_of_line": 0,
+            "has_padding": false,
+            "has_flexible_envelope": false
+          }
+        },
+        "zx/CHANNEL_MAX_MSG_BYTES": {
+          "kind": "const"
+        },
+        "zx/CHANNEL_MAX_MSG_HANDLES": {
+          "kind": "const"
+        },
+        "zx/DEFAULT_CHANNEL_RIGHTS": {
+          "kind": "const"
+        },
+        "zx/DEFAULT_EVENT_RIGHTS": {
+          "kind": "const"
+        },
+        "zx/IOB_MAX_REGIONS": {
+          "kind": "const"
+        },
+        "zx/MAX_CPUS": {
+          "kind": "const"
+        },
+        "zx/MAX_NAME_LEN": {
+          "kind": "const"
+        },
+        "zx/RIGHTS_BASIC": {
+          "kind": "const"
+        },
+        "zx/RIGHTS_IO": {
+          "kind": "const"
+        },
+        "zx/RIGHTS_POLICY": {
+          "kind": "const"
+        },
+        "zx/RIGHTS_PROPERTY": {
+          "kind": "const"
+        },
+        "zx/ObjType": {
+          "kind": "enum",
+          "type_shape_v2": {
+            "inline_size": 4,
+            "alignment": 4,
+            "depth": 0,
+            "max_handles": 0,
+            "max_out_of_line": 0,
+            "has_padding": false,
+            "has_flexible_envelope": false
+          }
+        },
+        "zx/Handle": {
+          "kind": "experimental_resource"
+        },
+        "zx/Duration": {
+          "kind": "alias"
+        },
+        "zx/DurationBoot": {
+          "kind": "alias"
+        },
+        "zx/DurationMono": {
+          "kind": "alias"
+        },
+        "zx/InstantBoot": {
+          "kind": "alias"
+        },
+        "zx/InstantBootTicks": {
+          "kind": "alias"
+        },
+        "zx/InstantMono": {
+          "kind": "alias"
+        },
+        "zx/InstantMonoTicks": {
+          "kind": "alias"
+        },
+        "zx/Koid": {
+          "kind": "alias"
+        },
+        "zx/Off": {
+          "kind": "alias"
+        },
+        "zx/Result": {
+          "kind": "alias"
+        },
+        "zx/Signals": {
+          "kind": "alias"
+        },
+        "zx/Status": {
+          "kind": "alias"
+        },
+        "zx/Ticks": {
+          "kind": "alias"
+        },
+        "zx/Time": {
+          "kind": "alias"
+        }
+      }
+    }
+  ],
+  "bits_declarations": [],
+  "const_declarations": [],
+  "enum_declarations": [],
+  "experimental_resource_declarations": [],
+  "protocol_declarations": [
+    {
+      "name": "test.nullable/SimpleProtocol",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 17,
+        "column": 17,
+        "length": 14
+      },
+      "deprecated": false,
+      "openness": "closed",
+      "composed_protocols": [],
+      "methods": [
+        {
+          "kind": "twoway",
+          "ordinal": 9142761280038437494,
+          "name": "Add",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 18,
+            "column": 12,
+            "length": 3
+          },
+          "deprecated": false,
+          "has_request": true,
+          "maybe_request_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.nullable/SimpleProtocolAddRequest",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 8,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.nullable/SimpleProtocolAddResponse",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "is_composed": false,
+          "has_error": false
+        }
+      ]
+    }
+  ],
+  "service_declarations": [],
+  "struct_declarations": [
+    {
+      "name": "test.nullable/Int32Wrapper",
+      "naming_context": [
+        "Int32Wrapper"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 34,
+        "column": 6,
+        "length": 12
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "int32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 35,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 4,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/RecursiveNode",
+      "naming_context": [
+        "RecursiveNode"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 62,
+        "column": 6,
+        "length": 13
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "bindings_denylist",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "syzkaller",
+                "expression": "\"syzkaller\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "syzkaller",
+                  "expression": "\"syzkaller\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+                "line": 61,
+                "column": 20,
+                "length": 11
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 61,
+            "column": 1,
+            "length": 31
+          }
+        }
+      ],
+      "members": [
+        {
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "int32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "value",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 63,
+            "column": 5,
+            "length": 5
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 4
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.nullable/RecursiveNode",
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 8,
+              "alignment": 8,
+              "depth": 4294967295,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "next",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 64,
+            "column": 5,
+            "length": 4
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 8,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 4294967295,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/SimpleProtocolAddRequest",
+      "naming_context": [
+        "SimpleProtocol",
+        "Add",
+        "Request"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 18,
+        "column": 16,
+        "length": 48
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "int32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "a",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 19,
+            "column": 9,
+            "length": 1
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "int32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "b",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 20,
+            "column": 9,
+            "length": 1
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 4,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 8,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/SimpleProtocolAddResponse",
+      "naming_context": [
+        "SimpleProtocol",
+        "Add",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 21,
+        "column": 12,
+        "length": 33
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "int32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "sum",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 22,
+            "column": 9,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 4,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableBoundedString",
+      "naming_context": [
+        "StructWithNullableBoundedString"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 51,
+        "column": 6,
+        "length": 31
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "string",
+            "maybe_element_count": 16,
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 16,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "bounded",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 52,
+            "column": 5,
+            "length": 7
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "string",
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "max_bounded",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 53,
+            "column": 5,
+            "length": 11
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 16,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 32,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableBoundedVector",
+      "naming_context": [
+        "StructWithNullableBoundedVector"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 56,
+        "column": 6,
+        "length": 31
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "vector",
+            "element_type": {
+              "kind_v2": "primitive",
+              "subtype": "int32",
+              "type_shape_v2": {
+                "inline_size": 4,
+                "alignment": 4,
+                "depth": 0,
+                "max_handles": 0,
+                "max_out_of_line": 0,
+                "has_padding": false,
+                "has_flexible_envelope": false
+              }
+            },
+            "maybe_element_count": 16,
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 64,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "bounded",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 57,
+            "column": 5,
+            "length": 7
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "vector",
+            "element_type": {
+              "kind_v2": "primitive",
+              "subtype": "int32",
+              "type_shape_v2": {
+                "inline_size": 4,
+                "alignment": 4,
+                "depth": 0,
+                "max_handles": 0,
+                "max_out_of_line": 0,
+                "has_padding": false,
+                "has_flexible_envelope": false
+              }
+            },
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "max_bounded",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 58,
+            "column": 5,
+            "length": 11
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 16,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 32,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableHandle",
+      "naming_context": [
+        "StructWithNullableHandle"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 13,
+        "column": 6,
+        "length": 24
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "handle",
+            "obj_type": 3,
+            "subtype": "vmo",
+            "rights": 2147483648,
+            "nullable": true,
+            "resource_identifier": "zx/Handle",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 14,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": true,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 4,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 1,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableProtocol",
+      "naming_context": [
+        "StructWithNullableProtocol"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 26,
+        "column": 6,
+        "length": 26
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "client",
+            "protocol": "test.nullable/SimpleProtocol",
+            "nullable": true,
+            "protocol_transport": "Channel",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 27,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": true,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 4,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 1,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableRequest",
+      "naming_context": [
+        "StructWithNullableRequest"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 30,
+        "column": 6,
+        "length": 25
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "server",
+            "protocol": "test.nullable/SimpleProtocol",
+            "nullable": true,
+            "protocol_transport": "Channel",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 31,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": true,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 4,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 1,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableString",
+      "naming_context": [
+        "StructWithNullableString"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 5,
+        "column": 6,
+        "length": 24
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "string",
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 6,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableStruct",
+      "naming_context": [
+        "StructWithNullableStruct"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 38,
+        "column": 6,
+        "length": 24
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.nullable/Int32Wrapper",
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 8,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 8,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 39,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 8,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 8,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableUnion",
+      "naming_context": [
+        "StructWithNullableUnion"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 47,
+        "column": 6,
+        "length": 23
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.nullable/SimpleUnion",
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 48,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.nullable/StructWithNullableVector",
+      "naming_context": [
+        "StructWithNullableVector"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 9,
+        "column": 6,
+        "length": 24
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "vector",
+            "element_type": {
+              "kind_v2": "primitive",
+              "subtype": "int32",
+              "type_shape_v2": {
+                "inline_size": 4,
+                "alignment": 4,
+                "depth": 0,
+                "max_handles": 0,
+                "max_out_of_line": 0,
+                "has_padding": false,
+                "has_flexible_envelope": false
+              }
+            },
+            "nullable": true,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "val",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 10,
+            "column": 5,
+            "length": 3
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": false,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    }
+  ],
+  "external_struct_declarations": [],
+  "table_declarations": [],
+  "union_declarations": [
+    {
+      "name": "test.nullable/RecursiveUnion",
+      "naming_context": [
+        "RecursiveUnion"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 68,
+        "column": 6,
+        "length": 14
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "bindings_denylist",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "syzkaller",
+                "expression": "\"syzkaller\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "syzkaller",
+                  "expression": "\"syzkaller\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+                "line": 67,
+                "column": 20,
+                "length": 11
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 67,
+            "column": 1,
+            "length": 31
+          }
+        }
+      ],
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "value",
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "int32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 69,
+            "column": 8,
+            "length": 5
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "children",
+          "type": {
+            "kind_v2": "vector",
+            "element_type": {
+              "kind_v2": "identifier",
+              "identifier": "test.nullable/RecursiveUnion",
+              "nullable": true,
+              "type_shape_v2": {
+                "inline_size": 16,
+                "alignment": 8,
+                "depth": 4294967295,
+                "max_handles": 0,
+                "max_out_of_line": 4294967295,
+                "has_padding": false,
+                "has_flexible_envelope": true
+              }
+            },
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 4294967295,
+              "max_handles": 0,
+              "max_out_of_line": 4294967295,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 70,
+            "column": 8,
+            "length": 8
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": false,
+      "resource": false,
+      "is_result": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 4294967295,
+        "max_handles": 0,
+        "max_out_of_line": 4294967295,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    },
+    {
+      "name": "test.nullable/SimpleUnion",
+      "naming_context": [
+        "SimpleUnion"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+        "line": 42,
+        "column": 6,
+        "length": 11
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "a",
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "int32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 43,
+            "column": 8,
+            "length": 1
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "b",
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "float32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/nullable.test.fidl",
+            "line": 44,
+            "column": 8,
+            "length": 1
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": false,
+      "is_result": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    }
+  ],
+  "alias_declarations": [],
+  "new_type_declarations": [],
+  "declaration_order": [
+    "test.nullable/Int32Wrapper",
+    "test.nullable/RecursiveNode",
+    "test.nullable/RecursiveUnion",
+    "test.nullable/SimpleProtocolAddRequest",
+    "test.nullable/SimpleProtocolAddResponse",
+    "test.nullable/SimpleProtocol",
+    "test.nullable/SimpleUnion",
+    "test.nullable/StructWithNullableBoundedString",
+    "test.nullable/StructWithNullableBoundedVector",
+    "test.nullable/StructWithNullableHandle",
+    "test.nullable/StructWithNullableProtocol",
+    "test.nullable/StructWithNullableRequest",
+    "test.nullable/StructWithNullableString",
+    "test.nullable/StructWithNullableStruct",
+    "test.nullable/StructWithNullableUnion",
+    "test.nullable/StructWithNullableVector"
+  ],
+  "declarations": {
+    "test.nullable/SimpleProtocol": "protocol",
+    "test.nullable/Int32Wrapper": "struct",
+    "test.nullable/RecursiveNode": "struct",
+    "test.nullable/SimpleProtocolAddRequest": "struct",
+    "test.nullable/SimpleProtocolAddResponse": "struct",
+    "test.nullable/StructWithNullableBoundedString": "struct",
+    "test.nullable/StructWithNullableBoundedVector": "struct",
+    "test.nullable/StructWithNullableHandle": "struct",
+    "test.nullable/StructWithNullableProtocol": "struct",
+    "test.nullable/StructWithNullableRequest": "struct",
+    "test.nullable/StructWithNullableString": "struct",
+    "test.nullable/StructWithNullableStruct": "struct",
+    "test.nullable/StructWithNullableUnion": "struct",
+    "test.nullable/StructWithNullableVector": "struct",
+    "test.nullable/RecursiveUnion": "union",
+    "test.nullable/SimpleUnion": "union"
+  }
+}

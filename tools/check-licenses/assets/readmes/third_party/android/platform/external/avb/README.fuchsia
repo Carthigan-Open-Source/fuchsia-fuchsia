@@ -1,0 +1,10 @@
+Name: avb
+URL: https://android.googlesource.com/platform/external/avb
+Revision: ca7642716fd4da6eef05e9e8b275092780f4f1b3
+Security Critical: yes
+
+License: Apache-2.0, BSD-3-Clause, MIT
+License File: LICENSE
+Non-License File: MODULE_LICENSE_APACHE2
+Non-License File: MODULE_LICENSE_BSD
+Non-License File: MODULE_LICENSE_MIT

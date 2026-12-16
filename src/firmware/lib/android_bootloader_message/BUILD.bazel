@@ -1,0 +1,18 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+# C/C++ definitions of the Android bootloader message stored on the misc
+# partition.
+fx_cc_library_headers(
+    name = "android_bootloader_message",
+    hdrs = ["include/lib/android_bootloader_message/android_bootloader_message.h"],
+    visibility = [
+        "//src/developer/adb:__subpackages__",
+        "//src/firmware:__subpackages__",
+    ],
+)

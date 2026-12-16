@@ -1,0 +1,54 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("media") {
+  testonly = true
+  deps = [
+    ":tests",
+    "//src/media/audio",
+    "//src/media/codec",
+    "//src/media/lib",
+    "//src/media/sessions",
+    "//src/media/sounds",
+    "//src/media/stream_processors",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bazel_tests",
+    "audio:tests",
+    "//sdk/lib/media/audio/cpp:tests",
+    "//sdk/lib/media/cpp:tests",
+    "//src/media/audio:tests",
+    "//src/media/codec:tests",
+    "//src/media/drivers:tests",
+    "//src/media/lib:tests",
+    "//src/media/sessions:tests",
+    "//src/media/sounds:tests",
+    "//src/media/stream_processors:tests",
+  ]
+}
+
+# Media tests defined in Bazel.
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/media/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/592807889): Requires the h265 hardware encoder,
+    # which is not present in all builds.
+    # //bundles/buildbot/media:hardware_encoders currently runs only the GN
+    # copy; wire up the Bazel target there.
+    "//src/media/codec/factory:codec_detect_hw_encode_test_test",
+
+    # Bridged via bazel_test_suite in //src/media/audio/drivers/tests
+    # for remaining GN callers; :admin and :realtime also require products
+    # without audio_device_registry or audio_core.
+    "//src/media/audio/drivers/tests:admin_test",
+    "//src/media/audio/drivers/tests:basic_test",
+    "//src/media/audio/drivers/tests:realtime_test",
+  ]
+}

@@ -1,0 +1,1821 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// TODO(https://github.com/rust-lang/rust/issues/39371): remove
+#![allow(non_upper_case_globals)]
+
+use crate::bpf::check_cap_or_sys_admin;
+use crate::bpf::context::EbpfRunContextImpl;
+use crate::bpf::fs::{BpfHandle, get_bpf_object};
+use crate::bpf::map::LinkedBpfMap;
+use crate::bpf::program::ProgramHandle;
+use crate::mm::PAGE_SIZE;
+use crate::task::CurrentTask;
+use crate::vfs::FdNumber;
+use crate::vfs::socket::{
+    SockOptValue, Socket, SocketBpfState, SocketDomain, SocketProtocol, SocketType,
+    ZxioBackedSocket,
+};
+use ebpf::{BpfValue, EbpfProgram, EbpfProgramContext, EbpfPtr, ProgramArgument, Type};
+use ebpf_api::{
+    AttachType, BPF_SOCK_ADDR_TYPE, BPF_SOCK_TYPE, BpfSockContext, CgroupSockAddrProgramContext,
+    CgroupSockOptProgramContext, CgroupSockProgramContext, CurrentTaskContext, HasSocketCookie,
+    Map, MapValueRef, MapsContext, ProgramType, ReturnValueContext,
+};
+use fidl_fuchsia_net_filter as fnet_filter;
+use fuchsia_component::client::connect_to_protocol_sync;
+use fuchsia_rcu::RcuArc;
+use linux_uapi::{bpf_sockopt, uaddr};
+use starnix_logging::{log_error, log_warn, track_stub};
+use starnix_sync::{EbpfStateLock, RcuLock};
+use starnix_syscalls::{SUCCESS, SyscallResult};
+use starnix_uapi::auth::{CAP_NET_ADMIN, Capabilities};
+use starnix_uapi::errors::{Errno, ErrnoCode, is_error_return_value};
+use starnix_uapi::{
+    CGROUP2_SUPER_MAGIC, bpf_attr__bindgen_ty_6, bpf_sock, bpf_sock_addr, errno, error, gid_t,
+    pid_t, uid_t,
+};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock};
+use zerocopy::FromBytes;
+
+pub type BpfAttachAttr = bpf_attr__bindgen_ty_6;
+
+fn check_root_cgroup_fd(current_task: &CurrentTask, cgroup_fd: FdNumber) -> Result<(), Errno> {
+    let file = current_task.files().get(cgroup_fd)?;
+
+    // Check that `cgroup_fd` is from the CGROUP2 file system.
+    let is_cgroup = file.node().fs().statfs(current_task)?.f_type == CGROUP2_SUPER_MAGIC as i64;
+    if !is_cgroup {
+        log_warn!("bpf_prog_attach(BPF_PROG_ATTACH) is called with an invalid cgroup2 FD.");
+        return error!(EINVAL);
+    }
+
+    // Currently cgroup attachments are supported only for the root cgroup.
+    // TODO(https://fxbug.dev//388077431) Allow attachments to any cgroup once cgroup
+    // hierarchy is moved to starnix_core.
+    let is_root = file
+        .node()
+        .fs()
+        .maybe_root()
+        .map(|root| Arc::ptr_eq(&root.node, file.node()))
+        .unwrap_or(false);
+    if !is_root {
+        log_warn!("bpf_prog_attach(BPF_PROG_ATTACH) is supported only for root cgroup.");
+        return error!(EINVAL);
+    }
+
+    Ok(())
+}
+
+pub fn bpf_prog_attach(
+    current_task: &CurrentTask,
+    attr: BpfAttachAttr,
+) -> Result<SyscallResult, Errno> {
+    // SAFETY: reading i32 field from a union is always safe.
+    let bpf_fd = FdNumber::from_raw(attr.attach_bpf_fd as i32);
+    let object = get_bpf_object(current_task, bpf_fd)?;
+    if matches!(object, BpfHandle::ProgramStub(_)) {
+        log_warn!("Stub program. Faking successful attach");
+        return Ok(SUCCESS);
+    }
+    let program = object.as_program()?.clone();
+
+    let required_caps = get_capability_for_program(program.info.program_type)?;
+    check_cap_or_sys_admin(current_task, required_caps)?;
+
+    let attach_type = AttachType::from(attr.attach_type);
+    let program_type = program.info.program_type;
+    if attach_type.get_program_type() != program_type {
+        log_warn!(
+            "bpf_prog_attach(BPF_PROG_ATTACH): program not compatible with attach_type \
+                   attach_type: {attach_type:?}, program_type: {program_type:?}"
+        );
+        return error!(EINVAL);
+    }
+
+    if !attach_type.is_compatible_with_expected_attach_type(program.info.expected_attach_type) {
+        log_warn!(
+            "bpf_prog_attach(BPF_PROG_ATTACH): expected_attach_type didn't match attach_type \
+                   expected_attach_type: {:?}, attach_type: {:?}",
+            program.info.expected_attach_type,
+            attach_type
+        );
+        return error!(EINVAL);
+    }
+
+    // SAFETY: reading i32 field from a union is always safe.
+    let target_fd = unsafe { attr.__bindgen_anon_1.target_fd };
+    let target_fd = FdNumber::from_raw(target_fd as i32);
+
+    current_task.kernel().ebpf_state.attachments.attach_prog(
+        current_task,
+        attach_type,
+        target_fd,
+        program,
+    )
+}
+
+pub fn bpf_prog_detach(
+    current_task: &CurrentTask,
+    attr: BpfAttachAttr,
+) -> Result<SyscallResult, Errno> {
+    let attach_type = AttachType::from(attr.attach_type);
+
+    // SAFETY: reading i32 field from a union is always safe.
+    let target_fd = unsafe { attr.__bindgen_anon_1.target_fd };
+    let target_fd = FdNumber::from_raw(target_fd as i32);
+
+    current_task.kernel().ebpf_state.attachments.detach_prog(current_task, attach_type, target_fd)
+}
+
+// Wrapper for `bpf_sock_addr` used to implement `ProgramArgument` trait.
+#[repr(C)]
+pub struct BpfSockAddr<'a> {
+    sock_addr: bpf_sock_addr,
+
+    bpf_sock: &'a BpfSock<'a>,
+}
+
+impl<'a> Deref for BpfSockAddr<'a> {
+    type Target = bpf_sock_addr;
+    fn deref(&self) -> &Self::Target {
+        &self.sock_addr
+    }
+}
+
+impl<'a> DerefMut for BpfSockAddr<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.sock_addr
+    }
+}
+
+impl<'a> ProgramArgument for &'_ mut BpfSockAddr<'a> {
+    fn get_type() -> &'static Type {
+        &*BPF_SOCK_ADDR_TYPE
+    }
+}
+
+impl<'a> HasSocketCookie for &'a mut BpfSockAddr<'a> {
+    fn get_socket_cookie(&self) -> Option<u64> {
+        self.bpf_sock.get_socket_cookie()
+    }
+}
+
+// Context for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCKADDR.
+struct SockAddrProgram {
+    program: EbpfProgram<SockAddrProgram>,
+    handle: ProgramHandle,
+}
+
+impl EbpfProgramContext for SockAddrProgram {
+    type RunContext<'a> = EbpfRunContextImpl<'a>;
+    type Packet<'a> = ();
+    type Arg1<'a> = &'a mut BpfSockAddr<'a>;
+    type Arg2<'a> = ();
+    type Arg3<'a> = ();
+    type Arg4<'a> = ();
+    type Arg5<'a> = ();
+
+    type Map = LinkedBpfMap;
+}
+
+ebpf_api::ebpf_program_context_type!(SockAddrProgram, CgroupSockAddrProgramContext);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SockAddrProgramResult {
+    Allow,
+    /// Allows `SockAddrOp::Bind` and bypasses the `CAP_NET_BIND_SERVICE` check for privileged
+    /// ports (`< 1024`), corresponding to `BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE`.
+    AllowNoCapNetBindService,
+    Block,
+}
+
+// Flag returned in `result >> 1` by `BPF_CGROUP_INET{4,6}_BIND` programs
+// (`BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE` in Linux `include/linux/bpf.h`).
+const BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE: u64 = 1;
+
+impl SockAddrProgram {
+    fn run<'a>(
+        &self,
+        current_task: &'a CurrentTask,
+        addr: &'a mut BpfSockAddr<'a>,
+        op: SockAddrOp,
+    ) -> SockAddrProgramResult {
+        let mut run_context = EbpfRunContextImpl::new(current_task);
+        let result = self.program.run_with_1_argument(&mut run_context, addr);
+        match op {
+            // BPF_CGROUP_INET{4,6}_BIND programs encode optional flags in `result >> 1`
+            // (`BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE`) and the allow/reject verdict in `result & 1`.
+            SockAddrOp::Bind if (result >> 1) & !BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE == 0 => {
+                if result & 1 == 0 {
+                    SockAddrProgramResult::Block
+                } else if (result >> 1) & BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE != 0 {
+                    SockAddrProgramResult::AllowNoCapNetBindService
+                } else {
+                    SockAddrProgramResult::Allow
+                }
+            }
+            SockAddrOp::Connect | SockAddrOp::UdpSendMsg if result == 0 => {
+                SockAddrProgramResult::Block
+            }
+            // UDP_RECVMSG programs are not allowed to block the packet.
+            SockAddrOp::Connect | SockAddrOp::UdpSendMsg | SockAddrOp::UdpRecvMsg
+                if result == 1 =>
+            {
+                SockAddrProgramResult::Allow
+            }
+            _ => {
+                // TODO(https://fxbug.dev/413490751): Change this to panic once
+                // result validation is implemented in the eBPF verifier.
+                log_error!("eBPF program returned invalid result: {}", result);
+                SockAddrProgramResult::Allow
+            }
+        }
+    }
+}
+
+type AttachedSockAddrProgramCell = RcuLock<RcuArc<SockAddrProgram>, EbpfStateLock>;
+
+// Wrapper for `bpf_sock` used to implement `ProgramArgument` trait.
+#[repr(C)]
+pub struct BpfSock<'a> {
+    // Must be first field.
+    value: bpf_sock,
+
+    socket: Option<&'a ZxioBackedSocket>,
+}
+
+impl<'a> BpfSock<'a> {
+    fn from_socket(socket: &'a Socket) -> Self {
+        Self {
+            value: bpf_sock {
+                family: socket.domain.as_raw().into(),
+                type_: socket.socket_type.as_raw(),
+                protocol: socket.protocol.as_raw(),
+                state: socket.bpf_state().into(),
+                ..Default::default()
+            },
+            socket: socket.downcast_socket(),
+        }
+    }
+}
+
+impl<'a> Deref for BpfSock<'a> {
+    type Target = bpf_sock;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<'a> DerefMut for BpfSock<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<'a> ProgramArgument for &'_ BpfSock<'a> {
+    fn get_type() -> &'static Type {
+        &*BPF_SOCK_TYPE
+    }
+}
+
+impl<'a> HasSocketCookie for &'_ BpfSock<'a> {
+    fn get_socket_cookie(&self) -> Option<u64> {
+        self.socket.and_then(|socket| {
+            socket
+                .get_socket_cookie()
+                .inspect_err(|errno| log_error!("Failed to get socket cookie: {:?}", errno))
+                .ok()
+        })
+    }
+}
+
+// Context for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCK.
+struct SockProgram {
+    program: EbpfProgram<SockProgram>,
+    handle: ProgramHandle,
+}
+
+impl EbpfProgramContext for SockProgram {
+    type RunContext<'a> = EbpfRunContextImpl<'a>;
+    type Packet<'a> = ();
+    type Arg1<'a> = &'a BpfSock<'a>;
+    type Arg2<'a> = ();
+    type Arg3<'a> = ();
+    type Arg4<'a> = ();
+    type Arg5<'a> = ();
+
+    type Map = LinkedBpfMap;
+}
+
+ebpf_api::ebpf_program_context_type!(SockProgram, CgroupSockProgramContext);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SockProgramResult {
+    Allow,
+    Block,
+}
+
+impl SockProgram {
+    fn run<'a>(&self, current_task: &'a CurrentTask, sock: &'a BpfSock<'a>) -> SockProgramResult {
+        let mut run_context = EbpfRunContextImpl::new(current_task);
+        if self.program.run_with_1_argument(&mut run_context, sock) == 0 {
+            SockProgramResult::Block
+        } else {
+            SockProgramResult::Allow
+        }
+    }
+}
+
+type AttachedSockProgramCell = RcuLock<RcuArc<SockProgram>, EbpfStateLock>;
+
+mod internal {
+    use super::BpfSock;
+    use ebpf::{BpfValue, EbpfPtr, ProgramArgument, Type};
+    use ebpf_api::BPF_SOCKOPT_TYPE;
+    use starnix_uapi::{bpf_sockopt, uaddr};
+    use std::ops::Deref;
+    use zerocopy::{FromBytes, IntoBytes};
+
+    // Wrapper for `bpf_sockopt` that implements `ProgramArgument` trait.
+    #[repr(C)]
+    #[derive(IntoBytes, FromBytes)]
+    pub struct BpfSockOpt(bpf_sockopt);
+
+    impl ProgramArgument for &'_ mut BpfSockOpt {
+        fn get_type() -> &'static Type {
+            &*BPF_SOCKOPT_TYPE
+        }
+    }
+
+    /// Wrapper for `bpf_sockopt` that keeps a buffer for the `optval`.
+    pub struct BpfSockOptWithValue {
+        sockopt: BpfSockOpt,
+
+        // Buffer used to store the option value. A pointer to the buffer
+        // contents is stored in `sockopt`. `Vec::as_mut_ptr()` guarantees that
+        // the pointer remains valid only as long as the `Vec` is not modified,
+        // so this field should not be updated directly. `take_value()` can be
+        // used to extract the value when `BpfSockOpt` is no longer needed.
+        value_buf: Vec<u8>,
+    }
+
+    impl BpfSockOptWithValue {
+        pub fn new(
+            level: u32,
+            optname: u32,
+            value_buf: Vec<u8>,
+            optlen: u32,
+            retval: i32,
+            sock: *const BpfSock<'_>,
+        ) -> Self {
+            let mut sockopt = Self {
+                sockopt: BpfSockOpt(bpf_sockopt {
+                    level: level as i32,
+                    optname: optname as i32,
+                    optlen: optlen as i32,
+                    retval: retval as i32,
+                    ..Default::default()
+                }),
+                value_buf,
+            };
+
+            // SAFETY: Setting buffer bounds in unions is safe.
+            unsafe {
+                sockopt.sockopt.0.__bindgen_anon_2.optval =
+                    uaddr { addr: sockopt.value_buf.as_mut_ptr() as u64 };
+                sockopt.sockopt.0.__bindgen_anon_3.optval_end = uaddr {
+                    addr: sockopt.value_buf.as_mut_ptr().add(sockopt.value_buf.len()) as u64,
+                };
+            }
+
+            sockopt.sockopt.0.__bindgen_anon_1.sk =
+                (uaddr { addr: BpfValue::from(sock).into() }).into();
+
+            sockopt
+        }
+
+        pub fn as_ptr<'a>(&'a mut self) -> EbpfPtr<'a, BpfSockOpt> {
+            EbpfPtr::from(&mut self.sockopt)
+        }
+
+        // Returns the value. Consumes `self` since it's not safe to use again
+        // after the value buffer is moved.
+        pub fn take_value(self) -> Vec<u8> {
+            self.value_buf
+        }
+    }
+
+    impl Deref for BpfSockOptWithValue {
+        type Target = bpf_sockopt;
+        fn deref(&self) -> &Self::Target {
+            &self.sockopt.0
+        }
+    }
+}
+
+use internal::{BpfSockOpt, BpfSockOptWithValue};
+
+// Context for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCKOPT.
+struct SockOptProgram {
+    program: EbpfProgram<SockOptProgram>,
+    handle: ProgramHandle,
+}
+
+// RunContext for eBPF programs of type BPF_PROG_TYPE_CGROUP_SOCKOPT.
+pub struct SockOptEbpfRunContextImpl<'a> {
+    ebpf_run_context: EbpfRunContextImpl<'a>,
+
+    // Pointer to the BpfSockOpt passed to the program. Used for
+    // `bpf_set_retval` and `bpf_get_retval`.
+    sockopt: EbpfPtr<'a, BpfSockOpt>,
+}
+
+const BPF_SOCKOPT_RETVAL_OFFSET: usize = std::mem::offset_of!(bpf_sockopt, retval);
+
+impl<'a> SockOptEbpfRunContextImpl<'a> {
+    pub fn new(current_task: &'a CurrentTask, sockopt: EbpfPtr<'a, BpfSockOpt>) -> Self {
+        Self { ebpf_run_context: EbpfRunContextImpl::new(current_task), sockopt }
+    }
+}
+
+impl<'a> MapsContext<'a> for SockOptEbpfRunContextImpl<'a> {
+    fn on_map_access(&mut self, map: &Map) {
+        self.ebpf_run_context.on_map_access(map);
+    }
+    fn add_value_ref(&mut self, map_ref: MapValueRef<'a>) {
+        self.ebpf_run_context.add_value_ref(map_ref);
+    }
+    fn ringbuf_reservations(&mut self) -> &mut ebpf_api::RingBufferReservations<'a> {
+        self.ebpf_run_context.ringbuf_reservations()
+    }
+}
+
+impl<'a> CurrentTaskContext for SockOptEbpfRunContextImpl<'a> {
+    fn get_uid_gid(&self) -> (uid_t, gid_t) {
+        self.ebpf_run_context.get_uid_gid()
+    }
+    fn get_tid_tgid(&self) -> (pid_t, pid_t) {
+        self.ebpf_run_context.get_tid_tgid()
+    }
+}
+
+impl<'a> ReturnValueContext for SockOptEbpfRunContextImpl<'a> {
+    fn set_retval(&mut self, value: i32) -> i32 {
+        let sockopt = self.sockopt.get_field::<i32, BPF_SOCKOPT_RETVAL_OFFSET>();
+        sockopt.store_relaxed(value);
+        0
+    }
+    fn get_retval(&self) -> i32 {
+        let sockopt = self.sockopt.get_field::<i32, BPF_SOCKOPT_RETVAL_OFFSET>();
+        sockopt.load_relaxed()
+    }
+}
+
+impl<'a> BpfSockContext for SockOptEbpfRunContextImpl<'a> {
+    type BpfSockRef = &'a BpfSock<'a>;
+}
+
+impl EbpfProgramContext for SockOptProgram {
+    type RunContext<'a> = SockOptEbpfRunContextImpl<'a>;
+    type Packet<'a> = ();
+    type Arg1<'a> = EbpfPtr<'a, BpfSockOpt>;
+    type Arg2<'a> = ();
+    type Arg3<'a> = ();
+    type Arg4<'a> = ();
+    type Arg5<'a> = ();
+
+    type Map = LinkedBpfMap;
+}
+
+ebpf_api::ebpf_program_context_type!(SockOptProgram, CgroupSockOptProgramContext);
+
+#[derive(Debug)]
+pub enum SetSockOptProgramResult {
+    /// Fail the syscall.
+    Fail(Errno),
+
+    /// Proceed with the specified option value.
+    Allow(SockOptValue),
+
+    /// Return to userspace without invoking the underlying implementation of
+    /// setsockopt.
+    Bypass,
+}
+
+impl SockOptProgram {
+    fn run<'a>(&self, current_task: &'a CurrentTask, sockopt: &'a mut BpfSockOptWithValue) -> u64 {
+        let sockopt_ptr = sockopt.as_ptr();
+        let mut run_context = SockOptEbpfRunContextImpl::new(current_task, sockopt_ptr);
+        self.program.run_with_1_argument(&mut run_context, sockopt_ptr)
+    }
+}
+
+type AttachedSockOptProgramCell = RcuLock<RcuArc<SockOptProgram>, EbpfStateLock>;
+type AttachedNetstackProgramCell = RcuLock<RcuArc<ProgramHandle>, EbpfStateLock>;
+
+#[derive(Default)]
+pub struct CgroupEbpfProgramSet {
+    inet4_bind: AttachedSockAddrProgramCell,
+    inet6_bind: AttachedSockAddrProgramCell,
+    inet4_connect: AttachedSockAddrProgramCell,
+    inet6_connect: AttachedSockAddrProgramCell,
+    udp4_sendmsg: AttachedSockAddrProgramCell,
+    udp6_sendmsg: AttachedSockAddrProgramCell,
+    udp4_recvmsg: AttachedSockAddrProgramCell,
+    udp6_recvmsg: AttachedSockAddrProgramCell,
+    sock_create: AttachedSockProgramCell,
+    sock_release: AttachedSockProgramCell,
+    set_sockopt: AttachedSockOptProgramCell,
+    get_sockopt: AttachedSockOptProgramCell,
+    inet_ingress: AttachedNetstackProgramCell,
+    inet_egress: AttachedNetstackProgramCell,
+}
+
+#[derive(Eq, PartialEq, Debug, Copy, Clone)]
+pub enum SockAddrOp {
+    Bind,
+    Connect,
+    UdpSendMsg,
+    UdpRecvMsg,
+}
+
+#[derive(Eq, PartialEq, Debug, Copy, Clone)]
+pub enum SockOp {
+    Create,
+    Release,
+}
+
+impl CgroupEbpfProgramSet {
+    fn get_sock_addr_program(
+        &self,
+        attach_type: AttachType,
+    ) -> Result<&AttachedSockAddrProgramCell, Errno> {
+        assert!(attach_type.is_cgroup());
+
+        match attach_type {
+            AttachType::CgroupInet4Bind => Ok(&self.inet4_bind),
+            AttachType::CgroupInet6Bind => Ok(&self.inet6_bind),
+            AttachType::CgroupInet4Connect => Ok(&self.inet4_connect),
+            AttachType::CgroupInet6Connect => Ok(&self.inet6_connect),
+            AttachType::CgroupUdp4Sendmsg => Ok(&self.udp4_sendmsg),
+            AttachType::CgroupUdp6Sendmsg => Ok(&self.udp6_sendmsg),
+            AttachType::CgroupUdp4Recvmsg => Ok(&self.udp4_recvmsg),
+            AttachType::CgroupUdp6Recvmsg => Ok(&self.udp6_recvmsg),
+            _ => error!(ENOTSUP),
+        }
+    }
+
+    fn get_sock_program(&self, attach_type: AttachType) -> Result<&AttachedSockProgramCell, Errno> {
+        assert!(attach_type.is_cgroup());
+
+        match attach_type {
+            AttachType::CgroupInetSockCreate => Ok(&self.sock_create),
+            AttachType::CgroupInetSockRelease => Ok(&self.sock_release),
+            _ => error!(ENOTSUP),
+        }
+    }
+
+    fn get_sock_opt_program(
+        &self,
+        attach_type: AttachType,
+    ) -> Result<&AttachedSockOptProgramCell, Errno> {
+        assert!(attach_type.is_cgroup());
+
+        match attach_type {
+            AttachType::CgroupSetsockopt => Ok(&self.set_sockopt),
+            AttachType::CgroupGetsockopt => Ok(&self.get_sockopt),
+            _ => error!(ENOTSUP),
+        }
+    }
+
+    fn get_netstack_program(
+        &self,
+        attach_type: AttachType,
+    ) -> Result<&AttachedNetstackProgramCell, Errno> {
+        assert!(attach_type.is_cgroup());
+
+        match attach_type {
+            AttachType::CgroupInetIngress => Ok(&self.inet_ingress),
+            AttachType::CgroupInetEgress => Ok(&self.inet_egress),
+            _ => error!(ENOTSUP),
+        }
+    }
+
+    // Executes eBPF program for the operation `op`. `socket_address` contains
+    // socket address as a `sockaddr` struct.
+    pub fn run_sock_addr_prog(
+        &self,
+        current_task: &CurrentTask,
+        op: SockAddrOp,
+        domain: SocketDomain,
+        socket_type: SocketType,
+        protocol: SocketProtocol,
+        socket_address: &[u8],
+        socket: &Socket,
+    ) -> Result<SockAddrProgramResult, Errno> {
+        let prog_cell = match (domain, op) {
+            (SocketDomain::Inet, SockAddrOp::Bind) => &self.inet4_bind,
+            (SocketDomain::Inet6, SockAddrOp::Bind) => &self.inet6_bind,
+            (SocketDomain::Inet, SockAddrOp::Connect) => &self.inet4_connect,
+            (SocketDomain::Inet6, SockAddrOp::Connect) => &self.inet6_connect,
+            (SocketDomain::Inet, SockAddrOp::UdpSendMsg) => &self.udp4_sendmsg,
+            (SocketDomain::Inet6, SockAddrOp::UdpSendMsg) => &self.udp6_sendmsg,
+            (SocketDomain::Inet, SockAddrOp::UdpRecvMsg) => &self.udp4_recvmsg,
+            (SocketDomain::Inet6, SockAddrOp::UdpRecvMsg) => &self.udp6_recvmsg,
+            _ => return Ok(SockAddrProgramResult::Allow),
+        };
+
+        let Some(prog) = prog_cell.upgrade() else {
+            return Ok(SockAddrProgramResult::Allow);
+        };
+
+        let bpf_sock = BpfSock::from_socket(socket);
+
+        let mut bpf_sockaddr = BpfSockAddr { sock_addr: Default::default(), bpf_sock: &bpf_sock };
+        bpf_sockaddr.family = domain.as_raw().into();
+        bpf_sockaddr.type_ = socket_type.as_raw();
+        bpf_sockaddr.protocol = protocol.as_raw();
+
+        let (sa_family, _) = u16::read_from_prefix(socket_address).map_err(|_| errno!(EINVAL))?;
+
+        if domain.as_raw() != sa_family {
+            return error!(EAFNOSUPPORT);
+        }
+        bpf_sockaddr.user_family = sa_family.into();
+
+        match sa_family.into() {
+            linux_uapi::AF_INET => {
+                let (sockaddr, _) = linux_uapi::sockaddr_in::ref_from_prefix(socket_address)
+                    .map_err(|_| errno!(EINVAL))?;
+                bpf_sockaddr.user_port = sockaddr.sin_port.into();
+                bpf_sockaddr.user_ip4 = sockaddr.sin_addr.s_addr;
+            }
+            linux_uapi::AF_INET6 => {
+                let sockaddr = linux_uapi::sockaddr_in6::ref_from_prefix(socket_address)
+                    .map_err(|_| errno!(EINVAL))?
+                    .0;
+                bpf_sockaddr.user_port = sockaddr.sin6_port.into();
+                // SAFETY: reading an array of u32 from a union is safe.
+                bpf_sockaddr.user_ip6 = unsafe { sockaddr.sin6_addr.in6_u.u6_addr32 };
+            }
+            _ => return error!(EAFNOSUPPORT),
+        }
+
+        bpf_sockaddr.__bindgen_anon_1.sk =
+            (uaddr { addr: BpfValue::from(&bpf_sock).into() }).into();
+
+        Ok(prog.run(current_task, &mut bpf_sockaddr, op))
+    }
+
+    pub fn run_sock_prog(
+        &self,
+        current_task: &CurrentTask,
+        op: SockOp,
+        domain: SocketDomain,
+        socket_type: SocketType,
+        protocol: SocketProtocol,
+        socket: &ZxioBackedSocket,
+    ) -> SockProgramResult {
+        let prog_cell = match op {
+            SockOp::Create => &self.sock_create,
+            SockOp::Release => &self.sock_release,
+        };
+        let Some(prog) = prog_cell.upgrade() else {
+            return SockProgramResult::Allow;
+        };
+
+        let bpf_sock = BpfSock {
+            value: bpf_sock {
+                family: domain.as_raw().into(),
+                type_: socket_type.as_raw(),
+                protocol: protocol.as_raw(),
+                state: SocketBpfState::Close.into(),
+                ..Default::default()
+            },
+            socket: Some(socket),
+        };
+
+        prog.run(current_task, &bpf_sock)
+    }
+
+    pub fn run_getsockopt_prog(
+        &self,
+        current_task: &CurrentTask,
+        level: u32,
+        optname: u32,
+        result: Result<Vec<u8>, Errno>,
+        buffer_size: usize,
+        socket: &Socket,
+    ) -> Result<Vec<u8>, Errno> {
+        let Some(prog) = self.get_sockopt.upgrade() else {
+            return result;
+        };
+
+        let page_size = *PAGE_SIZE as usize;
+        let max_optlen = std::cmp::min(buffer_size, page_size);
+
+        let bpf_sock = BpfSock::from_socket(socket);
+
+        let mut bpf_optval = vec![0u8; max_optlen];
+        let (optlen, retval) = match &result {
+            Ok(optval) => {
+                let copy_len = std::cmp::min(optval.len(), max_optlen);
+                bpf_optval[..copy_len].copy_from_slice(&optval[..copy_len]);
+                (optval.len(), 0)
+            }
+            Err(e) => (buffer_size, -(e.code.error_code() as i32)),
+        };
+
+        let mut bpf_sockopt =
+            BpfSockOptWithValue::new(level, optname, bpf_optval, optlen as u32, retval, &bpf_sock);
+
+        // Run the program.
+        let prog_result = prog.run(current_task, &mut bpf_sockopt);
+
+        let retval = bpf_sockopt.retval;
+
+        let retval = match prog_result {
+            0 if is_error_return_value(retval) => retval,
+            0 => -(linux_uapi::EPERM as i32),
+            1 => retval,
+            _ => {
+                // TODO(https://fxbug.dev/413490751): Change this to panic once
+                // result validation is implemented in the verifier.
+                log_error!("eBPF getsockopt program returned invalid result: {}", prog_result);
+                retval
+            }
+        };
+
+        if retval < 0 {
+            return Err(Errno::new(ErrnoCode::from_error_code(-retval as i16)));
+        }
+
+        let new_optlen = bpf_sockopt.optlen;
+
+        match usize::try_from(new_optlen) {
+            // Fail if the program set an invalid `optlen`.
+            Err(_) => error!(EFAULT),
+
+            // If the original value was larger than a page and the program
+            // didn't change `optlen`, return the original value.
+            Ok(new_optlen) if optlen > max_optlen && new_optlen == optlen => {
+                result.or_else(|_| error!(EFAULT))
+            }
+
+            Ok(new_optlen) if new_optlen > max_optlen => error!(EFAULT),
+
+            // If `optlen` is set to 0 then proceed with the original value.
+            Ok(0) => Ok(result.unwrap_or_default()),
+
+            Ok(new_optlen) => {
+                let mut bpf_optval = bpf_sockopt.take_value();
+                bpf_optval.truncate(new_optlen);
+                Ok(bpf_optval)
+            }
+        }
+    }
+
+    pub fn run_setsockopt_prog(
+        &self,
+        current_task: &CurrentTask,
+        level: u32,
+        optname: u32,
+        value: SockOptValue,
+        socket: &Socket,
+    ) -> SetSockOptProgramResult {
+        let Some(prog) = self.set_sockopt.upgrade() else {
+            return SetSockOptProgramResult::Allow(value);
+        };
+
+        let page_size = *PAGE_SIZE as usize;
+
+        // Read only the first page from the user-specified buffer in case it's
+        // larger than that.
+        let buffer = match value.read_bytes(current_task, page_size) {
+            Ok(buffer) => buffer,
+            Err(err) => return SetSockOptProgramResult::Fail(err),
+        };
+
+        let bpf_sock = BpfSock::from_socket(socket);
+
+        let buffer_len = buffer.len();
+        let optlen = value.len();
+        let mut bpf_sockopt =
+            BpfSockOptWithValue::new(level, optname, buffer, optlen as u32, 0, &bpf_sock);
+        let result = prog.run(current_task, &mut bpf_sockopt);
+
+        let retval = bpf_sockopt.retval;
+
+        let retval = match result {
+            0 if is_error_return_value(retval) => retval,
+            0 => -(linux_uapi::EPERM as i32),
+            1 => retval,
+            _ => {
+                // TODO(https://fxbug.dev/413490751): Change this to panic once
+                // result validation is implemented in the verifier.
+                log_error!("eBPF getsockopt program returned invalid result: {}", result);
+                retval
+            }
+        };
+
+        if retval < 0 {
+            return SetSockOptProgramResult::Fail(Errno::new(ErrnoCode::from_error_code(
+                -retval as i16,
+            )));
+        }
+
+        match bpf_sockopt.optlen {
+            // `setsockopt` programs can bypass the platform implementation by
+            // setting `optlen` to -1.
+            -1 => SetSockOptProgramResult::Bypass,
+
+            // If the original value is larger than a page and the program
+            // didn't change `optlen` then return the original value. This
+            // allows to avoid `EFAULT` below with a no-op program.
+            new_optlen if optlen > page_size && (new_optlen as usize) == optlen => {
+                SetSockOptProgramResult::Allow(value)
+            }
+
+            // Fail if the program has set an invalid `optlen` (except for the
+            // case handled above).
+            optlen if optlen < 0 || (optlen as usize) > buffer_len => {
+                SetSockOptProgramResult::Fail(errno!(EFAULT))
+            }
+
+            // If `optlen` is set to 0 then proceed with the original value.
+            0 => SetSockOptProgramResult::Allow(value),
+
+            // Return value from `bpf_sockbuf` - it may be different from the
+            // original value.
+            optlen => {
+                let mut value = bpf_sockopt.take_value();
+                value.resize(optlen as usize, 0);
+                SetSockOptProgramResult::Allow(value.into())
+            }
+        }
+    }
+}
+
+fn attach_type_to_netstack_hook(attach_type: AttachType) -> Option<fnet_filter::SocketHook> {
+    let hook = match attach_type {
+        AttachType::CgroupInetEgress => fnet_filter::SocketHook::Egress,
+        AttachType::CgroupInetIngress => fnet_filter::SocketHook::Ingress,
+        _ => return None,
+    };
+    Some(hook)
+}
+
+// Defined a location where eBPF programs can be attached.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AttachLocation {
+    // Attached in Starnix kernel.
+    Kernel,
+
+    // Attached in Netstack.
+    Netstack,
+}
+
+impl TryFrom<AttachType> for AttachLocation {
+    type Error = Errno;
+
+    fn try_from(attach_type: AttachType) -> Result<Self, Self::Error> {
+        match attach_type {
+            AttachType::CgroupInet4Bind
+            | AttachType::CgroupInet6Bind
+            | AttachType::CgroupInet4Connect
+            | AttachType::CgroupInet6Connect
+            | AttachType::CgroupUdp4Sendmsg
+            | AttachType::CgroupUdp6Sendmsg
+            | AttachType::CgroupUdp4Recvmsg
+            | AttachType::CgroupUdp6Recvmsg
+            | AttachType::CgroupInetSockCreate
+            | AttachType::CgroupInetSockRelease
+            | AttachType::CgroupGetsockopt
+            | AttachType::CgroupSetsockopt => Ok(AttachLocation::Kernel),
+
+            AttachType::CgroupInetEgress | AttachType::CgroupInetIngress => {
+                Ok(AttachLocation::Netstack)
+            }
+
+            AttachType::CgroupDevice
+            | AttachType::CgroupInet4Getpeername
+            | AttachType::CgroupInet4Getsockname
+            | AttachType::CgroupInet4PostBind
+            | AttachType::CgroupInet6Getpeername
+            | AttachType::CgroupInet6Getsockname
+            | AttachType::CgroupInet6PostBind
+            | AttachType::CgroupSysctl
+            | AttachType::CgroupUnixConnect
+            | AttachType::CgroupUnixGetpeername
+            | AttachType::CgroupUnixGetsockname
+            | AttachType::CgroupUnixRecvmsg
+            | AttachType::CgroupUnixSendmsg
+            | AttachType::CgroupSockOps
+            | AttachType::SkSkbStreamParser
+            | AttachType::SkSkbStreamVerdict
+            | AttachType::SkMsgVerdict
+            | AttachType::LircMode2
+            | AttachType::FlowDissector
+            | AttachType::TraceRawTp
+            | AttachType::TraceFentry
+            | AttachType::TraceFexit
+            | AttachType::ModifyReturn
+            | AttachType::LsmMac
+            | AttachType::TraceIter
+            | AttachType::XdpDevmap
+            | AttachType::XdpCpumap
+            | AttachType::SkLookup
+            | AttachType::Xdp
+            | AttachType::SkSkbVerdict
+            | AttachType::SkReuseportSelect
+            | AttachType::SkReuseportSelectOrMigrate
+            | AttachType::PerfEvent
+            | AttachType::TraceKprobeMulti
+            | AttachType::LsmCgroup
+            | AttachType::StructOps
+            | AttachType::Netfilter
+            | AttachType::TcxIngress
+            | AttachType::TcxEgress
+            | AttachType::TraceUprobeMulti
+            | AttachType::NetkitPrimary
+            | AttachType::NetkitPeer
+            | AttachType::TraceKprobeSession => {
+                track_stub!(TODO("https://fxbug.dev/322873416"), "BPF_PROG_ATTACH", attach_type);
+                error!(ENOTSUP)
+            }
+
+            AttachType::Unspecified | AttachType::Invalid(_) => {
+                error!(EINVAL)
+            }
+        }
+    }
+}
+
+fn get_capability_for_program(program_type: ProgramType) -> Result<Capabilities, Errno> {
+    match program_type {
+        ProgramType::CgroupSkb
+        | ProgramType::CgroupSock
+        | ProgramType::CgroupSockAddr
+        | ProgramType::CgroupSockopt
+        | ProgramType::CgroupSysctl => Ok(CAP_NET_ADMIN),
+
+        // The following program types cannot be attached with
+        // `bpf(BPF_PROG_ATTACH)` yet.
+        ProgramType::CgroupDevice
+        | ProgramType::Ext
+        | ProgramType::FlowDissector
+        | ProgramType::Kprobe
+        | ProgramType::LircMode2
+        | ProgramType::Lsm
+        | ProgramType::LwtIn
+        | ProgramType::LwtOut
+        | ProgramType::LwtSeg6Local
+        | ProgramType::LwtXmit
+        | ProgramType::Netfilter
+        | ProgramType::PerfEvent
+        | ProgramType::RawTracepoint
+        | ProgramType::RawTracepointWritable
+        | ProgramType::SchedAct
+        | ProgramType::SchedCls
+        | ProgramType::SkLookup
+        | ProgramType::SkMsg
+        | ProgramType::SkReuseport
+        | ProgramType::SkSkb
+        | ProgramType::SocketFilter
+        | ProgramType::SockOps
+        | ProgramType::StructOps
+        | ProgramType::Syscall
+        | ProgramType::Tracepoint
+        | ProgramType::Tracing
+        | ProgramType::Unspec
+        | ProgramType::Xdp => error!(ENOTSUP),
+    }
+}
+
+#[derive(Default)]
+pub struct EbpfAttachments {
+    root_cgroup: CgroupEbpfProgramSet,
+    socket_control: OnceLock<fnet_filter::SocketControlSynchronousProxy>,
+}
+
+impl EbpfAttachments {
+    pub fn query_prog(
+        &self,
+        current_task: &CurrentTask,
+        target_fd: FdNumber,
+        attach_type: AttachType,
+    ) -> Result<Vec<u32>, Errno> {
+        check_root_cgroup_fd(current_task, target_fd)?;
+        let mut ids = Vec::new();
+
+        let location = match AttachLocation::try_from(attach_type) {
+            Ok(location) => location,
+            Err(e) if e == errno!(ENOTSUP) => {
+                // Return a fake program ID for stubbed attach types.
+                ids.push(1);
+                return Ok(ids);
+            }
+            Err(e) => return Err(e),
+        };
+        let program_type = attach_type.get_program_type();
+        match (location, program_type) {
+            (AttachLocation::Kernel, ProgramType::CgroupSockAddr) => {
+                if let Some(prog) = self.root_cgroup.get_sock_addr_program(attach_type)?.upgrade() {
+                    ids.push(prog.handle.id());
+                }
+            }
+            (AttachLocation::Kernel, ProgramType::CgroupSock) => {
+                if let Some(prog) = self.root_cgroup.get_sock_program(attach_type)?.upgrade() {
+                    ids.push(prog.handle.id());
+                }
+            }
+            (AttachLocation::Kernel, ProgramType::CgroupSockopt) => {
+                if let Some(prog) = self.root_cgroup.get_sock_opt_program(attach_type)?.upgrade() {
+                    ids.push(prog.handle.id());
+                }
+            }
+            (AttachLocation::Kernel, _) => {
+                unreachable!();
+            }
+            (AttachLocation::Netstack, _) => {
+                if let Some(prog) = self.root_cgroup.get_netstack_program(attach_type)?.upgrade() {
+                    ids.push(prog.id());
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn root_cgroup(&self) -> &CgroupEbpfProgramSet {
+        &self.root_cgroup
+    }
+
+    fn socket_control(&self) -> &fnet_filter::SocketControlSynchronousProxy {
+        self.socket_control.get_or_init(|| {
+            connect_to_protocol_sync::<fnet_filter::SocketControlMarker>()
+                .expect("Failed to connect to fuchsia.net.filter.SocketControl.")
+        })
+    }
+
+    fn attach_prog(
+        &self,
+        current_task: &CurrentTask,
+        attach_type: AttachType,
+        target_fd: FdNumber,
+        program: ProgramHandle,
+    ) -> Result<SyscallResult, Errno> {
+        let location: AttachLocation = attach_type.try_into()?;
+        let program_type = attach_type.get_program_type();
+        match (location, program_type) {
+            (AttachLocation::Kernel, ProgramType::CgroupSockAddr) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+
+                let linked_program = SockAddrProgram {
+                    program: program.link(attach_type.get_program_type())?,
+                    handle: program.clone(),
+                };
+                self.root_cgroup
+                    .get_sock_addr_program(attach_type)?
+                    .lock()
+                    .update(Some(Arc::new(linked_program)));
+
+                Ok(SUCCESS)
+            }
+
+            (AttachLocation::Kernel, ProgramType::CgroupSock) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+
+                let linked_program = SockProgram {
+                    program: program.link(attach_type.get_program_type())?,
+                    handle: program.clone(),
+                };
+                self.root_cgroup
+                    .get_sock_program(attach_type)?
+                    .lock()
+                    .update(Some(Arc::new(linked_program)));
+
+                Ok(SUCCESS)
+            }
+
+            (AttachLocation::Kernel, ProgramType::CgroupSockopt) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+
+                let linked_program = SockOptProgram {
+                    program: program.link(attach_type.get_program_type())?,
+                    handle: program.clone(),
+                };
+                self.root_cgroup
+                    .get_sock_opt_program(attach_type)?
+                    .lock()
+                    .update(Some(Arc::new(linked_program)));
+
+                Ok(SUCCESS)
+            }
+
+            (AttachLocation::Kernel, _) => {
+                unreachable!();
+            }
+
+            (AttachLocation::Netstack, _) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+                self.attach_prog_in_netstack(attach_type, program.clone())?;
+                self.root_cgroup
+                    .get_netstack_program(attach_type)?
+                    .lock()
+                    .update(Some(Arc::new(program)));
+                Ok(SUCCESS)
+            }
+        }
+    }
+
+    fn detach_prog(
+        &self,
+        current_task: &CurrentTask,
+        attach_type: AttachType,
+        target_fd: FdNumber,
+    ) -> Result<SyscallResult, Errno> {
+        let location = attach_type.try_into()?;
+        let program_type = attach_type.get_program_type();
+        match (location, program_type) {
+            (AttachLocation::Kernel, ProgramType::CgroupSockAddr) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+
+                let prog_cell = self.root_cgroup.get_sock_addr_program(attach_type)?.lock();
+                if prog_cell.is_none() {
+                    return error!(ENOENT);
+                }
+
+                prog_cell.update(None);
+
+                Ok(SUCCESS)
+            }
+
+            (AttachLocation::Kernel, ProgramType::CgroupSock) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+
+                let prog_cell = self.root_cgroup.get_sock_program(attach_type)?.lock();
+                if prog_cell.is_none() {
+                    return error!(ENOENT);
+                }
+
+                prog_cell.update(None);
+
+                Ok(SUCCESS)
+            }
+
+            (AttachLocation::Kernel, ProgramType::CgroupSockopt) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+
+                let prog_cell = self.root_cgroup.get_sock_opt_program(attach_type)?.lock();
+                if prog_cell.is_none() {
+                    return error!(ENOENT);
+                }
+
+                prog_cell.update(None);
+
+                Ok(SUCCESS)
+            }
+
+            (AttachLocation::Kernel, _) => {
+                unreachable!();
+            }
+
+            (AttachLocation::Netstack, _) => {
+                check_root_cgroup_fd(current_task, target_fd)?;
+                let prog_cell = self.root_cgroup.get_netstack_program(attach_type)?.lock();
+                self.detach_prog_in_netstack(attach_type)?;
+                prog_cell.update(None);
+                Ok(SUCCESS)
+            }
+        }
+    }
+
+    fn attach_prog_in_netstack(
+        &self,
+        attach_type: AttachType,
+        program: ProgramHandle,
+    ) -> Result<SyscallResult, Errno> {
+        let hook = attach_type_to_netstack_hook(attach_type).ok_or_else(|| errno!(ENOTSUP))?;
+        let opts = fnet_filter::AttachEbpfProgramOptions {
+            hook: Some(hook),
+            program: Some((&**program).try_into()?),
+            ..Default::default()
+        };
+        self.socket_control()
+            .attach_ebpf_program(opts, zx::MonotonicInstant::INFINITE)
+            .map_err(|e| {
+                log_error!(
+                    "failed to send fuchsia.net.filter/SocketControl.AttachEbpfProgram: {}",
+                    e
+                );
+                errno!(EIO)
+            })?
+            .map_err(|e| {
+                use fnet_filter::SocketControlAttachEbpfProgramError as Error;
+                match e {
+                    Error::NotSupported => errno!(ENOTSUP),
+                    Error::LinkFailed => errno!(EINVAL),
+                    Error::MapFailed => errno!(EIO),
+                    Error::DuplicateAttachment => errno!(EEXIST),
+                }
+            })?;
+
+        Ok(SUCCESS)
+    }
+
+    fn detach_prog_in_netstack(&self, attach_type: AttachType) -> Result<SyscallResult, Errno> {
+        let hook = attach_type_to_netstack_hook(attach_type).ok_or_else(|| errno!(ENOTSUP))?;
+        self.socket_control()
+            .detach_ebpf_program(hook, zx::MonotonicInstant::INFINITE)
+            .map_err(|e| {
+                log_error!(
+                    "failed to send fuchsia.net.filter/SocketControl.DetachEbpfProgram: {}",
+                    e
+                );
+                errno!(EIO)
+            })?
+            .map_err(|e| {
+                use fnet_filter::SocketControlDetachEbpfProgramError as Error;
+                match e {
+                    Error::NotFound => errno!(ENOENT),
+                }
+            })?;
+        Ok(SUCCESS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bpf::map::BpfMap;
+    use crate::bpf::program::{Program, ProgramInfo};
+    use crate::security;
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use crate::testing::{PanickingFile, PanickingFsNode, spawn_kernel_and_run};
+    use crate::vfs::buffers::VecOutputBuffer;
+    use crate::vfs::{
+        CacheMode, FdFlags, FileObject, FileSystem, FileSystemOps, FileSystemOptions, FsStr,
+    };
+    use ebpf::{
+        EbpfInstruction, MapFlags, MapSchema, NullVerifierLogger, link_program, verify_program,
+    };
+    use linux_uapi::{
+        AF_INET, AF_INET6, BPF_ALU64, BPF_EXIT, BPF_JMP, BPF_K, BPF_MOV,
+        bpf_map_type_BPF_MAP_TYPE_ARRAY, bpf_map_type_BPF_MAP_TYPE_RINGBUF, sockaddr_in,
+        sockaddr_in6,
+    };
+    use starnix_types::vfs::default_statfs;
+    use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::statfs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use syncio::Zxio;
+    use zerocopy::IntoBytes as _;
+
+    const STRESS_WRITER_ITERATIONS: i32 = 50;
+    const STRESS_READER_THREADS: usize = 2;
+
+    struct TestCgroup2Fs;
+    impl FileSystemOps for TestCgroup2Fs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(default_statfs(CGROUP2_SUPER_MAGIC))
+        }
+        fn name(&self) -> &'static FsStr {
+            "cgroup2".into()
+        }
+    }
+
+    fn create_root_cgroup_fd(current_task: &CurrentTask) -> FdNumber {
+        let fs = FileSystem::new(
+            current_task.kernel(),
+            CacheMode::Uncached,
+            TestCgroup2Fs,
+            FileSystemOptions::default(),
+        )
+        .expect("create cgroup2 filesystem");
+        let root_ino = fs.allocate_ino();
+        fs.create_root(root_ino, PanickingFsNode);
+        let root_node = fs.root().node.clone();
+        let file = FileObject::new_anonymous(
+            current_task,
+            Box::new(PanickingFile),
+            root_node,
+            OpenFlags::RDONLY,
+        );
+        current_task.add_file(file, FdFlags::empty()).expect("add root cgroup fd")
+    }
+
+    fn make_cgroup_program(
+        current_task: &CurrentTask,
+        program_type: ProgramType,
+        expected_attach_type: AttachType,
+        return_value: i32,
+    ) -> ProgramHandle {
+        let info =
+            ProgramInfo { program_type, expected_attach_type, log_level: Default::default() };
+        let code = vec![
+            EbpfInstruction::new((BPF_ALU64 | BPF_MOV | BPF_K) as u8, 0, 0, 0, return_value),
+            EbpfInstruction::new((BPF_JMP | BPF_EXIT) as u8, 0, 0, 0, 0),
+        ];
+        let mut logger = VecOutputBuffer::new(0);
+        Program::new(current_task, info, &mut logger, code).expect("create eBPF program")
+    }
+
+    #[::fuchsia::test]
+    async fn test_cgroup_ebpf_attach_detach_and_vmar_teardown() {
+        spawn_kernel_and_run(async |current_task| {
+            let ebpf_state = &current_task.kernel().ebpf_state;
+            let root_cgroup = ebpf_state.attachments.root_cgroup();
+
+            // Verify all 12 cgroup attachment slots start unattached.
+            assert!(root_cgroup.inet4_bind.is_none());
+            assert!(root_cgroup.inet6_bind.is_none());
+            assert!(root_cgroup.inet4_connect.is_none());
+            assert!(root_cgroup.inet6_connect.is_none());
+            assert!(root_cgroup.udp4_sendmsg.is_none());
+            assert!(root_cgroup.udp6_sendmsg.is_none());
+            assert!(root_cgroup.udp4_recvmsg.is_none());
+            assert!(root_cgroup.udp6_recvmsg.is_none());
+            assert!(root_cgroup.sock_create.is_none());
+            assert!(root_cgroup.sock_release.is_none());
+            assert!(root_cgroup.set_sockopt.is_none());
+            assert!(root_cgroup.get_sockopt.is_none());
+
+            let cgroup_fd = create_root_cgroup_fd(current_task);
+            let zxio = Zxio::create(zx::Event::create().into()).expect("create zxio");
+            let zxio_socket = ZxioBackedSocket::new_with_zxio(current_task, zxio);
+            let unix_socket = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Datagram,
+                SocketProtocol::default(),
+                true,
+            )
+            .expect("create socket");
+            let inet4_sockaddr = sockaddr_in { sin_family: AF_INET as u16, ..Default::default() };
+
+            // Unattached hooks take the lockless is_none() fast path.
+            assert_eq!(
+                root_cgroup.run_sock_prog(
+                    current_task,
+                    SockOp::Create,
+                    SocketDomain::Inet,
+                    SocketType::Stream,
+                    SocketProtocol::TCP,
+                    &zxio_socket,
+                ),
+                SockProgramResult::Allow
+            );
+            assert_eq!(
+                root_cgroup.run_sock_addr_prog(
+                    current_task,
+                    SockAddrOp::Bind,
+                    SocketDomain::Inet,
+                    SocketType::Stream,
+                    SocketProtocol::TCP,
+                    inet4_sockaddr.as_bytes(),
+                    &unix_socket,
+                ),
+                Ok(SockAddrProgramResult::Allow)
+            );
+            assert_eq!(
+                root_cgroup.run_getsockopt_prog(
+                    current_task,
+                    0,
+                    0,
+                    Ok(vec![1, 2, 3, 4]),
+                    4,
+                    &unix_socket,
+                ),
+                Ok(vec![1, 2, 3, 4])
+            );
+            assert!(matches!(
+                root_cgroup.run_setsockopt_prog(
+                    current_task,
+                    0,
+                    0,
+                    vec![1, 2, 3, 4].into(),
+                    &unix_socket,
+                ),
+                SetSockOptProgramResult::Allow(_)
+            ));
+
+            // Detaching an unattached slot returns ENOENT.
+            assert_eq!(
+                ebpf_state.attachments.detach_prog(
+                    current_task,
+                    AttachType::CgroupInetSockCreate,
+                    cgroup_fd,
+                ),
+                error!(ENOENT)
+            );
+
+            // Attach a program holding both a VMAR-backed ringbuf map (AllocatedVmar) and an
+            // array map (MapBuffer) to verify synchronous writer-thread drop on replacement.
+            let ringbuf_map = BpfMap::new(
+                current_task,
+                MapSchema {
+                    map_type: bpf_map_type_BPF_MAP_TYPE_RINGBUF,
+                    key_size: 0,
+                    value_size: 0,
+                    max_entries: *PAGE_SIZE as u32,
+                    flags: MapFlags::empty(),
+                },
+                "test_ringbuf_vmar",
+                security::bpf_map_alloc(current_task),
+            )
+            .expect("create ringbuf map with AllocatedVmar");
+            let array_map = BpfMap::new(
+                current_task,
+                MapSchema {
+                    map_type: bpf_map_type_BPF_MAP_TYPE_ARRAY,
+                    key_size: 4,
+                    value_size: 8,
+                    max_entries: 1,
+                    flags: MapFlags::empty(),
+                },
+                "test_array_map",
+                security::bpf_map_alloc(current_task),
+            )
+            .expect("create array map");
+            let code = vec![
+                EbpfInstruction::new((BPF_ALU64 | BPF_MOV | BPF_K) as u8, 0, 0, 0, 0),
+                EbpfInstruction::new((BPF_JMP | BPF_EXIT) as u8, 0, 0, 0, 0),
+            ];
+            let calling_context = ProgramType::CgroupSock
+                .create_calling_context(
+                    AttachType::CgroupInetSockCreate,
+                    vec![*ringbuf_map.schema(), *array_map.schema()],
+                )
+                .expect("calling context");
+            let verified = verify_program(code, calling_context, &mut NullVerifierLogger)
+                .expect("verify program");
+            let linked = link_program::<SockProgram>(
+                &verified,
+                vec![ringbuf_map.linked_map(), array_map.linked_map()],
+            )
+            .expect("link");
+            // Drop the `BpfMapHandle`s and drain delayed releases so the attached `SockProgram`
+            // holds the sole remaining reference to each underlying `PinnedMap` on replacement.
+            drop(ringbuf_map);
+            drop(array_map);
+            current_task.trigger_delayed_releaser();
+            fuchsia_rcu::rcu_run_callbacks();
+            let handle = make_cgroup_program(
+                current_task,
+                ProgramType::CgroupSock,
+                AttachType::CgroupInetSockCreate,
+                0,
+            );
+            root_cgroup
+                .get_sock_program(AttachType::CgroupInetSockCreate)
+                .expect("get sock_create slot")
+                .lock()
+                .update(Some(Arc::new(SockProgram { program: linked, handle })));
+
+            assert_eq!(
+                root_cgroup.run_sock_prog(
+                    current_task,
+                    SockOp::Create,
+                    SocketDomain::Inet,
+                    SocketType::Stream,
+                    SocketProtocol::TCP,
+                    &zxio_socket,
+                ),
+                SockProgramResult::Block
+            );
+
+            // Replace the program via attach_prog; the old SockProgram (and its AllocatedVmar)
+            // drops synchronously on the writer thread.
+            let allow_prog = make_cgroup_program(
+                current_task,
+                ProgramType::CgroupSock,
+                AttachType::CgroupInetSockCreate,
+                1,
+            );
+            ebpf_state
+                .attachments
+                .attach_prog(current_task, AttachType::CgroupInetSockCreate, cgroup_fd, allow_prog)
+                .expect("attach allow program");
+            assert_eq!(
+                root_cgroup.run_sock_prog(
+                    current_task,
+                    SockOp::Create,
+                    SocketDomain::Inet,
+                    SocketType::Stream,
+                    SocketProtocol::TCP,
+                    &zxio_socket,
+                ),
+                SockProgramResult::Allow
+            );
+
+            ebpf_state
+                .attachments
+                .detach_prog(current_task, AttachType::CgroupInetSockCreate, cgroup_fd)
+                .expect("detach program");
+            assert!(root_cgroup.sock_create.is_none());
+            current_task.trigger_delayed_releaser();
+            fuchsia_rcu::rcu_run_callbacks();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_concurrent_cgroup_ebpf_attach_detach_and_execution() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let cgroup_fd = create_root_cgroup_fd(current_task);
+            let unix_socket = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Datagram,
+                SocketProtocol::default(),
+                true,
+            )
+            .expect("create socket");
+            let done = Arc::new(AtomicBool::new(false));
+
+            let mut reader_results = Vec::new();
+            for _ in 0..STRESS_READER_THREADS {
+                let socket_clone = unix_socket.clone();
+                let done_clone = done.clone();
+                let (res_fn, req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |task: &CurrentTask| {
+                        let zxio =
+                            Zxio::create(zx::Event::create().into()).expect("create reader zxio");
+                        let zxio_socket = ZxioBackedSocket::new_with_zxio(task, zxio);
+                        let inet4_sockaddr =
+                            sockaddr_in { sin_family: AF_INET as u16, ..Default::default() };
+                        let cgroup = task.kernel().ebpf_state.attachments.root_cgroup();
+                        while !done_clone.load(Ordering::Relaxed) {
+                            let sock_res = cgroup.run_sock_prog(
+                                task,
+                                SockOp::Create,
+                                SocketDomain::Inet,
+                                SocketType::Stream,
+                                SocketProtocol::TCP,
+                                &zxio_socket,
+                            );
+                            assert!(matches!(
+                                sock_res,
+                                SockProgramResult::Allow | SockProgramResult::Block
+                            ));
+
+                            let addr_res = cgroup
+                                .run_sock_addr_prog(
+                                    task,
+                                    SockAddrOp::Bind,
+                                    SocketDomain::Inet,
+                                    SocketType::Stream,
+                                    SocketProtocol::TCP,
+                                    inet4_sockaddr.as_bytes(),
+                                    &socket_clone,
+                                )
+                                .expect("run_sock_addr_prog");
+                            assert!(matches!(
+                                addr_res,
+                                SockAddrProgramResult::Allow | SockAddrProgramResult::Block
+                            ));
+                        }
+                    })
+                    .build_with_sync_result();
+                kernel.kthreads.spawner().spawn_from_request(req);
+                reader_results.push(res_fn);
+            }
+
+            for iteration in 0..STRESS_WRITER_ITERATIONS {
+                let sock_prog = make_cgroup_program(
+                    current_task,
+                    ProgramType::CgroupSock,
+                    AttachType::CgroupInetSockCreate,
+                    iteration % 2,
+                );
+                kernel
+                    .ebpf_state
+                    .attachments
+                    .attach_prog(
+                        current_task,
+                        AttachType::CgroupInetSockCreate,
+                        cgroup_fd,
+                        sock_prog,
+                    )
+                    .expect("attach sock_create");
+
+                let addr_prog = make_cgroup_program(
+                    current_task,
+                    ProgramType::CgroupSockAddr,
+                    AttachType::CgroupInet4Bind,
+                    iteration % 2,
+                );
+                kernel
+                    .ebpf_state
+                    .attachments
+                    .attach_prog(current_task, AttachType::CgroupInet4Bind, cgroup_fd, addr_prog)
+                    .expect("attach inet4_bind");
+
+                if iteration % 3 == 0 {
+                    kernel
+                        .ebpf_state
+                        .attachments
+                        .detach_prog(current_task, AttachType::CgroupInetSockCreate, cgroup_fd)
+                        .expect("detach sock_create");
+                    kernel
+                        .ebpf_state
+                        .attachments
+                        .detach_prog(current_task, AttachType::CgroupInet4Bind, cgroup_fd)
+                        .expect("detach inet4_bind");
+                }
+                current_task.trigger_delayed_releaser();
+                fuchsia_rcu::rcu_run_callbacks();
+            }
+
+            done.store(true, Ordering::Relaxed);
+            for res_fn in reader_results {
+                res_fn().expect("reader thread completed");
+            }
+            let _ = kernel.ebpf_state.attachments.detach_prog(
+                current_task,
+                AttachType::CgroupInetSockCreate,
+                cgroup_fd,
+            );
+            let _ = kernel.ebpf_state.attachments.detach_prog(
+                current_task,
+                AttachType::CgroupInet4Bind,
+                cgroup_fd,
+            );
+            current_task.trigger_delayed_releaser();
+            fuchsia_rcu::rcu_run_callbacks();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_cgroup_sock_addr_bind_return_flags() {
+        spawn_kernel_and_run(async |current_task| {
+            let ebpf_state = &current_task.kernel().ebpf_state;
+            let root_cgroup = ebpf_state.attachments.root_cgroup();
+            let cgroup_fd = create_root_cgroup_fd(current_task);
+            let dummy_socket = Socket::new(
+                current_task,
+                SocketDomain::Unix,
+                SocketType::Datagram,
+                SocketProtocol::default(),
+                true,
+            )
+            .expect("create socket");
+            let inet4_sockaddr = sockaddr_in { sin_family: AF_INET as u16, ..Default::default() };
+            let inet6_sockaddr =
+                sockaddr_in6 { sin6_family: AF_INET6 as u16, ..Default::default() };
+
+            // BPF_CGROUP_INET{4,6}_BIND accepts verdicts 0..=3, where bit 0 is Allow/Block and
+            // bit 1 is BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE; out-of-range values with unrecognized
+            // flag bits (such as 4 and 7) fall back to Allow rather than Block or
+            // AllowNoCapNetBindService.
+            for (return_value, expected) in [
+                (0, SockAddrProgramResult::Block),
+                (1, SockAddrProgramResult::Allow),
+                (2, SockAddrProgramResult::Block),
+                (3, SockAddrProgramResult::AllowNoCapNetBindService),
+                (4, SockAddrProgramResult::Allow),
+                (7, SockAddrProgramResult::Allow),
+            ] {
+                let bind4_prog = make_cgroup_program(
+                    current_task,
+                    ProgramType::CgroupSockAddr,
+                    AttachType::CgroupInet4Bind,
+                    return_value,
+                );
+                ebpf_state
+                    .attachments
+                    .attach_prog(current_task, AttachType::CgroupInet4Bind, cgroup_fd, bind4_prog)
+                    .expect("attach inet4_bind");
+                assert_eq!(
+                    root_cgroup.run_sock_addr_prog(
+                        current_task,
+                        SockAddrOp::Bind,
+                        SocketDomain::Inet,
+                        SocketType::Stream,
+                        SocketProtocol::TCP,
+                        inet4_sockaddr.as_bytes(),
+                        &dummy_socket,
+                    ),
+                    Ok(expected),
+                    "inet4_bind return_value={return_value}",
+                );
+
+                let bind6_prog = make_cgroup_program(
+                    current_task,
+                    ProgramType::CgroupSockAddr,
+                    AttachType::CgroupInet6Bind,
+                    return_value,
+                );
+                ebpf_state
+                    .attachments
+                    .attach_prog(current_task, AttachType::CgroupInet6Bind, cgroup_fd, bind6_prog)
+                    .expect("attach inet6_bind");
+                assert_eq!(
+                    root_cgroup.run_sock_addr_prog(
+                        current_task,
+                        SockAddrOp::Bind,
+                        SocketDomain::Inet6,
+                        SocketType::Stream,
+                        SocketProtocol::TCP,
+                        inet6_sockaddr.as_bytes(),
+                        &dummy_socket,
+                    ),
+                    Ok(expected),
+                    "inet6_bind return_value={return_value}",
+                );
+            }
+
+            // Connect only accepts 0 (Block) and 1 (Allow); invalid values such as 2 fall back to
+            // Allow rather than Block.
+            for (return_value, expected) in [
+                (0, SockAddrProgramResult::Block),
+                (1, SockAddrProgramResult::Allow),
+                (2, SockAddrProgramResult::Allow),
+            ] {
+                let connect_prog = make_cgroup_program(
+                    current_task,
+                    ProgramType::CgroupSockAddr,
+                    AttachType::CgroupInet4Connect,
+                    return_value,
+                );
+                ebpf_state
+                    .attachments
+                    .attach_prog(
+                        current_task,
+                        AttachType::CgroupInet4Connect,
+                        cgroup_fd,
+                        connect_prog,
+                    )
+                    .expect("attach inet4_connect");
+                assert_eq!(
+                    root_cgroup.run_sock_addr_prog(
+                        current_task,
+                        SockAddrOp::Connect,
+                        SocketDomain::Inet,
+                        SocketType::Stream,
+                        SocketProtocol::TCP,
+                        inet4_sockaddr.as_bytes(),
+                        &dummy_socket,
+                    ),
+                    Ok(expected),
+                    "inet4_connect return_value={return_value}",
+                );
+            }
+
+            // UdpRecvMsg only accepts 1 (Allow); 0 is invalid and falls back to Allow rather than
+            // Block.
+            for (return_value, expected) in
+                [(0, SockAddrProgramResult::Allow), (1, SockAddrProgramResult::Allow)]
+            {
+                let recvmsg_prog = make_cgroup_program(
+                    current_task,
+                    ProgramType::CgroupSockAddr,
+                    AttachType::CgroupUdp4Recvmsg,
+                    return_value,
+                );
+                ebpf_state
+                    .attachments
+                    .attach_prog(
+                        current_task,
+                        AttachType::CgroupUdp4Recvmsg,
+                        cgroup_fd,
+                        recvmsg_prog,
+                    )
+                    .expect("attach udp4_recvmsg");
+                assert_eq!(
+                    root_cgroup.run_sock_addr_prog(
+                        current_task,
+                        SockAddrOp::UdpRecvMsg,
+                        SocketDomain::Inet,
+                        SocketType::Datagram,
+                        SocketProtocol::UDP,
+                        inet4_sockaddr.as_bytes(),
+                        &dummy_socket,
+                    ),
+                    Ok(expected),
+                    "udp4_recvmsg return_value={return_value}",
+                );
+            }
+
+            for attach_type in [
+                AttachType::CgroupInet4Bind,
+                AttachType::CgroupInet6Bind,
+                AttachType::CgroupInet4Connect,
+                AttachType::CgroupUdp4Recvmsg,
+            ] {
+                ebpf_state
+                    .attachments
+                    .detach_prog(current_task, attach_type, cgroup_fd)
+                    .expect("detach program");
+            }
+            current_task.trigger_delayed_releaser();
+            fuchsia_rcu::rcu_run_callbacks();
+        })
+        .await;
+    }
+}

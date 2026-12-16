@@ -1,0 +1,39 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake_usb_ax88179_bind",
+    include: [ "driver/dml/usb.constants.dml" ],
+    program: {
+        binary: "driver/fake-asix-88179.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                vid: "usb.VID.ASIX",
+                class: "usb.CLASS.COMM",
+                subclass: "usb.COMM_SUBCLASS.ETHERNET",
+                protocol: 0,
+            },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.ax88179.Service" },
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+        { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
+        { service: "fuchsia.driver.compat.Service" },
+        { devfs_class: "test-asix-function" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+        { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
+        { service: "fuchsia.driver.compat.Service" },
+    ],
+    expose: [
+        {
+            service: [ "fuchsia.hardware.ax88179.Service" ],
+            from: "self",
+        },
+    ],
+}

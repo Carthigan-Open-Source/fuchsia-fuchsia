@@ -1,0 +1,1162 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/ui/scenic/lib/display/display_manager.h"
+
+#include <fidl/fuchsia.hardware.display.types/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.display/cpp/fidl.h>
+#include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.ui.input.internal/cpp/fidl.h>
+#include <lib/async-testing/test_loop.h>
+#include <lib/async/default.h>
+#include <lib/async/time.h>
+
+#include <unordered_set>
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
+#include "src/ui/scenic/lib/display/tests/mock_display_coordinator.h"
+#include "src/ui/scenic/lib/utils/helpers.h"
+#include "src/ui/scenic/lib/utils/range_inclusive.h"
+
+namespace display::test {
+
+namespace {
+
+using fuchsia_ui_input_internal::InputOwnershipSignal;
+
+constexpr uint32_t kMaxDisplayLayersCount = 2;
+
+class DisplayManagerMockTest : public gtest::TestLoopFixture {
+ public:
+  // `testing::Test`
+  void SetUp() override {
+    TestLoopFixture::SetUp();
+
+    async_set_default_dispatcher(dispatcher());
+    display_manager_ = std::make_unique<DisplayManager>([]() {});
+  }
+
+  // `testing::Test`
+  void TearDown() override {
+    vrr_mock_coordinator_.reset();
+    display_manager_.reset();
+    TestLoopFixture::TearDown();
+  }
+
+  DisplayManager* display_manager() { return display_manager_.get(); }
+  Display* display() { return display_manager()->default_display(); }
+
+  const Display* BindVrrDisplay(uint32_t refresh_rate_millihertz, zx::duration vsync_period,
+                                std::optional<zx::duration> min_frame_interval = std::nullopt) {
+    vrr_modes_ = {WireDisplayMode{
+        .active_area = {.width = 1080, .height = 2410},
+        .refresh_rate_millihertz = refresh_rate_millihertz,
+        .flags = fuchsia_hardware_display_types::wire::ModeFlags::kVariableRefreshRate,
+    }};
+    vrr_pixel_format_ = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+    auto vrr_builder = fuchsia_hardware_display_types::wire::VrrConfig::Builder(vrr_arena_)
+                           .vsync_period(vsync_period.get());
+    if (min_frame_interval.has_value()) {
+      vrr_builder.min_frame_interval(min_frame_interval->get());
+    }
+    vrr_configs_ = {vrr_builder.Build()};
+
+    auto [coordinator_client, coordinator_server] =
+        fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+    auto [listener_client, listener_server] =
+        fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+    display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                     std::move(listener_server));
+
+    const WireDisplayInfo display_info = {
+        .id = kVrrDisplayId,
+        .modes = fidl::VectorView<WireDisplayMode>::FromExternal(vrr_modes_),
+        .mode_vrr_configs =
+            fidl::VectorView<fuchsia_hardware_display_types::wire::VrrConfig>::FromExternal(
+                vrr_configs_),
+        .pixel_format = fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(
+            &vrr_pixel_format_, 1),
+        .manufacturer_name = "manufacturer",
+        .monitor_name = "model",
+        .monitor_serial = "0001",
+        .horizontal_size_mm = 70,
+        .vertical_size_mm = 155,
+        .using_fallback_size = false,
+    };
+
+    vrr_mock_coordinator_ = std::make_unique<MockDisplayCoordinator>(display_info);
+    vrr_mock_coordinator_->Bind(std::move(coordinator_server), std::move(listener_client));
+    vrr_mock_coordinator_->SendOnDisplayChangedRequest();
+    EXPECT_TRUE(RunLoopUntilIdle());
+    return display_manager()->default_display();
+  }
+
+  void SendVrrVsync(zx::time_monotonic timestamp) {
+    ASSERT_NE(vrr_mock_coordinator_, nullptr);
+    ASSERT_TRUE(vrr_mock_coordinator_->listener()
+                    .sync()
+                    ->OnVsync(kVrrDisplayId, timestamp, {1u}, {0})
+                    .ok());
+    EXPECT_TRUE(RunLoopUntilIdle());
+  }
+
+  void AdvanceVrrVsync(zx::time_monotonic& t, zx::duration delta, int count = 1) {
+    for (int i = 0; i < count; ++i) {
+      t += delta;
+      SendVrrVsync(t);
+    }
+  }
+
+ private:
+  static constexpr display::WireDisplayId kVrrDisplayId = {.value = 1};
+
+  std::unique_ptr<DisplayManager> display_manager_;
+  fidl::Arena<> vrr_arena_;
+  std::vector<WireDisplayMode> vrr_modes_;
+  std::vector<fuchsia_hardware_display_types::wire::VrrConfig> vrr_configs_;
+  fuchsia_images2::PixelFormat vrr_pixel_format_ = fuchsia_images2::PixelFormat::kR8G8B8A8;
+  std::unique_ptr<MockDisplayCoordinator> vrr_mock_coordinator_;
+};
+
+TEST_F(DisplayManagerMockTest, DisplayVsyncCallback) {
+  const display::WireDisplayId kDisplayId = {.value = 1};
+  const uint32_t kDisplayWidth = 1024;
+  const uint32_t kDisplayHeight = 768;
+  const size_t kTotalVsync = 10;
+  const size_t kAcknowledgeRate = 5;
+
+  std::unordered_set<uint64_t> cookies_sent;
+  size_t num_vsync_display_received = 0;
+  size_t num_vsync_acknowledgement = 0;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  display_manager()->SetDefaultDisplayForTests(
+      std::make_shared<Display>(kDisplayId, kDisplayWidth, kDisplayHeight, kMaxDisplayLayersCount));
+
+  MockDisplayCoordinator mock_display_coordinator(WireDisplayInfo{});
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+  mock_display_coordinator.set_acknowledge_vsync_fn(
+      [&cookies_sent, &num_vsync_acknowledgement](uint64_t cookie) {
+        ASSERT_TRUE(cookies_sent.contains(cookie));
+        ++num_vsync_acknowledgement;
+      });
+
+  display_manager()->default_display()->AddVsyncCallback(
+      [&num_vsync_display_received](display::DisplayId, zx::time_monotonic timestamp,
+                                    WireConfigStamp stamp) { ++num_vsync_display_received; });
+
+  for (size_t vsync_id = 1; vsync_id <= kTotalVsync; vsync_id++) {
+    // We only require acknowledgement for every `kAcknowledgeRate` Vsync IDs.
+    uint64_t cookie = (vsync_id % kAcknowledgeRate == 0) ? vsync_id : 0;
+
+    test_loop().AdvanceTimeByEpsilon();
+    fidl::OneWayStatus result = mock_display_coordinator.listener().sync()->OnVsync(
+        kDisplayId, zx::time_monotonic(test_loop().Now().get()), {1u}, {cookie});
+    ASSERT_TRUE(result.ok());
+    if (cookie) {
+      cookies_sent.insert(cookie);
+    }
+
+    // Display coordinator should handle the incoming Vsync message.
+    EXPECT_TRUE(RunLoopUntilIdle());
+  }
+
+  EXPECT_EQ(num_vsync_display_received, kTotalVsync);
+  EXPECT_EQ(num_vsync_acknowledgement, kTotalVsync / kAcknowledgeRate);
+}
+
+TEST_F(DisplayManagerMockTest, OnDisplayAdded) {
+  static constexpr display::WireDisplayId kDisplayId = {.value = 1};
+  static constexpr int kDisplayWidth = 1024;
+  static constexpr int kDisplayHeight = 768;
+  static constexpr int kDisplayRefreshRateHz = 60;
+  static constexpr uint32_t kMaxDisplayLayersCount = 7;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  WireDisplayMode mode = {
+      .active_area = {.width = kDisplayWidth, .height = kDisplayHeight},
+      .refresh_rate_millihertz = kDisplayRefreshRateHz * 1'000,
+  };
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(&mode, 1),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+      .max_layer_count = kMaxDisplayLayersCount,
+  };
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const Display* default_display = display_manager()->default_display();
+  ASSERT_TRUE(default_display != nullptr);
+  EXPECT_EQ(default_display->width_in_px(), static_cast<uint32_t>(kDisplayWidth));
+  EXPECT_EQ(default_display->height_in_px(), static_cast<uint32_t>(kDisplayHeight));
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            static_cast<uint32_t>(kDisplayRefreshRateHz * 1'000));
+  EXPECT_THAT(default_display->pixel_formats(), testing::ElementsAre(pixel_format));
+  EXPECT_EQ(default_display->max_layer_count(), kMaxDisplayLayersCount);
+}
+
+TEST_F(DisplayManagerMockTest, MultipleDisplayVsyncCallbacks) {
+  const display::WireDisplayId kDisplayId = {.value = 1};
+  const uint32_t kDisplayWidth = 1024;
+  const uint32_t kDisplayHeight = 768;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  display_manager()->SetDefaultDisplayForTests(
+      std::make_shared<Display>(kDisplayId, kDisplayWidth, kDisplayHeight, kMaxDisplayLayersCount));
+
+  MockDisplayCoordinator mock_display_coordinator(WireDisplayInfo{});
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  size_t callback1_calls = 0;
+  size_t callback2_calls = 0;
+
+  auto id1 = display_manager()->default_display()->AddVsyncCallback(
+      [&](auto, auto, auto) { callback1_calls++; });
+  auto id2 = display_manager()->default_display()->AddVsyncCallback(
+      [&](auto, auto, auto) { callback2_calls++; });
+
+  // Both callbacks should be called.
+
+  fidl::OneWayStatus result = mock_display_coordinator.listener().sync()->OnVsync(
+      kDisplayId, zx::time_monotonic(0), {1u}, {0});
+  ASSERT_TRUE(result.ok());
+  RunLoopUntilIdle();
+  EXPECT_EQ(callback1_calls, 1u);
+  EXPECT_EQ(callback2_calls, 1u);
+
+  // Remove the first callback.
+  display_manager()->default_display()->RemoveVsyncCallback(id1);
+
+  // Only the second callback should be called.
+  result = mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, zx::time_monotonic(0),
+                                                               {1u}, {0});
+  ASSERT_TRUE(result.ok());
+  RunLoopUntilIdle();
+  EXPECT_EQ(callback1_calls, 1u);
+  EXPECT_EQ(callback2_calls, 2u);
+
+  // Remove the second callback.
+  display_manager()->default_display()->RemoveVsyncCallback(id2);
+
+  // No callbacks should be called.
+  result = mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, zx::time_monotonic(0),
+                                                               {1u}, {0});
+  ASSERT_TRUE(result.ok());
+  RunLoopUntilIdle();
+  EXPECT_EQ(callback1_calls, 1u);
+  EXPECT_EQ(callback2_calls, 2u);
+}
+
+TEST_F(DisplayManagerMockTest, SelectPreferredMode) {
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kPreferredMode = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  static const WireDisplayMode kNonPreferredMode = {
+      .active_area = {.width = 800, .height = 600},
+      .refresh_rate_millihertz = 30'000,
+  };
+  std::vector<WireDisplayMode> modes = {
+      kPreferredMode,
+      kNonPreferredMode,
+  };
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const Display* default_display = display_manager()->default_display();
+  ASSERT_TRUE(default_display != nullptr);
+
+  EXPECT_EQ(default_display->width_in_px(), kPreferredMode.active_area.width);
+  EXPECT_EQ(default_display->height_in_px(), kPreferredMode.active_area.height);
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            kPreferredMode.refresh_rate_millihertz);
+}
+
+TEST_F(DisplayManagerMockTest, SelectPreferredModeWithVariableRefreshRate) {
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kPreferredMode = {
+      .active_area = {.width = 1280, .height = 2856},
+      .refresh_rate_millihertz = 117'794,
+      .flags = fuchsia_hardware_display_types::wire::ModeFlags::kVariableRefreshRate,
+  };
+  static const WireDisplayMode kNonPreferredMode = {
+      .active_area = {.width = 1280, .height = 2856},
+      .refresh_rate_millihertz = 60'000,
+  };
+  std::vector<WireDisplayMode> modes = {
+      kPreferredMode,
+      kNonPreferredMode,
+  };
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  fidl::Arena arena;
+  std::vector<fuchsia_hardware_display_types::wire::VrrConfig> mode_vrr_configs = {
+      fuchsia_hardware_display_types::wire::VrrConfig::Builder(arena)
+          .vsync_period(8'489'396)
+          .min_frame_interval(8'489'396)
+          .Build(),
+      fuchsia_hardware_display_types::wire::VrrConfig{},
+  };
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .mode_vrr_configs =
+          fidl::VectorView<fuchsia_hardware_display_types::wire::VrrConfig>::FromExternal(
+              mode_vrr_configs),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const Display* default_display = display_manager()->default_display();
+  ASSERT_TRUE(default_display != nullptr);
+
+  EXPECT_EQ(default_display->width_in_px(), kPreferredMode.active_area.width);
+  EXPECT_EQ(default_display->height_in_px(), kPreferredMode.active_area.height);
+  EXPECT_EQ(default_display->mode().flags,
+            fuchsia_hardware_display_types::wire::ModeFlags::kVariableRefreshRate);
+  EXPECT_EQ(default_display->mode().refresh_rate_millihertz,
+            kPreferredMode.refresh_rate_millihertz);
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            kPreferredMode.refresh_rate_millihertz);
+  EXPECT_EQ(default_display->vsync_period(), zx::nsec(8'489'396));
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(8'489'396));
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::nsec(8'489'396));
+  ASSERT_TRUE(default_display->vrr_config().has_value());
+  EXPECT_EQ(default_display->vrr_config()->min_frame_interval(), 8'489'396);
+
+  // Simulate VRR self-refresh skipping VSync events: an exact 4x (30fps) multiple normalizes back
+  // to the 8,489,396 ns VSync period while the 500ms (> 16x) idle gap is ignored.
+  ASSERT_TRUE(mock_display_coordinator.listener()
+                  .sync()
+                  ->OnVsync(kDisplayId, zx::time_monotonic(10'000'000), {1u}, {0})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(8'489'396));
+
+  ASSERT_TRUE(mock_display_coordinator.listener()
+                  .sync()
+                  ->OnVsync(kDisplayId, zx::time_monotonic(43'957'584), {1u}, {0})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(8'489'396));
+
+  ASSERT_TRUE(mock_display_coordinator.listener()
+                  .sync()
+                  ->OnVsync(kDisplayId, zx::time_monotonic(543'957'584), {1u}, {0})
+                  .ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(default_display->vsync_timing()->last_vsync_time(), zx::time(543'957'584));
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(8'489'396));
+}
+
+TEST_F(DisplayManagerMockTest, VrrDisplayTracksDriftViaBoundedMultiplesAndMedianFiltersOutliers) {
+  constexpr zx::duration kNominalVsyncPeriod = zx::nsec(5'000'000);
+  const Display* default_display =
+      BindVrrDisplay(/*refresh_rate_millihertz=*/120'000, kNominalVsyncPeriod, zx::msec(10));
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::msec(10));
+
+  zx::time_monotonic t(10'000'000);
+  SendVrrVsync(t);
+
+  // Cold-start protection: `set_vsync_interval()` pre-seeds all 5 slots of the median window with
+  // `kNominalVsyncPeriod`, so up to two transient in-band post-attach deltas cannot overwrite
+  // `vsync_interval()`.
+  AdvanceVrrVsync(t, zx::nsec(5'500'000), /*count=*/2);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Harmonic lock-in protection: sustained `T/2`-like (`2.6ms`) or `1.45*T` (`7.25ms`) outliers
+  // cannot drag `vsync_interval()` onto `T/2` or `2*T` (which would wedge `1*T` ticks at `k == 0`).
+  AdvanceVrrVsync(t, zx::usec(2'600), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+  AdvanceVrrVsync(t, zx::usec(7'250), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Ambiguous high-`k` step protection: `8 * 5.35ms = 42.8ms` (`8.56 * 5ms`) would alias to
+  // `k = 9 -> 4.756ms`, but is rejected by the `3/8 * reference_period` residual bound.
+  AdvanceVrrVsync(t, zx::usec(42'800), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Fill all 5 slots of `MedianDurationPredictor` with the nominal 5ms period.
+  AdvanceVrrVsync(t, kNominalVsyncPeriod, /*count=*/5);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Downward-drift step (-2% to `4,900,000 ns`) across `k = 16`, `k = 8`, and `k = 2` exercises
+  // rounding `delta / reference_period == k - 1` up to `k`.
+  constexpr zx::duration kDownwardStepPeriod = zx::nsec(4'900'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kDownwardStepPeriod * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kDownwardStepPeriod);
+
+  // Non-zero remainder rounding for `k = 16`: remainder `8 ns` rounds up by `1 ns`, while `7 ns`
+  // rounds down.
+  AdvanceVrrVsync(t, kDownwardStepPeriod * 16 + zx::nsec(8), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(4'900'001));
+  AdvanceVrrVsync(t, kDownwardStepPeriod * 16 + zx::nsec(7), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kDownwardStepPeriod);
+
+  // Return all 5 slots to the nominal 5ms period before testing upward drift steps.
+  AdvanceVrrVsync(t, kNominalVsyncPeriod, /*count=*/5);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominalVsyncPeriod);
+
+  // Step +2% (`5,100,000 ns`) across `k = 16`, `k = 8`, and `k = 2`. All three multiples must be
+  // accepted without aliasing or dropping for the 5-sample median to flip from 5.0ms to 5.1ms.
+  constexpr zx::duration kStep1Period = zx::nsec(5'100'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kStep1Period * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kStep1Period);
+
+  // Track +10% (`5,500,000 ns`), then step to +12% (`5,600,000 ns`) across `k = 16`, `k = 8`, and
+  // `k = 2`. Because `k` is computed against the tracked `vsync_interval()` (`5.5ms`) rather than
+  // static `vsync_period_` (`5.0ms`), `k = 16` (`89.6ms`) is not dropped and `k = 8` (`44.8ms`)
+  // does not alias to `k = 9`.
+  constexpr zx::duration kStep2Period = zx::nsec(5'500'000);
+  AdvanceVrrVsync(t, kStep2Period * 2, /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kStep2Period);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::msec(11));
+
+  constexpr zx::duration kShiftedVsyncPeriod = zx::nsec(5'600'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kShiftedVsyncPeriod * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kShiftedVsyncPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), zx::nsec(11'200'000));
+
+  // A single 12ms interval (`12ms / 2 = 6ms`) outlier followed by a normal sample is filtered out
+  // by the 5-sample median window.
+  AdvanceVrrVsync(t, zx::msec(12));
+  AdvanceVrrVsync(t, kShiftedVsyncPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kShiftedVsyncPeriod);
+
+  // Sustained 12ms (`k = 2 -> 6ms`) intervals are tracked once they become the median.
+  AdvanceVrrVsync(t, zx::msec(12), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+
+  // Sustained `delta / reference_period` gaps that round up from `16` to `k == 17` (`101ms` at
+  // `6ms` reference -> residual `1ms`, normalized `5,941,176 ns` within +/-20%) are rejected by
+  // `kMaxVrrHarmonicMultiple`.
+  AdvanceVrrVsync(t, zx::msec(101), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+
+  // Sustained long self-refresh sleep gaps (`k = 100 > 16`, normalized `5,990,000 ns` within
+  // +/-20%) are ignored so `vsync_interval()` stays at 6ms while `last_vsync_time()` advances.
+  AdvanceVrrVsync(t, zx::msec(6) * 100 - zx::msec(1), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  EXPECT_EQ(default_display->vsync_timing()->last_vsync_time(), t);
+
+  // Zero, negative, sub-half-period (`k == 0`), and out-of-band (+/-20% of nominal `[4ms, 6ms]`)
+  // deltas are ignored without dividing by zero or polluting `vsync_interval()`.
+  SendVrrVsync(t);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  AdvanceVrrVsync(t, -zx::msec(1));
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  AdvanceVrrVsync(t, zx::msec(2), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  // Both `6.2ms` (residual `0.2ms <= 2.25ms`) and `3.8ms` (residual `2.2ms <= 2.25ms`) pass the
+  // residual check and exercise the `+20%` (`6ms`) and `-20%` (`4ms`) nominal bounds directly.
+  AdvanceVrrVsync(t, zx::usec(6'200), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+  AdvanceVrrVsync(t, zx::usec(3'800), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::msec(6));
+}
+
+TEST_F(DisplayManagerMockTest, Vrr240HzDisplayTracksDownwardDriftWithoutClamping) {
+  // 240Hz TE period (`4,166,666 ns`) is faster than the legacy fixed-rate 240Hz floor
+  // (`4,167,000 ns`). Downward drift below nominal must still be tracked without clamping.
+  constexpr zx::duration kNominal240HzPeriod = zx::nsec(4'166'666);
+  const Display* default_display = BindVrrDisplay(
+      /*refresh_rate_millihertz=*/120'000, kNominal240HzPeriod, zx::nsec(8'333'332));
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominal240HzPeriod);
+
+  zx::time_monotonic t(10'000'000);
+  SendVrrVsync(t);
+
+  constexpr zx::duration kFaster240HzPeriod = zx::nsec(4'100'000);
+  for (const int64_t k : {int64_t{16}, int64_t{8}, int64_t{2}}) {
+    AdvanceVrrVsync(t, kFaster240HzPeriod * k);
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kFaster240HzPeriod);
+
+  // Out-of-band fast glitches (< 80% of nominal) are ignored.
+  AdvanceVrrVsync(t, zx::nsec(3'000'000), /*count=*/3);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kFaster240HzPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), kFaster240HzPeriod * 2);
+}
+
+TEST_F(DisplayManagerMockTest, VrrOmittedMinFrameIntervalUsesNominalRefreshPeriodMultiple) {
+  // Omit `VrrConfig.min_frame_interval` on a 120Hz mode with a rounded-up 240Hz TE period
+  // (`4,166,667 ns`): `Display` falls back to `NominalRefreshPeriod(mode)` (`8,333,333 ns`) and
+  // rounds half-up to `2x` (`1.9999998`, whereas truncation would disable VRR enforcement at `1x`).
+  constexpr zx::duration kNominal240HzPeriod = zx::nsec(4'166'667);
+  const Display* default_display =
+      BindVrrDisplay(/*refresh_rate_millihertz=*/120'000, kNominal240HzPeriod);
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kNominal240HzPeriod);
+  EXPECT_EQ(default_display->vsync_timing()->min_frame_interval(), kNominal240HzPeriod * 2);
+}
+
+TEST_F(DisplayManagerMockTest, VrrDisplayWithUnsetPeriodSkipsEmpiricalCalibration) {
+  const Display* default_display =
+      BindVrrDisplay(/*refresh_rate_millihertz=*/0, zx::duration(0), zx::duration(0));
+  ASSERT_NE(default_display, nullptr);
+  const zx::duration initial_interval = default_display->vsync_timing()->vsync_interval();
+
+  zx::time_monotonic t(10'000'000);
+  SendVrrVsync(t);
+  AdvanceVrrVsync(t, zx::msec(15), /*count=*/5);
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), initial_interval);
+}
+
+TEST_F(DisplayManagerMockTest, FixedRateDisplaySmoothsEmpiricalVsyncIntervals) {
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kFixed60HzMode = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  std::vector<WireDisplayMode> modes = {kFixed60HzMode};
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  const Display* default_display = display_manager()->default_display();
+  ASSERT_NE(default_display, nullptr);
+  EXPECT_FALSE(default_display->vrr_config().has_value());
+  // Seeded from the mode's nominal 60Hz period before any VSync arrives.
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(16'666'666));
+
+  // First VSync establishes `last_vsync_time` without treating `timestamp - 0` as an interval.
+  zx::time_monotonic t(10'000'000);
+  ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), zx::nsec(16'666'666));
+
+  // Simulate an uncalibrated fixed-rate or emulator display whose runtime VSync ticks at 16.98ms
+  // with a single +3ms / -3ms IRQ jitter pair.
+  constexpr zx::duration kEmpiricalPeriod = zx::nsec(16'980'000);
+  for (int i = 0; i < 3; ++i) {
+    t += kEmpiricalPeriod;
+    ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+    EXPECT_TRUE(RunLoopUntilIdle());
+  }
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kEmpiricalPeriod);
+
+  t += kEmpiricalPeriod + zx::msec(3);
+  ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  t += kEmpiricalPeriod - zx::msec(3);
+  ASSERT_TRUE(mock_display_coordinator.listener().sync()->OnVsync(kDisplayId, t, {1u}, {0}).ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(default_display->vsync_timing()->vsync_interval(), kEmpiricalPeriod);
+}
+
+TEST(DisplayManager, ICanHazDisplayMode) {
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kPreferredMode = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  static const WireDisplayMode kNonPreferredButSelectedMode = {
+      .active_area = {.width = 800, .height = 600},
+      .refresh_rate_millihertz = 30'000,
+  };
+
+  std::vector<WireDisplayMode> modes = {
+      kPreferredMode,
+      kNonPreferredButSelectedMode,
+  };
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  async::TestLoop loop;
+  async_set_default_dispatcher(loop.dispatcher());
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  DisplayManager display_manager(/*i_can_haz_display_id=*/std::nullopt,
+                                 /*display_mode_index_override=*/std::make_optional(1),
+                                 DisplayModeConstraints{}, inspect::Node(),
+                                 /*display_available_cb=*/[]() {});
+  display_manager.BindDefaultDisplayCoordinator(loop.dispatcher(), std::move(coordinator_client),
+                                                std::move(listener_server));
+
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(loop.RunUntilIdle());
+
+  const Display* default_display = display_manager.default_display();
+  ASSERT_TRUE(default_display != nullptr);
+
+  EXPECT_EQ(default_display->width_in_px(), kNonPreferredButSelectedMode.active_area.width);
+  EXPECT_EQ(default_display->height_in_px(), kNonPreferredButSelectedMode.active_area.height);
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            kNonPreferredButSelectedMode.refresh_rate_millihertz);
+}
+
+TEST(DisplayManager, DisplayModeConstraintsHorizontalResolution) {
+  static const DisplayModeConstraints kDisplayModeConstraints = {
+      .width_px_range = utils::RangeInclusive(700, 900),
+  };
+
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kModeNotSatisfyingConstraints = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  static const WireDisplayMode kModeSatisfyingConstraints = {
+      .active_area = {.width = 800, .height = 600},
+      .refresh_rate_millihertz = 30'000,
+  };
+  std::vector<WireDisplayMode> modes = {
+      kModeNotSatisfyingConstraints,
+      kModeSatisfyingConstraints,
+  };
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kR8G8B8A8;
+
+  async::TestLoop loop;
+  async_set_default_dispatcher(loop.dispatcher());
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  DisplayManager display_manager(/*i_can_haz_display_id=*/std::nullopt,
+                                 /*display_mode_index_override=*/std::nullopt,
+                                 kDisplayModeConstraints, inspect::Node(),
+                                 /*display_available_cb=*/[]() {});
+  display_manager.BindDefaultDisplayCoordinator(loop.dispatcher(), std::move(coordinator_client),
+                                                std::move(listener_server));
+
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(loop.RunUntilIdle());
+
+  const Display* default_display = display_manager.default_display();
+  ASSERT_TRUE(default_display != nullptr);
+
+  EXPECT_EQ(default_display->width_in_px(), kModeSatisfyingConstraints.active_area.width);
+  EXPECT_EQ(default_display->height_in_px(), kModeSatisfyingConstraints.active_area.height);
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            kModeSatisfyingConstraints.refresh_rate_millihertz);
+}
+
+TEST(DisplayManager, DisplayModeConstraintsVerticalResolution) {
+  static const DisplayModeConstraints kDisplayModeConstraints = {
+      .height_px_range = utils::RangeInclusive(500, 700),
+  };
+
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kModeNotSatisfyingConstraints = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  static const WireDisplayMode kModeSatisfyingConstraints = {
+      .active_area = {.width = 800, .height = 600},
+      .refresh_rate_millihertz = 30'000,
+  };
+  std::vector<WireDisplayMode> modes = {
+      kModeNotSatisfyingConstraints,
+      kModeSatisfyingConstraints,
+  };
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  async::TestLoop loop;
+  async_set_default_dispatcher(loop.dispatcher());
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  DisplayManager display_manager(/*i_can_haz_display_id=*/std::nullopt,
+                                 /*display_mode_index_override=*/std::nullopt,
+                                 kDisplayModeConstraints, inspect::Node(),
+                                 /*display_available_cb=*/[]() {});
+  display_manager.BindDefaultDisplayCoordinator(loop.dispatcher(), std::move(coordinator_client),
+                                                std::move(listener_server));
+
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(loop.RunUntilIdle());
+
+  const Display* default_display = display_manager.default_display();
+  ASSERT_TRUE(default_display != nullptr);
+
+  EXPECT_EQ(default_display->width_in_px(), kModeSatisfyingConstraints.active_area.width);
+  EXPECT_EQ(default_display->height_in_px(), kModeSatisfyingConstraints.active_area.height);
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            kModeSatisfyingConstraints.refresh_rate_millihertz);
+}
+
+TEST(DisplayManager, DisplayModeConstraintsRefreshRateLimit) {
+  static const DisplayModeConstraints kDisplayModeConstraints = {
+      .refresh_rate_millihertz_range = utils::RangeInclusive(20'000, 50'000),
+  };
+
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kModeNotSatisfyingConstraints = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  static const WireDisplayMode kModeSatisfyingConstraints = {
+      .active_area = {.width = 800, .height = 600},
+      .refresh_rate_millihertz = 30'000,
+  };
+  std::vector<WireDisplayMode> modes = {
+      kModeNotSatisfyingConstraints,
+      kModeSatisfyingConstraints,
+  };
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  async::TestLoop loop;
+  async_set_default_dispatcher(loop.dispatcher());
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  DisplayManager display_manager(/*i_can_haz_display_id=*/std::nullopt,
+                                 /*display_mode_index_override=*/std::nullopt,
+                                 kDisplayModeConstraints, inspect::Node(),
+                                 /*display_available_cb=*/[]() {});
+  display_manager.BindDefaultDisplayCoordinator(loop.dispatcher(), std::move(coordinator_client),
+                                                std::move(listener_server));
+
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(loop.RunUntilIdle());
+
+  const Display* default_display = display_manager.default_display();
+  ASSERT_TRUE(default_display != nullptr);
+
+  EXPECT_EQ(default_display->width_in_px(), kModeSatisfyingConstraints.active_area.width);
+  EXPECT_EQ(default_display->height_in_px(), kModeSatisfyingConstraints.active_area.height);
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            kModeSatisfyingConstraints.refresh_rate_millihertz);
+}
+
+TEST(DisplayManager, DisplayModeConstraintsOverriddenByModeIndex) {
+  static const DisplayModeConstraints kDisplayModeConstraints = {
+      .width_px_range = utils::RangeInclusive(700, 900),
+  };
+
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kModeNotSatisfyingConstraints = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  static const WireDisplayMode kModeSatisfyingConstraints = {
+      .active_area = {.width = 800, .height = 600},
+      .refresh_rate_millihertz = 30'000,
+  };
+  static const WireDisplayMode kModeOverridden = {
+      .active_area = {.width = 1280, .height = 960},
+      .refresh_rate_millihertz = 30'000,
+  };
+  std::vector<WireDisplayMode> modes = {
+      kModeNotSatisfyingConstraints,
+      kModeSatisfyingConstraints,
+      kModeOverridden,
+  };
+  auto pixel_format = fuchsia_images2::PixelFormat::kR8G8B8A8;
+
+  async::TestLoop loop;
+  async_set_default_dispatcher(loop.dispatcher());
+
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+  };
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  DisplayManager display_manager(/*i_can_haz_display_id=*/std::nullopt,
+                                 /*display_mode_index_override=*/std::make_optional(2),
+                                 kDisplayModeConstraints, inspect::Node(),
+                                 /*display_available_cb=*/[]() {});
+  display_manager.BindDefaultDisplayCoordinator(loop.dispatcher(), std::move(coordinator_client),
+                                                std::move(listener_server));
+
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+
+  EXPECT_TRUE(loop.RunUntilIdle());
+
+  const Display* default_display = display_manager.default_display();
+  ASSERT_TRUE(default_display != nullptr);
+
+  EXPECT_EQ(default_display->width_in_px(), kModeOverridden.active_area.width);
+  EXPECT_EQ(default_display->height_in_px(), kModeOverridden.active_area.height);
+  EXPECT_EQ(default_display->maximum_refresh_rate_in_millihertz(),
+            kModeOverridden.refresh_rate_millihertz);
+}
+
+bool IsSignalled(const zx::event& event, InputOwnershipSignal signal) {
+  return utils::IsEventSignalled(event, static_cast<uint32_t>(signal));
+}
+
+void ExpectOwnershipSignals(const zx::event& event, InputOwnershipSignal expected) {
+  EXPECT_EQ(IsSignalled(event, InputOwnershipSignal::kDisplayUnowned),
+            static_cast<bool>(expected & InputOwnershipSignal::kDisplayUnowned));
+  EXPECT_EQ(IsSignalled(event, InputOwnershipSignal::kDisplayPlatformOwned),
+            static_cast<bool>(expected & InputOwnershipSignal::kDisplayPlatformOwned));
+  EXPECT_EQ(IsSignalled(event, InputOwnershipSignal::kInputClientOwned),
+            static_cast<bool>(expected & InputOwnershipSignal::kInputClientOwned));
+  EXPECT_EQ(IsSignalled(event, InputOwnershipSignal::kInputPlatformOwned),
+            static_cast<bool>(expected & InputOwnershipSignal::kInputPlatformOwned));
+}
+
+TEST_F(DisplayManagerMockTest, InitialOwnershipSignals) {
+  const display::WireDisplayId kDisplayId = {.value = 1};
+  Display test_display(kDisplayId, 1024, 768, kMaxDisplayLayersCount);
+
+  // `ownership_event` should be initialized with `DISPLAY_UNOWNED | INPUT_PLATFORM_OWNED`.
+  ExpectOwnershipSignals(
+      test_display.ownership_event(),
+      InputOwnershipSignal::kDisplayUnowned | InputOwnershipSignal::kInputPlatformOwned);
+}
+
+TEST_F(DisplayManagerMockTest, ClientOwnershipChangeUpdatesDisplaySignals) {
+  const display::WireDisplayId kDisplayId = {.value = 1};
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  display_manager()->SetDefaultDisplayForTests(
+      std::make_shared<Display>(kDisplayId, 1024, 768, kMaxDisplayLayersCount));
+
+  MockDisplayCoordinator mock_display_coordinator(WireDisplayInfo{});
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  // Initial state before ownership is granted.
+  ExpectOwnershipSignals(
+      display()->ownership_event(),
+      InputOwnershipSignal::kDisplayUnowned | InputOwnershipSignal::kInputPlatformOwned);
+
+  // Grant display ownership.
+  fidl::OneWayStatus result =
+      mock_display_coordinator.listener().sync()->OnClientOwnershipChange(true);
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  // `DISPLAY_UNOWNED` cleared, `DISPLAY_PLATFORM_OWNED` set, `INPUT_PLATFORM_OWNED` preserved.
+  ExpectOwnershipSignals(
+      display()->ownership_event(),
+      InputOwnershipSignal::kDisplayPlatformOwned | InputOwnershipSignal::kInputPlatformOwned);
+
+  // Revoke display ownership (e.g. switch to Virtcon).
+  result = mock_display_coordinator.listener().sync()->OnClientOwnershipChange(false);
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  // `DISPLAY_PLATFORM_OWNED` cleared, `DISPLAY_UNOWNED` set, `INPUT_PLATFORM_OWNED` preserved.
+  ExpectOwnershipSignals(
+      display()->ownership_event(),
+      InputOwnershipSignal::kDisplayUnowned | InputOwnershipSignal::kInputPlatformOwned);
+}
+
+TEST_F(DisplayManagerMockTest, ClientOwnershipChangePreservesClientInputOwnershipBits) {
+  const display::WireDisplayId kDisplayId = {.value = 1};
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  display_manager()->SetDefaultDisplayForTests(
+      std::make_shared<Display>(kDisplayId, 1024, 768, kMaxDisplayLayersCount));
+
+  MockDisplayCoordinator mock_display_coordinator(WireDisplayInfo{});
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  // Grant display ownership.
+  fidl::OneWayStatus result =
+      mock_display_coordinator.listener().sync()->OnClientOwnershipChange(true);
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  ExpectOwnershipSignals(
+      display()->ownership_event(),
+      InputOwnershipSignal::kDisplayPlatformOwned | InputOwnershipSignal::kInputPlatformOwned);
+
+  // Simulate `ViewTree` transferring input ownership to client (assert `INPUT_CLIENT_OWNED`, clear
+  // `INPUT_PLATFORM_OWNED`).
+  display()->ownership_event().signal(
+      static_cast<uint32_t>(InputOwnershipSignal::kInputPlatformOwned),
+      static_cast<uint32_t>(InputOwnershipSignal::kInputClientOwned));
+
+  ExpectOwnershipSignals(display()->ownership_event(), InputOwnershipSignal::kDisplayPlatformOwned |
+                                                           InputOwnershipSignal::kInputClientOwned);
+
+  // Lost display ownership to Virtcon.
+  result = mock_display_coordinator.listener().sync()->OnClientOwnershipChange(false);
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  // `DISPLAY_UNOWNED` set, `DISPLAY_PLATFORM_OWNED` cleared.
+  // Crucially, `INPUT_CLIENT_OWNED` (ZX_USER_SIGNAL_3) must be preserved!
+  ExpectOwnershipSignals(display()->ownership_event(), InputOwnershipSignal::kDisplayUnowned |
+                                                           InputOwnershipSignal::kInputClientOwned);
+
+  // Regain display ownership from Virtcon.
+  result = mock_display_coordinator.listener().sync()->OnClientOwnershipChange(true);
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  // `DISPLAY_PLATFORM_OWNED` restored, `INPUT_CLIENT_OWNED` still preserved (auto-resumed direct
+  // input).
+  ExpectOwnershipSignals(display()->ownership_event(), InputOwnershipSignal::kDisplayPlatformOwned |
+                                                           InputOwnershipSignal::kInputClientOwned);
+}
+
+TEST_F(DisplayManagerMockTest, DisplayAddedAfterOwnershipAlreadyAcquired) {
+  static const display::WireDisplayId kDisplayId = {.value = 1};
+  static const WireDisplayMode kMode = {
+      .active_area = {.width = 1024, .height = 768},
+      .refresh_rate_millihertz = 60'000,
+  };
+  std::vector<WireDisplayMode> modes = {kMode};
+  auto pixel_format = fuchsia_images2::wire::PixelFormat::kR8G8B8A8;
+  const WireDisplayInfo kDisplayInfo = {
+      .id = kDisplayId,
+      .modes = fidl::VectorView<WireDisplayMode>::FromExternal(modes),
+      .pixel_format =
+          fidl::VectorView<fuchsia_images2::wire::PixelFormat>::FromExternal(&pixel_format, 1),
+      .manufacturer_name = "manufacturer",
+      .monitor_name = "model",
+      .monitor_serial = "0001",
+      .horizontal_size_mm = 120,
+      .vertical_size_mm = 100,
+      .using_fallback_size = false,
+      .max_layer_count = kMaxDisplayLayersCount,
+  };
+
+  auto [coordinator_client, coordinator_server] =
+      fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_hardware_display::CoordinatorListener>::Create();
+
+  display_manager()->BindDefaultDisplayCoordinator(dispatcher(), std::move(coordinator_client),
+                                                   std::move(listener_server));
+
+  MockDisplayCoordinator mock_display_coordinator(kDisplayInfo);
+  mock_display_coordinator.Bind(std::move(coordinator_server), std::move(listener_client));
+
+  // Gain ownership before any display is added.
+  fidl::OneWayStatus result =
+      mock_display_coordinator.listener().sync()->OnClientOwnershipChange(true);
+  ASSERT_TRUE(result.ok());
+  EXPECT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(display_manager()->default_display(), nullptr);
+
+  // Now display is added.
+  mock_display_coordinator.SendOnDisplayChangedRequest();
+  EXPECT_TRUE(RunLoopUntilIdle());
+
+  // Default display should now exist and reflect that ownership was already granted.
+  const Display* default_display = display_manager()->default_display();
+  ASSERT_NE(default_display, nullptr);
+  ExpectOwnershipSignals(
+      default_display->ownership_event(),
+      InputOwnershipSignal::kDisplayPlatformOwned | InputOwnershipSignal::kInputPlatformOwned);
+}
+
+}  // namespace
+
+}  // namespace display::test

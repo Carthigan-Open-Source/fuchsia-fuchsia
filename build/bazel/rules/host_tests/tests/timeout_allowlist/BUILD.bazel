@@ -1,0 +1,90 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Analysis tests for `host_test()` `timeout_secs` allowlist and `skipped_test_exit_code`.
+
+This package is listed in `//build/testing/timeouts:per_test_timeout_allowlist`
+(without `/...`), so targets here may set `timeout_secs > 0`, whereas targets in
+the `disallowed` subpackage may not.
+"""
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
+load(":host_test_attrs_test.bzl", "host_test_attrs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Built in the host configuration by //build/bazel/rules/tests:quick_tests.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":allowed_timeout_and_skip_attrs_test",
+        ":negative_skip_exit_code_failure_test",
+        ":negative_timeout_failure_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+write_file(
+    name = "noop_py",
+    testonly = True,
+    out = "noop.py",
+    content = [""],
+)
+
+py_binary(
+    name = "noop_bin",
+    testonly = True,
+    srcs = [":noop_py"],
+    main = "noop.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/host_tests/tests/timeout_allowlist/disallowed:__pkg__"],
+)
+
+host_test(
+    name = "allowed_timeout_and_skip_test",
+    binary = ":noop_bin",
+    skipped_test_exit_code = 77,
+    tags = ["manual"],
+    timeout_secs = 60,
+)
+
+host_test_attrs_test(
+    name = "allowed_timeout_and_skip_attrs_test",
+    expected_skipped_test_exit_code = 77,
+    expected_timeout_secs = 60,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":allowed_timeout_and_skip_test",
+)
+
+host_test(
+    name = "negative_timeout_test",
+    binary = ":noop_bin",
+    tags = ["manual"],
+    timeout_secs = -1,
+)
+
+analysis_failure_test(
+    name = "negative_timeout_failure_test",
+    expected_message = "timeout_secs must be non-negative",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":negative_timeout_test",
+)
+
+host_test(
+    name = "negative_skip_exit_code_test",
+    binary = ":noop_bin",
+    skipped_test_exit_code = -1,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "negative_skip_exit_code_failure_test",
+    expected_message = "skipped_test_exit_code must be non-negative",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":negative_skip_exit_code_test",
+)

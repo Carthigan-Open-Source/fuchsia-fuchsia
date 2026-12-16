@@ -1,0 +1,883 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// FIDL client binding implementation tests.
+//
+// Flow of the FIDL client side test suite:
+// - Clients start the [`Runner`] protocol as a discoverable protocol.
+// - Test harness uses the runner protocol to check if a test is enabled.
+// - Test harness uses the runner protocol to request that the client make a
+//   particular method call. The run request includes the client end that the
+//   request should be sent on.
+// - Client calls the requested method and waits for a response from the harness.
+// - Client classifies the response and returns it back to the harness on the
+//   runner protocol.
+library fidl.clientsuite;
+
+using zx;
+
+// An incrementing integer used to coordinate breaking changes across repositories.
+const CLIENT_SUITE_VERSION uint64 = 1;
+
+// Empty type used for valid but empty union variants.
+type Empty = struct {};
+
+// When the test harness requests a call via the [`Runner`], it may expect the
+// client to have a result other than success. This enum provides
+// classifications for the possible kinds of FIDL errors at the level of
+// granularity needed to make assertions in tests. It does not taxonomize all
+// the possible errors that might be returned in bindings.
+//
+// When handling a method call, the runner in that language should classify the
+// reported error into one of these.
+type FidlErrorKind = strict enum {
+    // All other error kinds. Many errors shouldn't occur in the situations
+    // being tested here, so all those errors can broadly be globbed together
+    // here.
+    OTHER_ERROR = 1;
+    // Any error encountered during decoding and event or an reply. In
+    // particular, transactional message headers may also fail to decode.
+    DECODING_ERROR = 2;
+    // Errors due to the channel being closed by the peer.
+    CHANNEL_PEER_CLOSED = 3;
+    // Flexible methods receiving unknown interaction responses.
+    UNKNOWN_METHOD = 4;
+    // The client received an unknown strict event or unknown flexible event on
+    // a protocol that doesn't allow it.
+    UNEXPECTED_MESSAGE = 5;
+};
+
+// Result classification for methods with empty results and no error syntax.
+// This is also used for one-way methods.
+type EmptyResultClassification = union {
+    // This variant will be set if the method succeeded.
+    1: success Empty;
+    // This variant will be set if there is any error resulting from FIDL during
+    // the call.
+    3: fidl_error FidlErrorKind;
+    // This variant will be set if an epitaph (other than ZX_ERR_PEER_CLOSED)
+    // was received.
+    4: epitaph int32;
+};
+
+// Result classification for methods with empty results and error syntax with an
+// int32 error.
+type EmptyResultWithErrorClassification = union {
+    // This variant will be set if the method succeeded.
+    1: success Empty;
+    // This variant will be set to the returned error if an application error
+    // was sent.
+    2: application_error int32;
+    // This variant will be set if there is any error resulting from FIDL during
+    // the call.
+    3: fidl_error FidlErrorKind;
+    // This variant will be set if an epitaph (other than ZX_ERR_PEER_CLOSED)
+    // was received.
+    4: epitaph int32;
+};
+
+// Struct used when a method needs a non-empty payload.
+type NonEmptyPayload = struct {
+    some_field int32;
+};
+
+// Result classification for methods with non-empty results and no error syntax.
+type NonEmptyResultClassification = union {
+    // This variant will be set if the method succeeded.
+    1: success NonEmptyPayload;
+    // This variant will be set if there is any error resulting from FIDL
+    // during the call.
+    3: fidl_error FidlErrorKind;
+    // This variant will be set if an epitaph (other than ZX_ERR_PEER_CLOSED)
+    // was received.
+    4: epitaph int32;
+};
+
+// Result classification for methods with non-empty results and error syntax
+// with an int32 error.
+type NonEmptyResultWithErrorClassification = union {
+    // This variant will be set if the method succeeded.
+    1: success NonEmptyPayload;
+    // This variant will be set to the returned error if an application
+    // error was sent.
+    2: application_error int32;
+    // This variant will be set if there is any error resulting from FIDL
+    // during the call.
+    3: fidl_error FidlErrorKind;
+    // This variant will be set if an epitaph (other than ZX_ERR_PEER_CLOSED)
+    // was received.
+    4: epitaph int32;
+};
+
+// Table used when a method needs a table payload.
+type TablePayload = table {
+    1: some_field int32;
+};
+
+// Result classification for methods with the TablePayload and no error syntax.
+type TableResultClassification = union {
+    // This variant will be set if the method succeeded.
+    1: success TablePayload;
+    // This variant will be set if there is any error resulting from FIDL
+    // during the call.
+    3: fidl_error FidlErrorKind;
+    // This variant will be set if an epitaph (other than ZX_ERR_PEER_CLOSED)
+    // was received.
+    4: epitaph int32;
+};
+
+// Union used when a method needs a union payload.
+type UnionPayload = flexible union {
+    1: some_variant int32;
+};
+
+// Result classification for methods with the UnionPayload and no error syntax.
+type UnionResultClassification = union {
+    // This variant will be set if the method succeeded.
+    1: success UnionPayload;
+    // This variant will be set if there is any error resulting from FIDL
+    // during the call.
+    3: fidl_error FidlErrorKind;
+    // This variant will be set if an epitaph (other than ZX_ERR_PEER_CLOSED)
+    // was received.
+    4: epitaph int32;
+};
+
+// Result classification for methods returning zx.Rights observed on a received handle.
+type RightsResultClassification = union {
+    1: success zx.Rights;
+    3: fidl_error FidlErrorKind;
+    4: epitaph int32;
+};
+
+// Result classification for methods returning a count (e.g. vector length).
+type CountResultClassification = union {
+    1: success uint32;
+    3: fidl_error FidlErrorKind;
+    4: epitaph int32;
+};
+
+// Struct reporting both byte and handle counts received in a combined message.
+type ByteAndHandleCount = struct {
+    byte_count uint32;
+    handle_count uint32;
+};
+
+// Result classification for methods returning combined byte and handle counts.
+type ByteAndHandleCountResultClassification = union {
+    1: success ByteAndHandleCount;
+    3: fidl_error FidlErrorKind;
+    4: epitaph int32;
+};
+
+// Struct used to report when the client receives an unknown event.
+type UnknownEvent = struct {
+    ordinal uint64;
+};
+
+// The [`Runner`] is used by the test to run various actions on the client end.
+//
+// The harness will use the test runner to request that the client under test
+// make a particular call. The harness will provide a client_end to make the
+// call on. The client should then call the specified method on the provided
+// client_end, using arguments provided by the harness if needed. The client
+// should then classify the result of that particular method.
+//
+// Result classifications work similarly to the result union used for flexible
+// interactions. Each of the methods which request a particular client call has
+// a return value which is a union that allows the result to be classified in
+// one of four ways:
+// - Ordinal 1: the return value of the method that was called.
+// - Ordinal 2: any application layer error of the method that was called (as
+//   specified by FIDL error syntax).
+// - Ordinal 3: any error returned by the FIDL layer, including unknown
+//   interactions, but also error types not actually transferred in the FIDL
+//   internal result union. This field will always use the [`FidlErrorKind`]
+//   enum.
+// - Ordinal 4: an epitaph status (`int32`) received from the server when
+//   `status != ZX_ERR_PEER_CLOSED`. Per RFC-0053, a `ZX_ERR_PEER_CLOSED`
+//   epitaph is equivalent to peer closure without an epitaph and is reported
+//   via Ordinal 3 as [`FidlErrorKind.CHANNEL_PEER_CLOSED`].
+@discoverable
+closed protocol Runner {
+    // Returns CLIENT_SUITE_VERSION. This allows the harness to determine if the
+    // Runner is up to date, or is speaking an earlier version of the protocol.
+    strict GetVersion() -> (struct {
+        version uint64;
+    });
+
+    // Check if a test with a given name is enabled before running it.
+    strict IsTestEnabled(struct {
+        test Test;
+    }) -> (struct {
+        is_enabled bool;
+    });
+
+    // A two-way function to test that the [`Runner`] is still responding.
+    strict CheckAlive() -> ();
+
+    // Returns properties of the bindings being tested.
+    strict GetBindingsProperties() -> (@generated_name("BindingsProperties") table {
+        1: io_style strict enum {
+            SYNC = 1;
+            ASYNC = 2;
+        };
+    });
+
+    // Calls on the closed protocol.
+
+    // Request that the client call the [`ClosedTarget.TwoWayNoPayload`] method.
+    strict CallTwoWayNoPayload(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.TwoWayStructPayload`] method.
+    strict CallTwoWayStructPayload(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (NonEmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.TwoWayTablePayload`] method.
+    strict CallTwoWayTablePayload(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (TableResultClassification);
+
+    // Request that the client call the [`ClosedTarget.TwoWayUnionPayload`] method.
+    strict CallTwoWayUnionPayload(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (UnionResultClassification);
+
+    // Request that the client call the [`ClosedTarget.TwoWayStructPayloadErr`] method.
+    strict CallTwoWayStructPayloadErr(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (NonEmptyResultWithErrorClassification);
+
+    // Request that the client call the [`ClosedTarget.TwoWayStructPayload`] method.
+    strict CallTwoWayStructRequest(resource struct {
+        target client_end:ClosedTarget;
+        request NonEmptyPayload;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.TwoWayTablePayload`] method.
+    strict CallTwoWayTableRequest(resource struct {
+        target client_end:ClosedTarget;
+        request TablePayload;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.TwoWayUnionPayload`] method.
+    strict CallTwoWayUnionRequest(resource struct {
+        target client_end:ClosedTarget;
+        request UnionPayload;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.OneWayNoRequest`] method.
+    strict CallOneWayNoRequest(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.OneWayStructRequest`] method.
+    strict CallOneWayStructRequest(resource struct {
+        target client_end:ClosedTarget;
+        request NonEmptyPayload;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.OneWayTableRequest`] method.
+    strict CallOneWayTableRequest(resource struct {
+        target client_end:ClosedTarget;
+        request TablePayload;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`ClosedTarget.OneWayUnionRequest`] method.
+    strict CallOneWayUnionRequest(resource struct {
+        target client_end:ClosedTarget;
+        request UnionPayload;
+    }) -> (EmptyResultClassification);
+
+    // Handle rights, limits, and protocol pipelining calls on the closed protocol.
+
+    // Request that the client call [`ClosedTarget.ReceivePlainHandle`] and report
+    // the rights observed via zx_object_get_info(ZX_INFO_HANDLE_BASIC).
+    strict CallReceivePlainHandle(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (RightsResultClassification);
+
+    // Request that the client call [`ClosedTarget.ReceiveSignalableEvent`] and report
+    // the rights observed via zx_object_get_info(ZX_INFO_HANDLE_BASIC).
+    strict CallReceiveSignalableEvent(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (RightsResultClassification);
+
+    // Request that the client send `handle` via
+    // [`ClosedTarget.SendTransferableSignalableEvent`].
+    strict CallSendTransferableSignalableEvent(resource struct {
+        target client_end:ClosedTarget;
+        handle zx.Handle;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call [`ClosedTarget.SendByteVector`] with a vector of
+    // `n` zero bytes.
+    strict CallSendNByteVector(resource struct {
+        target client_end:ClosedTarget;
+        n uint32;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call [`ClosedTarget.SendHandleVector`] with a vector
+    // of `n` newly created events.
+    strict CallSendNHandleVector(resource struct {
+        target client_end:ClosedTarget;
+        n uint32;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call [`ClosedTarget.ReceiveByteVector`] and report
+    // the received vector length.
+    strict CallReceiveByteVector(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (CountResultClassification);
+
+    // Request that the client call [`ClosedTarget.ReceiveHandleVector`] and report
+    // the received vector length.
+    strict CallReceiveHandleVector(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (CountResultClassification);
+
+    // Request that the client call [`ClosedTarget.SendByteAndHandleVectors`] with
+    // `n_bytes` zero bytes and `n_handles` newly created events.
+    strict CallSendNByteAndMHandleVectors(resource struct {
+        target client_end:ClosedTarget;
+        n_bytes uint32;
+        n_handles uint32;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call [`ClosedTarget.ReceiveByteAndHandleVectors`] and
+    // report the received byte and handle counts.
+    strict CallReceiveByteAndHandleVectors(resource struct {
+        target client_end:ClosedTarget;
+    }) -> (ByteAndHandleCountResultClassification);
+
+    // Request that the client create a [`ChildTarget`] channel pair, send its server
+    // end via [`ClosedTarget.OpenChild`], and immediately call [`ChildTarget.Echo`]
+    // with `v` on the client end.
+    strict CallPipelinedChild(resource struct {
+        target client_end:ClosedTarget;
+        v int32;
+    }) -> (NonEmptyResultClassification);
+
+    // Calls on the ajar protocol.
+
+    // Request that the client call the [`AjarTarget.StrictTwoWay`] method.
+    strict CallAjarStrictTwoWay(resource struct {
+        target client_end:AjarTarget;
+    }) -> (EmptyResultClassification);
+
+    // Calls on the open protocol.
+
+    // Request that the client call the [`OpenTarget.StrictOneWay`] method.
+    strict CallStrictOneWay(resource struct {
+        target client_end:OpenTarget;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`OpenTarget.FlexibleOneWay`] method.
+    strict CallFlexibleOneWay(resource struct {
+        target client_end:OpenTarget;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`OpenTarget.StrictTwoWay`] method.
+    strict CallStrictTwoWay(resource struct {
+        target client_end:OpenTarget;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`OpenTarget.StrictTwoWayFields`]
+    // method.
+    strict CallStrictTwoWayFields(resource struct {
+        target client_end:OpenTarget;
+    }) -> (NonEmptyResultClassification);
+
+    // Request that the client call the [`OpenTarget.StrictTwoWayErr`] method.
+    strict CallStrictTwoWayErr(resource struct {
+        target client_end:OpenTarget;
+    }) -> (EmptyResultWithErrorClassification);
+
+    // Request that the client call the [`OpenTarget.StrictTwoWayFieldsErr`]
+    // method.
+    strict CallStrictTwoWayFieldsErr(resource struct {
+        target client_end:OpenTarget;
+    }) -> (NonEmptyResultWithErrorClassification);
+
+
+    // Request that the client call the [`OpenTarget.FlexibleTwoWay`] method.
+    strict CallFlexibleTwoWay(resource struct {
+        target client_end:OpenTarget;
+    }) -> (EmptyResultClassification);
+
+    // Request that the client call the [`OpenTarget.FlexibleTwoWayFields`]
+    // method.
+    strict CallFlexibleTwoWayFields(resource struct {
+        target client_end:OpenTarget;
+    }) -> (NonEmptyResultClassification);
+
+    // Request that the client call the [`OpenTarget.FlexibleTwoWayErr`] method.
+    strict CallFlexibleTwoWayErr(resource struct {
+        target client_end:OpenTarget;
+    }) -> (EmptyResultWithErrorClassification);
+
+    // Request that the client call the [`OpenTarget.FlexibleTwoWayFieldsErr`]
+    // method.
+    strict CallFlexibleTwoWayFieldsErr(resource struct {
+        target client_end:OpenTarget;
+    }) -> (NonEmptyResultWithErrorClassification);
+
+    // Tell the client to receive an event on the given closed target and report
+    // what event was received.
+    //
+    // The client under test should continue handling events on the target until
+    // the reporter closes. If an unrecoverable error is encountered while
+    // handling events on the target client, the error should be reported to the
+    // reporter, and then the target should be held until the reporter is closed
+    // by the server. Holding the client end until the reporter is closed by the
+    // server ensures that the test harness can make assertions about whether
+    // the client gets closed when it is supposed to.
+    strict ReceiveClosedEvents(resource struct {
+        target client_end:ClosedTarget;
+        reporter client_end:ClosedTargetEventReporter;
+    }) -> ();
+
+    // Tell the client to receive an event on the given ajar target and report
+    // what event was received.
+    //
+    // The client under test should continue handling events on the target until
+    // the reporter closes. If an unrecoverable error is encountered while
+    // handling events on the target client, the error should be reported to the
+    // reporter, and then the target should be held until the reporter is closed
+    // by the server. Holding the client end until the reporter is closed by the
+    // server ensures that the test harness can make assertions about whether
+    // the client gets closed when it is supposed to.
+    strict ReceiveAjarEvents(resource struct {
+        target client_end:AjarTarget;
+        reporter client_end:AjarTargetEventReporter;
+    }) -> ();
+
+    // Tell the client to receive an event on the given open target and report
+    // what event was received.
+    //
+    // The client under test should continue handling events on the target until
+    // the reporter closes. If an unrecoverable error is encountered while
+    // handling events on the target client, the error should be reported to the
+    // reporter, and then the target should be held until the reporter is closed
+    // by the server. Holding the client end until the reporter is closed by the
+    // server ensures that the test harness can make assertions about whether
+    // the client gets closed when it is supposed to.
+    strict ReceiveOpenEvents(resource struct {
+        target client_end:OpenTarget;
+        reporter client_end:OpenTargetEventReporter;
+    }) -> ();
+
+    // Persistent client sessions.
+    //
+    // A session binds `target` and keeps it alive until `Close()` is called on
+    // `session` or `session` is closed. On async runners, concurrent calls on
+    // `session` must run concurrently on the bound target client. If `reporter`
+    // is omitted, the client must bind without reporting events.
+    strict CreateClosedClientSession(resource struct {
+        target client_end:ClosedTarget;
+        reporter client_end:<ClosedTargetEventReporter, optional>;
+        session server_end:ClosedClientSession;
+    }) -> ();
+
+    strict CreateOpenClientSession(resource struct {
+        target client_end:OpenTarget;
+        reporter client_end:<OpenTargetEventReporter, optional>;
+        session server_end:OpenClientSession;
+    }) -> ();
+};
+
+// Persistent session controlling a single bound [`ClosedTarget`] client.
+closed protocol ClosedClientSession {
+    strict CallTwoWayNoPayload() -> (EmptyResultClassification);
+    strict CallTwoWayStructPayload() -> (NonEmptyResultClassification);
+    strict CallOneWayNoRequest() -> (EmptyResultClassification);
+    strict CallSendNByteVector(struct {
+        n uint32;
+    }) -> (EmptyResultClassification);
+    strict Close() -> ();
+};
+
+// Persistent session controlling a single bound [`OpenTarget`] client.
+closed protocol OpenClientSession {
+    strict CallStrictTwoWay() -> (EmptyResultClassification);
+    strict CallFlexibleTwoWay() -> (EmptyResultClassification);
+    strict CallStrictOneWay() -> (EmptyResultClassification);
+    strict CallFlexibleOneWay() -> (EmptyResultClassification);
+    strict Close() -> ();
+};
+
+// Child protocol opened via [`ClosedTarget.OpenChild`] to test protocol pipelining.
+closed protocol ChildTarget {
+    strict Echo(struct {
+        v int32;
+    }) -> (struct {
+        v int32;
+    });
+};
+
+// The tests use the [`Runner`] protocol to instruct the client to make calls to
+// this protocol, then the client returns the result of the call to the test for
+// assertions.
+closed protocol ClosedTarget {
+    strict TwoWayNoPayload() -> ();
+    strict TwoWayStructPayload() -> (NonEmptyPayload);
+    strict TwoWayTablePayload() -> (TablePayload);
+    strict TwoWayUnionPayload() -> (UnionPayload);
+    strict TwoWayStructPayloadErr() -> (NonEmptyPayload) error int32;
+
+    strict TwoWayStructRequest(NonEmptyPayload) -> ();
+    strict TwoWayTableRequest(TablePayload) -> ();
+    strict TwoWayUnionRequest(UnionPayload) -> ();
+
+    strict OneWayNoRequest();
+    strict OneWayStructRequest(NonEmptyPayload);
+    strict OneWayTableRequest(TablePayload);
+    strict OneWayUnionRequest(UnionPayload);
+
+    strict -> OnEventNoPayload();
+    strict -> OnEventStructPayload(NonEmptyPayload);
+    strict -> OnEventTablePayload(TablePayload);
+    strict -> OnEventUnionPayload(UnionPayload);
+
+    // Handle rights methods and event.
+    strict ReceivePlainHandle() -> (resource struct {
+        handle zx.Handle;
+    });
+    strict ReceiveSignalableEvent() -> (resource struct {
+        handle zx.Handle:<EVENT, zx.Rights.SIGNAL>;
+    });
+    strict SendTransferableSignalableEvent(resource struct {
+        handle zx.Handle:<EVENT, zx.Rights.TRANSFER | zx.Rights.SIGNAL>;
+    }) -> ();
+    strict -> OnEventSignalableEvent(resource struct {
+        handle zx.Handle:<EVENT, zx.Rights.SIGNAL>;
+    });
+
+    // Message limit methods.
+    strict SendByteVector(struct {
+        vec vector<uint8>;
+    }) -> ();
+    strict SendHandleVector(resource struct {
+        vec vector<zx.Handle:EVENT>;
+    }) -> ();
+    strict ReceiveByteVector() -> (struct {
+        vec vector<uint8>;
+    });
+    strict ReceiveHandleVector() -> (resource struct {
+        vec vector<zx.Handle:EVENT>;
+    });
+    strict SendByteAndHandleVectors(resource struct {
+        bytes vector<uint8>;
+        handles vector<zx.Handle:EVENT>;
+    }) -> ();
+    strict ReceiveByteAndHandleVectors() -> (resource struct {
+        bytes vector<uint8>;
+        handles vector<zx.Handle:EVENT>;
+    });
+
+    // Protocol pipelining.
+    strict OpenChild(resource struct {
+        server_end server_end:ChildTarget;
+    });
+};
+
+// An event received in the [`ClosedTarget`]. Used to report the received event
+// to the test harness.
+type ClosedTargetEventReport = flexible union {
+    // Set if an error was received by the event handler.
+    1: fidl_error FidlErrorKind;
+    2: on_event_no_payload Empty;
+    3: on_event_struct_payload NonEmptyPayload;
+    4: on_event_table_payload TablePayload;
+    5: on_event_union_payload UnionPayload;
+    // Set if [`ClosedTarget.OnEventSignalableEvent`] was received, carrying
+    // the rights observed on the received handle.
+    6: on_event_signalable_event zx.Rights;
+    // Set if an epitaph (other than ZX_ERR_PEER_CLOSED) was received.
+    7: epitaph int32;
+};
+
+// When the test [`Runner`] is directed to receive events on the
+// [`ClosedTarget`], it will use this protocol to report to the test harness
+// whenever an event is received.
+closed protocol ClosedTargetEventReporter {
+    strict ReportEvent(ClosedTargetEventReport);
+};
+
+ajar protocol AjarTarget {
+    strict StrictTwoWay() -> ();
+    strict -> StrictEvent();
+    flexible -> FlexibleEvent();
+};
+
+// An event received in the [`AjarTarget`]. Used to report the received event to
+// the test harness.
+type AjarTargetEventReport = union {
+    // Set if an error was received by the event handler.
+    1: fidl_error FidlErrorKind;
+    // Set if an unknown event was received.
+    2: unknown_event UnknownEvent;
+    // Set if [`AjarTarget.StrictEvent`] was received.
+    3: strict_event Empty;
+    // Set if [`AjarTarget.FlexibleEvent`] was received.
+    4: flexible_event Empty;
+    // Set if an epitaph (other than ZX_ERR_PEER_CLOSED) was received.
+    5: epitaph int32;
+};
+
+// When the test [`Runner`] is directed to receive events on the
+// [`AjarTarget`], it will use this protocol to report to the test harness
+// whenever an event is received.
+closed protocol AjarTargetEventReporter {
+    strict ReportEvent(AjarTargetEventReport);
+};
+
+// The tests use the [`Runner`] protocol to instruct the client to make calls to
+// this protocol, then the client returns the result of the call to the test for
+// assertions.
+open protocol OpenTarget {
+    strict StrictOneWay();
+    flexible FlexibleOneWay();
+
+    strict StrictTwoWay() -> ();
+    strict StrictTwoWayFields() -> (NonEmptyPayload);
+    strict StrictTwoWayErr() -> () error int32;
+    strict StrictTwoWayFieldsErr() -> (NonEmptyPayload) error int32;
+    flexible FlexibleTwoWay() -> ();
+    flexible FlexibleTwoWayFields() -> (NonEmptyPayload);
+    flexible FlexibleTwoWayErr() -> () error int32;
+    flexible FlexibleTwoWayFieldsErr() -> (NonEmptyPayload) error int32;
+
+    strict -> StrictEvent();
+    flexible -> FlexibleEvent();
+};
+
+// An event received in the [`OpenTarget`]. Used to report the received event to
+// the test harness.
+type OpenTargetEventReport = union {
+    // Set if an error was received by the event handler.
+    1: fidl_error FidlErrorKind;
+    // Set if an unknown event was received.
+    2: unknown_event UnknownEvent;
+    // Set if [`OpenTarget.StrictEvent`] was received.
+    3: strict_event Empty;
+    // Set if [`OpenTarget.FlexibleEvent`] was received.
+    4: flexible_event Empty;
+    // Set if an epitaph (other than ZX_ERR_PEER_CLOSED) was received.
+    5: epitaph int32;
+};
+
+// When the test [`Runner`] is directed to receive events on the
+// [`OpenTarget`], it will use this protocol to report to the test harness
+// whenever an event is received.
+closed protocol OpenTargetEventReporter {
+    strict ReportEvent(OpenTargetEventReport);
+};
+
+type Test = flexible enum : uint32 {
+    // ////////////////////////////////////////////////////////////////////////
+    // basic_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+
+    SETUP = 1;
+    TWO_WAY_NO_PAYLOAD = 2;
+    TWO_WAY_STRUCT_PAYLOAD = 42;
+    TWO_WAY_TABLE_PAYLOAD = 43;
+    TWO_WAY_UNION_PAYLOAD = 44;
+    TWO_WAY_RESULT_WITH_PAYLOAD = 45;
+    TWO_WAY_RESULT_WITH_ERROR = 46;
+
+    TWO_WAY_STRUCT_REQUEST = 52;
+    TWO_WAY_TABLE_REQUEST = 53;
+    TWO_WAY_UNION_REQUEST = 54;
+
+    ONE_WAY_NO_REQUEST = 48;
+    ONE_WAY_STRUCT_REQUEST = 49;
+    ONE_WAY_TABLE_REQUEST = 50;
+    ONE_WAY_UNION_REQUEST = 51;
+
+    RECEIVE_EVENT_NO_PAYLOAD = 55;
+    RECEIVE_EVENT_STRUCT_PAYLOAD = 56;
+    RECEIVE_EVENT_TABLE_PAYLOAD = 57;
+    RECEIVE_EVENT_UNION_PAYLOAD = 58;
+
+    GRACEFUL_FAILURE_DURING_CALL_AFTER_PEER_CLOSE = 3;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // message_header_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+    RECEIVE_EVENT_BAD_MAGIC_NUMBER = 60;
+    RECEIVE_EVENT_UNEXPECTED_TXID = 61;
+    RECEIVE_EVENT_UNKNOWN_ORDINAL = 62;
+    RECEIVE_RESPONSE_BAD_MAGIC_NUMBER = 63;
+    RECEIVE_RESPONSE_UNEXPECTED_TXID = 64;
+    RECEIVE_RESPONSE_WRONG_ORDINAL_KNOWN = 65;
+    RECEIVE_RESPONSE_WRONG_ORDINAL_UNKNOWN = 67;
+    RECEIVE_RESPONSE_IGNORES_UNRECOGNIZED_AT_REST_FLAGS = 121;
+    RECEIVE_RESPONSE_IGNORES_UNRECOGNIZED_DYNAMIC_FLAGS = 122;
+    RECEIVE_EVENT_IGNORES_UNRECOGNIZED_AT_REST_FLAGS = 123;
+    RECEIVE_EVENT_IGNORES_UNRECOGNIZED_DYNAMIC_FLAGS = 124;
+    RECEIVE_RESPONSE_WITH_ZERO_TXID = 125;
+    RECEIVE_RESPONSE_TRUNCATED = 126;
+    RECEIVE_RESPONSE_NON_ALIGNED = 127;
+    RECEIVE_RESPONSE_NO_PAYLOAD_EXTRA_BYTES = 128;
+    RECEIVE_RESPONSE_NO_PAYLOAD_EXTRA_HANDLE = 129;
+    RECEIVE_EVENT_TRUNCATED = 130;
+    RECEIVE_EVENT_NO_PAYLOAD_EXTRA_BYTES = 131;
+    RECEIVE_EVENT_NO_PAYLOAD_EXTRA_HANDLE = 132;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // coding_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+    V1_TWO_WAY_NO_PAYLOAD = 40;
+    V1_TWO_WAY_STRUCT_PAYLOAD = 41;
+    V1_EVENT_NO_PAYLOAD = 133;
+    V1_EVENT_STRUCT_PAYLOAD = 134;
+    RECEIVE_RESPONSE_BAD_PAYLOAD_ENCODING = 135;
+    RECEIVE_EVENT_BAD_PAYLOAD_ENCODING = 136;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // peer_closed_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+    ONE_WAY_CALL_DO_NOT_REPORT_PEER_CLOSED = 59;
+    RECEIVE_QUEUED_RESPONSE_AFTER_PEER_CLOSE = 137;
+    RECEIVE_QUEUED_EVENT_AFTER_PEER_CLOSE = 138;
+    PEER_CLOSED_WHILE_TWO_WAY_IN_FLIGHT = 139;
+    ONE_WAY_WITH_PAYLOAD_DO_NOT_REPORT_PEER_CLOSED = 140;
+    FLEXIBLE_ONE_WAY_DO_NOT_REPORT_PEER_CLOSED = 141;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // unknown_interactions_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+
+    ONE_WAY_STRICT_SEND = 4;
+    ONE_WAY_FLEXIBLE_SEND = 5;
+
+    TWO_WAY_STRICT_SEND = 6;
+    TWO_WAY_STRICT_SEND_MISMATCHED_STRICTNESS = 7;
+    TWO_WAY_STRICT_SEND_NON_EMPTY_PAYLOAD = 38;
+    TWO_WAY_STRICT_ERROR_SYNTAX_SEND_SUCCESS_RESPONSE = 8;
+    TWO_WAY_STRICT_ERROR_SYNTAX_SEND_ERROR_RESPONSE = 9;
+    TWO_WAY_STRICT_ERROR_SYNTAX_SEND_UNKNOWN_METHOD_RESPONSE = 10;
+    TWO_WAY_STRICT_ERROR_SYNTAX_SEND_MISMATCHED_STRICTNESS_UNKNOWN_METHOD_RESPONSE = 11;
+    TWO_WAY_STRICT_ERROR_SYNTAX_SEND_NON_EMPTY_PAYLOAD = 39;
+    TWO_WAY_STRICT_ERROR_SYNTAX_NON_EMPTY_PAYLOAD_ERROR_RESPONSE = 150;
+    TWO_WAY_FLEXIBLE_SEND_SUCCESS_RESPONSE = 12;
+    TWO_WAY_FLEXIBLE_SEND_MISMATCHED_STRICTNESS_SUCCESS_RESPONSE = 142;
+    TWO_WAY_FLEXIBLE_SEND_ERROR_RESPONSE = 13;
+    TWO_WAY_FLEXIBLE_SEND_UNKNOWN_METHOD_RESPONSE = 14;
+    TWO_WAY_FLEXIBLE_SEND_MISMATCHED_STRICTNESS_UNKNOWN_METHOD_RESPONSE = 15;
+    TWO_WAY_FLEXIBLE_SEND_OTHER_FRAMEWORK_ERR_RESPONSE = 16;
+    TWO_WAY_FLEXIBLE_SEND_INVALID_RESULT_UNION_ORDINAL_ZERO = 144;
+    TWO_WAY_FLEXIBLE_SEND_INVALID_RESULT_UNION_ORDINAL_FOUR = 145;
+    TWO_WAY_FLEXIBLE_SEND_ZERO_FRAMEWORK_ERR = 146;
+    TWO_WAY_FLEXIBLE_SEND_NON_EMPTY_PAYLOAD_SUCCESS_RESPONSE = 17;
+    TWO_WAY_FLEXIBLE_SEND_NON_EMPTY_PAYLOAD_UNKNOWN_METHOD_RESPONSE = 18;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_SUCCESS_RESPONSE = 19;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_ERROR_RESPONSE = 20;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_MISMATCHED_STRICTNESS_ERROR_RESPONSE = 143;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_UNKNOWN_METHOD_RESPONSE = 21;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_MISMATCHED_STRICTNESS_UNKNOWN_METHOD_RESPONSE = 22;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_OTHER_FRAMEWORK_ERR_RESPONSE = 23;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_NON_EMPTY_PAYLOAD_SUCCESS_RESPONSE = 24;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_SEND_NON_EMPTY_PAYLOAD_UNKNOWN_METHOD_RESPONSE = 25;
+    TWO_WAY_FLEXIBLE_ERROR_SYNTAX_NON_EMPTY_PAYLOAD_ERROR_RESPONSE = 151;
+
+    RECEIVE_STRICT_EVENT = 26;
+    RECEIVE_STRICT_EVENT_MISMATCHED_STRICTNESS = 27;
+    RECEIVE_FLEXIBLE_EVENT = 28;
+    RECEIVE_FLEXIBLE_EVENT_MISMATCHED_STRICTNESS = 29;
+
+    UNKNOWN_STRICT_EVENT_OPEN_PROTOCOL = 30;
+    UNKNOWN_FLEXIBLE_EVENT_OPEN_PROTOCOL = 31;
+    UNKNOWN_FLEXIBLE_EVENT_WITH_PAYLOAD_AND_HANDLES_OPEN_PROTOCOL = 147;
+    UNKNOWN_STRICT_EVENT_AJAR_PROTOCOL = 32;
+    UNKNOWN_FLEXIBLE_EVENT_AJAR_PROTOCOL = 33;
+    UNKNOWN_STRICT_EVENT_CLOSED_PROTOCOL = 34;
+    UNKNOWN_FLEXIBLE_EVENT_CLOSED_PROTOCOL = 35;
+    UNKNOWN_STRICT_SERVER_INITIATED_TWO_WAY = 36;
+    UNKNOWN_FLEXIBLE_SERVER_INITIATED_TWO_WAY = 37;
+    UNKNOWN_STRICT_SERVER_INITIATED_TWO_WAY_CLOSED_PROTOCOL = 148;
+    UNKNOWN_FLEXIBLE_SERVER_INITIATED_TWO_WAY_AJAR_PROTOCOL = 149;
+
+    AJAR_TARGET_KNOWN_STRICT_TWO_WAY = 152;
+    AJAR_TARGET_RECEIVE_STRICT_EVENT = 153;
+    AJAR_TARGET_RECEIVE_FLEXIBLE_EVENT = 154;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // epitaph_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+    RECEIVE_EPITAPH_DURING_TWO_WAY_CALL_OK = 68;
+    RECEIVE_EPITAPH_DURING_TWO_WAY_CALL_ERROR = 69;
+    RECEIVE_EPITAPH_BEFORE_TWO_WAY_CALL = 70;
+    RECEIVE_EPITAPH_ON_EVENT_STREAM_OK = 71;
+    RECEIVE_EPITAPH_ON_EVENT_STREAM_ERROR = 72;
+    RECEIVE_EPITAPH_OPEN_PROTOCOL = 73;
+    RECEIVE_EPITAPH_AJAR_PROTOCOL = 74;
+    RECEIVE_EPITAPH_CLOSES_IMMEDIATELY_IGNORING_TRAILING_MESSAGES = 75;
+    RECEIVE_EPITAPH_NON_ZERO_TXID = 76;
+    RECEIVE_EPITAPH_TOO_SHORT = 77;
+    RECEIVE_EPITAPH_EXTRA_BYTES = 78;
+    RECEIVE_EPITAPH_WITH_HANDLE = 79;
+    RECEIVE_EPITAPH_NON_ZERO_PADDING = 80;
+    RECEIVE_EPITAPH_BAD_MAGIC_NUMBER = 81;
+    RECEIVE_EPITAPH_V1 = 82;
+    ONE_WAY_CALL_AFTER_EPITAPH = 83;
+    EPITAPH_BROADCAST_TO_CONCURRENT_TWO_WAY_CALLS = 84;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // handle_rights_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+    SERVER_SENDS_TOO_FEW_HANDLES = 85;
+    SERVER_SENDS_TOO_MANY_HANDLES = 86;
+    SERVER_SENDS_WRONG_HANDLE_TYPE = 87;
+    SERVER_SENDS_TOO_MANY_RIGHTS = 88;
+    SERVER_SENDS_TOO_FEW_RIGHTS = 89;
+    SERVER_SENDS_OBJECT_OVER_PLAIN_HANDLE = 90;
+    CLIENT_SENDS_WRONG_HANDLE_TYPE = 91;
+    CLIENT_SENDS_TOO_MANY_RIGHTS = 92;
+    CLIENT_SENDS_TOO_FEW_RIGHTS = 93;
+    EVENT_HANDLE_RIGHTS_ATTENUATED = 94;
+    EVENT_WRONG_HANDLE_TYPE = 95;
+    EVENT_TOO_FEW_RIGHTS = 96;
+    PROTOCOL_PIPELINING = 97;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // limit_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+    REQUEST_MATCHES_BYTE_LIMIT = 98;
+    REQUEST_EXCEEDS_BYTE_LIMIT = 99;
+    REQUEST_MATCHES_HANDLE_LIMIT = 100;
+    REQUEST_EXCEEDS_HANDLE_LIMIT = 101;
+    RESPONSE_MATCHES_BYTE_LIMIT = 102;
+    RESPONSE_MATCHES_HANDLE_LIMIT = 103;
+    REQUEST_MATCHES_COMBINED_BYTE_AND_HANDLE_LIMIT = 104;
+    RESPONSE_MATCHES_COMBINED_BYTE_AND_HANDLE_LIMIT = 105;
+    FLEXIBLE_TABLE_RESPONSE_EXCEEDS_STATIC_MAX_SIZE = 106;
+    FLEXIBLE_TABLE_EVENT_EXCEEDS_STATIC_MAX_SIZE = 107;
+
+    // ////////////////////////////////////////////////////////////////////////
+    // session_tests.cc
+    // ////////////////////////////////////////////////////////////////////////
+    SEQUENTIAL_TWO_WAY_CALLS = 108;
+    CONCURRENT_TWO_WAY_CALLS_OUT_OF_ORDER_REPLIES = 109;
+    DUPLICATE_RESPONSE_TXID = 110;
+    EVENT_INTERLEAVED_DURING_TWO_WAY_CALL = 111;
+    UNHANDLED_KNOWN_EVENT_IGNORED = 112;
+    SESSION_HEALTHY_AFTER_UNKNOWN_FLEXIBLE_METHOD = 113;
+    SESSION_HEALTHY_AFTER_UNKNOWN_FLEXIBLE_EVENT = 114;
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_BAD_MAGIC_RESPONSE = 115;
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_UNEXPECTED_TXID = 116;
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_WRONG_ORDINAL = 117;
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_UNKNOWN_STRICT_EVENT = 118;
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_BAD_PAYLOAD_ENCODING = 119;
+    CLOSE_SESSION_WHILE_TWO_WAY_IN_FLIGHT = 120;
+    MULTIPLE_EVENTS_INTERLEAVED_DURING_TWO_WAY_CALL = 155;
+    ASYNC_CLIENT_CLOSES_CHANNEL_ON_WRITE_FAILURE = 156;
+
+    // next available: 157
+};

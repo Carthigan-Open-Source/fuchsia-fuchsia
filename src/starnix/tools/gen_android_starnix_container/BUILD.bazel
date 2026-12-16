@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_rustc_binary_host_tool")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Host binary and IDK atom are bridged to GN via bazel_host_tool and
+# sdk_host_tool in BUILD.gn.
+idk_rustc_binary_host_tool(
+    name = "gen_android_starnix_container_bin",
+    srcs = ["src/main.rs"],
+    api_area = "Foreign ABI Compatibility",
+    binary_name = "gen-android-starnix-container",
+    category = "partner",
+    edition = "2024",
+    idk_name = "gen-android-starnix-container",
+    lint_config = "//src/starnix/config:starnix_clippy_lints",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//src/lib/depfile",
+        "//src/starnix/lib/starnix_container",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:camino",
+    ],
+)
+
+host_rustc_test(
+    name = "gen_android_starnix_container_bin_test",
+    crate = ":gen_android_starnix_container_bin",
+    lint_config = "//src/starnix/config:starnix_clippy_lints",
+)

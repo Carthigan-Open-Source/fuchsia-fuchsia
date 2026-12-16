@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Target-architecture ABI descriptors and `TcbPaths` constants for `fidlgen_curry`."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "arch_neutral_srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Target.lean",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_library(
+    name = "target",
+    src = "Target.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)

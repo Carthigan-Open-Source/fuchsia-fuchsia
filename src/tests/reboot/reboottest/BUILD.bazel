@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+go_library(
+    name = "reboottest",
+    testonly = True,
+    srcs = ["reboottest.go"],
+    importpath = "go.fuchsia.dev/fuchsia/src/tests/reboot/reboottest",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/tests/reboot:__pkg__",
+        "//src/tests/reboot/power_reboot_bringup_test:__pkg__",
+    ],
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)

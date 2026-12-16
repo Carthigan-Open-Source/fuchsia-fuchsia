@@ -1,0 +1,70 @@
+Name: Python3
+URL: https://chrome-infra-packages.appspot.com/p/infra/3pp/tools/cpython3/linux-amd64
+Revision: version:3@3.14.8.chromium.1
+Security Critical: no
+
+License: 0BSD, Apache-2.0, BSD-2-Clause, BSD-3-Clause, Dual-Apache-BSD, ISC, LGPL-3.0, MIT, MPL-2.0, PIL, Python-2.0, Zlib
+License File: lib/python3.14/LICENSE.txt
+License File: lib/python3.14/site-packages/packaging-26.3.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/packaging-26.3.dist-info/licenses/LICENSE.APACHE
+License File: lib/python3.14/site-packages/packaging-26.3.dist-info/licenses/LICENSE.BSD
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/LICENSE.txt
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/cachecontrol/LICENSE.txt
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/certifi/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/distlib/LICENSE.txt
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/distro/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/idna/LICENSE.md
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/msgpack/COPYING
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/packaging/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/packaging/LICENSE.APACHE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/packaging/LICENSE.BSD
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/pkg_resources/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/platformdirs/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/pygments/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/pyproject_hooks/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/requests/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/resolvelib/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/rich/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/tomli/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/tomli_w/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/truststore/LICENSE
+License File: lib/python3.14/site-packages/pip-26.2.1.dist-info/licenses/src/pip/_vendor/urllib3/LICENSE.txt
+License File: lib/python3.14/site-packages/pip/_vendor/cachecontrol/LICENSE.txt
+License File: lib/python3.14/site-packages/pip/_vendor/certifi/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/distlib/LICENSE.txt
+License File: lib/python3.14/site-packages/pip/_vendor/distro/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/idna/LICENSE.md
+License File: lib/python3.14/site-packages/pip/_vendor/msgpack/COPYING
+License File: lib/python3.14/site-packages/pip/_vendor/packaging/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/packaging/LICENSE.APACHE
+License File: lib/python3.14/site-packages/pip/_vendor/packaging/LICENSE.BSD
+License File: lib/python3.14/site-packages/pip/_vendor/pkg_resources/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/platformdirs/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/pygments/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/pyproject_hooks/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/requests/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/resolvelib/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/rich/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/tomli/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/tomli_w/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/truststore/LICENSE
+License File: lib/python3.14/site-packages/pip/_vendor/urllib3/LICENSE.txt
+License File: lib/python3.14/site-packages/setuptools-84.0.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/autocommand-2.2.2.dist-info/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/backports.tarfile-1.2.0.dist-info/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/importlib_metadata-8.7.1.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/jaraco.text-4.0.0.dist-info/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/jaraco_context-6.1.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/jaraco_functools-4.4.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/more_itertools-10.8.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/packaging-26.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/packaging-26.0.dist-info/licenses/LICENSE.APACHE
+License File: lib/python3.14/site-packages/setuptools/_vendor/packaging-26.0.dist-info/licenses/LICENSE.BSD
+License File: lib/python3.14/site-packages/setuptools/_vendor/platformdirs-4.4.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/tomli-2.4.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/_vendor/wheel-0.46.3.dist-info/licenses/LICENSE.txt
+License File: lib/python3.14/site-packages/setuptools/_vendor/zipp-3.23.0.dist-info/licenses/LICENSE
+License File: lib/python3.14/site-packages/setuptools/config/NOTICE
+License File: lib/python3.14/site-packages/setuptools/config/_validate_pyproject/NOTICE
+License File: lib/python3.14/site-packages/wheel-0.48.0.dist-info/licenses/LICENSE.txt
+Generated Notice File: NOTICE.fuchsia

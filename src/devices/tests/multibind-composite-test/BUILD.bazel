@@ -1,0 +1,60 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "multibind_composite_test",
+    srcs = ["test.rs"],
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    # Uses Fuchsia-only DriverTestRealm and RealmBuilder APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "multibind-composite-test-component",
+    binary = ":multibind_composite_test",
+    component_name = "multibind-composite-test",
+)
+
+fx_package(
+    name = "multibind-composite-test.package",
+    package_name = "multibind-composite-test",
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//src/devices/misc/drivers/test-parent",
+        "//src/devices/tests/multibind-composite-test/drivers:root",
+        "//src/devices/tests/multibind-composite-test/drivers:spec-composite-1",
+        "//src/devices/tests/multibind-composite-test/drivers:spec-composite-2",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":multibind-composite-test-component"],
+)
+
+fx_test(
+    name = "multibind-composite-test",
+    package = ":multibind-composite-test.package",
+)

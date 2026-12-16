@@ -1,0 +1,73 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "post-init-dml",
+    component_name = "astro-post-init",
+    dml = "meta/post-init.dml",
+    driver_name = "post-init",
+)
+
+driver_bind_bytecode(
+    name = "astro-post-init-bind",
+    dml = ":post-init-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+# post-init.h is private to the driver loadable module; clear `public` so
+# private `deps` do not fail strict include checking.
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "post-init-driver",
+    srcs = [
+        "backlight.cc",
+        "display.cc",
+        "post-init.cc",
+        "post-init.h",
+        "touch.cc",
+        "//src/devices/board/drivers/astro:astro-btis.h",
+    ],
+    output_name = "astro-post-init",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.input.focaltech:fuchsia.hardware.input.focaltech_cpp",
+        "//sdk/fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.ti.metadata:fuchsia.hardware.ti.metadata_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/stdcompat",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/graphics/display/lib/device-protocol-display",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/ddk-platform-defs",
+    ],
+)
+
+driver_component(
+    name = "post-init",
+    component_name = "astro-post-init",
+    dml = ":post-init-dml",
+    visibility = ["//src/devices/board:__subpackages__"],
+    deps = [
+        ":astro-post-init-bind",
+        ":post-init-driver",
+    ],
+)

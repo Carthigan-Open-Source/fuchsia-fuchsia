@@ -1,0 +1,103 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "channel.cc",
+        "ieee80211_codes.cc",
+        "logging.cc",
+        "mac_frame.cc",
+        "mcs_rate_lookup.cc",
+    ],
+    hdrs = [
+        "include/wlan/common/action_frame.h",
+        "include/wlan/common/bitfield.h",
+        "include/wlan/common/channel.h",
+        "include/wlan/common/element.h",
+        "include/wlan/common/element_id.h",
+        "include/wlan/common/ieee80211.h",
+        "include/wlan/common/ieee80211_codes.h",
+        "include/wlan/common/logging.h",
+        "include/wlan/common/mac_frame.h",
+        "include/wlan/common/mcs_rate_lookup.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    includes = ["include"],
+    public_configs = [":wlan_common_config"],
+    visibility = [
+        "//src/connectivity/wlan:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/stdcompat",
+        "//src/connectivity/wlan/drivers/lib/macaddr",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zx",
+    ] + select({
+        # Drivers built with the Bazel SDK rules use the SDK copy of fbl.
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/fbl_deprecated",
+        ],
+        "//conditions:default": [
+            "//zircon/system/ulib/fbl",
+        ],
+    }) + select({
+        # In-tree platform builds (e.g. mcs_rate_lookup_tests and sim-env)
+        # cannot use @fuchsia_sdk targets, which require an SDK API level.
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+        ],
+        # Drivers built with the Bazel SDK rules (e.g. bcmdhd, iwlwifi) use @fuchsia_sdk.
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+            "@fuchsia_sdk//pkg/async-cpp",
+            "@fuchsia_sdk//pkg/async-loop-cpp",
+            "@fuchsia_sdk//pkg/async-loop-default",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "mcs_rate_lookup_test",
+    srcs = ["mcs_rate_lookup_test.cc"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "mcs_rate_lookup_tests",
+    package_name = "mcs-rate-lookup-tests",
+    unit_tests = [":mcs_rate_lookup_test"],
+)
+
+fx_cc_test_binary(
+    name = "wlan_cpp_bitfield_test",
+    srcs = ["bitfield_test.cc"],
+    deps = [
+        ":common",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "wlan_cpp_bitfield_tests",
+    package_name = "wlan-cpp-bitfield-tests",
+    unit_tests = [":wlan_cpp_bitfield_test"],
+)

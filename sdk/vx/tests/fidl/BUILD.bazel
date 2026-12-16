@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Kernel-checked conformance and round-trip tests for `//sdk/vx/specs/fidl`."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+lean_proof_test(
+    name = "fidl_specs_test",
+    size = "small",
+    src = "FidlSpecsTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/vx/specs/fidl:encoder",
+        "//sdk/vx/specs/fidl:persist_spec",
+        "//sdk/vx/specs/fidl:validator_contract",
+        "//sdk/vx/specs/fidl:wire_predicates",
+        "//sdk/vx/tcb/fidl:persist",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//sdk/vx/tcb/zircon/types",
+    ],
+)

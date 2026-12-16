@@ -1,0 +1,137 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "ntb",
+    srcs = [
+        "src/ntb/builder.rs",
+        "src/ntb/error.rs",
+        "src/ntb/lib.rs",
+        "src/ntb/parser.rs",
+        "src/ntb/wire.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "usb_ncm_ntb",
+    crate_root = "src/ntb/lib.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//src/lib/network/packet",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "ntb_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":ntb",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+)
+
+wrap_host_rust_test(
+    name = "ntb_host_test",
+    binary_name = "ntb_test",
+)
+
+fx_unittest_package(
+    name = "usb-ncm-function-ntb-test",
+    unit_tests = [":ntb_test"],
+)
+
+dml_outputs(
+    name = "usb-ncm-function-dml",
+    dml = "meta/usb-ncm-function.dml",
+    driver_name = "usb-ncm-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "usb-ncm-function-bind",
+    bind_output = "usb-ncm-function.bindbc",
+    dml = ":usb-ncm-function-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+rust_driver(
+    name = "usb-ncm-function-driver",
+    srcs = [
+        "src/cdc.rs",
+        "src/cdc/descriptors.rs",
+        "src/cdc/protocol.rs",
+        "src/lib.rs",
+        "src/mac.rs",
+    ],
+    build_flags = ["//build/config/lto:lto-if-compatible"],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    output_name = "usb-ncm-function",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:strum_macros"],
+    deps = [
+        ":ntb",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_rust",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_next",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/lib/net-types",
+        "//src/devices/usb/lib/usb/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+driver_component(
+    name = "usb-ncm-function",
+    dml = ":usb-ncm-function-dml",
+    deps = [
+        ":usb-ncm-function-bind",
+        ":usb-ncm-function-driver",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "usb-ncm-function",
+    components = [":usb-ncm-function"],
+)
+
+rustc_test(
+    name = "usb-ncm-function-driver_test",
+    crate = ":usb-ncm-function-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-ncm-function-test",
+    unit_tests = [":usb-ncm-function-driver_test"],
+)

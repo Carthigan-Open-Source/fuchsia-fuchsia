@@ -1,0 +1,107 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use crossbeam_utils::CachePadded;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Performance statistics of a cache implementation.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct CacheStats {
+    /// Cumulative count of lookups performed on the cache.
+    pub lookups: u64,
+    /// Cumulative count of lookups that returned data from an existing cache entry.
+    pub hits: u64,
+    /// Cumulative count of lookups that did not match any existing cache entry.
+    pub misses: u64,
+    /// Cumulative count of insertions into the cache.
+    pub allocs: u64,
+    /// Cumulative count of evictions from the cache, to make space for a new insertion.
+    pub reclaims: u64,
+    /// Cumulative count of evictions from the cache due to no longer being deemed relevant.
+    /// This is not used in our current implementation.
+    pub frees: u64,
+}
+
+impl std::ops::Add for &CacheStats {
+    type Output = CacheStats;
+
+    fn add(self, other: &CacheStats) -> CacheStats {
+        CacheStats {
+            lookups: self.lookups + other.lookups,
+            hits: self.hits + other.hits,
+            misses: self.misses + other.misses,
+            allocs: self.allocs + other.allocs,
+            reclaims: self.reclaims + other.reclaims,
+            frees: self.frees + other.frees,
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub(super) struct AtomicCacheStats {
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub allocs: AtomicU64,
+    pub reclaims: AtomicU64,
+    frees: AtomicU64,
+}
+
+impl AtomicCacheStats {
+    fn snapshot(&self) -> CacheStats {
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
+        CacheStats {
+            lookups: hits + misses,
+            hits,
+            misses,
+            allocs: self.allocs.load(Ordering::Relaxed),
+            reclaims: self.reclaims.load(Ordering::Relaxed),
+            frees: self.frees.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+        self.allocs.store(0, Ordering::Relaxed);
+        self.reclaims.store(0, Ordering::Relaxed);
+        self.frees.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Sharded accumulator for cache statistics.
+pub(super) struct ShardedCacheStats {
+    shards: Box<[CachePadded<AtomicCacheStats>]>,
+}
+
+impl ShardedCacheStats {
+    pub fn new() -> ShardedCacheStats {
+        let num_shards = (zx::system_get_num_cpus() as usize).next_power_of_two();
+        ShardedCacheStats {
+            shards: (0..num_shards)
+                .map(|_| CachePadded::new(AtomicCacheStats::default()))
+                .collect(),
+        }
+    }
+
+    #[inline]
+    pub fn shard(&self) -> &AtomicCacheStats {
+        // `self.shards.len()` is a power of two, so masking with `len() - 1` avoids a runtime
+        // remainder division while keeping the index in bounds.
+        let cpu_index = fuchsia_rcu::try_current_cpu().unwrap_or(0) as usize;
+        let index = cpu_index & (self.shards.len() - 1);
+        &self.shards[index]
+    }
+
+    pub fn reset(&self) {
+        for shard in &self.shards {
+            shard.reset();
+        }
+    }
+
+    // TODO: https://fxbug.dev/483629131 - Report per-CPU stats.
+    pub fn read(&self) -> CacheStats {
+        self.shards.iter().fold(CacheStats::default(), |acc, stats| &acc + &stats.snapshot())
+    }
+}

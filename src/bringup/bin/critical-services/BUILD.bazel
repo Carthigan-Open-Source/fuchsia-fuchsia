@@ -1,0 +1,117 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/critical-services.cml"],
+    visibility = ["//src/bringup/bin/critical-services/test:__pkg__"],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "critical-services",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/critical-services.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "pwrbtn_monitor_config",
+    cm_label = ":manifest",
+)
+
+fx_cc_binary(
+    name = "critical-services",
+    srcs = [
+        "main.cc",
+        "monitor.cc",
+        "monitor.h",
+        "oom_watcher.cc",
+        "oom_watcher.h",
+    ],
+    visibility = ["//src/bringup/bin/critical-services/test:__pkg__"],
+    deps = [
+        ":pwrbtn_monitor_config",
+        "//sdk/fidl/fuchsia.hardware.input:fuchsia.hardware.input_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.power.button:fuchsia.power.button_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/sys/cpp",
+        "//src/bringup/bin/critical-services/crashsvc",
+        "//src/bringup/bin/critical-services/storage-watchdog",
+        "//src/sys/lib/stdout-to-debuglog/cpp",
+        "//src/ui/input/lib/hid-parser",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/svc",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "critical-services-packaged-bin",
+    binary = ":critical-services",
+    binary_name = "critical-services",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":critical-services-packaged-bin"],
+)
+
+fx_cc_test_binary(
+    name = "critical-services-unittests-bin",
+    srcs = [
+        "monitor.cc",
+        "monitor.h",
+        "monitor-test.cc",
+        "oom_watcher.cc",
+        "oom_watcher.h",
+        "oom_watcher-test.cc",
+    ],
+    gn_output_name = "critical-services-unittests",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/fidl/fuchsia.power.button:fuchsia.power.button_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "critical-services-unittests",
+    unit_tests = [":critical-services-unittests-bin"],
+)

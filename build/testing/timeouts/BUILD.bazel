@@ -1,0 +1,30 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+# This is an allowlist of Bazel packages that are allowed to set `timeout_secs`
+# on test targets to override the infrastructure-enforced per-test timeout.
+#
+# See //build/testing/timeouts/BUILD.gn for the policy and rationale behind
+# requiring infrastructure owner approval before overriding per-test timeouts.
+package_group(
+    name = "per_test_timeout_allowlist",
+    packages = [
+        # Rule tests verifying `host_test(timeout_secs = ...)` allowlist enforcement.
+        "//build/bazel/rules/host_tests/tests/timeout_allowlist",
+        # Formal verification host tests that invoke Lean/Aeneas/Charon proofs.
+        "//src/starnix/lib/ebpf/verification",
+        "//src/sys/pkg/lib/fuchsia-merkle/verification",
+    ],
+)

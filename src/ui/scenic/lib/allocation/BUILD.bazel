@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "allocation",
+    srcs = [
+        "allocator.cc",
+        "id.cc",
+    ],
+    hdrs = [
+        "allocator.h",
+        "buffer_collection_importer.h",
+        "id.h",
+        "image_metadata.h",
+        "mock_buffer_collection_importer.h",
+    ],
+    implementation_deps = [
+        "//src/lib/fsl",
+        "//zircon/system/ulib/trace",
+    ],
+    visibility = ["//src/ui/scenic/lib:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fxl",
+        "//src/ui/scenic/lib/display:types",
+        "//src/ui/scenic/lib/types",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)

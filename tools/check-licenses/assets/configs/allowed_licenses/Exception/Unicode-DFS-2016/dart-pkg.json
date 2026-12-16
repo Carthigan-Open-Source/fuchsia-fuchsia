@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "Unicode-DFS-2016": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved Unicode-DFS-2016 license usage for dart-pkg projects",
+                "paths": [
+                    "third_party/dart-pkg/pub/characters"
+                ]
+            }
+        ]
+    }
+}

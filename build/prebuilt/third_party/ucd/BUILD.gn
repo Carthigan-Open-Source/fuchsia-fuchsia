@@ -1,0 +1,15 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+cipd_prebuilt_license("license") {
+  public_package_name = "Unicode UCD"
+  paths = [ "//prebuilt/third_party/ucd/LICENSE" ]
+}
+
+cipd_prebuilt("ucd_zip") {
+  applicable_licenses = [ ":license" ]
+  paths = [ "//prebuilt/third_party/ucd/UCD.zip" ]
+}

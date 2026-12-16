@@ -1,0 +1,13 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:fx_host_tool.bzl", "fx_python_stdlib_zip")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_python_stdlib_zip(
+    name = "fx_python_stdlib_zip",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

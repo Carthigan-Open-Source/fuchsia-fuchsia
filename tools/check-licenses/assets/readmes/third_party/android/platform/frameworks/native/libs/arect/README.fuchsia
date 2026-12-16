@@ -1,0 +1,8 @@
+Name: android platform frameworks native libs arect
+URL: https://android.googlesource.com/platform/frameworks/native
+Revision: c1b79c8db5da98aba93121d22ee14582e762cf7e
+Security Critical: yes
+
+License: Apache-2.0
+License File: NOTICE
+Non-License File: MODULE_LICENSE_APACHE2

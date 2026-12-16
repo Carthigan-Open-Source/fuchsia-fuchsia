@@ -1,0 +1,29 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use ffx_config::EnvironmentContext;
+use ffx_devices_args::DevicesCommand;
+use ffx_writer::VerifiedMachineWriter;
+use fho::{FfxMain, FfxTool};
+use target_formatter::JsonTarget;
+
+#[derive(FfxTool)]
+#[main_error(ffx_list::ListError)]
+pub struct DevicesTool {
+    #[command]
+    cmd: DevicesCommand,
+    context: EnvironmentContext,
+}
+
+fho::embedded_plugin!(DevicesTool, ffx_list::ListError);
+
+impl FfxMain for DevicesTool {
+    type Error = ffx_list::ListError;
+    type Writer = VerifiedMachineWriter<Vec<JsonTarget>>;
+
+    async fn main(self, writer: Self::Writer) -> std::result::Result<(), Self::Error> {
+        let list_tool = ffx_list::ListTool::new(self.cmd.into(), self.context);
+        list_tool.main(writer).await
+    }
+}

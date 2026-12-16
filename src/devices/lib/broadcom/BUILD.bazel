@@ -1,0 +1,19 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "broadcom",
+    hdrs = [
+        "commands.h",
+    ],
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:__subpackages__",
+        "//src/devices/board/drivers:__subpackages__",
+    ],
+    alwayslink = True,
+)

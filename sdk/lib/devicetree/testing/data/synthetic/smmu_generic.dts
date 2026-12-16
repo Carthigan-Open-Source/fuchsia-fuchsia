@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/dts-v1/;
+
+// A generic non-MMU-500 SMMUv2 node ("arm,smmu-v2") specifying only its MMIO
+// register range.
+/ {
+    #address-cells = <0x01>;
+    #size-cells = <0x01>;
+    test-smmu@4e54000 {
+      compatible = "arm,smmu-v2";
+      reg = <0x4e54000 0x80000>;
+    };
+};

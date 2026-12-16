@@ -1,0 +1,7 @@
+Name: gperftools
+URL: https://fuchsia.googlesource.com/third_party/github.com/gperftools/gperftools
+Revision: 1880a6c1e226352f5348518b159e40d1053289ba
+Security Critical: no
+
+License: BSD-3-Clause
+License File: COPYING

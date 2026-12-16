@@ -1,0 +1,23 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "screen_reader_util_tests",
+    srcs = ["util_test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.accessibility:fuchsia.accessibility_hlcpp",
+        "//sdk/fidl/fuchsia.accessibility.semantics:fuchsia.accessibility.semantics_hlcpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/a11y/lib/screen_reader/util",
+        "//src/ui/a11y/lib/semantics/tests/mocks",
+        "@com_google_googletest//:gtest",
+    ],
+)

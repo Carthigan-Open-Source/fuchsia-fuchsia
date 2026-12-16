@@ -1,0 +1,101 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+
+package(default_applicable_licenses = ["//:license"])
+
+go_library(
+    name = "symbolize_lib",
+    srcs = [
+        "ast.go",
+        "demuxer.go",
+        "dump.go",
+        "filter.go",
+        "index.go",
+        "json.go",
+        "mapstore.go",
+        "parser.go",
+        "pipeline.go",
+        "presenter.go",
+        "regextokenizer.go",
+        "repo.go",
+        "symbolizer.go",
+        "triggers.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/debug/symbolize",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/debug/covargs:__pkg__"],
+    deps = [
+        "//third_party/golibs:cloud.google.com/go/storage",
+        "//tools/debug/elflib",
+        "//tools/lib/cache",
+        "//tools/lib/logger",
+    ],
+)
+
+# symbolize binary and its main package are Bazel-only.
+# @bazel2gn:skip
+go_library(
+    name = "main",
+    srcs = [
+        "cmd/main.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/debug/symbolize/main",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":symbolize_lib",
+        "//tools/lib/cache",
+        "//tools/lib/color",
+        "//tools/lib/logger",
+    ],
+)
+
+# @bazel2gn:skip
+go_binary_host_tool(
+    name = "symbolize",
+    embed = [
+        ":main",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test_data_files(
+    name = "testdata",
+    testonly = True,
+    srcs = [
+        "testdata/gobug.elf",
+        "testdata/gobug.yaml",
+        "testdata/libc.elf",
+        "testdata/libc.yaml",
+        "testdata/libcrypto.elf",
+        "testdata/libcrypto.yaml",
+    ],
+    dest_dir = "testdata",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# bazel2gn does not support test_data on host_go_test.
+# @bazel2gn:skip
+host_go_test(
+    name = "symbolize_tests",
+    srcs = [
+        "demuxer_test.go",
+        "filter_test.go",
+        "index_test.go",
+        "mock_elf_test.go",
+        "parser_test.go",
+        "regextokenizer_test.go",
+        "repo_test.go",
+        "symbolizer_test.go",
+    ],
+    embed = [":symbolize_lib"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_data = [":testdata"],
+    deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
+)

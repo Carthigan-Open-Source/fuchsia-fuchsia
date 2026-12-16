@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Includes headers from visibility-restricted //sdk/lib/driver/incoming/cpp
+# transitively.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "support",
+    testonly = True,
+    srcs = [
+        "network_device_client.cc",
+        "test_network_device_ifc.cc",
+    ],
+    hdrs = [
+        "network_device_client.h",
+        "test_network_device_ifc.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    ],
+    visibility = ["//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fidl",
+        "//sdk/lib/fidl_driver",
+    ],
+    alwayslink = True,
+)
+
+# test_driver.h is private to the unit-test executable; clear `public` so
+# private `deps` do not fail strict include checking.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "components_test",
+    srcs = [
+        "frame_container_test.cc",
+        "frame_storage_test.cc",
+        "frame_test.cc",
+        "network_device_test.cc",
+        "network_port_test.cc",
+        "priority_queue_test.cc",
+        "test_driver.cc",
+        "test_driver.h",
+    ],
+    deps = [
+        ":support",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
+        "//sdk/lib/stdcompat",
+        "//src/connectivity/wlan/drivers/lib/components:cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "wlan-drivers-components-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":components_test"],
+)

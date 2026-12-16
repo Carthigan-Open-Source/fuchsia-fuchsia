@@ -1,0 +1,118 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files", "host_test_data_map")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "config/annotation_tests.triage",
+        "config/error_rate.triage",
+        "config/log_tests.triage",
+        "config/map_fold.triage",
+        "config/other.triage",
+        "config/sample.triage",
+        "config/sample_bundle.json",
+        "config/sample_bundle_file_type_error.json",
+        "config/sample_bundle_files_error.json",
+        "config/sample_tags.triage",
+        "snapshot/annotations.json",
+        "snapshot/inspect.json",
+    ],
+    visibility = ["//src/developer/ffx/tools/triage:__pkg__"],
+)
+
+_TRIAGE_LIB_TEST_CONFIG_FILES = [
+    "config/annotation_tests.triage",
+    "config/bad_repeat.triage",
+    "config/count_test.triage",
+    "config/error_rate.triage",
+    "config/log_tests.triage",
+    "config/map_fold.triage",
+    "config/missing_file_bug.triage",
+    "config/other.triage",
+    "config/sample.triage",
+    "config/sample_bundle.json",
+    "config/sample_bundle_file_type_error.json",
+    "config/sample_bundle_files_error.json",
+    "config/sample_checked_ratio.json",
+    "config/sample_tags.triage",
+]
+
+_TRIAGE_LIB_TEST_SNAPSHOT_FILES = [
+    "snapshot/annotations.json",
+    "snapshot/inspect.json",
+]
+
+# Stage copies at bazel-out/.../src/diagnostics/triage/test_data/triage/... so
+# //src/diagnostics/triage:triage_lib_test (which walks up from current_exe()
+# in //src/diagnostics/triage) locates test_data/triage/{config,snapshot}/...
+# alongside the test binary.
+genrule(
+    name = "triage_lib_test_data_files",
+    testonly = True,
+    srcs = _TRIAGE_LIB_TEST_CONFIG_FILES + _TRIAGE_LIB_TEST_SNAPSHOT_FILES,
+    outs = [
+        "triage/" + f
+        for f in _TRIAGE_LIB_TEST_CONFIG_FILES + _TRIAGE_LIB_TEST_SNAPSHOT_FILES
+    ],
+    cmd = " && ".join([
+        "mkdir -p $(RULEDIR)/triage/config $(RULEDIR)/triage/snapshot",
+    ] + [
+        "cp -f $(execpath " + f + ") $(RULEDIR)/triage/config/"
+        for f in _TRIAGE_LIB_TEST_CONFIG_FILES
+    ] + [
+        "cp -f $(execpath " + f + ") $(RULEDIR)/triage/snapshot/"
+        for f in _TRIAGE_LIB_TEST_SNAPSHOT_FILES
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test_data_map(
+    name = "triage_lib_test_data",
+    testonly = True,
+    files_map = {
+        "test_data/triage/" + f: ":triage/" + f
+        for f in _TRIAGE_LIB_TEST_CONFIG_FILES + _TRIAGE_LIB_TEST_SNAPSHOT_FILES
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/diagnostics/triage:__pkg__"],
+)
+
+_SAMPLE_CONFIG_FILES = [
+    "config/annotation_tests.triage",
+    "config/count_test.triage",
+    "config/error_rate.triage",
+    "config/log_tests.triage",
+    "config/map_fold.triage",
+    "config/other.triage",
+    "config/sample.triage",
+    "config/sample_tags.triage",
+]
+
+host_test_data_files(
+    name = "triage_sample_config_test_configs",
+    testonly = True,
+    srcs = _SAMPLE_CONFIG_FILES,
+    dest_dir = "configs",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test(
+    name = "triage_sample_config_test",
+    binary = "//src/diagnostics/triage/build/triage_config_test_runner",
+    data = [":triage_sample_config_test_configs"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        arg
+        for f in _SAMPLE_CONFIG_FILES
+        for arg in [
+            "--config",
+            "configs/" + f.removeprefix("config/"),
+        ]
+    ],
+)

@@ -1,0 +1,9 @@
+Name: anyhow
+URL: https://github.com/dtolnay/anyhow
+Version: 1.0.27
+Revision: 1.0.27
+Security Critical: no
+
+License: Apache-2.0, MIT
+License File: LICENSE-APACHE
+License File: LICENSE-MIT

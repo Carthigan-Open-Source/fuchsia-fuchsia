@@ -1,0 +1,16 @@
+{
+    "allowed_licenses": {
+        "BSL-1.0": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved BSL-1.0 license usage for starnix projects",
+                "paths": [
+                    "prebuilt/starnix/linux-amd64",
+                    "prebuilt/starnix/linux-arm64",
+                    "prebuilt/starnix/linux-armhf",
+                    "prebuilt/starnix/linux-riscv64"
+                ]
+            }
+        ]
+    }
+}

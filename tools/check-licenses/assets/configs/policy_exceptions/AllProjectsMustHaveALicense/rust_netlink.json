@@ -1,0 +1,13 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "b/585200385",
+                "description": "Parent grouping directory for rust-netlink; child netlink_packet_* crates each contain their own README.fuchsia and LICENSE-MIT",
+                "paths": [
+                    "src/starnix/lib/third_party/rust_netlink"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,371 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:expect_includes.bzl",
+    "expect_includes",
+)
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library(
+    name = "internal_server_cpp",
+    srcs = ["src/internal_server.cc"],
+    hdrs = ["src/internal_server.h"],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_test_internal_server_cpp",
+    implementation_deps = ["//sdk/lib/component/incoming/cpp"],
+    include_base = "//sdk",
+    stable = False,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+    ],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "driver_test_realm",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/driver_test_realm.cml",
+)
+
+fx_component_manifest(
+    name = "dtr_support_manifest",
+    component_name = "dtr_support",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/dtr_support.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "driver_test_realm_config",
+    cm_label = ":manifest",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "dtr_support_config",
+    cm_label = ":dtr_support_manifest",
+)
+
+fx_cc_binary(
+    name = "bin",
+    srcs = [
+        "driver_test_realm.cc",
+        "src/boot_items.cc",
+        "src/boot_items.h",
+        "src/root_job.cc",
+        "src/root_job.h",
+        "src/system_state.h",
+    ],
+    gn_output_name = "driver_test_realm",
+    deps = [
+        ":driver_test_realm_config",
+        ":internal_server_cpp",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/zbi-format",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "driver_test_realm",
+)
+
+fx_cc_binary(
+    name = "dtr_support_bin",
+    srcs = [
+        "src/boot_items.cc",
+        "src/boot_items.h",
+        "src/dtr_support_main.cc",
+        "src/root_job.cc",
+        "src/root_job.h",
+        "src/system_state.h",
+    ],
+    gn_output_name = "dtr_support",
+    deps = [
+        ":dtr_support_config",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_cpp",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/zbi-format",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/files",
+        "//third_party/rapidjson",
+    ],
+)
+
+fx_packaged_binary(
+    name = "dtr_support_bin_packaged",
+    binary = ":dtr_support_bin",
+    binary_name = "dtr_support",
+)
+
+fx_component(
+    name = "driver_test_realm_component",
+    compiled_manifest = ":manifest",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":bin_packaged",
+        ":test_realm_manifest",
+    ],
+)
+
+fx_component(
+    name = "dtr_support_component",
+    compiled_manifest = ":dtr_support_manifest",
+    visibility = ["//:__subpackages__"],
+    deps = [":dtr_support_bin_packaged"],
+)
+
+fx_cc_binary(
+    name = "fake_resolver_bin",
+    srcs = ["fake_resolver.cc"],
+    data = ["//sdk/lib/driver_test_realm/fake_driver:component"],
+    gn_output_name = "fake_resolver",
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+        "//third_party/rapidjson",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_resolver_bin_packaged",
+    binary = ":fake_resolver_bin",
+    binary_name = "fake_resolver",
+)
+
+fx_component_manifest(
+    name = "fake_resolver_manifest",
+    component_name = "fake_resolver",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fake_resolver.cml",
+)
+
+fx_component(
+    name = "fake_resolver",
+    compiled_manifest = ":fake_resolver_manifest",
+    visibility = ["//:__subpackages__"],
+    deps = [":fake_resolver_bin_packaged"],
+)
+
+fx_cc_binary(
+    name = "manifest_provider_bin",
+    srcs = ["manifest_provider.cc"],
+    gn_output_name = "manifest_provider",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "manifest_provider_bin_packaged",
+    binary = ":manifest_provider_bin",
+    binary_name = "manifest_provider",
+)
+
+fx_component_manifest(
+    name = "manifest_provider_manifest",
+    component_name = "manifest_provider",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/manifest_provider.cml",
+)
+
+fx_component_manifest(
+    name = "driver_test_realm_base_no_subpackage",
+    component_name = "driver_test_realm_base_no_subpackage",
+    includes = [
+        "meta/driver_test_realm_base_common.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/driver_test_realm_base_no_subpackage.cml",
+    restricted_features = ["allow_long_names"],
+)
+
+fx_component_manifest(
+    name = "driver_test_realm_base_subpackage",
+    component_name = "driver_test_realm_base_subpackage",
+    includes = [
+        "meta/driver_test_realm_base_common.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/driver_test_realm_base_subpackage.cml",
+    restricted_features = ["allow_long_names"],
+)
+
+fx_component(
+    name = "manifest_provider",
+    compiled_manifest = ":manifest_provider_manifest",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":driver_test_realm_base_no_subpackage",
+        ":driver_test_realm_base_subpackage",
+        ":manifest_provider_bin_packaged",
+    ],
+)
+
+fx_component_manifest(
+    name = "driver_manager_manifest",
+    component_name = "driver_manager_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/devices/bin/driver_manager:meta/driver-manager-base.shard",
+    ],
+    manifest = "meta/driver_manager_test.cml",
+)
+
+fx_component_manifest(
+    name = "driver_manager_manifest_rust",
+    component_name = "driver_manager_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/devices/bin/driver_manager:meta/driver-manager-base.shard",
+    ],
+    manifest = "meta/driver_manager_test_rust.cml",
+)
+
+fx_component(
+    name = "driver_manager_test",
+    compiled_manifest = ":driver_manager_manifest",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        # bazel2gn only unwraps same-package fx_packaged_binary targets; GN
+        # fuchsia_component depends directly on the driver_manager binary.
+        "//src/devices/bin/driver_manager:driver_manager_packaged",  # @bazel2gn:path_overwrite://src/devices/bin/driver_manager
+    ],
+)
+
+fx_component(
+    name = "driver_manager_test_rust",
+    compiled_manifest = ":driver_manager_manifest_rust",
+    visibility = ["//src/devices/tests:__subpackages__"],
+    deps = [
+        # bazel2gn only unwraps same-package fx_packaged_binary targets; GN
+        # fuchsia_component depends directly on the driver_manager_rust binary.
+        "//src/devices/bin/driver_manager_rust:driver_manager_rust_packaged",  # @bazel2gn:path_overwrite://src/devices/bin/driver_manager_rust
+    ],
+)
+
+fx_component_manifest(
+    name = "test_realm_manifest",
+    component_name = "test_realm",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/test_realm.cml",
+    restricted_features = ["allow_long_names"],
+    visibility = [
+        "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:__pkg__",
+    ],
+)
+
+exports_files(
+    ["meta/client.shard.cml"],
+    visibility = [
+        "//sdk/lib/fdio/tests:__pkg__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
+)
+
+expect_includes(
+    name = "client_includes",
+    includes = ["meta/client.shard.cml"],
+    visibility = [
+        "//examples/drivers/driver_test_realm/non_hermetic/cpp:__pkg__",
+        "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:__pkg__",
+        "//examples/drivers/driver_test_realm/non_hermetic/simple/rust:__pkg__",
+        "//sdk/lib/driver_test_realm/platform:__pkg__",
+        "//sdk/lib/driver_test_realm/simple:__pkg__",
+        "//src/devices/tests/autobind:__pkg__",
+        "//src/devices/tests/ddk-fallback-test-v2:__pkg__",
+        "//src/devices/tests/devfs:__pkg__",
+        "//src/devices/tests/runtime-composite-test:__pkg__",
+    ],
+)
+
+# GN defines group("static") above the bazel2gn sentinel bundling `:client_includes`
+# with `:driver_test_realm` components. In Bazel, packages embed those components
+# explicitly via `driver_test_realm_deps.bzl`, so this alias forwards `:client_includes`.
+# @bazel2gn:skip
+alias(
+    name = "static",
+    testonly = True,
+    actual = ":client_includes",
+    visibility = ["//src/devices/tests/nonbindable:__pkg__"],
+)

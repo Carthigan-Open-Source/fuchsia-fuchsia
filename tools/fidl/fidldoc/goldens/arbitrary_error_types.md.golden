@@ -1,0 +1,202 @@
+<link rel="stylesheet" href="../style.css" />
+
+[TOC]
+# test.arbitraryerrortypes
+
+
+
+## **PROTOCOLS**
+
+## Example {#Example}
+*Defined in [test.arbitraryerrortypes/arbitrary_error_types.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl;l=18)*
+
+
+### MethodWithStructError {#Example.MethodWithStructError}
+
+
+
+
+#### Request {#Example.MethodWithStructError_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#Example.MethodWithStructError_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#Example_MethodWithStructError_Result'>Example_MethodWithStructError_Result</a></code>
+            </td>
+        </tr>
+</table>
+
+### MethodWithUnionError {#Example.MethodWithUnionError}
+
+
+
+
+#### Request {#Example.MethodWithUnionError_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#Example.MethodWithUnionError_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#Example_MethodWithUnionError_Result'>Example_MethodWithUnionError_Result</a></code>
+            </td>
+        </tr>
+</table>
+
+
+## **STRUCTS**
+
+### Example_MethodWithStructError_Response  {#Example_MethodWithStructError_Response data-text="Example_MethodWithStructError_Response"}
+*Defined in [test.arbitraryerrortypes/arbitrary_error_types.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl;l=22)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="Example_MethodWithStructError_Response.wrote">
+            <td><code>wrote</code></td>
+            <td>
+                <code>uint64</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### Example_MethodWithUnionError_Response  {#Example_MethodWithUnionError_Response data-text="Example_MethodWithUnionError_Response"}
+*Defined in [test.arbitraryerrortypes/arbitrary_error_types.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl;l=19)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="Example_MethodWithUnionError_Response.value">
+            <td><code>value</code></td>
+            <td>
+                <code>uint64</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### StructError  {#StructError data-text="StructError"}
+*Defined in [test.arbitraryerrortypes/arbitrary_error_types.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl;l=12)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="StructError.code">
+            <td><code>code</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="StructError.wrote">
+            <td><code>wrote</code></td>
+            <td>
+                <code>uint64</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+
+
+
+## **UNIONS**
+
+### Example_MethodWithStructError_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#Example_MethodWithStructError_Result data-text="Example_MethodWithStructError_Result"}
+*Defined in [test.arbitraryerrortypes/arbitrary_error_types.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl;l=22)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="Example_MethodWithStructError_Result.response">
+<td><h3 id="Example_MethodWithStructError_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#Example_MethodWithStructError_Response'>Example_MethodWithStructError_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="Example_MethodWithStructError_Result.err">
+<td><h3 id="Example_MethodWithStructError_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code><a class='link' href='#StructError'>StructError</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="Example_MethodWithStructError_Result.framework_err">
+<td><h3 id="Example_MethodWithStructError_Result.framework_err" class="add-link hide-from-toc">3</h3></td>
+            <td><code>framework_err</code></td>
+            <td>
+                <code>internal</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### Example_MethodWithUnionError_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#Example_MethodWithUnionError_Result data-text="Example_MethodWithUnionError_Result"}
+*Defined in [test.arbitraryerrortypes/arbitrary_error_types.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl;l=19)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="Example_MethodWithUnionError_Result.response">
+<td><h3 id="Example_MethodWithUnionError_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#Example_MethodWithUnionError_Response'>Example_MethodWithUnionError_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="Example_MethodWithUnionError_Result.err">
+<td><h3 id="Example_MethodWithUnionError_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code><a class='link' href='#UnionError'>UnionError</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="Example_MethodWithUnionError_Result.framework_err">
+<td><h3 id="Example_MethodWithUnionError_Result.framework_err" class="add-link hide-from-toc">3</h3></td>
+            <td><code>framework_err</code></td>
+            <td>
+                <code>internal</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### UnionError [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#UnionError data-text="UnionError"}
+*Defined in [test.arbitraryerrortypes/arbitrary_error_types.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/arbitrary_error_types.test.fidl;l=7)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="UnionError.code">
+<td><h3 id="UnionError.code" class="add-link hide-from-toc">1</h3></td>
+            <td><code>code</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="UnionError.message">
+<td><h3 id="UnionError.message" class="add-link hide-from-toc">2</h3></td>
+            <td><code>message</code></td>
+            <td>
+                <code>string</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+
+

@@ -1,0 +1,32 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library fuchsia.hardware.powerdomain;
+
+using zx;
+
+/// Protocol for controlling a power domain.
+/// Provides basic enable/disable support, typically used when full power management
+/// is not required or is handled elsewhere.
+open protocol Domain {
+    /// Votes for this resource to be enabled on behalf of this connection.
+    /// Idempotent: repeated calls on one connection do not stack.
+    /// If this connection closes, the vote is retained until the owning node's
+    /// driver is rebound and has started, at which point any vote the new
+    /// driver did not re-assert is released.
+    flexible Enable() -> () error zx.Status;
+
+    /// Withdraws this connection's vote. Succeeds (no-op) if no vote is held.
+    /// The resource is disabled only when no connection or system hold votes for it.
+    flexible Disable() -> () error zx.Status;
+
+    /// Returns the aggregate hardware state, not this connection's vote.
+    flexible IsEnabled() -> (struct {
+        enabled bool;
+    }) error zx.Status;
+};
+
+service Service {
+    domain client_end:Domain;
+};

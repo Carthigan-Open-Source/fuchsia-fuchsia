@@ -1,0 +1,125 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-usb-phy",
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        {
+            service: "fuchsia.hardware.usb.phy.Service",
+            constraints: {
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                did: { type: "uint32" },
+            },
+        },
+        {
+            driver_config: "fuchsia.hardware.usb.phy.Metadata",
+            properties: {
+                phys: {
+                    type: "vector",
+                    element: { ref: "fuchsia.hardware.usb.phy.Service/constraints" },
+                    max_count: "MAX",
+                },
+            },
+        },
+        {
+            // Not `fuchsia.hardware.usb.phy.Metadata`, which DML boards use for the PHY IDs above.
+            driver_config: "fuchsia.hardware.usb.phy.AmlUsbPhyConfig",
+            defs: {
+                ProtocolVersion: {
+                    type: "string",
+                    enum: [
+                        "USB_2_0",
+                        "USB_3_0",
+                    ],
+                },
+                Mode: {
+                    type: "string",
+                    enum: [
+                        "HOST",
+                        "OTG",
+                        "PERIPHERAL",
+                        "UNKNOWN",
+                    ],
+                },
+                AmlogicPhyType: {
+                    type: "string",
+                    enum: [
+                        "G12_A",
+                        "G12_B",
+                    ],
+                },
+                UsbPhyMode: {
+                    type: "object",
+                    properties: {
+                        protocol: { ref: "#/ProtocolVersion" },
+                        dr_mode: { ref: "#/Mode" },
+                        is_otg_capable: { type: "bool" },
+                    },
+                },
+            },
+            properties: {
+                phy_type: { ref: "#/AmlogicPhyType" },
+                usb_phy_modes: {
+                    type: "vector",
+                    element: { ref: "#/UsbPhyMode" },
+                    max_count: "MAX",
+                },
+            },
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: {
+                compat: [
+                    "amlogic,g12a-usb-phy",
+                    "amlogic,g12b-usb-phy",
+                ],
+            },
+        },
+        {
+            name: "register-reset",
+            service: "fuchsia.hardware.registers.Service",
+        },
+        {
+            name: "register-power",
+            service: "fuchsia.hardware.registers.Service",
+            availability: "optional",
+        },
+        {
+            name: "register-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+            availability: "optional",
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.usb.phy.Service",
+            from: "self",
+        },
+    ],
+}

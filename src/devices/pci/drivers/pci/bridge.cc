@@ -1,0 +1,309 @@
+// Copyright 2016 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/devices/pci/drivers/pci/bridge.h"
+
+#include <assert.h>
+#include <err.h>
+#include <inttypes.h>
+#include <lib/driver/logging/cpp/logger.h>
+#include <limits.h>
+#include <string.h>
+#include <zircon/compiler.h>
+
+#include <memory>
+
+#include <fbl/algorithm.h>
+#include <fbl/alloc_checker.h>
+#include <fbl/auto_lock.h>
+
+#include "src/devices/pci/drivers/pci/allocation.h"
+#include "src/devices/pci/drivers/pci/bus.h"
+#include "src/devices/pci/drivers/pci/device.h"
+#include "src/devices/pci/lib/cpp/config.h"
+
+namespace pci {
+
+// Bridges rely on most of the protected Device members when they can
+Bridge::Bridge(std::unique_ptr<Config>&& config, UpstreamNode* upstream, BusDeviceInterface* bdi,
+               uint8_t mbus_id)
+    : pci::Device(std::move(config), upstream, bdi, /*is_bridge=*/true,
+                  /*has_acpi=*/false, /*has_devicetree=*/false),
+      UpstreamNode(UpstreamNode::Type::BRIDGE, mbus_id) {}
+
+zx_status_t Bridge::Create(std::unique_ptr<Config>&& config, UpstreamNode* upstream,
+                           BusDeviceInterface* bdi, uint8_t managed_bus_id,
+                           fbl::RefPtr<pci::Bridge>* out_bridge) {
+  fbl::AllocChecker ac;
+  auto raw_bridge = new (&ac) Bridge(std::move(config), upstream, bdi, managed_bus_id);
+  if (!ac.check()) {
+    return ZX_ERR_NO_MEMORY;
+  }
+
+  fbl::RefPtr<pci::Bridge> bridge = fbl::AdoptRef(raw_bridge);
+  zx_status_t status = bridge->Init();
+  if (status != ZX_OK) {
+    bridge->Disable();
+    return status;
+  }
+
+  fbl::RefPtr<pci::Device> dev = bridge;
+  bdi->LinkDevice(dev);
+  *out_bridge = std::move(bridge);
+  return ZX_OK;
+}
+
+zx_status_t Bridge::Init() {
+  fbl::AutoLock dev_lock(&dev_lock_);
+
+  // Sanity checks of bus allocation before publishing the device node.
+  //
+  // TODO(cja) : Strengthen sanity checks around bridge topology and
+  // handle the need to reconfigure bridge topology if a bridge happens to be
+  // misconfigured.  Right now, we just assume that the BIOS/Bootloader has
+  // taken care of bridge configuration.  In the short term, it would be good
+  // to add some protection against cycles in the bridge configuration which
+  // could lead to infinite recursion.
+  uint8_t primary_id = config::PrimaryBusId.ReadFrom(cfg_.get()).reg_value();
+  uint8_t secondary_id = config::SecondaryBusId.ReadFrom(cfg_.get()).reg_value();
+
+  if (primary_id == secondary_id) {
+    fdf::error(
+        "PCI-to-PCI bridge detected at {} claims to be bridged to itself "
+        "(primary {:02x} == secondary {:02x})... skipping scan.",
+        cfg_->addr(), primary_id, secondary_id);
+    return ZX_ERR_BAD_STATE;
+  }
+
+  if (primary_id != cfg_->bdf().bus_id) {
+    fdf::error(
+        "PCI-to-PCI bridge detected at {} has invalid primary bus id "
+        "({:02x})... skipping scan.",
+        cfg_->addr(), primary_id);
+    return ZX_ERR_BAD_STATE;
+  }
+
+  if (secondary_id != managed_bus_id()) {
+    fdf::error(
+        "PCI-to-PCI bridge detected at {} has invalid secondary bus id "
+        "({:02x})... skipping scan.",
+        cfg_->addr(), secondary_id);
+    return ZX_ERR_BAD_STATE;
+  }
+
+  // Parse the state of its I/O and Memory windows.
+  zx_status_t status = ParseBusWindowsLocked();
+  if (status != ZX_OK) {
+    return status;
+  }
+
+  // Initialize the device portion of ourselves. This will handle initializing
+  // bars/capabilities and publishing the device node after validating the bridge topology.
+  status = pci::Device::InitLocked();
+  if (status != ZX_OK) {
+    return status;
+  }
+
+  // Things went well and the device is in a good state. Add ourself to the upstream
+  // graph and mark as plugged in.
+  upstream_->LinkDevice(static_cast<pci::Device*>(this));
+  plugged_in_ = true;
+  return ZX_OK;
+}
+
+zx_status_t Bridge::ParseBusWindowsLocked() {
+  // Parse the currently configured windows used to determine MMIO/I/O
+  // forwarding policy for this bridge.
+  //
+  // PCIe Base Spec r7.0, Sections 7.5.1.3.6 and 7.5.1.3.8-7.5.1.3.11.
+
+  // I/O window
+  auto io_base = config::IoBase.ReadFrom(cfg_.get());
+  auto io_limit = config::IoLimit.ReadFrom(cfg_.get());
+
+  supports_32bit_io_ =
+      (io_base.address_type() == 0x1) && (io_base.address_type() == io_limit.address_type());
+  io_base_ = static_cast<uint32_t>(io_base.address()) << 12u;
+  io_limit_ = (static_cast<uint32_t>(io_limit.address()) << 12u) | 0xFFFu;
+  if (supports_32bit_io_) {
+    io_base_ |= static_cast<uint32_t>(config::IoBaseUpper.ReadFrom(cfg_.get()).reg_value()) << 16u;
+    io_limit_ |= static_cast<uint32_t>(config::IoLimitUpper.ReadFrom(cfg_.get()).reg_value())
+                 << 16u;
+  }
+
+  // 32-bit memory window
+  mmio32_base_ = static_cast<uint32_t>(config::MemoryBase.ReadFrom(cfg_.get()).address()) << 20u;
+  mmio32_limit_ =
+      (static_cast<uint32_t>(config::MemoryLimit.ReadFrom(cfg_.get()).address()) << 20u) | 0xFFFFFu;
+
+  // 64-bit memory window
+  auto mem64_base = config::Memory64Base.ReadFrom(cfg_.get());
+  auto mem64_limit = config::Memory64Limit.ReadFrom(cfg_.get());
+
+  bool supports_64bit_mem = (mem64_base.address_type() == 0x1) &&
+                            (mem64_base.address_type() == mem64_limit.address_type());
+  mmio64_base_ = static_cast<uint64_t>(mem64_base.address()) << 20u;
+  mmio64_limit_ = (static_cast<uint64_t>(mem64_limit.address()) << 20u) | 0xFFFFFu;
+  if (supports_64bit_mem) {
+    mmio64_base_ |=
+        static_cast<uint64_t>(config::Memory64BaseUpper.ReadFrom(cfg_.get()).reg_value()) << 32u;
+    mmio64_limit_ |=
+        static_cast<uint64_t>(config::Memory64LimitUpper.ReadFrom(cfg_.get()).reg_value()) << 32u;
+  }
+
+  return ZX_OK;
+}
+
+void Bridge::Unplug() {
+  UnplugDownstream();
+  pci::Device::Unplug();
+  fdf::debug("bridge [{}] unplugged", cfg_->addr());
+}
+
+zx::result<> Bridge::AllocateBars() {
+  {
+    fbl::AutoLock dev_lock(&dev_lock_);
+    if (auto result = AllocateBridgeWindowsLocked(); result.is_error()) {
+      return result.take_error();
+    }
+  }
+
+  if (auto result = pci::Device::AllocateBars(); result.is_error()) {
+    return result.take_error();
+  }
+
+  ConfigureDownstreamDevices();
+  return zx::ok();
+}
+
+zx::result<> Bridge::AllocateBridgeWindowsLocked() {
+  ZX_DEBUG_ASSERT(upstream_);
+
+  // We are configuring a bridge.  We need to be able to allocate the I/O and
+  // MMIO regions this bridge is configured to manage.
+  //
+  // Bridges support I/O, 32-bit MMIO (mmio32), and 64-bit MMIO (mmio64)
+  // routing. Each bridge receives a set of PciAllocation objects from upstream
+  // that covers its address space windows for transactions, and then adds those
+  // ranges to its own allocators for downstream bridges and endpoints.
+  //
+  // TODO(cja) : support dynamic configuration of bridge windows.  It's going
+  // to be important when we need to support hot-plugging.  See https://fxbug.dev/42105127
+
+  // Every window is configured the same but with different allocators and registers.
+  auto configure_window = [&](auto& upstream_alloc, auto& dest_alloc, uint64_t base, size_t limit,
+                              auto label) -> zx::result<> {
+    std::unique_ptr<PciAllocation> alloc;
+    if (base <= limit) {
+      uint64_t size = static_cast<uint64_t>(limit) - base + 1;
+      auto result = upstream_alloc.Allocate(base, size);
+      if (result.is_error()) {
+        fdf::error("[{}] Failed to allocate bridge {} window [{:#x},{:#x})", cfg_->addr(), label,
+                   base, base + size);
+        return result.take_error();
+      }
+
+      fdf::debug("[{}] Allocating [{:#x}, {:#x}) to {} ({:p})", cfg_->addr(), base, base + size,
+                 label, static_cast<void*>(&dest_alloc));
+      zx_status_t status = dest_alloc.SetParentAllocation(std::move(result.value()));
+      if (status != ZX_OK) {
+        return zx::error(status);
+      }
+    }
+    return zx::ok();
+  };
+
+  // Configure the three windows
+  auto result = configure_window(upstream_->io_regions(), io_regions_, io_base_, io_limit_, "io");
+  if (result.is_error()) {
+    fdf::trace("[{}] Error configuring I/O window ({}), I/O bars downstream will be unavailable!",
+               cfg_->addr(), result);
+  } else if (io_base_ <= io_limit_) {
+    config::Command.ReadFrom(cfg_.get()).set_io_space(true).WriteTo(cfg_.get());
+  }
+  result = configure_window(upstream_->mmio32_regions(), mmio32_regions_, mmio32_base_,
+                            mmio32_limit_, "mmio32");
+  if (result.is_error()) {
+    fdf::trace(
+        "[{}] Error configuring MMIO32 window ({}), MMIO32 bars downstream will be unavailable!",
+        cfg_->addr(), result);
+  } else if (mmio32_base_ <= mmio32_limit_) {
+    config::Command.ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
+  }
+  result = configure_window(upstream_->mmio64_regions(), mmio64_regions_, mmio64_base_,
+                            mmio64_limit_, "mmio64");
+  if (result.is_error()) {
+    fdf::trace(
+        "[{}] Error configuring MMIO64 window ({}), MMIO64 bars downstream will be "
+        "unavailable!",
+        cfg_->addr(), result);
+  } else if (mmio64_base_ <= mmio64_limit_) {
+    config::Command.ReadFrom(cfg_.get()).set_memory_space(true).WriteTo(cfg_.get());
+  }
+
+  return zx::ok();
+}
+
+zx_status_t Bridge::SetBusMasteringUpstream(bool enabled) {
+  // If being asked to disable Bus Mastering then we should ensure that no other
+  // devices downstream of this bridge still have it enabled. If any do then we
+  // leave BusMastering enabled.
+  fbl::AutoLock dev_lock(&dev_lock_);
+  if (enabled) {
+    downstream_bus_mastering_cnt_++;
+  } else {
+    if (downstream_bus_mastering_cnt_ == 0) {
+      return ZX_ERR_BAD_STATE;
+    }
+    downstream_bus_mastering_cnt_--;
+  }
+
+  // Only make a change to the bridge's configuration in a case where the
+  // state of the children has changed meaningfully.
+  if (downstream_bus_mastering_cnt_ == 0) {
+    return pci::Device::SetBusMastering(false);
+  }
+
+  if (downstream_bus_mastering_cnt_ == 1 && enabled) {
+    return pci::Device::SetBusMastering(true);
+  }
+
+  return ZX_OK;
+}
+
+void Bridge::Disable() {
+  // Immediately enter the device lock and enter the disabled state.  We want
+  // to be outside of the device lock as we disable our downstream devices,
+  // but we don't want any new devices to be able to plug into us as we do so.
+  {
+    fbl::AutoLock dev_lock(&dev_lock_);
+    disabled_ = true;
+  }
+
+  // Start by disabling all of our downstream devices.  This should prevent
+  // them from bothering us moving forward.  Do not hold the device lock while
+  // we do this.
+  DisableDownstream();
+
+  // Enter the device lock again and finish shooting ourselves in the head.
+  {
+    fbl::AutoLock dev_lock(&dev_lock_);
+
+    // Disable the device portion of ourselves. This clears the command
+    // register's I/O space, memory space, and bus mastering bits in hardware
+    // config space, which stops the bridge from decoding or forwarding any I/O
+    // or memory transactions. Because the PCI bus driver does not dynamically
+    // reprogram bridge windows on startup and instead relies on
+    // ParseBusWindowsLocked() reading the firmware- or root-complex-configured
+    // windows from config space, do not overwrite the hardware window base and
+    // limit registers.
+    Device::DisableLocked();
+
+    // Update the internal bookkeeping to indicate that the windows are closed.
+    mmio64_limit_ = mmio32_limit_ = io_limit_ = 0u;
+    mmio64_base_ = mmio32_base_ = io_base_ = 1u;
+  }
+}
+
+}  // namespace pci

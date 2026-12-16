@@ -1,0 +1,112 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "fuchsia-archive",
+    srcs = [
+        "src/async_read.rs",
+        "src/async_utf8_reader.rs",
+        "src/error.rs",
+        "src/lib.rs",
+        "src/name.rs",
+        "src/read.rs",
+        "src/utf8_reader.rs",
+        "src/write.rs",
+    ],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # Used widely across the repository (build, bringup, developer, devices, lib, security, starnix, sys, tools).
+    visibility = [
+        "//build/assembly:__subpackages__",
+        "//src/bringup:__subpackages__",
+        "//src/developer:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/lib/assembly:__subpackages__",
+        "//src/security:__subpackages__",
+        "//src/starnix:__subpackages__",
+        "//src/sys:__subpackages__",
+        "//tools/pkgstats:__pkg__",
+        "//tools/test_list_tool:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:static_assertions",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+# @bazel2gn:skip
+rustc_test(
+    name = "fuchsia-archive_test",
+    crate = ":fuchsia-archive",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:itertools",
+    ],
+)
+
+# @bazel2gn:skip
+wrap_host_rust_test(
+    name = "fuchsia-archive_host_test",
+    binary_name = "fuchsia-archive_test",
+)
+
+# @bazel2gn:skip
+rustc_test(
+    name = "reject-invalid-fars-test",
+    srcs = ["tests/reject_invalid_fars.rs"],
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia-archive",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-fs",
+    ],
+)
+
+# @bazel2gn:skip
+fx_unittest_component(
+    name = "unit-test-component",
+    binary = ":fuchsia-archive_test",
+    component_name = "fuchsia-archive-lib-test",
+)
+
+# @bazel2gn:skip
+fx_unittest_component(
+    name = "invalid-fars-test-component",
+    binary = ":reject-invalid-fars-test",
+    component_name = "reject-invalid-fars-test",
+)
+
+# @bazel2gn:skip
+fx_package(
+    name = "fuchsia-archive-tests-package",
+    package_name = "fuchsia-archive-tests",
+    resources = ["//src/sys/pkg/testing/invalid-fars:resource"],
+    test_components = [
+        ":unit-test-component",
+        ":invalid-fars-test-component",
+    ],
+)
+
+# @bazel2gn:skip
+fx_test(
+    name = "fuchsia-archive-tests",
+    package = ":fuchsia-archive-tests-package",
+)

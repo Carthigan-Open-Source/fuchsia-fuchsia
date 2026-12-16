@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["main.cc"],
+    gn_output_name = "intl-lookup-cpp",
+    deps = [":lib"],
+)
+
+icu_source_set(
+    name = "lib",
+    srcs = ["lookup.cc"],
+    hdrs = ["lookup.h"],
+    icu_public_deps = ["//src/lib/intl/lookup/rust:lib_headers"],
+    visibility = [
+        "//src/intl/example:__pkg__",
+        "//src/ui/a11y/lib/screen_reader/i18n:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "@com_google_googletest//:gtest_prod",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "intl_lookup_cpp_unittests",
+    srcs = ["lookup_test.cc"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":lib",
+        "//sdk/lib/fit-promise",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_unittest_package(
+    name = "intl-lookup-cpp-tests",
+    unit_tests = [":intl_lookup_cpp_unittests"],
+)

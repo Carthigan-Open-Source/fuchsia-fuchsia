@@ -1,0 +1,81 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "goldfish-rtc-dml",
+    dml = "meta/goldfish-rtc.dml",
+    driver_name = "goldfish-rtc",
+)
+
+driver_bind_bytecode(
+    name = "goldfish_rtc_bind",
+    bind_output = "goldfish-rtc.bindbc",
+    dml = ":goldfish-rtc-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "goldfish-rtc-driver",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    output_name = "goldfish-rtc",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust_next",
+        "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/driver/platform-device/rust:pdev",
+        "//sdk/rust/zx",
+        "//src/devices/rtc/lib/rtc:fuchsia_rtc",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "goldfish-rtc",
+    dml = ":goldfish-rtc-dml",
+    deps = [
+        ":goldfish-rtc-driver",
+        ":goldfish_rtc_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "goldfish-rtc",
+    components = [":goldfish-rtc"],
+    visibility = ["//boards/riscv64:__pkg__"],
+)
+
+rustc_test(
+    name = "goldfish-rtc-driver_test",
+    crate = ":goldfish-rtc-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "goldfish-rtc-test",
+    unit_tests = [":goldfish-rtc-driver_test"],
+)

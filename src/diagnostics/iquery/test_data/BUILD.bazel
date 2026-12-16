@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "fuchsia_package_resource_collection",
+    "resource",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+resource(
+    name = "goldens_resources",
+    srcs = [
+        "list_accessors.json",
+        "list_accessors.text",
+        "list_archive.json",
+        "list_archive.text",
+        "list_filter_manifest.json",
+        "list_filter_manifest.text",
+        "list_no_dups.json",
+        "list_no_dups.text",
+        "list_test.json",
+        "list_test.text",
+        "list_with_url.json",
+        "list_with_url.text",
+        "selectors_filter_test.json",
+        "selectors_filter_test.text",
+        "selectors_filter_test_serve_fs.json",
+        "selectors_filter_test_serve_fs.text",
+        "selectors_test.json",
+        "selectors_test.text",
+        "show_filter_no_selectors_test.json",
+        "show_filter_no_selectors_test.text",
+        "show_filter_no_selectors_test_serve_fs.json",
+        "show_filter_no_selectors_test_serve_fs.text",
+        "show_filter_test.json",
+        "show_filter_test.text",
+        "show_filter_test_serve_fs.json",
+        "show_filter_test_serve_fs.text",
+        "show_test.json",
+        "show_test.text",
+    ],
+    outputs = ["data/goldens/{{source_file_part}}"],
+)
+
+fuchsia_package_resource_collection(
+    name = "goldens",
+    resources = [":goldens_resources"],
+    visibility = ["//src/diagnostics/iquery:__pkg__"],
+)

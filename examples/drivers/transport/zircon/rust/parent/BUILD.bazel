@@ -1,0 +1,68 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "parent-driver-dml",
+    dml = "meta/parent-driver.dml",
+    driver_name = "zircon_transport_parent",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "parent-driver.bindbc",
+    dml = ":parent-driver-dml",
+    deps = [
+        "//examples/drivers/bind/bindlib:gizmo.example",
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+rust_driver(
+    name = "driver",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "zircon_transport_rust_parent",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_rust",
+        "//sdk/lib/driver/component/rust",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "component",
+    dml = ":parent-driver-dml",
+    visibility = ["//examples/drivers/transport/zircon/rust:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+rustc_test(
+    name = "zircon_transport_rust_parent_driver_test",
+    crate = ":driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "test-pkg",
+    package_name = "zircon_transport_rust_parent_test",
+    unit_tests = [":zircon_transport_rust_parent_driver_test"],
+)

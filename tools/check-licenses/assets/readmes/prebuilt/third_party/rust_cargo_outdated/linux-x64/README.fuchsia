@@ -1,0 +1,4 @@
+Name: third_party rust_cargo_outdated linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/rust_cargo_outdated/linux-amd64
+Revision: git_revision:e522710a7bcd7e8150152cc9c99037a09d33ed11
+Security Critical: no

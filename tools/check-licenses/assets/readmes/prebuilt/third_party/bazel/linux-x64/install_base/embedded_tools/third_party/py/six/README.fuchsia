@@ -1,0 +1,11 @@
+Name: third_party bazel linux-x64 install_base embedded_tools third_party py six
+URL: https://github.com/benjaminp/six
+CPEPrefix: cpe:/a:six_project:six
+Version: 1.16.0
+Security Critical: no
+
+License: MIT
+License File: LICENSE
+
+Description:
+  Python 2 and 3 compatibility utilities bundled in Bazel embedded_tools.

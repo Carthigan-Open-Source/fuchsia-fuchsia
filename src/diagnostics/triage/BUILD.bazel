@@ -1,0 +1,120 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Copy the `triage` binary into the package output directory so local test runs
+# (where current_exe() resolves the runtime_dir symlink) find it alongside the
+# test binary. Config and snapshot files are staged in //src/diagnostics/triage/test_data.
+# @bazel2gn:skip
+genrule(
+    name = "test_data_files",
+    testonly = True,
+    srcs = [":triage_bin"],
+    outs = ["triage"],
+    cmd = "cp -f $(execpath :triage_bin) $(RULEDIR)/triage && chmod +x $(RULEDIR)/triage",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Needed to generate the runtime deps file which is used in CQ for sandboxing
+# Need to indicate our dependencies for host side integration testing
+# @bazel2gn:skip
+host_test_data_map(
+    name = "triage_binary_test_data",
+    testonly = True,
+    files_map = {"triage": ":triage"},
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:skip
+filegroup(
+    name = "test_data",
+    testonly = True,
+    srcs = [
+        ":triage_binary_test_data",
+        "//src/diagnostics/triage/test_data:triage_lib_test_data",
+    ],
+)
+
+rustc_library(
+    name = "triage_app_lib",
+    srcs = [
+        "src/app.rs",
+        "src/config.rs",
+        "src/file_io.rs",
+        "src/lib.rs",
+    ],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = [
+        "//src/developer/ffx/tools/triage:__pkg__",
+        "//src/diagnostics/triage/build/triage_config_test_runner:__pkg__",
+    ],
+    deps = [
+        "//src/diagnostics/lib/triage",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:clap",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+# we need to take a dependency on our bin because our integration tests invoke
+# it
+# Uses runtime test_data, which bazel2gn cannot translate, so this test isn't
+# synced to GN. BUILD.gn retains its own GN copy for dual-build coverage.
+# @bazel2gn:skip
+host_rustc_test(
+    name = "triage_lib_test",
+    srcs = [
+        "src/app.rs",
+        "src/config.rs",
+        "src/file_io.rs",
+        "src/lib.rs",
+        "src/test.rs",
+        "src/test/integration.rs",
+    ],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    test_data = [
+        ":test_data",
+        ":triage_bin",
+    ],
+    deps = [
+        "//src/diagnostics/lib/triage",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:clap",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+# Brought into GN via bazel_host_tool("triage_bin") in BUILD.gn.
+# Triage host tool performs poorly when built with asan or profile.
+# @bazel2gn:skip
+rustc_binary_host_tool(
+    name = "triage_bin",
+    srcs = ["src/main.rs"],
+    crate_name = "triage",
+    edition = "2024",
+    exclude_toolchain_tags = [
+        "asan",
+        "profile",
+    ],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//vendor/google:__subpackages__"],
+    deps = [
+        ":triage_app_lib",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:clap",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)

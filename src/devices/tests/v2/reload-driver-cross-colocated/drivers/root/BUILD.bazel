@@ -1,0 +1,51 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "root-dml",
+    disable_autobind = True,
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "root.bindbc",
+    disable_autobind = True,
+)
+
+# Includes headers from visibility-restricted
+# //sdk/lib/driver/component/cpp:node transitively.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+cc_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["root_driver.cc"],
+    output_name = "reload_test_cross_colocated_root_driver",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/tests/v2/reload-driver-cross-colocated:driver_helpers",
+        "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test_cpp",
+    ],
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2/reload-driver-cross-colocated:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)

@@ -1,0 +1,2304 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use async_helpers::maybe_stream::MaybeStream;
+use async_utils::hanging_get::client::HangingGetStream;
+use bt_metrics::MetricsLogger;
+use fidl_fuchsia_bluetooth as fidl_bt;
+use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
+use fidl_fuchsia_bluetooth_fastpair::{ProviderEnableResponder, ProviderWatcherProxy};
+use fidl_fuchsia_bluetooth_gatt2 as gatt;
+use fidl_fuchsia_bluetooth_sys::{
+    AccessMarker, AccessProxy, HostWatcherMarker, PairingMarker, PairingProxy, Peer,
+};
+use fuchsia_bluetooth::types::{Channel, PeerId};
+use fuchsia_inspect::{self as inspect, NumericProperty, Property};
+use fuchsia_inspect_derive::{AttachError, Inspect};
+use futures::channel::mpsc;
+use futures::stream::{FusedStream, StreamExt};
+use futures::{FutureExt, select};
+use host_watcher::{HostEvent, HostWatcher};
+use log::{debug, info, trace, warn};
+use std::collections::HashSet;
+use std::pin::pin;
+
+use crate::advertisement::LowEnergyAdvertiser;
+use crate::config::Config;
+use crate::fidl_client::FastPairConnectionManager;
+use crate::gatt_service::{GattRequest, GattService, GattServiceResponder};
+use crate::message_stream::MessageStream;
+use crate::pairing::{PairingArgs, PairingManager, PairingType};
+use crate::types::keys::aes_from_anti_spoofing_and_public;
+use crate::types::packets::{
+    KeyBasedPairingAction, KeyBasedPairingRequest, MessageStreamPacket,
+    decrypt_account_key_request, decrypt_key_based_pairing_request, decrypt_passkey_request,
+    decrypt_personalized_name_request, key_based_pairing_response, parse_key_based_pairing_request,
+    passkey_response, personalized_name_response,
+};
+use crate::types::{AccountKey, AccountKeyList, Error, SharedSecret};
+
+/// The types of FIDL requests that the Provider server can service.
+pub enum ServiceRequest {
+    /// A request to set the Pairing Delegate.
+    Pairing(PairingArgs),
+    /// A request to enable the Fast Pair Provider service.
+    EnableFastPair { watcher: ProviderWatcherProxy, responder: ProviderEnableResponder },
+}
+
+/// State associated with the Fast Pair Provider server.
+struct State {
+    /// The configuration of the Fast Pair Provider server.
+    config: Config,
+    /// The local name set by a remote peer. This is None until it is set by the peer.
+    personalized_name: Option<String>,
+}
+
+#[derive(Default, Debug, Inspect)]
+struct ProviderInspect {
+    fast_pair_enabled: inspect::BoolProperty,
+    active_host: inspect::BoolProperty,
+    personalized_name: inspect::StringProperty,
+    personalized_name_set: inspect::BoolProperty,
+    pairing_request_count: inspect::UintProperty,
+    inspect_node: inspect::Node,
+}
+
+impl ProviderInspect {
+    fn node(&self) -> &inspect::Node {
+        &self.inspect_node
+    }
+
+    fn set_personalized_name(&self, name: &str) {
+        self.personalized_name.set(name);
+        self.personalized_name_set.set(true);
+    }
+}
+
+/// The toplevel server that manages the current state of the Fast Pair Provider service.
+/// Owns the interfaces for interacting with various BT system services.
+pub struct Provider {
+    /// Current state of the server.
+    state: State,
+    /// The upstream client that has requested to enable the Fast Pair Provider service. If unset,
+    /// the component will not advertise the service over LE.
+    upstream: FastPairConnectionManager,
+    /// The current set of saved Account Keys.
+    account_keys: AccountKeyList,
+    /// Manages the Fast Pair advertisement over LE.
+    advertiser: LowEnergyAdvertiser,
+    /// The published Fast Pair GATT service. The remote peer (Seeker) will interact with this
+    /// service to initiate Fast Pair flows.
+    gatt: GattService,
+    /// Watches for changes in the locally active Bluetooth Host.
+    host_watcher: HostWatcher,
+    /// Connection to the system pairing service.
+    pairing_svc: PairingProxy,
+    /// Connection to the system access service. Used to remove unauthenticated bonds and to watch
+    /// for bond changes.
+    access_svc: AccessProxy,
+    /// Watches for changes in the set of peers known to the system. Used to track bonded peers.
+    peer_watcher: MaybeStream<PeerWatcher>,
+    /// The peers that are currently bonded. Only bonded peers can use the Message Stream.
+    bonded_peers: HashSet<PeerId>,
+    /// Manages Fast Pair pairing procedures and proxies non-FP requests to the upstream
+    /// `sys.Pairing` client.
+    pairing: MaybeStream<PairingManager>,
+    /// Fast Pair Message Stream (RFCOMM) advertisement and connections to remote peers.
+    message_stream: MessageStream,
+    /// The inspect node associated with the server.
+    inspect_node: ProviderInspect,
+    /// Reports component metrics to Cobalt.
+    metrics: MetricsLogger,
+}
+
+impl Inspect for &mut Provider {
+    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
+        self.inspect_node.iattach(parent, name.as_ref())?;
+        self.advertiser.iattach(self.inspect_node.node(), "advertisement")?;
+        self.account_keys.iattach(self.inspect_node.node(), "account_key_list")?;
+        if let Some(pairing) = self.pairing.inner_mut() {
+            pairing.iattach(self.inspect_node.node(), "pairing_manager")?;
+        }
+        Ok(())
+    }
+}
+
+/// The source of the key used to decrypt a key-based pairing request.
+enum KeySource {
+    /// Derived from the local Anti-Spoofing private key and the peer's public key.
+    AntiSpoofing(SharedSecret),
+    /// Matched from the locally saved AccountKeyList.
+    AccountKey(SharedSecret),
+}
+
+/// Hanging get stream of `sys.Access/WatchPeers` updates: (updated peers, removed peer IDs).
+type PeerWatcher = HangingGetStream<AccessProxy, (Vec<Peer>, Vec<fidl_bt::PeerId>)>;
+
+impl Provider {
+    pub async fn new(config: Config, metrics: MetricsLogger) -> Result<Self, Error> {
+        let advertiser = LowEnergyAdvertiser::new()?;
+        let gatt = GattService::new(config.clone()).await?;
+        let watcher = fuchsia_component::client::connect_to_protocol::<HostWatcherMarker>()?;
+        let host_watcher = HostWatcher::new(watcher);
+        let pairing_svc = fuchsia_component::client::connect_to_protocol::<PairingMarker>()?;
+        let access_svc = fuchsia_component::client::connect_to_protocol::<AccessMarker>()?;
+        let profile = fuchsia_component::client::connect_to_protocol::<ProfileMarker>()?;
+        let peer_watcher = Self::watch_peers(&access_svc);
+        Ok(Self {
+            state: State { config, personalized_name: None },
+            upstream: FastPairConnectionManager::new(),
+            account_keys: AccountKeyList::load()?,
+            advertiser,
+            gatt,
+            host_watcher,
+            pairing_svc,
+            access_svc,
+            peer_watcher,
+            bonded_peers: HashSet::new(),
+            pairing: MaybeStream::default(),
+            message_stream: MessageStream::new(profile),
+            inspect_node: ProviderInspect::default(),
+            metrics,
+        })
+    }
+
+    fn watch_peers(access_svc: &AccessProxy) -> MaybeStream<PeerWatcher> {
+        Some(HangingGetStream::new_with_fn_ptr(access_svc.clone(), AccessProxy::watch_peers)).into()
+    }
+
+    /// Returns the current local name, if set.
+    fn local_name(&self) -> Option<String> {
+        // If set, the personalized name is always preferred. Otherwise, defaults to the local
+        // name associated with the active host.
+        self.state.personalized_name.clone().map_or_else(|| self.host_watcher.local_name(), Some)
+    }
+
+    fn set_personalized_name(&mut self, name: String) {
+        self.inspect_node.set_personalized_name(&name);
+        self.state.personalized_name = Some(name);
+    }
+
+    async fn advertise(&mut self, discoverable: bool) -> Result<(), Error> {
+        if discoverable {
+            self.advertiser.advertise_model_id(self.state.config.model_id).await
+        } else {
+            self.advertiser.advertise_account_keys(&self.account_keys).await
+        }
+    }
+
+    async fn disable_fast_pair(&mut self) {
+        // Stop advertising over LE.
+        let _ = self.advertiser.stop_advertising().await;
+        // TODO(https://fxbug.dev/42056746): Close ongoing pairing procedures.
+        self.message_stream.disconnect_all();
+
+        // Reset the upstream connection.
+        self.upstream.reset();
+        self.inspect_node.fast_pair_enabled.set(false);
+    }
+
+    async fn handle_host_watcher_update(&mut self, update: HostEvent) -> Result<(), Error> {
+        match update {
+            HostEvent::Discoverable(discoverable) | HostEvent::NewActiveHost { discoverable } => {
+                // Only advertise if Fast Pair is enabled.
+                if self.upstream.is_enabled() {
+                    self.advertise(discoverable).await?;
+                }
+                self.inspect_node.active_host.set(true);
+            }
+            HostEvent::NotAvailable => {
+                // TODO(https://fxbug.dev/42176031): It might make sense to shut down the GATT service.
+                let _ = self.advertiser.stop_advertising().await;
+                self.inspect_node.active_host.set(false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Processes the encrypted key-based pairing `request`.
+    /// Implements Steps 1 & 2 in the Pairing Procedure as defined in the GFPS specification. See
+    /// https://developers.google.com/nearby/fast-pair/specifications/service/gatt#procedure
+    ///
+    /// Returns the decrypted request and associated shared secret key source if the request was
+    /// successfully decrypted.
+    /// Returns Error otherwise.
+    fn find_key_for_encrypted_request(
+        &mut self,
+        request: Vec<u8>,
+    ) -> Result<(KeySource, KeyBasedPairingRequest), Error> {
+        // There must be an active local Host to facilitate pairing.
+        let discoverable = self.host_watcher.pairing_mode().ok_or(Error::NoActiveHost)?;
+
+        let (encrypted_request, remote_public_key) = parse_key_based_pairing_request(request)?;
+        // Anti-spoofing key path
+        // 1. Derive an AES session key from the local Anti-Spoofing private key and remote public
+        //    key, then decrypt the request.
+        // 2. Returns AES session key + decrypted request
+        if let Some(key) = remote_public_key {
+            debug!("Trying remote public key");
+            let aes_key =
+                aes_from_anti_spoofing_and_public(&self.state.config.local_private_key, &key)?;
+            let request =
+                decrypt_key_based_pairing_request(&encrypted_request, &aes_key).map_err(|e| {
+                    debug!("Key failed to decrypt message: {e:?}");
+                    Error::NoAvailableKeys
+                })?;
+            if !self.host_watcher.is_valid_address(&request.received_provider_address) {
+                return Err(Error::internal(&format!(
+                    "Received address ({:?}) doesn't match any local",
+                    request.received_provider_address
+                )));
+            }
+            // The Public/Private key pairing flow is only accepted if
+            // 1. the local Host is discoverable
+            // 2. the request is a retroactive Account Key write.
+            if !discoverable
+                && !matches!(request.action, KeyBasedPairingAction::RetroactiveWrite { .. })
+            {
+                return Err(Error::internal(
+                    "Active host is not discoverable and request is not a retroactive write",
+                ));
+            }
+            debug!("Found a valid key for pairing");
+            return Ok((KeySource::AntiSpoofing(aes_key), request));
+        }
+
+        debug!("Trying saved Account Keys");
+        // Saved account key path
+        // 1. Decrypt request using one of saved account keys
+        // 2. Returns the matched account key + decrypted request
+        let keys_to_try: Vec<_> =
+            self.account_keys.keys().map(|k| k.shared_secret()).cloned().collect();
+        for key in keys_to_try {
+            match decrypt_key_based_pairing_request(&encrypted_request, &key) {
+                Ok(request) => {
+                    if !self.host_watcher.is_valid_address(&request.received_provider_address) {
+                        warn!(
+                            "Decrypted request address ({:?}) doesn't match any local",
+                            request.received_provider_address
+                        );
+                        continue;
+                    }
+                    debug!("Found a valid key for pairing");
+                    // Refresh the LRU position of the key that successfully decrypted the request
+                    // as it will be used for subsequent steps of the pairing procedure.
+                    let _ = self.account_keys.mark_used(&(&key).into());
+                    return Ok((KeySource::AccountKey(key), request));
+                }
+                Err(e) => {
+                    // Errors here are not fatal. We will simply try the next available key.
+                    debug!("Key failed to decrypt message: {e:?}");
+                }
+            }
+        }
+
+        Err(Error::NoAvailableKeys)
+    }
+
+    /// Handles a key-based pairing request initiated by the remote `peer_id`.
+    fn handle_key_based_pairing_request(
+        &mut self,
+        peer_id: PeerId,
+        encrypted_request: Vec<u8>,
+        response: GattServiceResponder,
+    ) -> Result<(), Error> {
+        // If we were able to match the request with an Account Key, notify the GATT characteristic
+        // and temporarily save the key. Steps 3-6 in the Pairing Procedure.
+        let (key_source, request) = match self.find_key_for_encrypted_request(encrypted_request) {
+            Ok((key_source, request)) => (key_source, request),
+            Err(e) => {
+                response(Err(gatt::Error::WriteRequestRejected));
+                return Err(e);
+            }
+        };
+
+        let name = self.local_name();
+        // There must be an active local Host and PairingManager to facilitate pairing.
+        let Some(local_public_address) = self.host_watcher.public_address() else {
+            response(Err(gatt::Error::UnlikelyError));
+            return Err(Error::NoActiveHost);
+        };
+        let discoverable = self.host_watcher.pairing_mode().expect("just checked active host");
+
+        let Some(pairing) = self.pairing.inner_mut() else {
+            response(Err(gatt::Error::UnlikelyError));
+            return Err(Error::NoPairingManager);
+        };
+
+        // Some key-based pairing requests require additional steps.
+        // TODO(https://fxbug.dev/42178310): Track the salt in `request` to prevent replay attacks.
+        debug!(peer_id:%; "Received key based pairing request: {:?}", request);
+        let pairing_type = PairingType::from_action(&request.action, discoverable);
+        let is_account_key = matches!(key_source, KeySource::AccountKey(_));
+        let key = match key_source {
+            KeySource::AntiSpoofing(key) | KeySource::AccountKey(key) => key,
+        };
+        match &request.action {
+            KeyBasedPairingAction::SeekerInitiatesPairing => {
+                let _ = self.inspect_node.pairing_request_count.add(1);
+            }
+            KeyBasedPairingAction::ProviderInitiatesPairing { .. } => {
+                // TODO(https://fxbug.dev/42071496): Use `sys.Access/Pair` to pair to peer.
+            }
+            KeyBasedPairingAction::RetroactiveWrite { .. } => {}
+            KeyBasedPairingAction::PersonalizedNameWrite => {
+                // Only a Seeker that has previously paired (and therefore holds an Account Key) is
+                // authorized to modify the personalized name.
+                if !is_account_key {
+                    response(Err(gatt::Error::WriteRequestRejected));
+                    return Err(Error::internal("Personalized name write requires an Account Key"));
+                }
+            }
+        }
+
+        if let Err(e) = pairing.new_pairing_procedure(peer_id, key.clone(), pairing_type) {
+            response(Err(gatt::Error::WriteRequestRejected));
+            return Err(e);
+        }
+
+        // Notify the GATT service that the write request was successfully processed.
+        response(Ok(()));
+
+        let encrypted_response = key_based_pairing_response(&key, local_public_address);
+        if let Err(e) = self.gatt.notify_key_based_pairing(peer_id, encrypted_response) {
+            let _ = pairing.cancel_pairing_procedure(&peer_id);
+            return Err(Error::internal(&format!("key-based pairing characteristic: {e:?}")));
+        }
+
+        // Notify the Seeker with the current local host name if known.
+        if request.notify_name && name.is_some() {
+            debug!(peer_id:%; "Notifying local name (name={name:?})");
+            let encrypted_response = personalized_name_response(&key, name.unwrap());
+            if let Err(e) = self.gatt.notify_additional_data(peer_id, encrypted_response) {
+                warn!("Error notifying Additional Data characteristic: {e:?}");
+            }
+        }
+
+        Ok(())
+    }
+
+    fn handle_verify_passkey_request(
+        &mut self,
+        peer_id: PeerId,
+        encrypted_request: Vec<u8>,
+        response: Box<dyn FnOnce(Result<(), gatt::Error>)>,
+    ) {
+        // Attempts to decrypt and parse the `encrypted_request`. Returns an encrypted response
+        // on success, Error otherwise.
+        let verify_fn = || -> Result<Vec<u8>, Error> {
+            let pairing_manager = self.pairing.inner_mut().ok_or(Error::NoPairingManager)?;
+            let key = pairing_manager
+                .key_for_procedure(&peer_id)
+                .map(Clone::clone)
+                .ok_or_else(|| Error::internal("No active pairing procedure"))?;
+
+            let seeker_passkey = decrypt_passkey_request(encrypted_request, &key)?;
+            // Match `seeker_passkey` against pending pairing requests (made over LE or BR/EDR) in
+            // `pairing_manager`. On a mismatch, the Provider passkey is still returned to notify
+            // on the GATT characteristic (GFPS Step 14) if the Seeker's pairing request can be
+            // identified. Otherwise, returns `Error`.
+            let passkey = pairing_manager.compare_passkey(peer_id, seeker_passkey)?;
+            Ok(passkey_response(&key, passkey))
+        };
+
+        match verify_fn() {
+            Ok(encrypted_response) => {
+                // Notify GATT service that the write has been successfully processed.
+                response(Ok(()));
+                info!("Processed GATT passkey");
+
+                // Notify the Passkey characteristic with the Provider passkey. See FP Procedure
+                // Step 14.
+                if let Err(e) = self.gatt.notify_passkey(peer_id, encrypted_response) {
+                    warn!("Couldn't notify passkey characteristic: {:?}", e)
+                }
+            }
+            Err(e) => {
+                warn!("Error processing GATT Passkey Write: {:?}", e);
+                response(Err(gatt::Error::WriteRequestRejected));
+                if let Some(p) = self.pairing.inner_mut() {
+                    let _ = p.cancel_pairing_procedure(&peer_id);
+                }
+            }
+        }
+    }
+
+    fn handle_write_account_key_request(
+        &mut self,
+        peer_id: PeerId,
+        encrypted_request: Vec<u8>,
+        response: Box<dyn FnOnce(Result<(), gatt::Error>)>,
+    ) {
+        // Attempts to decrypt and parse the the `encrypted_request`. Returns an Account Key on
+        // success, Error otherwise.
+        let verify_fn = || -> Result<AccountKey, Error> {
+            let pairing_manager = self.pairing.inner_mut().ok_or(Error::NoPairingManager)?;
+            let key = pairing_manager
+                .key_for_procedure(&peer_id)
+                .ok_or_else(|| Error::internal("No active pairing procedure"))?;
+
+            let account_key = decrypt_account_key_request(encrypted_request, key)?;
+            // The key-based pairing procedure is officially complete. The shared secret is still
+            // persisted because the peer may request to set a personalized device name.
+            pairing_manager.account_key_write(peer_id)?;
+            Ok(account_key)
+        };
+
+        match verify_fn() {
+            Ok(key) => {
+                // Notify GATT service that the write has been processed.
+                response(Ok(()));
+                self.account_keys.save(key);
+                info!("Successfully saved Account Key");
+            }
+            Err(e) => {
+                warn!("Error processing GATT Account Key Write: {:?}", e);
+                response(Err(gatt::Error::WriteRequestRejected));
+                if let Some(p) = self.pairing.inner_mut() {
+                    let _ = p.cancel_pairing_procedure(&peer_id);
+                }
+            }
+        }
+    }
+
+    fn handle_additional_data_request(
+        &mut self,
+        peer_id: PeerId,
+        request: Vec<u8>,
+        response: Box<dyn FnOnce(Result<(), gatt::Error>)>,
+    ) {
+        // The request can only be decrypted if there is a procedure in progress.
+        let parse_fn = || -> Result<String, Error> {
+            let pairing_manager = self.pairing.inner_mut().ok_or(Error::NoPairingManager)?;
+            let key = pairing_manager
+                .key_for_procedure(&peer_id)
+                .map(Clone::clone)
+                .ok_or_else(|| Error::internal("No active pairing procedure"))?;
+
+            let personalized_name = decrypt_personalized_name_request(&key, request)?;
+            // All mandatory and optional steps are complete. The shared secret is no longer valid
+            // and the procedure can be cleaned up.
+            pairing_manager.complete_pairing_procedure(peer_id)?;
+            Ok(personalized_name)
+        };
+        let result = match parse_fn() {
+            Ok(name) => {
+                debug!(peer_id:%; "Received request to save personalized name: {}", name);
+                self.set_personalized_name(name);
+                Ok(())
+            }
+            Err(e) => {
+                warn!(peer_id:%; "Couldn't process additional data request: {:?}", e);
+                Err(gatt::Error::UnlikelyError)
+            }
+        };
+        response(result);
+    }
+
+    fn handle_gatt_update(&mut self, update: GattRequest) {
+        // GATT updates will only be processed if Fast Pair is enabled. Otherwise, reject the
+        // update.
+        if !self.upstream.is_enabled() {
+            trace!("Received GATT request while Fast Pair is disabled. Rejecting.");
+            update.responder()(Err(gatt::Error::WriteRequestRejected));
+            return;
+        }
+
+        match update {
+            GattRequest::KeyBasedPairing { peer_id, encrypted_request, response } => {
+                match self.handle_key_based_pairing_request(peer_id, encrypted_request, response) {
+                    Ok(_) => info!(peer_id:%; "Successfully started key-based pairing"),
+                    Err(e) => {
+                        warn!(peer_id:%; "Couldn't start key-based pairing: {e:?}");
+                    }
+                }
+            }
+            GattRequest::VerifyPasskey { peer_id, encrypted_passkey, response } => {
+                self.handle_verify_passkey_request(peer_id, encrypted_passkey, response);
+            }
+            GattRequest::WriteAccountKey { peer_id, encrypted_account_key, response } => {
+                self.handle_write_account_key_request(peer_id, encrypted_account_key, response);
+            }
+            GattRequest::AdditionalData { peer_id, encrypted_data, response } => {
+                self.handle_additional_data_request(peer_id, encrypted_data, response);
+            }
+        }
+    }
+
+    /// Updates the set of bonded peers. Message Stream connections to peers that are no longer
+    /// bonded are closed.
+    fn handle_peer_watcher_update(&mut self, updated: Vec<Peer>, removed: Vec<fidl_bt::PeerId>) {
+        for peer in updated {
+            let Some(id) = peer.id.map(PeerId::from) else {
+                continue;
+            };
+            if peer.bonded == Some(true) {
+                let _ = self.bonded_peers.insert(id);
+            } else {
+                self.remove_bonded_peer(&id);
+            }
+        }
+        for id in removed {
+            self.remove_bonded_peer(&id.into());
+        }
+    }
+
+    fn remove_bonded_peer(&mut self, id: &PeerId) {
+        let _ = self.bonded_peers.remove(id);
+        self.message_stream.disconnect(id);
+    }
+
+    async fn handle_message_stream_update(&mut self, id: PeerId, channel: Channel) {
+        // Only bonded peers can use the Message Stream, and only while Fast Pair is enabled.
+        // Otherwise, the connection is rejected by dropping the `channel`.
+        if !self.upstream.is_enabled() {
+            trace!(id:%; "Received Message Stream connection while Fast Pair is disabled. Rejecting");
+            return;
+        }
+        if !self.bonded_peers.contains(&id) {
+            warn!(id:%; "Rejecting Message Stream connection from unbonded peer");
+            return;
+        }
+
+        debug!(id:%; "Incoming Message Stream connection");
+        self.message_stream.accept(id, channel);
+        // Send the Model Id and current BLE address to the connected Seeker.
+        let Some(address) = self.host_watcher.ble_address() else {
+            return;
+        };
+
+        let model_id_packet = MessageStreamPacket::new_model_id(self.state.config.model_id);
+        if let Err(e) = self.message_stream.send(&id, model_id_packet).await {
+            warn!(id:%; "Couldn't send Model ID over message stream: {e:?}");
+            return;
+        }
+
+        let address_packet = MessageStreamPacket::new_address(address);
+        if let Err(e) = self.message_stream.send(&id, address_packet).await {
+            warn!(id:%; "Couldn't send Address over message stream: {e:?}");
+        }
+    }
+
+    async fn handle_fidl_request(&mut self, request: ServiceRequest) -> Result<(), Error> {
+        match request {
+            ServiceRequest::Pairing(client) => {
+                if self.pairing.inner_mut().map_or(true, |p| p.is_terminated()) {
+                    let mut pairing_manager = PairingManager::new(
+                        self.pairing_svc.clone(),
+                        self.access_svc.clone(),
+                        client,
+                        self.metrics.clone(),
+                    )?;
+                    let _ = pairing_manager.iattach(self.inspect_node.node(), "pairing_manager");
+                    self.pairing.set(pairing_manager);
+                } else {
+                    warn!("Pairing Delegate is already active, ignoring..");
+                }
+            }
+            ServiceRequest::EnableFastPair { watcher, responder } => {
+                match self.upstream.set(watcher) {
+                    Ok(()) => {
+                        let _ = responder.send(Ok(()));
+                        if let Some(discoverable) = self.host_watcher.pairing_mode() {
+                            self.advertise(discoverable).await?;
+                        }
+                        info!("Enabled Fast Pair");
+                        self.inspect_node.fast_pair_enabled.set(true);
+                    }
+                    Err(e) => {
+                        info!("Couldn't enable Fast Pair: {e:?}");
+                        let _ = responder.send(Err(zx::Status::ALREADY_BOUND.into_raw()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the Fast Pair Provider service to completion.
+    /// Terminates if an irrecoverable error is encountered, or all Fast Pair related resources
+    /// have been exhausted.
+    pub async fn run(mut self, mut requests: mpsc::Receiver<ServiceRequest>) -> Result<(), Error> {
+        loop {
+            let mut upstream_client_closed_fut =
+                pin!(self.upstream.on_upstream_client_closed().fuse());
+            select! {
+                // It's OK if the advertisement terminates for any reason. We use `select_next_some`
+                // to ignore cases where the stream is exhausted. It can always be set again if
+                // needed.
+                advertise_update = self.advertiser.select_next_some() => {
+                    debug!("Low energy event: {advertise_update:?}");
+                }
+                gatt_update = self.gatt.next() => {
+                    debug!("GATT event: {gatt_update:?}");
+                    // Unexpected termination of the GATT service is a fatal error.
+                    match gatt_update {
+                        Some(update) => self.handle_gatt_update(update),
+                        None => return Err(Error::internal("GATT Server unexpectedly terminated")),
+                    }
+                }
+                watcher_update = self.host_watcher.next() => {
+                    debug!("HostWatcher event: {watcher_update:?}");
+                    // Unexpected termination of the Host Watcher is a fatal error.
+                    match watcher_update {
+                        Some(Ok(update)) => self.handle_host_watcher_update(update).await?,
+                        Some(Err(e)) => warn!("Error in `sys.HostWatcher`: {e:?}. Ignoring update"),
+                        None => return Err(Error::internal("HostWatcher unexpectedly terminated")),
+                    }
+                }
+                pairing_update = self.pairing.next() => {
+                    debug!("Pairing event: {pairing_update:?}");
+                    match pairing_update {
+                        None => {
+                            // Either upstream `sys.Pairing` client or downstream host server
+                            // terminated the connection.
+                            self.pairing = Default::default();
+                        }
+                        Some(id) => {
+                            // Pairing completed for peer - notify the Fast Pair FIDL client,
+                            // the `sys.Pairing` FIDL client, and record to metrics.
+                            info!(id:%; "Fast Pair pairing completed");
+                            self.upstream.notify_pairing_complete(id);
+                            if let Some(pairing) = self.pairing.inner_mut() {
+                                pairing.notify_pairing_complete(id);
+                            }
+                        }
+                    }
+                }
+                service_request = requests.next() => {
+                    match service_request {
+                        None => return Err(Error::internal("FIDL service handler unexpectedly terminated")),
+                        Some(request) => self.handle_fidl_request(request).await?,
+                    }
+                }
+                message_stream_update = self.message_stream.select_next_some() => {
+                    // It's OK if the Message Stream terminates for any reason. `select_next_some`
+                    // will ignore the case where the stream is exhausted.
+                    let (id, channel) = message_stream_update;
+                    self.handle_message_stream_update(id, channel).await;
+                }
+                peer_update = self.peer_watcher.select_next_some() => {
+                    match peer_update {
+                        Ok((updated, removed)) => self.handle_peer_watcher_update(updated, removed),
+                        Err(e) => {
+                            // Without peer updates, bonded peers can't be tracked. Stop watching
+                            // and close all Message Stream connections.
+                            warn!("Error in `sys.Access/WatchPeers`: {e:?}");
+                            let _ = MaybeStream::take(&mut self.peer_watcher);
+                            self.bonded_peers.clear();
+                            self.message_stream.disconnect_all();
+                        }
+                    }
+                }
+                _ = upstream_client_closed_fut => {
+                    info!("Upstream client disabled Fast Pair");
+                    self.disable_fast_pair().await;
+                }
+                complete => {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use assert_matches::assert_matches;
+    use async_test_helpers::run_while;
+    use async_utils::PollExt;
+    use bt_channel_test_support::{Transport, create_test_channels};
+    use diagnostics_assertions::assert_data_tree;
+    use fidl::endpoints::{ControlHandle, Proxy, RequestStream, create_proxy_and_stream};
+    use fidl_fuchsia_bluetooth_bredr::{
+        ConnectionReceiver2ConnectedRequest, ConnectionReceiver2Proxy, DataElement,
+        ProfileAdvertiseResponder, ProfileRequestStream, ProtocolDescriptor, ProtocolIdentifier,
+    };
+    use fidl_fuchsia_bluetooth_gatt2::{
+        Handle, LocalServiceProxy, LocalServiceWriteValueRequest as WriteValueRequest,
+        ValueChangedParameters,
+    };
+    use fidl_fuchsia_bluetooth_le::{PeripheralMarker, PeripheralRequestStream};
+    use fidl_fuchsia_bluetooth_sys::{
+        AccessRequestStream, HostWatcherRequestStream, InputCapability, OutputCapability,
+        PairingDelegateMarker, Peer,
+    };
+    use fuchsia_async as fasync;
+    use fuchsia_bluetooth::types::{Address, Channel, HostId, example_host};
+    use fuchsia_inspect_derive::WithInspect;
+    use futures::SinkExt;
+    use std::task::Poll;
+    use test_case::test_case;
+
+    use crate::fidl_client::tests::MockUpstreamClient;
+    use crate::gatt_service::tests::setup_gatt_service;
+    use crate::gatt_service::{
+        ACCOUNT_KEY_CHARACTERISTIC_HANDLE, ADDITIONAL_DATA_CHARACTERISTIC_HANDLE,
+        KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE, PASSKEY_CHARACTERISTIC_HANDLE,
+    };
+    use crate::pairing::tests::MockPairing;
+    use crate::types::keys::tests::{encrypt_message, encrypt_message_include_public_key};
+    use crate::types::packets::tests::{
+        DEVICE_ACTION_PERSONALIZED_NAME_REQUEST, PASSKEY_REQUEST, key_based_pairing_request,
+        random_account_key,
+    };
+    use crate::types::tests::expect_keys_at_path;
+    use crate::types::{ModelId, keys};
+
+    async fn setup_provider() -> (
+        Provider,
+        PeripheralRequestStream,
+        LocalServiceProxy,
+        HostWatcherRequestStream,
+        MockPairing,
+        MockUpstreamClient,
+    ) {
+        let state = State { config: Config::example_config(), personalized_name: None };
+
+        let (peripheral_proxy, peripheral_server) = create_proxy_and_stream::<PeripheralMarker>();
+        let advertiser = LowEnergyAdvertiser::from_proxy(peripheral_proxy);
+
+        let (gatt, local_service_proxy) = setup_gatt_service().await;
+
+        let (watcher_client, watcher_server) = create_proxy_and_stream::<HostWatcherMarker>();
+        let host_watcher = HostWatcher::new(watcher_client);
+
+        let (pairing, mock_pairing) = MockPairing::new_with_manager().await;
+
+        // By default, enable Fast Pair.
+        let (mock_upstream, c) = MockUpstreamClient::new();
+        let upstream = FastPairConnectionManager::new_with_upstream(c);
+
+        let (profile, _profile_server) = create_proxy_and_stream::<ProfileMarker>();
+        let message_stream = MessageStream::new(profile);
+
+        let this = Provider {
+            state,
+            upstream,
+            account_keys: AccountKeyList::with_capacity_and_keys(10, vec![]),
+            advertiser,
+            gatt,
+            host_watcher,
+            pairing_svc: mock_pairing.pairing_svc.clone(),
+            access_svc: mock_pairing.access_svc.clone(),
+            peer_watcher: Provider::watch_peers(&mock_pairing.access_svc),
+            bonded_peers: HashSet::new(),
+            pairing: Some(pairing).into(),
+            message_stream,
+            inspect_node: ProviderInspect::default(),
+            metrics: MetricsLogger::default(),
+        };
+
+        (this, peripheral_server, local_service_proxy, watcher_server, mock_pairing, mock_upstream)
+    }
+
+    #[fuchsia::test]
+    async fn terminates_if_host_watcher_closes() {
+        let (provider, _peripheral, _gatt, host_watcher_stream, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        let (_sender, receiver) = mpsc::channel(0);
+        let provider_fut = pin!(provider.run(receiver));
+
+        // Upstream `bt-gap` can no longer service HostWatcher requests.
+        host_watcher_stream.control_handle().shutdown();
+        drop(host_watcher_stream);
+
+        let result = provider_fut.await;
+        assert_matches!(result, Err(Error::Internal(_)));
+    }
+
+    #[fuchsia::test]
+    async fn terminates_if_gatt_closes() {
+        let (provider, _peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        let (_sender, receiver) = mpsc::channel(0);
+        let provider_fut = pin!(provider.run(receiver));
+
+        // Upstream bt-host no longer can support advertising the GATT service.
+        drop(gatt);
+
+        let result = provider_fut.await;
+        assert_matches!(result, Err(Error::Internal(_)));
+    }
+
+    #[fuchsia::test]
+    async fn terminates_if_fidl_request_handler_closes() {
+        let (provider, _peripheral, _gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        let (sender, receiver) = mpsc::channel(0);
+        let provider_fut = pin!(provider.run(receiver));
+
+        drop(sender);
+        let result = provider_fut.await;
+        assert_matches!(result, Err(Error::Internal(_)));
+    }
+
+    #[fuchsia::test]
+    async fn advertisement_changes_upon_host_discoverable_change() {
+        let (provider, mut le_peripheral, _gatt, mut host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Expect the Provider server to watch active hosts.
+        let watch_request = host_watcher.select_next_some().await.expect("fidl request");
+        let watch_responder = watch_request.into_watch().expect("HostWatcher::Watch request");
+        // A new discoverable local Bluetooth host appears on the system.
+        let discoverable =
+            &[example_host(HostId(1), /* active= */ true, /* discoverable= */ true)];
+        let _ = watch_responder.send(discoverable).unwrap();
+
+        // Provider server should recognize this and attempt to advertise Model ID over LE.
+        let advertise_request = le_peripheral.select_next_some().await.expect("fidl request");
+        let (params, adv_client, responder) =
+            advertise_request.into_advertise().expect("advertise request");
+        let service_data = &params.data.unwrap().service_data.unwrap()[0].data;
+        let expected_data: [u8; 3] = ModelId::try_from(1).expect("valid ID").into();
+        assert_eq!(service_data, &expected_data.to_vec());
+
+        // Host becomes not discoverable.
+        let watch_request = host_watcher.select_next_some().await.expect("fidl request");
+        let watch_responder = watch_request.into_watch().expect("HostWatcher::Watch request");
+        let non_discoverable =
+            &[example_host(HostId(1), /* active= */ true, /* discoverable= */ false)];
+        let _ = watch_responder.send(non_discoverable).unwrap();
+
+        // Provider server should cancel the existing advertisement and attempt to advertise
+        // Account Keys.
+        // Simulate upstream server detecting this.
+        let adv_client = adv_client.into_proxy();
+        let _ = adv_client.on_closed().await;
+        let _ = responder.send(Ok(())).unwrap();
+
+        // Upstream LE server should receive the new LE advertisement. Since there are no Account
+        // Keys, the expected service data is minimal.
+        let advertise_request = le_peripheral.select_next_some().await.expect("fidl request");
+        let (params, adv_client, responder) =
+            advertise_request.into_advertise().expect("advertise request");
+        let service_data = &params.data.unwrap().service_data.unwrap()[0].data;
+        assert_eq!(service_data, &[0, 0]);
+
+        // No more active hosts.
+        let watch_request = host_watcher.select_next_some().await.expect("fidl request");
+        let watch_responder = watch_request.into_watch().expect("HostWatcher::Watch request");
+        let not_active =
+            &[example_host(HostId(1), /* active= */ false, /* discoverable= */ false)];
+        let _ = watch_responder.send(not_active).unwrap();
+
+        // Provider server should cancel the existing advertisement.
+        let adv_client = adv_client.into_proxy();
+        let _ = adv_client.on_closed().await;
+        let _ = responder.send(Ok(())).unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn le_advertisement_is_stopped_when_fast_pair_disabled() {
+        let (provider, mut le_peripheral, _gatt, mut host_watcher, _mock_pairing, mock_upstream) =
+            setup_provider().await;
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Expect the Provider server to watch active hosts.
+        let watch_request = host_watcher.select_next_some().await.expect("fidl request");
+        let watch_responder = watch_request.into_watch().expect("HostWatcher::Watch request");
+        // Set a local BT host that is discoverable.
+        let discoverable =
+            &[example_host(HostId(1), /* active= */ true, /* discoverable= */ true)];
+        let _ = watch_responder.send(discoverable).unwrap();
+        // Provider server should recognize this and attempt to advertise Model ID over LE.
+        let advertise_request = le_peripheral.select_next_some().await.expect("fidl request");
+        let (params, adv_client, _responder) =
+            advertise_request.into_advertise().expect("advertise request");
+        let service_data = &params.data.unwrap().service_data.unwrap()[0].data;
+        let expected_data: [u8; 3] = ModelId::try_from(1).expect("valid ID").into();
+        assert_eq!(service_data, &expected_data.to_vec());
+
+        // Advertisement should be active - e.g. not closed.
+        let advertisement = adv_client.into_proxy();
+        let advertisement_fut = advertisement.on_closed();
+        assert_matches!(advertisement_fut.now_or_never(), None);
+
+        // Upstream Fast Pair client disables the service - should no longer be advertising over LE.
+        drop(mock_upstream);
+        let advertisement_fut = advertisement.on_closed();
+        assert_matches!(advertisement_fut.await, Ok(_));
+    }
+
+    #[fuchsia::test]
+    async fn subsequent_enabling_of_fast_pair_is_rejected() {
+        let (provider, _le_peripheral, _gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        let (mut sender, _provider_server) = server_task(provider);
+
+        // By default (see `setup_provider`), there is an active upstream client that has enabled
+        // Fast Pair. A subsequent request to enable the service is an Error and should be handled
+        // gracefully by the Provider server.
+        let (request_fut, service_request, _mock_upstream1) =
+            MockUpstreamClient::make_enable_request().await;
+        let () = sender.send(service_request).await.expect("component main loop active");
+
+        // Should be rejected.
+        let result = request_fut.await.expect("fidl response");
+        assert_eq!(result, Err(zx::Status::ALREADY_BOUND.into_raw()));
+    }
+
+    #[fuchsia::test]
+    fn subsequent_enabling_when_previous_closed_is_ok() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (provider, mut le_peripheral, _gatt, mut host_watcher, _mock_pairing, _mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        let (mut sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Existing client disables the service.
+        drop(_mock_upstream);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Simulate an active host so that we can verify the LE advertisement gets set.
+        let watch_request_fut = host_watcher.select_next_some();
+        let mut watch_request_fut = pin!(watch_request_fut);
+        let watch_request = exec
+            .run_until_stalled(&mut watch_request_fut)
+            .expect("watch request")
+            .expect("request is OK");
+        let watch_responder = watch_request.into_watch().expect("HostWatcher::Watch request");
+        let discoverable =
+            &[example_host(HostId(1), /* active= */ true, /* discoverable= */ true)];
+        let _ = watch_responder.send(discoverable).unwrap();
+        // Even though there is an active Host, there should be no LE advertisement as Fast Pair is
+        // currently disabled.
+        let _ = exec
+            .run_until_stalled(&mut le_peripheral.select_next_some())
+            .expect_pending("no advertise request");
+
+        // A new client can request to enable the service.
+        let enable_request_fut = pin!(MockUpstreamClient::make_enable_request());
+        let (request_fut, service_request, _mock_upstream1) =
+            exec.run_singlethreaded(enable_request_fut);
+
+        let send_fut = sender.send(service_request);
+        let (send_result, server_fut) = run_while(&mut exec, server_fut, send_fut);
+        assert_matches!(send_result, Ok(_));
+
+        // Expect the FIDL `request_fut` to be successful.
+        let (request_result, _server_fut) = run_while(&mut exec, server_fut, request_fut);
+        assert_matches!(request_result, Ok(_));
+        // Expect the LE advertisement for the Fast Pair service.
+        let _advertise_request = exec
+            .run_until_stalled(&mut le_peripheral.select_next_some())
+            .expect("advertise request received")
+            .expect("request is OK");
+    }
+
+    #[fuchsia::test]
+    fn gatt_update_when_disabled_is_rejected() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        let (_sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Existing client disables the service.
+        drop(_mock_upstream);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // A Key-based pairing GATT request should be rejected.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        );
+        let ((), _server_fut) = run_while(&mut exec, server_fut, write_fut);
+    }
+
+    /// Builds the Task associated with a running Provider server.
+    /// Returns a sender for FIDL service requests and a Task representing the server.
+    fn server_task(provider: Provider) -> (mpsc::Sender<ServiceRequest>, fasync::Task<()>) {
+        let (sender, receiver) = mpsc::channel(0);
+        let provider_fut = provider.run(receiver);
+        let task = fasync::Task::local(async move {
+            let result = provider_fut.await;
+            panic!("Provider server unexpectedly finished with result: {:?}", result);
+        });
+        (sender, task)
+    }
+
+    const PEER_ID: PeerId = PeerId(123);
+
+    async fn gatt_write_results_in_expected_notification(
+        gatt: &LocalServiceProxy,
+        handle: Handle,
+        encrypted_buf: Vec<u8>,
+        expected_result: Result<(), gatt::Error>,
+        expect_item: bool,
+    ) {
+        let result = gatt
+            .write_value(&WriteValueRequest {
+                peer_id: Some(PEER_ID.into()),
+                handle: Some(handle),
+                offset: Some(0),
+                value: Some(encrypted_buf),
+                ..Default::default()
+            })
+            .await
+            .expect("valid FIDL request");
+        assert_eq!(result, expected_result);
+
+        let mut stream = gatt.take_event_stream();
+        if expect_item {
+            let ValueChangedParameters { peer_ids, handle: received_handle, .. } = stream
+                .select_next_some()
+                .await
+                .expect("valid event")
+                .into_on_notify_value()
+                .expect("notification");
+            assert_eq!(peer_ids, Some(vec![PEER_ID.into()]));
+            assert_eq!(received_handle, Some(handle));
+        } else {
+            assert_matches!(stream.next().now_or_never(), None);
+        }
+    }
+
+    /// This test is a large integration-style test that verifies the key-based pairing procedure.
+    #[fuchsia::test]
+    fn key_based_pairing_procedure() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (
+            mut provider,
+            _le_peripheral,
+            gatt,
+            _host_watcher,
+            mut mock_pairing,
+            mut mock_upstream,
+        ) = exec.run_singlethreaded(&mut setup_fut);
+
+        let key_file_path = provider.account_keys.path();
+        // To avoid a bunch of unnecessary boilerplate involving the `host_watcher`, set the active
+        // host with a known address.
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Before starting the pairing procedure, there should be no saved Account Keys.
+        expect_keys_at_path(key_file_path.clone(), vec![]);
+
+        // Initiating a Key-based pairing request should succeed. The buffer is encrypted by the key
+        // defined in the GFPS.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Ok(()),
+            /* expect_item= */ true,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+
+        // We expect Fast Pair to take ownership of the delegate - new SetPairingDelegate request.
+        let expect_fut = mock_pairing.expect_set_pairing_delegate();
+        let (_, mut server_fut) = run_while(&mut exec, server_fut, expect_fut);
+
+        // Peer requests to pair - drive the future associated with the request and the server to
+        // process it.
+        let pairing_fut = mock_pairing.make_pairing_request(PEER_ID, 0x123456);
+        let mut pairing_fut = pin!(pairing_fut);
+        let _ = exec.run_until_stalled(&mut pairing_fut).expect_pending("waiting for response");
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("main loop still active");
+        // The request shouldn't resolve yet as we are waiting for passkey verification.
+        let _ = exec.run_until_stalled(&mut pairing_fut).expect_pending("waiting for response");
+
+        // Expect the peer to then send the passkey over GATT.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            PASSKEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(&PASSKEY_REQUEST),
+            Ok(()),
+            /* expect_item= */ true,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+
+        // The Fast Pair pairing procedure is not complete but the PairingDelegate request has been
+        // responded to.
+        let (pairing_result, mut server_fut) = run_while(&mut exec, server_fut, pairing_fut);
+        assert_eq!(pairing_result.unwrap(), (true, 0x123456));
+
+        // Peer responds positively to successfully finish pairing.
+        let _ = mock_pairing
+            .downstream_delegate_client
+            .on_pairing_complete(&PEER_ID.into(), true)
+            .expect("valid FIDL request");
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("main loop still active");
+
+        // After pairing succeeds, the peer will request to write an Account Key.
+        let key = random_account_key();
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            ACCOUNT_KEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(key.as_bytes()),
+            Ok(()),
+            /* expect_item= */ false,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+        // Account Key should be saved to persistent storage.
+        expect_keys_at_path(key_file_path, vec![key]);
+
+        // The peer can optionally request to set a personalized name.
+        let new_name = "myfuchsia123".to_string();
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            ADDITIONAL_DATA_CHARACTERISTIC_HANDLE,
+            personalized_name_response(&keys::tests::example_aes_key(), new_name.clone()),
+            Ok(()),
+            /* expect_item= */ false,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+
+        // `flags` = notify name. The updated name should be returned.
+        let encrypted_buf = encrypt_message_include_public_key(&key_based_pairing_request(0x20));
+        let name_request_fut = make_personalized_name_request(&gatt, PeerId(999), encrypted_buf);
+        let (returned_name, _server_fut) = run_while(&mut exec, server_fut, name_request_fut);
+        assert_eq!(returned_name, new_name);
+
+        // Upstream client should be notified that Fast Pair pairing has successfully completed.
+        let pairing_complete_fut = mock_upstream.expect_on_pairing_complete(PEER_ID);
+        let mut pairing_complete_fut = pin!(pairing_complete_fut);
+        let () = exec.run_until_stalled(&mut pairing_complete_fut).expect("should resolve");
+        // `sys.Pairing` client should also be notified of completion.
+        let pairing_complete_fut = mock_pairing.expect_on_pairing_complete(PEER_ID);
+        let mut pairing_complete_fut = pin!(pairing_complete_fut);
+        let () = exec.run_until_stalled(&mut pairing_complete_fut).expect("should resolve");
+    }
+
+    #[fuchsia::test]
+    async fn data_characteristic_notified_after_kbp_request() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Initiating a key-based pairing request should succeed. `flags` = notify name
+        // We expect the standard KBP GATT notification as well as the additional data notification.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x20)),
+            Ok(()),
+            /* expect_item= */ true,
+        )
+        .await;
+
+        // Expect another GATT notification.
+        let mut gatt_stream = gatt.take_event_stream();
+        let ValueChangedParameters { handle, .. } = gatt_stream
+            .select_next_some()
+            .await
+            .expect("valid event")
+            .into_on_notify_value()
+            .expect("notification");
+        assert_eq!(handle, Some(ADDITIONAL_DATA_CHARACTERISTIC_HANDLE));
+    }
+
+    #[fuchsia::test]
+    async fn public_key_pairing_request_with_no_host() {
+        let (provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Initiating a valid key-based pairing request should succeed and be handled gracefully.
+        // Because there's no active host, we don't expect any subsequent GATT notification.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn public_key_pairing_request_with_ble_address_succeeds() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+
+        // Give the active host an additional random BLE address.
+        let mut example_host =
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true);
+        let ble_address = Address::Random([2, 3, 2, 3, 2, 3]);
+        example_host.addresses.as_mut().unwrap().push(ble_address.into());
+        provider.host_watcher.set_active_host(example_host.try_into().unwrap());
+        let (_sender, _provider_server) = server_task(provider);
+
+        // The provided Provider address is the known BLE address - the request should succeed.
+
+        // Bytes 2-7 correspond to the address (in BE).
+        let mut request_with_ble_address = key_based_pairing_request(0x00);
+        let mut address_bytes = ble_address.bytes().clone();
+        address_bytes.reverse();
+        request_with_ble_address[2..8].copy_from_slice(&address_bytes[..]);
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&request_with_ble_address),
+            Ok(()),
+            /* expect_item= */ true,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn public_key_pairing_request_with_invalid_provider_address_fails() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // The provided Provider address is incorrect - therefore the key based pairing request
+        // should be rejected.
+
+        // Bytes 2-7 correspond to the address.
+        // Test both initial request and retroactive request with invalid provider address.
+        for flags in [0x00, 0x10] {
+            let mut request_with_invalid_address = key_based_pairing_request(flags);
+            request_with_invalid_address[4] = 0xff;
+            gatt_write_results_in_expected_notification(
+                &gatt,
+                KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+                encrypt_message_include_public_key(&request_with_invalid_address),
+                Err(gatt::Error::WriteRequestRejected),
+                /* expect_item= */ false,
+            )
+            .await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn public_key_pairing_request_with_not_discoverable_host() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ false)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Initiating a key-based pairing request with public key should succeed and be handled
+        // gracefully. Because the local host is not discoverable, we don't expect a subsequent GATT
+        // notification.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn pairing_request_no_saved_keys() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ false)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Initiating a key-based pairing request should be handled gracefully. Pairing should not
+        // continue because the `encrypted_buf` doesn't contain the peer's public key and there are
+        // no locally saved Account Keys.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message(&key_based_pairing_request(0x00)),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn pairing_request_with_saved_key_notifies_gatt() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        // A active host that is not discoverable - expect to go through the subsequent pairing flow
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ false)
+                .try_into()
+                .unwrap(),
+        );
+        // Two keys - one key should work, other is random.
+        provider.account_keys = AccountKeyList::with_capacity_and_keys(
+            10,
+            vec![
+                AccountKey::new([2; 16]),
+                AccountKey::new(keys::tests::example_aes_key().as_bytes().clone()),
+            ],
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Initiating a key-based pairing request should be handled gracefully. Because there are no
+        // saved Account Keys, pairing should not continue.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message(&key_based_pairing_request(0x00)),
+            Ok(()),
+            /* expect_item= */ true,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn passkey_write_with_no_active_pairing_procedure() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ false)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // Initiating a passkey write request should be handled gracefully. Because there is no
+        // active pairing procedure (e.g a key-based pairing write was never received), pairing
+        // should not continue and the GATT request should result in Error.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            PASSKEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(&PASSKEY_REQUEST),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    fn passkey_write_with_no_pairing_manager_is_error() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (mut provider, _le_peripheral, gatt, _host_watcher, mut mock_pairing, _mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        // Set the active host with a known address.
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Key-based pairing begins.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Ok(()),
+            /* expect_item= */ true,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+
+        // We expect Fast Pair to take ownership of the delegate.
+        let expect_fut = mock_pairing.expect_set_pairing_delegate();
+        let (_, mut server_fut) = run_while(&mut exec, server_fut, expect_fut);
+
+        // Before the next passkey-related request comes through, the PairingManager disconnects.
+        mock_pairing.upstream_delegate_server.control_handle().shutdown();
+        drop(mock_pairing.upstream_delegate_server);
+        // Running the main loop should process this disconnection.
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("main loop still active");
+
+        // Because there is no PairingManager, a GATT passkey write request should be rejected.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            PASSKEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(&PASSKEY_REQUEST),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        );
+        let (_, _server_fut) = run_while(&mut exec, server_fut, write_fut);
+    }
+
+    // TODO(https://fxbug.dev/42053956): This test will be obsolete if the PairingManager is resilient to
+    // ordering of events.
+    #[fuchsia::test]
+    fn account_key_write_before_pairing_complete_is_error() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (mut provider, _le_peripheral, gatt, _host_watcher, mut mock_pairing, _mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        // To avoid a bunch of unnecessary boilerplate involving the `host_watcher`, set the active
+        // host with a known address.
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Initiating a Key-based pairing request should succeed. The buffer is encrypted by the key
+        // defined in the GFPS.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x00)),
+            Ok(()),
+            /* expect_item= */ true,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+
+        // We expect Fast Pair to take ownership of the delegate - new SetPairingDelegate request.
+        let expect_fut = mock_pairing.expect_set_pairing_delegate();
+        let (_, mut server_fut) = run_while(&mut exec, server_fut, expect_fut);
+
+        // Peer requests to pair - drive the future associated with the request and the server to
+        // process it.
+        let pairing_fut = mock_pairing.make_pairing_request(PEER_ID, 0x123456);
+        let mut pairing_fut = pin!(pairing_fut);
+        let _ = exec.run_until_stalled(&mut pairing_fut).expect_pending("waiting for response");
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("main loop still active");
+        let _ = exec.run_until_stalled(&mut pairing_fut).expect_pending("waiting for response");
+
+        // Expect the peer to then send the passkey over GATT.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            PASSKEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(&PASSKEY_REQUEST),
+            Ok(()),
+            /* expect_item= */ true,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+
+        // The Fast Pair pairing procedure is not complete but the PairingDelegate request has been
+        // responded to.
+        let (pairing_result, server_fut) = run_while(&mut exec, server_fut, pairing_fut);
+        assert_eq!(pairing_result.unwrap(), (true, 0x123456));
+
+        // The peer requests to write the Account Key before pairing is complete. This should be
+        // rejected.
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            ACCOUNT_KEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(random_account_key().as_bytes()),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        );
+        let (_, _server_fut) = run_while(&mut exec, server_fut, write_fut);
+    }
+
+    #[fuchsia::test]
+    fn retroactive_account_key_write_procedure() {
+        let mut exec = fasync::TestExecutor::new();
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (mut provider, _le_peripheral, gatt, _host_watcher, mock_pairing, _mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+
+        let key_file_path = provider.account_keys.path();
+        // To avoid a bunch of unnecessary boilerplate involving the `host_watcher`, set the active
+        // host with a known address.
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ false)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Before starting the pairing procedure, there should be no saved Account Keys.
+        expect_keys_at_path(key_file_path.clone(), vec![]);
+
+        // First, the Seeker completes traditional (non-Fast Pair) pairing over BR/EDR.
+        // Its BR/EDR address matches bytes 8..14 of `key_based_pairing_request(0x10)`.
+        let seeker_address = Address::Public([0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa]);
+        mock_pairing.complete_upstream_pairing(
+            PeerId(456),
+            seeker_address,
+            /* success= */ true,
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Initiating a Key-based pairing request should succeed even if the host is no longer
+        // discoverable after bonding. The buffer is encrypted by the key defined in the GFPS and
+        // contains flags indicating a retroactive write (0x10).
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x10)),
+            Ok(()),
+            /* expect_item= */ true,
+        );
+        let (_, server_fut) = run_while(&mut exec, server_fut, write_fut);
+
+        // After receiving the GATT notification, the peer will request to write an Account Key.
+        let key = random_account_key();
+        let write_fut = gatt_write_results_in_expected_notification(
+            &gatt,
+            ACCOUNT_KEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(key.as_bytes()),
+            Ok(()),
+            /* expect_item= */ false,
+        );
+        let (_, _server_fut) = run_while(&mut exec, server_fut, write_fut);
+        // Account Key should be saved to persistent storage.
+        expect_keys_at_path(key_file_path, vec![key]);
+    }
+
+    /// An unbonded peer that has not completed traditional non-Fast Pair pairing must not be able
+    /// to initiate a retroactive Account Key write.
+    #[fuchsia::test]
+    async fn retroactive_account_key_write_without_bond_is_rejected() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+
+        let key_file_path = provider.account_keys.path();
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // An unbonded peer attempts a retroactive write (flags = 0x10). It must be rejected.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&key_based_pairing_request(0x10)),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+
+        // A subsequent write to the Account Key characteristic must also be rejected and no key
+        // saved.
+        let key = random_account_key();
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            ACCOUNT_KEY_CHARACTERISTIC_HANDLE,
+            encrypt_message(key.as_bytes()),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+        expect_keys_at_path(key_file_path, vec![]);
+    }
+
+    /// Makes a key-based pairing request with the notify personalized name flag set.
+    /// Returns the name that was received on the additional data characteristic.
+    async fn make_personalized_name_request(
+        gatt: &LocalServiceProxy,
+        id: PeerId,
+        encrypted_buf: Vec<u8>,
+    ) -> String {
+        let () = gatt
+            .write_value(&WriteValueRequest {
+                peer_id: Some(id.into()),
+                handle: Some(KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE),
+                offset: Some(0),
+                value: Some(encrypted_buf),
+                ..Default::default()
+            })
+            .await
+            .expect("valid FIDL request")
+            .expect("GATT write is OK");
+
+        // We expect two notifications:
+        // 1) Key-based pairing characteristic acknowledging success
+        // 2) Additional data characteristic with the current local name.
+        let mut stream = gatt.take_event_stream();
+        let ValueChangedParameters { handle, .. } = stream
+            .select_next_some()
+            .await
+            .expect("valid event")
+            .into_on_notify_value()
+            .expect("notification");
+        assert_eq!(handle, Some(KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE));
+
+        let ValueChangedParameters { handle, value, .. } = stream
+            .select_next_some()
+            .await
+            .expect("valid event")
+            .into_on_notify_value()
+            .expect("notification");
+        assert_eq!(handle, Some(ADDITIONAL_DATA_CHARACTERISTIC_HANDLE));
+        let value = value.expect("encrypted notification");
+        decrypt_personalized_name_request(&keys::tests::example_aes_key(), value)
+            .expect("notification correctly formatted")
+    }
+
+    /// Tests the personalized name flow that can be initiated via the key-based pairing
+    /// characteristic. This flow bypasses the main pairing procedure.
+    #[fuchsia::test]
+    async fn personalized_name_write() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        // A personalized name write requires a saved Account Key. Save one that matches the test
+        // key so that `encrypt_message` produces a request authenticated with an Account Key.
+        provider.account_keys = AccountKeyList::with_capacity_and_keys(
+            10,
+            vec![AccountKey::new(keys::tests::example_aes_key().as_bytes().clone())],
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // First peer wants to know the personalized name. `flags` = notify name
+        let other_id = PeerId(1001);
+        let encrypted_buf = encrypt_message_include_public_key(&key_based_pairing_request(0x20));
+        let current_name = make_personalized_name_request(&gatt, other_id, encrypted_buf).await;
+        // Because the personalized name has not been set yet, we expect the returned name to be the
+        // default name associated with the local host - set in `example_host()`.
+        assert_eq!(current_name, "fuchsia123".to_string());
+
+        // A different peer with a saved Account Key wants to set the personalized name by making a
+        // Device Action request via the key-based pairing characteristic.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message(&DEVICE_ACTION_PERSONALIZED_NAME_REQUEST),
+            Ok(()),
+            /* expect_item= */ true,
+        )
+        .await;
+        // It then sets the name by writing to the additional data characteristic.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            ADDITIONAL_DATA_CHARACTERISTIC_HANDLE,
+            personalized_name_response(&keys::tests::example_aes_key(), "myfuchsia".to_string()),
+            Ok(()),
+            /* expect_item= */ false,
+        )
+        .await;
+
+        // Trying to get the name should return the updated name. `flags` = notify name.
+        let random_id = PeerId(999);
+        let encrypted_buf = encrypt_message_include_public_key(&key_based_pairing_request(0x20));
+        let current_name = make_personalized_name_request(&gatt, random_id, encrypted_buf).await;
+        // The returned name should be the personalized name set by the previous peer.
+        assert_eq!(current_name, "myfuchsia".to_string());
+    }
+
+    /// A Seeker that only authenticates via the Anti-Spoofing (public key) path and does not
+    /// possess an Account Key must not be able to set the personalized name.
+    #[fuchsia::test]
+    async fn personalized_name_write_with_anti_spoofing_key_is_rejected() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        // Discoverable host with no saved Account Keys.
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // The personalized name write request should be rejected since
+        // the Seeker is using an Anti-spoofing key.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message_include_public_key(&DEVICE_ACTION_PERSONALIZED_NAME_REQUEST),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+
+        // A subsequent write to the Additional Data characteristic should also fail as there is no
+        // authorized procedure in progress.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            ADDITIONAL_DATA_CHARACTERISTIC_HANDLE,
+            personalized_name_response(&keys::tests::example_aes_key(), "myfuchsia".to_string()),
+            Err(gatt::Error::UnlikelyError),
+            /* expect_item= */ false,
+        )
+        .await;
+    }
+
+    /// A Seeker with a valid Account Key must still provide the correct Provider address in a
+    /// personalized name write request.
+    #[fuchsia::test]
+    async fn personalized_name_write_with_invalid_provider_address_fails() {
+        let (mut provider, _le_peripheral, gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        provider.account_keys = AccountKeyList::with_capacity_and_keys(
+            10,
+            vec![AccountKey::new(keys::tests::example_aes_key().as_bytes().clone())],
+        );
+        let (_sender, _provider_server) = server_task(provider);
+
+        // The request is encrypted with the saved Account Key, but the Provider address (bytes
+        // 2-7) doesn't match the local host. The request should be rejected.
+        let mut request_with_invalid_address = DEVICE_ACTION_PERSONALIZED_NAME_REQUEST;
+        request_with_invalid_address[4] = 0xff;
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            KEY_BASED_PAIRING_CHARACTERISTIC_HANDLE,
+            encrypt_message(&request_with_invalid_address),
+            Err(gatt::Error::WriteRequestRejected),
+            /* expect_item= */ false,
+        )
+        .await;
+
+        // A subsequent write to the Additional Data characteristic should also fail as there is no
+        // authorized procedure in progress.
+        gatt_write_results_in_expected_notification(
+            &gatt,
+            ADDITIONAL_DATA_CHARACTERISTIC_HANDLE,
+            personalized_name_response(&keys::tests::example_aes_key(), "myfuchsia".to_string()),
+            Err(gatt::Error::UnlikelyError),
+            /* expect_item= */ false,
+        )
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn pairing_fidl_request_ignored_when_already_set() {
+        // By default, the created `provider` server will have an active PairingManager.
+        let (provider, _le_peripheral, _gatt, _host_watcher, _mock_pairing, _mock_upstream) =
+            setup_provider().await;
+        let (mut sender, _provider_server) = server_task(provider);
+
+        // Simulate a new FIDL client trying to set the Pairing Delegate.
+        let (delegate, mut delegate_server) = create_proxy_and_stream::<PairingDelegateMarker>();
+        let client =
+            PairingArgs { input: InputCapability::None, output: OutputCapability::None, delegate };
+        let _ = sender
+            .send(ServiceRequest::Pairing(client))
+            .await
+            .expect("provider server task is running");
+
+        // Because there is currently an active Pairing Delegate, the `Provider` server should
+        // reject the request - the upstream client `delegate_server` should terminate.
+        let result = delegate_server.next().await;
+        assert_matches!(result, None);
+    }
+
+    #[fuchsia::test]
+    fn pairing_fidl_request_is_accepted() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let setup_fut = setup_provider();
+        let mut setup_fut = pin!(setup_fut);
+        let (provider, _le_peripheral, _gatt, _host_watcher, mut mock_pairing, _mock_upstream) =
+            exec.run_singlethreaded(&mut setup_fut);
+        let (mut sender, receiver) = mpsc::channel(0);
+        let server_fut = provider.run(receiver);
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Shutting down and dropping the existing upstream delegate indicates client termination.
+        let (delegate, new_upstream_delegate_server) =
+            create_proxy_and_stream::<PairingDelegateMarker>();
+        let upstream_delegate_server = std::mem::replace(
+            &mut mock_pairing.upstream_delegate_server,
+            new_upstream_delegate_server,
+        );
+        upstream_delegate_server.control_handle().shutdown();
+        drop(upstream_delegate_server);
+        // Provider server should handle this without failing.
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Simulate the FIDL client trying to set the Pairing Delegate. This is OK now that there no
+        // longer is an active Pairing Delegate.
+        let client =
+            PairingArgs { input: InputCapability::None, output: OutputCapability::None, delegate };
+        let send_fut = pin!(sender.send(ServiceRequest::Pairing(client)));
+        let (send_result, server_fut) = run_while(&mut exec, server_fut, send_fut);
+        assert_matches!(send_result, Ok(_));
+
+        // We expect the downstream pairing handler to receive the SetPairingDelegate request that
+        // is made as a result of the aforementioned FIDL client request.
+        let expect_fut = pin!(mock_pairing.expect_set_pairing_delegate());
+        let ((), _server_fut) = run_while(&mut exec, server_fut, expect_fut);
+    }
+
+    /// Message Stream packets the Provider sends upon a Seeker connection: the Model ID (0x000001)
+    /// and the BLE address of the active host (public address 01:02:03:04:05:06).
+    const MODEL_ID_PACKET: [u8; 7] = [0x03, 0x01, 0x00, 0x03, 0x00, 0x00, 0x01];
+    const BLE_ADDRESS_PACKET: [u8; 10] =
+        [0x03, 0x02, 0x00, 0x06, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+
+    /// Simulates the upstream `bredr.Profile` server for the Provider's Message Stream.
+    struct MockMessageStream {
+        /// Used to deliver incoming RFCOMM connections to the Provider.
+        connection_receiver: ConnectionReceiver2Proxy,
+        /// Held to keep the RFCOMM advertisement active.
+        _advertise_responder: ProfileAdvertiseResponder,
+        _profile_server: ProfileRequestStream,
+    }
+
+    impl MockMessageStream {
+        /// Replaces the Message Stream of `provider` with one advertised over a test
+        /// `bredr.Profile` server.
+        async fn new(provider: &mut Provider) -> Self {
+            let (profile, mut profile_server) = create_proxy_and_stream::<ProfileMarker>();
+            provider.message_stream = MessageStream::new(profile);
+            let (request, responder) = profile_server
+                .select_next_some()
+                .await
+                .expect("FIDL request")
+                .into_advertise()
+                .expect("Advertise request");
+            Self {
+                connection_receiver: request
+                    .connection_receiver
+                    .expect("connection receiver")
+                    .into_proxy(),
+                _advertise_responder: responder,
+                _profile_server: profile_server,
+            }
+        }
+
+        /// Simulates an incoming RFCOMM connection from the remote peer `id`. Returns the remote
+        /// end of the channel.
+        fn connect(&self, id: PeerId) -> Channel {
+            let (local, remote) = create_test_channels(Transport::Socket);
+            let protocol = vec![
+                ProtocolDescriptor {
+                    protocol: Some(ProtocolIdentifier::L2Cap),
+                    params: Some(vec![]),
+                    ..Default::default()
+                },
+                ProtocolDescriptor {
+                    protocol: Some(ProtocolIdentifier::Rfcomm),
+                    params: Some(vec![DataElement::Uint8(1)]),
+                    ..Default::default()
+                },
+            ];
+            let _ = self
+                .connection_receiver
+                .connected(ConnectionReceiver2ConnectedRequest {
+                    peer_id: Some(id.into()),
+                    channel: Some(local.try_into().unwrap()),
+                    protocol: Some(protocol),
+                    ..Default::default()
+                })
+                .check()
+                .expect("FIDL request");
+            remote
+        }
+    }
+
+    /// Holds the test ends of the FIDL connections of a `Provider` under test.
+    struct MessageStreamHarness {
+        message_stream: MockMessageStream,
+        mock_pairing: MockPairing,
+        /// Dropping the upstream client disables Fast Pair.
+        mock_upstream: Option<MockUpstreamClient>,
+        _le_peripheral: PeripheralRequestStream,
+        _gatt: LocalServiceProxy,
+        _host_watcher: HostWatcherRequestStream,
+    }
+
+    /// Builds a `Provider` with Fast Pair enabled, an active host, and a test Message Stream.
+    fn setup_message_stream_provider(
+        exec: &mut fasync::TestExecutor,
+    ) -> (Provider, MessageStreamHarness) {
+        let (mut provider, le_peripheral, gatt, host_watcher, mock_pairing, mock_upstream) =
+            exec.run_singlethreaded(setup_provider());
+        provider.host_watcher.set_active_host(
+            example_host(HostId(1), /* active= */ true, /* discoverable= */ true)
+                .try_into()
+                .unwrap(),
+        );
+        let message_stream = exec.run_singlethreaded(MockMessageStream::new(&mut provider));
+        let harness = MessageStreamHarness {
+            message_stream,
+            mock_pairing,
+            mock_upstream: Some(mock_upstream),
+            _le_peripheral: le_peripheral,
+            _gatt: gatt,
+            _host_watcher: host_watcher,
+        };
+        (provider, harness)
+    }
+
+    fn peer(id: PeerId, bonded: bool) -> Peer {
+        Peer { id: Some(id.into()), bonded: Some(bonded), ..Default::default() }
+    }
+
+    /// Responds to the Provider's pending `sys.Access/WatchPeers` request, if there is one.
+    fn respond_to_watch_peers(
+        exec: &mut fasync::TestExecutor,
+        access_server: &mut AccessRequestStream,
+        updated: &[Peer],
+        removed: &[PeerId],
+    ) {
+        let removed: Vec<_> = removed.iter().map(|id| (*id).into()).collect();
+        if let Poll::Ready(Some(Ok(request))) = exec.run_until_stalled(&mut access_server.next()) {
+            let responder = request.into_watch_peers().expect("WatchPeers request");
+            responder.send(updated, &removed).expect("can respond to WatchPeers");
+        }
+    }
+
+    fn expect_model_id_and_address(exec: &mut fasync::TestExecutor, remote: &mut Channel) {
+        for expected in [&MODEL_ID_PACKET[..], &BLE_ADDRESS_PACKET[..]] {
+            match exec.run_until_stalled(&mut remote.next()) {
+                Poll::Ready(Some(Ok(data))) => assert_eq!(data, expected),
+                x => panic!("Expected Message Stream packet, got {x:?}"),
+            }
+        }
+    }
+
+    fn expect_closed_without_data(exec: &mut fasync::TestExecutor, remote: &mut Channel) {
+        match exec.run_until_stalled(&mut remote.next()) {
+            Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {}
+            x => panic!("Expected RFCOMM channel to be closed without data, got {x:?}"),
+        }
+    }
+
+    fn expect_open(exec: &mut fasync::TestExecutor, remote: &mut Channel) {
+        let result = exec.run_until_stalled(&mut remote.next());
+        assert!(result.is_pending(), "Expected RFCOMM channel to be open, got {result:?}");
+    }
+
+    #[fuchsia::test]
+    fn message_stream_bonded_peer_receives_model_id_and_address() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ true)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut remote);
+        expect_open(&mut exec, &mut remote);
+    }
+
+    #[fuchsia::test]
+    fn message_stream_rejects_unbonded_peer() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ false)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // The unbonded peer should not receive any data and its channel should be closed.
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote);
+    }
+
+    #[fuchsia::test]
+    fn message_stream_unbonded_peer_does_not_evict_bonded_peer() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        let bonded_id = PeerId(1);
+        let unbonded_id = PeerId(2);
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(bonded_id, /* bonded= */ true), peer(unbonded_id, /* bonded= */ false)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        let mut bonded_remote = harness.message_stream.connect(bonded_id);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut bonded_remote);
+
+        // A connection from an unbonded peer should be rejected without affecting the existing
+        // connection to the bonded peer.
+        let mut unbonded_remote = harness.message_stream.connect(unbonded_id);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut unbonded_remote);
+        expect_open(&mut exec, &mut bonded_remote);
+    }
+
+    #[fuchsia::test]
+    fn message_stream_rejected_while_fast_pair_disabled() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ true)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Upstream client disables Fast Pair.
+        drop(harness.mock_upstream.take());
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Even a bonded peer should be rejected while Fast Pair is disabled.
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote);
+    }
+
+    #[fuchsia::test]
+    fn message_stream_closed_when_fast_pair_disabled() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ true)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut remote);
+
+        // Upstream client disables Fast Pair - the existing connection should be closed.
+        drop(harness.mock_upstream.take());
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote);
+    }
+
+    #[test_case(/* removed= */ true ; "peer removed")]
+    #[test_case(/* removed= */ false ; "peer unbonded")]
+    #[fuchsia::test]
+    fn message_stream_closed_when_peer_no_longer_bonded(removed: bool) {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ true)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut remote);
+
+        // The bond is removed - the existing connection should be closed.
+        let (updated, removed) = if removed {
+            (vec![], vec![PEER_ID])
+        } else {
+            (vec![peer(PEER_ID, /* bonded= */ false)], vec![])
+        };
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &updated,
+            &removed,
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote);
+    }
+
+    #[fuchsia::test]
+    fn message_stream_unbonding_one_peer_keeps_other_peer_connected() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        let id1 = PeerId(1);
+        let id2 = PeerId(2);
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(id1, /* bonded= */ true), peer(id2, /* bonded= */ true)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        // Both bonded peers can be connected simultaneously.
+        let mut remote1 = harness.message_stream.connect(id1);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut remote1);
+        let mut remote2 = harness.message_stream.connect(id2);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut remote2);
+        expect_open(&mut exec, &mut remote1);
+
+        // The first peer is unbonded - only its connection should be closed.
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(id1, /* bonded= */ false)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote1);
+        expect_open(&mut exec, &mut remote2);
+    }
+
+    #[fuchsia::test]
+    fn message_stream_accepts_peer_after_it_bonds() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ false)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote);
+
+        // The peer bonds and reconnects - the new connection should be accepted.
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ true)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut remote);
+        expect_open(&mut exec, &mut remote);
+    }
+
+    #[fuchsia::test]
+    fn message_stream_closed_and_rejected_when_peer_watcher_fails() {
+        let mut exec = fasync::TestExecutor::new();
+        let (provider, mut harness) = setup_message_stream_provider(&mut exec);
+        let (_sender, receiver) = mpsc::channel(0);
+        let mut server_fut = pin!(provider.run(receiver));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        respond_to_watch_peers(
+            &mut exec,
+            &mut harness.mock_pairing.access_server,
+            &[peer(PEER_ID, /* bonded= */ true)],
+            &[],
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_model_id_and_address(&mut exec, &mut remote);
+
+        // The `sys.Access` server closes, so the pending WatchPeers request fails. The existing
+        // connection should be closed. The Provider should keep running without repeatedly
+        // polling the closed watcher, which would prevent the executor from stalling.
+        harness.mock_pairing.access_server.control_handle().shutdown();
+        let (_, unused_access_server) = create_proxy_and_stream::<AccessMarker>();
+        drop(std::mem::replace(&mut harness.mock_pairing.access_server, unused_access_server));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote);
+
+        // Bonded peers can no longer be tracked, so new connections should be rejected.
+        let mut remote = harness.message_stream.connect(PEER_ID);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("still active");
+        expect_closed_without_data(&mut exec, &mut remote);
+    }
+
+    #[fuchsia::test]
+    async fn provider_server_inspect_tree() {
+        let inspect = inspect::Inspector::default();
+        let provider_inspect =
+            ProviderInspect::default().with_inspect(inspect.root(), "provider").unwrap();
+
+        // Default tree
+        assert_data_tree!(inspect, root: {
+            provider: {
+                fast_pair_enabled: false,
+                active_host: false,
+                personalized_name: "",
+                personalized_name_set: false,
+                pairing_request_count: 0u64,
+            }
+        });
+
+        provider_inspect.fast_pair_enabled.set(true);
+        provider_inspect.active_host.set(true);
+        provider_inspect.set_personalized_name("foobar");
+        let _ = provider_inspect.pairing_request_count.add(1);
+
+        assert_data_tree!(inspect, root: {
+            provider: {
+                fast_pair_enabled: true,
+                active_host: true,
+                personalized_name: "foobar",
+                personalized_name_set: true,
+                pairing_request_count: 1u64,
+            }
+        });
+    }
+}

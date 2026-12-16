@@ -1,0 +1,56 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["fx"],
+    visibility = ["//tools/devshell/fx_cli:__pkg__"],
+)
+
+filegroup(
+    name = "devshell_test_files",
+    srcs = [
+        "fuchsia-vendored-python3.14",
+        "fx",
+        "fx-env.sh",
+        "fx-help.awk",
+        "fx-reentry",
+        "hermetic-env",
+    ],
+    visibility = ["//tools/devshell:__pkg__"],
+)
+
+exports_files(
+    [
+        "third_party/d3_v3/LICENSE",
+        "third_party/d3_v3/d3.js",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
+exports_files(
+    [
+        "clang/stack_size_estimator/call_graph.py",
+        "clang/stack_size_estimator/graph.py",
+        "clang/stack_size_estimator/stack_estimator.py",
+    ],
+    visibility = ["//scripts/clang/tests/stack_size_estimator:__pkg__"],
+)
+
+exports_files(
+    ["debug/zxdb_cli/schema.json"],
+    visibility = ["//scripts/debug/zxdb_cli/shared:__pkg__"],
+)
+
+host_py_test(
+    name = "build_id_conv_test",
+    srcs = [
+        "build_id_conv.py",
+        "build_id_conv_test.py",
+    ],
+    imports = ["."],
+)

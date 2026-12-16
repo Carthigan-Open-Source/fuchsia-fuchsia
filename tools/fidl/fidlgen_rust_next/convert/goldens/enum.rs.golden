@@ -1,0 +1,260 @@
+#![allow(non_snake_case)]
+
+use fidl_next_test_enum as _;
+use fidl_test_enum as _;
+
+pub fn my_empty_flexible_enum_from_rust_next(
+    value: fidl_next_test_enum::MyEmptyFlexibleEnum,
+) -> fidl_test_enum::MyEmptyFlexibleEnum {
+    match value {
+        fidl_next_test_enum::MyEmptyFlexibleEnum::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_enum::MyEmptyFlexibleEnum::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn my_empty_flexible_enum_into_rust_next(
+    value: fidl_test_enum::MyEmptyFlexibleEnum,
+) -> fidl_next_test_enum::MyEmptyFlexibleEnum {
+    match value {
+        fidl_test_enum::MyEmptyFlexibleEnum::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_enum::MyEmptyFlexibleEnum::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn my_flexible_enum_from_rust_next(
+    value: fidl_next_test_enum::MyFlexibleEnum,
+) -> fidl_test_enum::MyFlexibleEnum {
+    match value {
+        fidl_next_test_enum::MyFlexibleEnum::Foo => fidl_test_enum::MyFlexibleEnum::Foo,
+
+        fidl_next_test_enum::MyFlexibleEnum::Bar => fidl_test_enum::MyFlexibleEnum::Bar,
+
+        fidl_next_test_enum::MyFlexibleEnum::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_enum::MyFlexibleEnum::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn my_flexible_enum_into_rust_next(
+    value: fidl_test_enum::MyFlexibleEnum,
+) -> fidl_next_test_enum::MyFlexibleEnum {
+    match value {
+        fidl_test_enum::MyFlexibleEnum::Foo => fidl_next_test_enum::MyFlexibleEnum::Foo,
+
+        fidl_test_enum::MyFlexibleEnum::Bar => fidl_next_test_enum::MyFlexibleEnum::Bar,
+
+        fidl_test_enum::MyFlexibleEnum::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_enum::MyFlexibleEnum::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn my_flexible_enum_with_custom_unknown_from_rust_next(
+    value: fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown,
+) -> fidl_test_enum::MyFlexibleEnumWithCustomUnknown {
+    match value {
+        fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::Foo => {
+            fidl_test_enum::MyFlexibleEnumWithCustomUnknown::Foo
+        }
+
+        fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::Bar => {
+            fidl_test_enum::MyFlexibleEnumWithCustomUnknown::Bar
+        }
+
+        fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::CustomUnknown => {
+            fidl_test_enum::MyFlexibleEnumWithCustomUnknown::CustomUnknown
+        }
+
+        fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_enum::MyFlexibleEnumWithCustomUnknown::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn my_flexible_enum_with_custom_unknown_into_rust_next(
+    value: fidl_test_enum::MyFlexibleEnumWithCustomUnknown,
+) -> fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown {
+    match value {
+        fidl_test_enum::MyFlexibleEnumWithCustomUnknown::Foo => {
+            fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::Foo
+        }
+
+        fidl_test_enum::MyFlexibleEnumWithCustomUnknown::Bar => {
+            fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::Bar
+        }
+
+        fidl_test_enum::MyFlexibleEnumWithCustomUnknown::CustomUnknown => {
+            fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::CustomUnknown
+        }
+
+        fidl_test_enum::MyFlexibleEnumWithCustomUnknown::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_enum::MyFlexibleEnumWithCustomUnknown::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn my_flexible_int16_enum_from_rust_next(
+    value: fidl_next_test_enum::MyFlexibleInt16Enum,
+) -> fidl_test_enum::MyFlexibleInt16Enum {
+    match value {
+        fidl_next_test_enum::MyFlexibleInt16Enum::Neg => fidl_test_enum::MyFlexibleInt16Enum::Neg,
+
+        fidl_next_test_enum::MyFlexibleInt16Enum::Zero => fidl_test_enum::MyFlexibleInt16Enum::Zero,
+
+        fidl_next_test_enum::MyFlexibleInt16Enum::Pos => fidl_test_enum::MyFlexibleInt16Enum::Pos,
+
+        fidl_next_test_enum::MyFlexibleInt16Enum::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_enum::MyFlexibleInt16Enum::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn my_flexible_int16_enum_into_rust_next(
+    value: fidl_test_enum::MyFlexibleInt16Enum,
+) -> fidl_next_test_enum::MyFlexibleInt16Enum {
+    match value {
+        fidl_test_enum::MyFlexibleInt16Enum::Neg => fidl_next_test_enum::MyFlexibleInt16Enum::Neg,
+
+        fidl_test_enum::MyFlexibleInt16Enum::Zero => fidl_next_test_enum::MyFlexibleInt16Enum::Zero,
+
+        fidl_test_enum::MyFlexibleInt16Enum::Pos => fidl_next_test_enum::MyFlexibleInt16Enum::Pos,
+
+        fidl_test_enum::MyFlexibleInt16Enum::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_enum::MyFlexibleInt16Enum::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn my_flexible_uint16_enum_from_rust_next(
+    value: fidl_next_test_enum::MyFlexibleUint16Enum,
+) -> fidl_test_enum::MyFlexibleUint16Enum {
+    match value {
+        fidl_next_test_enum::MyFlexibleUint16Enum::Low => fidl_test_enum::MyFlexibleUint16Enum::Low,
+
+        fidl_next_test_enum::MyFlexibleUint16Enum::High => {
+            fidl_test_enum::MyFlexibleUint16Enum::High
+        }
+
+        fidl_next_test_enum::MyFlexibleUint16Enum::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_enum::MyFlexibleUint16Enum::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn my_flexible_uint16_enum_into_rust_next(
+    value: fidl_test_enum::MyFlexibleUint16Enum,
+) -> fidl_next_test_enum::MyFlexibleUint16Enum {
+    match value {
+        fidl_test_enum::MyFlexibleUint16Enum::Low => fidl_next_test_enum::MyFlexibleUint16Enum::Low,
+
+        fidl_test_enum::MyFlexibleUint16Enum::High => {
+            fidl_next_test_enum::MyFlexibleUint16Enum::High
+        }
+
+        fidl_test_enum::MyFlexibleUint16Enum::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_enum::MyFlexibleUint16Enum::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn my_strict_enum_from_rust_next(
+    value: fidl_next_test_enum::MyStrictEnum,
+) -> fidl_test_enum::MyStrictEnum {
+    match value {
+        fidl_next_test_enum::MyStrictEnum::Foo => fidl_test_enum::MyStrictEnum::Foo,
+
+        fidl_next_test_enum::MyStrictEnum::Bar => fidl_test_enum::MyStrictEnum::Bar,
+    }
+}
+
+pub fn my_strict_enum_into_rust_next(
+    value: fidl_test_enum::MyStrictEnum,
+) -> fidl_next_test_enum::MyStrictEnum {
+    match value {
+        fidl_test_enum::MyStrictEnum::Foo => fidl_next_test_enum::MyStrictEnum::Foo,
+
+        fidl_test_enum::MyStrictEnum::Bar => fidl_next_test_enum::MyStrictEnum::Bar,
+    }
+}
+
+pub fn my_strict_int64_enum_from_rust_next(
+    value: fidl_next_test_enum::MyStrictInt64Enum,
+) -> fidl_test_enum::MyStrictInt64Enum {
+    match value {
+        fidl_next_test_enum::MyStrictInt64Enum::MinVal => fidl_test_enum::MyStrictInt64Enum::MinVal,
+
+        fidl_next_test_enum::MyStrictInt64Enum::MaxVal => fidl_test_enum::MyStrictInt64Enum::MaxVal,
+    }
+}
+
+pub fn my_strict_int64_enum_into_rust_next(
+    value: fidl_test_enum::MyStrictInt64Enum,
+) -> fidl_next_test_enum::MyStrictInt64Enum {
+    match value {
+        fidl_test_enum::MyStrictInt64Enum::MinVal => fidl_next_test_enum::MyStrictInt64Enum::MinVal,
+
+        fidl_test_enum::MyStrictInt64Enum::MaxVal => fidl_next_test_enum::MyStrictInt64Enum::MaxVal,
+    }
+}
+
+pub fn my_strict_int8_enum_from_rust_next(
+    value: fidl_next_test_enum::MyStrictInt8Enum,
+) -> fidl_test_enum::MyStrictInt8Enum {
+    match value {
+        fidl_next_test_enum::MyStrictInt8Enum::Neg => fidl_test_enum::MyStrictInt8Enum::Neg,
+
+        fidl_next_test_enum::MyStrictInt8Enum::Pos => fidl_test_enum::MyStrictInt8Enum::Pos,
+    }
+}
+
+pub fn my_strict_int8_enum_into_rust_next(
+    value: fidl_test_enum::MyStrictInt8Enum,
+) -> fidl_next_test_enum::MyStrictInt8Enum {
+    match value {
+        fidl_test_enum::MyStrictInt8Enum::Neg => fidl_next_test_enum::MyStrictInt8Enum::Neg,
+
+        fidl_test_enum::MyStrictInt8Enum::Pos => fidl_next_test_enum::MyStrictInt8Enum::Pos,
+    }
+}
+
+pub fn my_strict_uint64_enum_from_rust_next(
+    value: fidl_next_test_enum::MyStrictUint64Enum,
+) -> fidl_test_enum::MyStrictUint64Enum {
+    match value {
+        fidl_next_test_enum::MyStrictUint64Enum::Small => fidl_test_enum::MyStrictUint64Enum::Small,
+
+        fidl_next_test_enum::MyStrictUint64Enum::Large => fidl_test_enum::MyStrictUint64Enum::Large,
+    }
+}
+
+pub fn my_strict_uint64_enum_into_rust_next(
+    value: fidl_test_enum::MyStrictUint64Enum,
+) -> fidl_next_test_enum::MyStrictUint64Enum {
+    match value {
+        fidl_test_enum::MyStrictUint64Enum::Small => fidl_next_test_enum::MyStrictUint64Enum::Small,
+
+        fidl_test_enum::MyStrictUint64Enum::Large => fidl_next_test_enum::MyStrictUint64Enum::Large,
+    }
+}
+
+pub fn my_strict_uint8_enum_from_rust_next(
+    value: fidl_next_test_enum::MyStrictUint8Enum,
+) -> fidl_test_enum::MyStrictUint8Enum {
+    match value {
+        fidl_next_test_enum::MyStrictUint8Enum::Zero => fidl_test_enum::MyStrictUint8Enum::Zero,
+
+        fidl_next_test_enum::MyStrictUint8Enum::MaxVal => fidl_test_enum::MyStrictUint8Enum::MaxVal,
+    }
+}
+
+pub fn my_strict_uint8_enum_into_rust_next(
+    value: fidl_test_enum::MyStrictUint8Enum,
+) -> fidl_next_test_enum::MyStrictUint8Enum {
+    match value {
+        fidl_test_enum::MyStrictUint8Enum::Zero => fidl_next_test_enum::MyStrictUint8Enum::Zero,
+
+        fidl_test_enum::MyStrictUint8Enum::MaxVal => fidl_next_test_enum::MyStrictUint8Enum::MaxVal,
+    }
+}

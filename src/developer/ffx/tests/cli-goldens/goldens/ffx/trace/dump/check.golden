@@ -1,0 +1,52 @@
+{
+  "name": "check",
+  "description": "Report trace data that is lost or that trace_processor can't see",
+  "examples": [
+    "ffx trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm",
+    "ffx --machine json trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm"
+  ],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    },
+    {
+      "kind": {
+        "Option": {
+          "arg_name": "expect-providers"
+        }
+      },
+      "optionality": "optional",
+      "long": "--expect-providers",
+      "short": null,
+      "description": "comma-separated provider names that must be present.",
+      "hidden": false
+    }
+  ],
+  "notes": [
+    "The trace may be a .fxt file, a zstd- or gzip-compressed one, or - for stdin. Put - after `--` (`ffx trace dump check -- -`), since a bare - reads as an option. The report is Markdown, or JSON with `ffx --machine json`."
+  ],
+  "commands": [],
+  "positionals": [
+    {
+      "name": "trace",
+      "description": "trace file to check, or - to read stdin.",
+      "optionality": "required",
+      "hidden": false
+    }
+  ],
+  "error_codes": [
+    {
+      "code": 0,
+      "description": "the trace is CLEAN"
+    },
+    {
+      "code": 1,
+      "description": "the trace is TRUNCATED or UNUSABLE (including when it can't be read)"
+    }
+  ]
+}

@@ -1,0 +1,2657 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for the platform Bazel package and device test rules."""
+
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load("@fuchsia_rules_common//packages:resources.bzl", "resource")
+load("@rules_cc//cc:defs.bzl", "cc_import")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
+load(
+    "//build/bazel/rules/components:cml_shard.bzl",
+    "cml_shard",
+)
+load(
+    "//build/bazel/rules/components:expect_includes.bzl",
+    "expect_includes",
+)
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_compiled_manifest",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_dylib", "rustc_library", "rustc_test")
+load(
+    "//build/bazel/rules/testing:defs.bzl",
+    "analysis_failure_test",
+    "verify_fx_bootfs_test_info",
+    "verify_fx_test_environments",
+    "verify_fx_test_realms",
+    "verify_fx_test_unstripped_binaries",
+    "verify_runner_shard",
+)
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_test_environment.bzl",
+    "fx_test_environment",
+    "fx_test_environment_variant",
+)
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//build/testing/environments:device_types.bzl", "device_types")
+load(
+    ":disable_instrumentation_test.bzl",
+    "mixed_instrumentation_package_asan_test",
+    "mixed_instrumentation_package_default_test",
+    "uninstrumented_binary_runtime_info_features_test",
+    "uninstrumented_binary_runtime_info_test",
+    "uninstrumented_packaged_binary_test",
+)
+load(":fx_bootfs_files_package_test.bzl", "verify_bootfs_files_package")
+load(
+    ":fx_test_validation_tests.bzl",
+    "fx_bootfs_test_validation_tests",
+    "fx_test_validation_tests",
+)
+load(":gn_visibility_test.bzl", "gn_visibility_test")
+load(
+    ":package_validation_tests.bzl",
+    "expect_elf_failure_inputs_test",
+    "expect_package_validation_failure",
+    "package_validations_test",
+)
+load(
+    ":rules.bzl",
+    "verify_fx_package_resources",
+    "verify_fx_package_subpackages",
+    "verify_fx_test_subpackage_files",
+    "verify_names_in_fx_package",
+    "verify_target_compatible_with",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Most fx_test() and fx_unittest_package() targets in this package are tagged
+# "manual": they only exist for the analysis tests here, which reference them
+# directly, and several declare fake or scarce test environments that no
+# builder should spend a shard on.
+
+fx_cc_binary(
+    name = "example_test_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+)
+
+fx_packaged_binary(
+    name = "example_test_packaged_bin",
+    testonly = True,
+    binary = ":example_test_bin",
+    binary_name = "example_test",
+)
+
+fx_component_manifest(
+    name = "example_test_manifest",
+    testonly = True,
+    component_name = "example_test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/example_test.cml",
+)
+
+fx_test_component(
+    name = "example_test_component",
+    compiled_manifest = ":example_test_manifest",
+    visibility = ["//build/bazel/rules/packages/tests/other_dir:__pkg__"],
+    deps = [
+        ":example_test_packaged_bin",
+    ],
+)
+
+fx_component_manifest(
+    name = "example_helper_manifest",
+    component_name = "example_helper",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component(
+    name = "example_helper_component",
+    compiled_manifest = ":example_helper_manifest",
+)
+
+fx_package(
+    name = "example_test_package",
+    package_name = "fx-test-package-example",
+    components = [
+        ":example_helper_component",
+    ],
+    test_components = [
+        ":example_test_component",
+    ],
+)
+
+# Tests `fx_test()` and `fx_package(test_components = ...)`. This is a real
+# test that can be run with `fx test fx-test-package-example`, provided it is
+# exported to the GN build with a `bazel_test_suite()` target.
+fx_test(
+    name = "example_test",
+    package = ":example_test_package",
+)
+
+# Each `verify_fx_test_environments()` target below is an analysis-time
+# assertion on the `FuchsiaTestInfo` provider of the `fx_test()` it points at:
+# building it fails if the test's `environments` or `build_only` don't match
+# the expected values. They have no outputs and only need to be built (via
+# `build_only_tests`) to take effect. This guards how `fx_test()` collects
+# environments from its `environments` targets; it does not check what the
+# tests.json cquery extracts from the provider, which is covered by
+# `FuchsiaTestInfoCqueryTest` in //build/bazel/scripts/bazel_tests_utils_test.py.
+verify_fx_test_environments(
+    name = "verify_example_test_default_environments",
+    testonly = True,
+    expected_environments = [],
+    test = ":example_test",
+)
+
+# Each `fx_test()` needs its own `fx_package()`, so the `fx_test()`
+# targets below that check how `fx_test()` attributes are handled each
+# wrap a package of `:example_test_component`.
+fx_package(
+    name = "example_test_with_environments_package",
+    test_components = [":example_test_component"],
+)
+
+fx_test(
+    name = "example_test_with_environments",
+    environments = [
+        "//build/testing/environments:aemu_env",
+        "//build/testing/environments:nuc11_env",
+        "//build/testing/environments:sherlock_env",
+    ],
+    package = ":example_test_with_environments_package",
+    tags = ["manual"],
+)
+
+verify_fx_test_environments(
+    name = "verify_example_test_with_environments",
+    testonly = True,
+    expected_environments = [
+        {"dimensions": {"device_type": device_types.aemu}},
+        {"dimensions": {"device_type": device_types.nuc11}},
+        {"dimensions": {"device_type": device_types.sherlock}},
+    ],
+    test = ":example_test_with_environments",
+)
+
+fx_test_environment(
+    name = "example_custom_env",
+    dimensions = {"device_type": device_types.qemu},
+    emulator = {
+        "device": "x64-emu-min",
+        "name": "example",
+    },
+    env_tags = ["example-tag"],
+    netboot = True,
+    service_account = "example@fuchsia.iam.gserviceaccount.com",
+)
+
+# An environment identical to `example_custom_env`, to check that `fx_test()`
+# dedupes it.
+fx_test_environment(
+    name = "example_custom_copy_env",
+    dimensions = {"device_type": device_types.qemu},
+    emulator = {
+        "device": "x64-emu-min",
+        "name": "example",
+    },
+    env_tags = ["example-tag"],
+    netboot = True,
+    service_account = "example@fuchsia.iam.gserviceaccount.com",
+)
+
+fx_test_environment(
+    name = "example_tagged_env",
+    dimensions = {"device_type": device_types.vim3},
+    env_tags = ["example-tag"],
+)
+
+# Variant tags are appended to the base's tags, without duplicates.
+fx_test_environment_variant(
+    name = "example_tagged_variant_env",
+    base = ":example_tagged_env",
+    env_tags = [
+        "example-tag",
+        "other-tag",
+    ],
+    service_account = "variant@fuchsia.iam.gserviceaccount.com",
+)
+
+fx_package(
+    name = "example_test_with_custom_environments_package",
+    test_components = [":example_test_component"],
+)
+
+fx_test(
+    name = "example_test_with_custom_environments",
+    environments = [
+        ":example_custom_env",
+        ":example_tagged_variant_env",
+        ":example_custom_copy_env",
+    ],
+    package = ":example_test_with_custom_environments_package",
+    tags = ["manual"],
+)
+
+verify_fx_test_environments(
+    name = "verify_example_test_with_custom_environments",
+    testonly = True,
+    expected_environments = [
+        {
+            "dimensions": {"device_type": device_types.qemu},
+            "emulator": {
+                "device": "x64-emu-min",
+                "name": "example",
+            },
+            "netboot": True,
+            "service_account": "example@fuchsia.iam.gserviceaccount.com",
+            "tags": ["example-tag"],
+        },
+        {
+            "dimensions": {"device_type": device_types.vim3},
+            "service_account": "variant@fuchsia.iam.gserviceaccount.com",
+            "tags": [
+                "example-tag",
+                "other-tag",
+            ],
+        },
+    ],
+    test = ":example_test_with_custom_environments",
+)
+
+# `allow_internet` is emitted in the emulator config.
+fx_test_environment(
+    name = "example_internet_env",
+    allow_internet = True,
+    dimensions = {"device_type": device_types.aemu},
+    emulator = {"name": "internet"},
+)
+
+fx_package(
+    name = "example_test_with_internet_environment_package",
+    test_components = [":example_test_component"],
+)
+
+fx_test(
+    name = "example_test_with_internet_environment",
+    environments = [":example_internet_env"],
+    package = ":example_test_with_internet_environment_package",
+    tags = ["manual"],
+)
+
+verify_fx_test_environments(
+    name = "verify_example_test_with_internet_environment",
+    testonly = True,
+    expected_environments = [
+        {
+            "dimensions": {"device_type": device_types.aemu},
+            "emulator": {
+                "allow_internet": True,
+                "name": "internet",
+            },
+        },
+    ],
+    test = ":example_test_with_internet_environment",
+)
+
+# Environments are labels, so they can be chosen with `select()`.
+fx_package(
+    name = "example_test_with_selected_environments_package",
+    test_components = [":example_test_component"],
+)
+
+fx_test(
+    name = "example_test_with_selected_environments",
+    environments = select({
+        "//conditions:default": ["//build/testing/environments:vim3_env"],
+    }),
+    package = ":example_test_with_selected_environments_package",
+    tags = ["manual"],
+)
+
+verify_fx_test_environments(
+    name = "verify_example_test_with_selected_environments",
+    testonly = True,
+    expected_environments = [{"dimensions": {"device_type": device_types.vim3}}],
+    test = ":example_test_with_selected_environments",
+)
+
+fx_package(
+    name = "example_build_only_test_package",
+    test_components = [":example_test_component"],
+)
+
+fx_test(
+    name = "example_build_only_test",
+    build_only = True,
+    package = ":example_build_only_test_package",
+    tags = ["manual"],
+)
+
+verify_fx_test_environments(
+    name = "verify_example_build_only_test",
+    testonly = True,
+    expected_build_only = True,
+    expected_environments = [],
+    test = ":example_build_only_test",
+)
+
+verify_fx_test_realms(
+    name = "verify_example_test_default_realm",
+    testonly = True,
+    expected_realms = {"example_test": ""},
+    test = ":example_test",
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_test_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_test",
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_multi_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_second_test_bin",
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_multi_unittest_package",
+)
+
+fx_packaged_binary(
+    name = "example_second_test_packaged_bin",
+    testonly = True,
+    binary = ":example_second_test_bin",
+    binary_name = "example_second_test",
+)
+
+fx_component(
+    name = "example_subpackage_component",
+    testonly = True,
+    compiled_manifest = ":example_helper_manifest",
+    deps = [
+        ":example_second_test_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "example_leaf_subpackage",
+    package_name = "fx-leaf-subpackage-example",
+    testonly = True,
+    components = [
+        ":example_subpackage_component",
+    ],
+)
+
+fx_package(
+    name = "example_subpackage",
+    package_name = "fx-subpackage-example",
+    testonly = True,
+    components = [
+        ":example_helper_component",
+    ],
+    subpackages = [
+        ":example_leaf_subpackage",
+    ],
+)
+
+fx_package(
+    name = "example_test_package_with_subpackage",
+    package_name = "fx-test-package-with-subpackage-example",
+    subpackages = [
+        ":example_subpackage",
+    ],
+    test_components = [
+        ":example_test_component",
+    ],
+)
+
+fx_test(
+    name = "example_test_with_subpackage",
+    package = ":example_test_package_with_subpackage",
+    tags = ["manual"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_test_with_subpackage_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_second_test_bin",
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_test_with_subpackage",
+)
+
+verify_fx_test_subpackage_files(
+    name = "verify_example_test_with_subpackage_files",
+    testonly = True,
+    package = ":example_test_package_with_subpackage",
+    subpackages = [
+        ":example_subpackage",
+        ":example_leaf_subpackage",
+    ],
+    test = ":example_test_with_subpackage",
+)
+
+# Tests `fx_package(renamed_subpackages = ...)` combining unrenamed and renamed
+# subpackages (including renaming the same subpackage target under two names).
+fx_package(
+    name = "example_test_package_with_renamed_subpackages",
+    package_name = "fx-test-package-with-renamed-subpackages-example",
+    renamed_subpackages = {
+        "renamed_subpackage_a": ":example_subpackage",
+        "renamed_subpackage_b": ":example_subpackage",
+    },
+    subpackages = [
+        ":example_leaf_subpackage",
+    ],
+    test_components = [
+        ":example_test_component",
+    ],
+)
+
+fx_test(
+    name = "example_test_with_renamed_subpackages",
+    package = ":example_test_package_with_renamed_subpackages",
+    tags = ["manual"],
+)
+
+verify_fx_package_subpackages(
+    name = "verify_example_test_with_renamed_subpackages_manifest",
+    testonly = True,
+    expected_subpackage_names = [
+        "fx-leaf-subpackage-example",
+        "renamed_subpackage_a",
+        "renamed_subpackage_b",
+    ],
+    package = ":example_test_package_with_renamed_subpackages",
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_test_with_renamed_subpackages_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_second_test_bin",
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_test_with_renamed_subpackages",
+)
+
+verify_fx_test_subpackage_files(
+    name = "verify_example_test_with_renamed_subpackages_files",
+    testonly = True,
+    package = ":example_test_package_with_renamed_subpackages",
+    subpackages = [
+        ":example_subpackage",
+        ":example_leaf_subpackage",
+    ],
+    test = ":example_test_with_renamed_subpackages",
+)
+
+fx_package(
+    name = "example_test_with_test_type_package",
+    test_components = [":example_test_component"],
+)
+
+fx_test(
+    name = "example_test_with_test_type",
+    package = ":example_test_with_test_type_package",
+    tags = ["manual"],
+    test_type = "system",
+)
+
+verify_fx_test_realms(
+    name = "verify_example_test_with_test_type",
+    testonly = True,
+    expected_realms = {"example_test": "/core/testing/system-tests"},
+    test = ":example_test_with_test_type",
+)
+
+fx_component_manifest(
+    name = "example_starnix_test_manifest",
+    testonly = True,
+    component_name = "example_starnix_test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/example_test.cml",
+)
+
+fx_test_component(
+    name = "example_starnix_test_component",
+    compiled_manifest = ":example_starnix_test_manifest",
+    test_type = "starnix",
+    deps = [
+        ":example_test_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "example_multi_component_test_package",
+    package_name = "fx-test-multi-component-example",
+    test_components = [
+        ":example_test_component",
+        ":example_starnix_test_component",
+    ],
+)
+
+fx_test(
+    name = "example_multi_component_test",
+    package = ":example_multi_component_test_package",
+    tags = ["manual"],
+)
+
+verify_fx_test_realms(
+    name = "verify_example_multi_component_test_realms",
+    testonly = True,
+    expected_realms = {
+        "example_test": "",
+        "example_starnix_test": "/core/testing/starnix-tests",
+    },
+    test = ":example_multi_component_test",
+)
+
+# Checks that invalid `fx_test()` arguments fail analysis with a helpful error.
+fx_test_validation_tests(
+    name = "fx_test_validation_tests",
+    other_dir_package = "//build/bazel/rules/packages/tests/other_dir:other_dir_package",
+    package = ":example_test_package",
+)
+
+# Tests the build-time validations of `fx_package()`, which match those of
+# GN's `fuchsia_package()`. Each invalid package below opts out of the
+# validation that it fails, so building it tests the opt-out, and an
+# `expect_package_validation_failure()` runs that validation on it directly to
+# check that it fails. Every other package in this file passes both
+# validations.
+
+package_validations_test(
+    name = "verify_example_test_package_validations",
+    expect_elf_binaries = True,
+    expect_structured_config = True,
+    target_under_test = ":example_test_package",
+)
+
+filegroup(
+    name = "example_missing_libs_bin_file",
+    testonly = True,
+    srcs = [":example_test_bin"],
+    tags = ["manual"],
+)
+
+# Unlike `fx_packaged_binary()`, `resource()` neither strips the binary nor
+# adds the shared libraries that it needs to the package.
+resource(
+    name = "example_missing_libs_bin_resource",
+    testonly = True,
+    src = ":example_missing_libs_bin_file",
+    dest = "test/example_missing_libs_bin",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_missing_libs_package",
+    testonly = True,
+    resources = [":example_missing_libs_bin_resource"],
+    tags = ["manual"],
+    validate_elf_binaries = False,
+)
+
+package_validations_test(
+    name = "verify_example_missing_libs_package_validations",
+    expect_elf_binaries = False,
+    expect_structured_config = True,
+    target_under_test = ":example_missing_libs_package",
+)
+
+expect_package_validation_failure(
+    name = "example_missing_libs_package_missing_dependency",
+    testonly = True,
+    expected_message = "test/example_missing_libs_bin missing dependency lib/",
+    package = ":example_missing_libs_package",
+    validation = "elf_binaries",
+)
+
+expect_package_validation_failure(
+    name = "example_missing_libs_package_no_debug_file",
+    testonly = True,
+    expected_message = "No debug file with build-id",
+    package = ":example_missing_libs_package",
+    validation = "elf_binaries",
+)
+
+fx_component_manifest(
+    name = "example_missing_config_values_manifest",
+    component_name = "example_missing_config_values",
+    manifest = "meta/example_missing_config_values.cml",
+    tags = ["manual"],
+)
+
+fx_component(
+    name = "example_missing_config_values_component",
+    compiled_manifest = ":example_missing_config_values_manifest",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_missing_config_values_package",
+    components = [":example_missing_config_values_component"],
+    tags = ["manual"],
+    validate_structured_config = False,
+)
+
+package_validations_test(
+    name = "verify_example_missing_config_values_package_validations",
+    expect_elf_binaries = True,
+    expect_structured_config = False,
+    target_under_test = ":example_missing_config_values_package",
+)
+
+expect_package_validation_failure(
+    name = "example_missing_config_values_package_invalid_config",
+    expected_message = "meta/example_missing_config_values.cm: Validating structured configuration",
+    package = ":example_missing_config_values_package",
+    validation = "structured_config",
+)
+
+# Analyzed (not executed, hence `manual`) by the test below to verify that
+# `expect_package_validation_failure()` forwards `prebuilt_unstripped_files`
+# (such as sysroot `ld.so.1`) when `package` contains `fx_packaged_binary()`.
+expect_package_validation_failure(
+    name = "example_test_package_elf_failure_check",
+    testonly = True,
+    expected_message = "unused",
+    package = ":example_test_package",
+    tags = ["manual"],
+    validation = "elf_binaries",
+)
+
+expect_elf_failure_inputs_test(
+    name = "verify_expect_failure_forwards_prebuilt_unstripped_files",
+    package = ":example_test_package",
+    target_under_test = ":example_test_package_elf_failure_check",
+)
+
+filegroup(
+    name = "package_validation_tests",
+    testonly = True,
+    srcs = [
+        ":example_missing_config_values_package",
+        ":example_missing_config_values_package_invalid_config",
+        ":example_missing_libs_package",
+        ":example_missing_libs_package_missing_dependency",
+        ":example_missing_libs_package_no_debug_file",
+        ":verify_example_missing_config_values_package_validations",
+        ":verify_example_missing_libs_package_validations",
+        ":verify_example_test_package_validations",
+        ":verify_expect_failure_forwards_prebuilt_unstripped_files",
+    ],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":example_bootfs_test",
+        ":example_bootfs_test_custom",
+        ":example_bootfs_test_rust",
+        ":example_bootfs_test_unconstrained",
+        ":example_build_only_test",
+        ":example_test",
+        ":example_test_with_custom_environments",
+        ":example_test_with_environments",
+        ":example_test_with_internet_environment",
+        ":example_test_with_selected_environments",
+        ":fx_bootfs_test_validation_tests",
+        ":fx_test_validation_tests",
+        ":package_validation_tests",
+        ":verify_example_bootfs_test",
+        ":verify_example_bootfs_test_custom",
+        ":verify_example_bootfs_test_custom_environments",
+        ":verify_example_bootfs_test_default_environments",
+        ":verify_example_bootfs_test_rust",
+        ":verify_example_bootfs_test_rust_default_environments",
+        ":verify_example_bootfs_test_target_compatible_with",
+        ":verify_example_bootfs_test_unconstrained_target_compatible_with",
+        ":verify_example_bootfs_test_unstripped_binaries",
+        ":verify_example_build_only_test",
+        ":verify_example_test_default_environments",
+        ":verify_example_test_with_custom_environments",
+        ":verify_example_test_with_environments",
+        ":verify_example_test_with_internet_environment",
+        ":verify_example_test_with_selected_environments",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Builds targets for which building successfully is the test.
+filegroup(
+    name = "quick_build_only_tests",
+    testonly = True,
+    srcs = [
+        ":example_bootfs_files_package_test_component_failure_test",
+        ":example_cc_data_shared_lib_unittest_package",
+        ":example_cc_indirect_shared_lib_unittest_package",
+        ":example_cc_test",
+        ":example_cc_test_unittest_package",
+        ":example_check_includes_disabled_package",
+        ":example_check_references_disabled_package",
+        ":example_cml_shard_invalid_name_failure_test",
+        ":example_cml_shard_mismatched_shard_failure_test",
+        ":example_compiled_manifest_consumer",
+        ":example_component_unwrapped_cc_binary_failure_test",
+        ":example_component_unwrapped_rust_binary_failure_test",
+        ":example_component_with_compiled_manifest_failure_test",
+        ":example_conflicting_runners_failure_test",
+        ":example_dynamic_dictionaries_manifest",
+        ":example_expect_includes_package",
+        ":example_expect_includes_unittest_package",
+        ":example_gtest_unittest_package",
+        ":example_missing_required_package_component_failure_test",
+        ":example_missing_required_package_component_test_failure_test",
+        ":example_multi_component_test",
+        ":example_multi_unittest_package",
+        ":example_required_package_component_alias_package",
+        ":example_required_package_component_in_subpackage_failure_test",
+        ":example_required_package_component_package",
+        ":example_resource_bin_dir_failure_test",
+        ":example_resource_cc_binary_failure_test",
+        ":example_resource_from_filegroup",
+        ":example_resource_packaged_binary_failure_test",
+        ":example_resource_rust_binary_failure_test",
+        ":example_restricted_feature_not_allowed_failure_test",
+        ":example_rust_data_shared_lib_unittest_package",
+        ":example_rust_dylib_unittest_package",
+        ":example_rust_indirect_shared_lib_unittest_package",
+        ":example_rust_shared_lib_dep_unittest_package",
+        ":example_rust_unittest_package",
+        ":example_shared_name_package_a",
+        ":example_shared_name_package_b",
+        ":example_test",
+        ":example_test_package_with_renamed_subpackages",
+        ":example_test_package_with_subpackage",
+        ":example_test_with_subpackage",
+        ":example_test_with_test_type",
+        ":example_unenforced_omitted_package",
+        ":example_unittest_package",
+        ":example_unittest_package_default_name",
+        ":example_unittest_package_with_packaged_binary_resource",
+        ":example_unknown_restricted_feature_failure_test",
+        ":example_zxtest_unittest_package",
+        ":gn_visibility_pattern_matches_test",
+        ":mixed_instrumentation_package_asan_test",
+        ":mixed_instrumentation_package_default_test",
+        ":uninstrumented_binary_runtime_info_features_test",
+        ":uninstrumented_binary_runtime_info_test",
+        ":uninstrumented_packaged_binary_test",
+        ":uninstrumented_rust_packaged_binary_test",
+        ":verify_example_bootfs_files_package_full",
+        ":verify_example_bootfs_files_package_full_target_compatible_with",
+        ":verify_example_bootfs_files_package_resources_only",
+        ":verify_example_bootfs_files_package_unconstrained_target_compatible_with",
+        ":verify_example_bootfs_files_package_with_manifest_resource",
+        ":verify_example_bootfs_test_package",
+        ":verify_example_cc_data_shared_lib_unittest_package_unstripped_binaries",
+        ":verify_example_cc_indirect_shared_lib_unittest_package_unstripped_binaries",
+        ":verify_example_cc_test_unittest_package_unstripped_binaries",
+        ":verify_example_cc_test_unstripped_binaries",
+        ":verify_example_compiled_manifest_paths",
+        ":verify_example_custom_names_package",
+        ":verify_example_default_name_package",
+        ":verify_example_default_name_package_target_compatible_with",
+        ":verify_example_default_name_test_package",
+        ":verify_example_disabled_extra_linker_flags_unstripped_binaries",
+        ":verify_example_extra_linker_flags_shared_lib_unstripped_binaries",
+        ":verify_example_extra_linker_flags_unstripped_binaries",
+        ":verify_example_gtest_runner_shard",
+        ":verify_example_multi_component_test_realms",
+        ":verify_example_multi_unittest_package_realms",
+        ":verify_example_multi_unittest_package_unstripped_binaries",
+        ":verify_example_package_with_manifest_resources",
+        ":verify_example_package_with_structured_config_manifest_barrier",
+        ":verify_example_rust_data_shared_lib_unittest_package_unstripped_binaries",
+        ":verify_example_rust_indirect_shared_lib_unittest_package_unstripped_binaries",
+        ":verify_example_rust_runner_shard",
+        ":verify_example_rust_shared_lib_dep_unittest_package_unstripped_binaries",
+        ":verify_example_rust_unittest_package_unstripped_binaries",
+        ":verify_example_select_compatible_package_target_compatible_with",
+        ":verify_example_shared_name_package_a",
+        ":verify_example_shared_name_package_b",
+        ":verify_example_test_default_realm",
+        ":verify_example_test_unstripped_binaries",
+        ":verify_example_test_with_renamed_subpackages_files",
+        ":verify_example_test_with_renamed_subpackages_manifest",
+        ":verify_example_test_with_renamed_subpackages_unstripped_binaries",
+        ":verify_example_test_with_subpackage_files",
+        ":verify_example_test_with_subpackage_unstripped_binaries",
+        ":verify_example_test_with_test_type",
+        ":verify_example_unconstrained_package_target_compatible_with",
+        ":verify_example_unittest_package_default_name_realms",
+        ":verify_example_unittest_package_realms",
+        ":verify_example_unittest_package_with_packaged_binary_resource_unstripped_binaries",
+        ":verify_example_zxtest_runner_shard",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_cc_binary(
+    name = "example_second_test_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+)
+
+fx_cc_binary(
+    name = "example_gtest_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+    deps = ["@com_google_googletest//:gtest"],
+)
+
+verify_runner_shard(
+    name = "verify_example_gtest_runner_shard",
+    testonly = True,
+    expected_shard = "//src/sys/test_runners/gtest/default.shard.cml",
+    target = ":example_gtest_bin",
+)
+
+fx_unittest_package(
+    name = "example_gtest_unittest_package",
+    package_name = "fx-gtest-unittest-package-example",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
+    unit_tests = [":example_gtest_bin"],
+)
+
+rustc_test(
+    name = "example_rust_test_bin",
+    srcs = ["example_test.rs"],
+    edition = "2024",
+    tags = ["manual"],
+)
+
+verify_runner_shard(
+    name = "verify_example_rust_runner_shard",
+    testonly = True,
+    expected_shard = "//src/sys/test_runners/rust/default.shard.cml",
+    target = ":example_rust_test_bin",
+)
+
+fx_unittest_package(
+    name = "example_rust_unittest_package",
+    package_name = "fx-rust-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_rust_test_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_rust_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_rust_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_rust_unittest_package",
+)
+
+rustc_dylib(
+    name = "example_rust_dylib",
+    srcs = ["example_test.rs"],
+    edition = "2024",
+    tags = ["manual"],
+)
+
+rustc_test(
+    name = "example_rust_dylib_dep_test_bin",
+    srcs = ["example_test.rs"],
+    edition = "2024",
+    rustc_flags = ["-Aunused-crate-dependencies"],
+    tags = ["manual"],
+    deps = [":example_rust_dylib"],
+)
+
+fx_unittest_package(
+    name = "example_rust_dylib_unittest_package",
+    package_name = "fx-rust-dylib-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_rust_dylib_dep_test_bin"],
+)
+
+# Tests that a shared library reached only through the `link_deps` of the crate
+# under test in `rustc_test(crate = ...)` is packaged. The shared library is
+# imported with `cc_import()`, as `idk_cc_shared_library()` does, which does not
+# add it to runfiles, so `fx_packaged_binary()` must collect it from `DepInfo`.
+fx_cc_library(
+    name = "example_rust_shared_lib_dep_impl",
+    srcs = ["example_shared_lib.cc"],
+    tags = ["manual"],
+)
+
+fx_cc_shared_library_only(
+    name = "example_rust_shared_lib_dep",
+    tags = ["manual"],
+    deps = [":example_rust_shared_lib_dep_impl"],
+)
+
+cc_import(
+    name = "example_rust_shared_lib_dep_import",
+    shared_library = ":example_rust_shared_lib_dep",
+    tags = ["manual"],
+)
+
+rustc_library(
+    name = "example_rust_shared_lib_dep_lib",
+    srcs = ["example_test.rs"],
+    edition = "2024",
+    link_deps = [":example_rust_shared_lib_dep_import"],
+    tags = ["manual"],
+)
+
+rustc_test(
+    name = "example_rust_shared_lib_dep_test_bin",
+    crate = ":example_rust_shared_lib_dep_lib",
+    edition = "2024",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_rust_shared_lib_dep_unittest_package",
+    package_name = "fx-rust-shared-lib-dep-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_rust_shared_lib_dep_test_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_rust_shared_lib_dep_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_rust_shared_lib_dep_test_bin",
+        "libexample_rust_shared_lib_dep.so",
+        "libfdio.so",
+    ],
+    test = ":example_rust_shared_lib_dep_unittest_package",
+)
+
+# Tests that shared libraries imported via `built_cc_shared_library_import()`
+# (including public shared-library `deps` and multi-hop private
+# `implementation_deps`, while excluding `system_provided = True` stubs such as
+# `libzircon.so`) are packaged for both C++ binaries and
+# `rustc_test(crate = ...)` packages.
+fx_unittest_package(
+    name = "example_cc_indirect_shared_lib_unittest_package",
+    package_name = "fx-cc-indirect-shared-lib-unittest-package-example",
+    unit_tests = ["//build/bazel/rules/cc/tests/src/shlib_consumer"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_cc_indirect_shared_lib_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "libfdio.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+        "shlib_consumer",
+    ],
+    test = ":example_cc_indirect_shared_lib_unittest_package",
+)
+
+rustc_library(
+    name = "example_rust_indirect_shared_lib_lib",
+    srcs = ["example_test.rs"],
+    edition = "2024",
+    link_deps = ["//build/bazel/rules/cc/tests/src/top_shlib"],
+    tags = ["manual"],
+)
+
+rustc_test(
+    name = "example_rust_indirect_shared_lib_test_bin",
+    crate = ":example_rust_indirect_shared_lib_lib",
+    edition = "2024",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_rust_indirect_shared_lib_unittest_package",
+    package_name = "fx-rust-indirect-shared-lib-unittest-package-example",
+    unit_tests = [":example_rust_indirect_shared_lib_test_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_rust_indirect_shared_lib_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_rust_indirect_shared_lib_test_bin",
+        "libfdio.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+    ],
+    test = ":example_rust_indirect_shared_lib_unittest_package",
+)
+
+# Tests that passing a `built_cc_shared_library_import()` target in `data`
+# (e.g., for `dlopen()`) of a C++ or Rust binary packaged into an `fx_package()`
+# deduplicates `DefaultInfo.files` and `default_runfiles` to a single
+# `lib/libtop_shlib.so` entry (rather than failing `fx_package()` with duplicate
+# package entries due to a `File.owner` mismatch) while also packaging its
+# transitive runtime shared libraries.
+fx_cc_binary(
+    name = "example_cc_data_shared_lib_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    data = ["//build/bazel/rules/cc/tests/src/top_shlib"],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_cc_data_shared_lib_unittest_package",
+    package_name = "fx-cc-data-shared-lib-unittest-package-example",
+    unit_tests = [":example_cc_data_shared_lib_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_cc_data_shared_lib_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_cc_data_shared_lib_bin",
+        "libfdio.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+    ],
+    test = ":example_cc_data_shared_lib_unittest_package",
+)
+
+rustc_test(
+    name = "example_rust_data_shared_lib_test_bin",
+    srcs = ["example_test.rs"],
+    data = ["//build/bazel/rules/cc/tests/src/top_shlib"],
+    edition = "2024",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_rust_data_shared_lib_unittest_package",
+    package_name = "fx-rust-data-shared-lib-unittest-package-example",
+    unit_tests = [":example_rust_data_shared_lib_test_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_rust_data_shared_lib_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_rust_data_shared_lib_test_bin",
+        "libfdio.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+    ],
+    test = ":example_rust_data_shared_lib_unittest_package",
+)
+
+fx_cc_binary(
+    name = "example_zxtest_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+    deps = ["//zircon/system/ulib/zxtest"],
+)
+
+verify_runner_shard(
+    name = "verify_example_zxtest_runner_shard",
+    testonly = True,
+    expected_shard = "//src/sys/test_runners/gtest/zxtest.shard.cml",
+    target = ":example_zxtest_bin",
+)
+
+fx_unittest_package(
+    name = "example_zxtest_unittest_package",
+    package_name = "fx-zxtest-unittest-package-example",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
+    unit_tests = [":example_zxtest_bin"],
+)
+
+fx_cc_binary(
+    name = "example_conflicting_runners_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+    deps = [
+        "//zircon/system/ulib/zxtest",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "example_conflicting_runners_unittest_package",
+    package_name = "fx-conflicting-runners-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_conflicting_runners_bin"],
+)
+
+analysis_failure_test(
+    name = "example_conflicting_runners_failure_test",
+    expected_message = "Multiple conflicting runner shards found in dependencies",
+    target_under_test = ":example_conflicting_runners_unittest_package",
+)
+
+# Tests `fx_unittest_package()` with a single unit test binary.
+fx_unittest_package(
+    name = "example_unittest_package",
+    package_name = "fx-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_test_bin"],
+)
+
+verify_fx_test_realms(
+    name = "verify_example_unittest_package_realms",
+    testonly = True,
+    expected_realms = {
+        "fx-unittest-package-example": "",
+    },
+    test = ":example_unittest_package",
+)
+
+# Tests that `fx_unittest_package()` names the package and component after
+# `name` when `package_name` is omitted.
+fx_unittest_package(
+    name = "example_unittest_package_default_name",
+    tags = ["manual"],
+    unit_tests = [":example_test_bin"],
+)
+
+verify_fx_test_realms(
+    name = "verify_example_unittest_package_default_name_realms",
+    testonly = True,
+    expected_realms = {
+        "example_unittest_package_default_name": "",
+    },
+    test = ":example_unittest_package_default_name",
+)
+
+# Tests `fx_unittest_package()` with multiple unit test binaries.
+fx_unittest_package(
+    name = "example_multi_unittest_package",
+    package_name = "fx-multi-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [
+        ":example_test_bin",
+        ":example_second_test_bin",
+    ],
+)
+
+verify_fx_test_realms(
+    name = "verify_example_multi_unittest_package_realms",
+    testonly = True,
+    expected_realms = {
+        "example_test_bin": "",
+        "example_second_test_bin": "",
+    },
+    test = ":example_multi_unittest_package",
+)
+
+cml_shard(
+    name = "example_invalid_shard_name",
+    shard = "meta/example_parent.shard.cml",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_cml_shard_invalid_name_failure_test",
+    expected_message = "must end in '.shard'",
+    target_under_test = ":example_invalid_shard_name",
+)
+
+cml_shard(
+    name = "example_mismatched.shard",
+    shard = "meta/example_parent.shard.cml",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_cml_shard_mismatched_shard_failure_test",
+    expected_message = 'must reference `shard = "example_mismatched.shard.cml"` in the same package',
+    target_under_test = ":example_mismatched.shard",
+)
+
+cml_shard(
+    name = "meta/example_leaf.shard",
+    shard = "meta/example_leaf.shard.cml",
+)
+
+cml_shard(
+    name = "meta/example_parent.shard",
+    includes = [":meta/example_leaf.shard"],
+    shard = "meta/example_parent.shard.cml",
+)
+
+expect_includes(
+    name = "example_enforced_includes",
+    includes = [":meta/example_parent.shard"],
+)
+
+expect_includes(
+    name = "example_unenforced_includes",
+    enforce = False,
+    includes = ["meta/example_unenforced.shard.cml"],
+)
+
+fx_cc_binary(
+    name = "example_expect_includes_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    aspect_hints = [
+        ":example_enforced_includes",
+        ":example_unenforced_includes",
+    ],
+    tags = ["manual"],
+)
+
+# Tests that `fx_unittest_package()` automatically includes shards from both
+# enforced and unenforced `expect_includes()` targets in the generated manifest,
+# makes transitive shard `includes` available in the compilation sandbox, and
+# passes `cmc check-includes`.
+fx_unittest_package(
+    name = "example_expect_includes_unittest_package",
+    package_name = "fx-expect-includes-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_expect_includes_bin"],
+)
+
+fx_packaged_binary(
+    name = "example_expect_includes_packaged_bin",
+    testonly = True,
+    binary = ":example_expect_includes_bin",
+    binary_name = "example_expect_includes",
+)
+
+# Tests that a component whose manifest includes the required enforced shard
+# from `expect_includes()` passes `cmc check-includes`.
+fx_component_manifest(
+    name = "example_expect_includes_manifest",
+    testonly = True,
+    component_name = "example_expect_includes",
+    includes = [
+        ":meta/example_parent.shard",
+    ],
+    manifest = "meta/example_expect_includes.cml",
+)
+
+fx_component(
+    name = "example_expect_includes_component",
+    testonly = True,
+    compiled_manifest = ":example_expect_includes_manifest",
+    deps = [":example_expect_includes_packaged_bin"],
+)
+
+fx_package(
+    name = "example_expect_includes_package",
+    package_name = "fx-expect-includes-package-example",
+    testonly = True,
+    components = [":example_expect_includes_component"],
+)
+
+# `expect_includes(required_package_components = ...)`: every package that
+# contains a component depending on this target must also contain
+# `:example_helper_component`, like the Realm Builder server for
+# `//src/lib/fuchsia-component-test`.
+expect_includes(
+    name = "example_requires_helper_includes",
+    enforce = False,
+    includes = ["meta/example_unenforced.shard.cml"],
+    required_package_components = [
+        "//build/bazel/rules/packages/tests:example_helper_component",
+    ],
+)
+
+fx_cc_binary(
+    name = "example_requires_helper_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    aspect_hints = [":example_requires_helper_includes"],
+    tags = ["manual"],
+)
+
+fx_packaged_binary(
+    name = "example_requires_helper_packaged_bin",
+    testonly = True,
+    binary = ":example_requires_helper_bin",
+    binary_name = "example_requires_helper",
+)
+
+fx_component_manifest(
+    name = "example_requires_helper_manifest",
+    testonly = True,
+    component_name = "example_requires_helper",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component(
+    name = "example_requires_helper_component",
+    testonly = True,
+    compiled_manifest = ":example_requires_helper_manifest",
+    deps = [":example_requires_helper_packaged_bin"],
+)
+
+alias(
+    name = "example_helper_component_alias",
+    actual = ":example_helper_component",
+)
+
+# Tests that a package containing the required component passes analysis, also
+# when the required component is listed through an `alias()`.
+fx_package(
+    name = "example_required_package_component_package",
+    testonly = True,
+    components = [
+        ":example_helper_component",
+        ":example_requires_helper_component",
+    ],
+)
+
+fx_package(
+    name = "example_required_package_component_alias_package",
+    testonly = True,
+    components = [
+        ":example_helper_component_alias",
+        ":example_requires_helper_component",
+    ],
+)
+
+# Tests that a package missing the required component fails analysis.
+fx_package(
+    name = "example_missing_required_package_component_package",
+    testonly = True,
+    components = [":example_requires_helper_component"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_missing_required_package_component_failure_test",
+    expected_message = "//build/bazel/rules/packages/tests:example_helper_component (required by //build/bazel/rules/packages/tests:example_requires_helper_component)",
+    target_under_test = ":example_missing_required_package_component_package",
+)
+
+# Tests that the required component in a subpackage does not satisfy the
+# requirement, because the requiring manifest refers to it by a relative URL.
+fx_package(
+    name = "example_required_package_component_subpackage",
+    testonly = True,
+    components = [":example_helper_component"],
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_required_package_component_in_subpackage_package",
+    testonly = True,
+    components = [":example_requires_helper_component"],
+    subpackages = [":example_required_package_component_subpackage"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_required_package_component_in_subpackage_failure_test",
+    expected_message = "is missing components required by its components",
+    target_under_test = ":example_required_package_component_in_subpackage_package",
+)
+
+# Tests that requirements also apply to `test_components`.
+fx_test_component(
+    name = "example_requires_helper_test_component",
+    compiled_manifest = ":example_requires_helper_manifest",
+    deps = [":example_requires_helper_packaged_bin"],
+)
+
+fx_package(
+    name = "example_missing_required_package_component_test_package",
+    tags = ["manual"],
+    test_components = [":example_requires_helper_test_component"],
+)
+
+analysis_failure_test(
+    name = "example_missing_required_package_component_test_failure_test",
+    expected_message = "(required by //build/bazel/rules/packages/tests:example_requires_helper_test_component)",
+    target_under_test = ":example_missing_required_package_component_test_package",
+)
+
+# Tests that an unenforced `expect_includes(enforce = False)` shard does not
+# cause `cmc check-includes` to fail when a component (with `check_includes =
+# True`, the default) omits the unenforced shard from its manifest.
+fx_cc_binary(
+    name = "example_unenforced_includes_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    aspect_hints = [
+        ":example_unenforced_includes",
+        "//sdk/lib/syslog:client_includes",
+    ],
+    tags = ["manual"],
+)
+
+fx_packaged_binary(
+    name = "example_unenforced_includes_packaged_bin",
+    testonly = True,
+    binary = ":example_unenforced_includes_bin",
+    binary_name = "example_test",
+)
+
+fx_test_component(
+    name = "example_unenforced_omitted_component",
+    compiled_manifest = ":example_test_manifest",
+    deps = [":example_unenforced_includes_packaged_bin"],
+)
+
+fx_package(
+    name = "example_unenforced_omitted_package",
+    package_name = "fx-unenforced-omitted-package-example",
+    testonly = True,
+    test_components = [":example_unenforced_omitted_component"],
+)
+
+# Tests that `check_includes = False` skips `cmc check-includes` when a
+# component manifest omits expected includes from its dependencies.
+fx_component(
+    name = "example_check_includes_disabled_component",
+    testonly = True,
+    check_includes = False,
+    compiled_manifest = ":example_helper_manifest",
+    deps = [":example_expect_includes_packaged_bin"],
+)
+
+fx_package(
+    name = "example_check_includes_disabled_package",
+    package_name = "fx-check-includes-disabled-package-example",
+    testonly = True,
+    components = [":example_check_includes_disabled_component"],
+)
+
+# Tests that `check_references = False` skips `cmc validate-references` when a
+# component manifest references a binary not provided by the package.
+fx_component(
+    name = "example_check_references_disabled_component",
+    testonly = True,
+    check_references = False,
+    compiled_manifest = ":example_test_manifest",
+)
+
+fx_package(
+    name = "example_check_references_disabled_package",
+    package_name = "fx-check-references-disabled-package-example",
+    testonly = True,
+    components = [":example_check_references_disabled_component"],
+)
+
+# Tests that `resource()` accepts a `filegroup()` target (such as `@gn_targets`
+# entries) in `src` even though `filegroup()` provides `InstrumentedFilesInfo`.
+filegroup(
+    name = "example_resource_filegroup",
+    srcs = ["example_test.cc"],
+)
+
+resource(
+    name = "example_resource_from_filegroup",
+    src = ":example_resource_filegroup",
+    dest = "data/example_test.cc",
+)
+
+# Tests that `resource()` rejects compiled C++ and Rust binaries, already-wrapped
+# `fx_packaged_binary()` targets, and `bin/` destinations (unless
+# `allow_binary_output_dir = True`).
+resource(
+    name = "example_resource_cc_binary",
+    testonly = True,
+    src = ":example_test_bin",
+    dest = "data/example_test_bin",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_resource_cc_binary_failure_test",
+    expected_message = "cannot reference compiled binary or library target",
+    target_under_test = ":example_resource_cc_binary",
+)
+
+resource(
+    name = "example_resource_rust_binary",
+    testonly = True,
+    src = ":example_rust_test_bin",
+    dest = "data/example_rust_test_bin",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_resource_rust_binary_failure_test",
+    expected_message = "cannot reference compiled binary or library target",
+    target_under_test = ":example_resource_rust_binary",
+)
+
+resource(
+    name = "example_resource_packaged_binary",
+    testonly = True,
+    src = ":example_test_packaged_bin",
+    dest = "data/example_test_packaged_bin",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_resource_packaged_binary_failure_test",
+    expected_message = "Pass `fx_packaged_binary()` targets directly",
+    target_under_test = ":example_resource_packaged_binary",
+)
+
+resource(
+    name = "example_resource_bin_dir",
+    src = "example_test.cc",
+    dest = "bin/example_script",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_resource_bin_dir_failure_test",
+    expected_message = "`bin/` is reserved for packaged binaries",
+    target_under_test = ":example_resource_bin_dir",
+)
+
+# Tests that `fx_component()` and `fx_test_component()` reject unwrapped C++ and
+# Rust binaries in `deps`.
+fx_component(
+    name = "example_component_unwrapped_cc_binary",
+    testonly = True,
+    compiled_manifest = ":example_helper_manifest",
+    tags = ["manual"],
+    deps = [":example_test_bin"],
+)
+
+analysis_failure_test(
+    name = "example_component_unwrapped_cc_binary_failure_test",
+    expected_message = "cannot depend directly on unwrapped binary or library target",
+    target_under_test = ":example_component_unwrapped_cc_binary",
+)
+
+fx_test_component(
+    name = "example_component_unwrapped_rust_binary",
+    compiled_manifest = ":example_test_manifest",
+    tags = ["manual"],
+    deps = [":example_rust_test_bin"],
+)
+
+analysis_failure_test(
+    name = "example_component_unwrapped_rust_binary_failure_test",
+    expected_message = "cannot depend directly on unwrapped binary or library target",
+    target_under_test = ":example_component_unwrapped_rust_binary",
+)
+
+# Tests that `fx_unittest_package(resources = ...)` accepts `fx_packaged_binary()`
+# targets and strips them along with the unit test binary.
+fx_unittest_package(
+    name = "example_unittest_package_with_packaged_binary_resource",
+    package_name = "fx-unittest-package-with-packaged-binary-resource-example",
+    resources = [":example_second_test_packaged_bin"],
+    tags = ["manual"],
+    unit_tests = [":example_test_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_unittest_package_with_packaged_binary_resource_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_second_test_bin",
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_unittest_package_with_packaged_binary_resource",
+)
+
+# Tests `fx_component_manifest(restricted_features = ...)`. `cmc compile` only
+# accepts the dynamic dictionary in this manifest with "dynamic_dictionaries",
+# which this package is allowlisted for in
+# //tools/cmc/build/restricted_features/allowlists.bzl.
+fx_component_manifest(
+    name = "example_dynamic_dictionaries_manifest",
+    manifest = "meta/example_dynamic_dictionary.cml",
+    restricted_features = ["dynamic_dictionaries"],
+)
+
+fx_component_manifest(
+    name = "example_unknown_restricted_feature_manifest",
+    manifest = "meta/example_helper.cml",
+    restricted_features = ["not_a_feature"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_unknown_restricted_feature_failure_test",
+    expected_message = "Unknown restricted CML feature \"not_a_feature\"",
+    target_under_test = ":example_unknown_restricted_feature_manifest",
+)
+
+# This package is in the allowlist for "dynamic_dictionaries", but only for
+# `:example_dynamic_dictionaries_manifest`, not this target.
+fx_component_manifest(
+    name = "example_restricted_feature_not_allowed_manifest",
+    manifest = "meta/example_helper.cml",
+    restricted_features = ["dynamic_dictionaries"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_restricted_feature_not_allowed_failure_test",
+    expected_message = "is not allowed to use the restricted CML feature \"dynamic_dictionaries\"",
+    target_under_test = ":example_restricted_feature_not_allowed_manifest",
+)
+
+gn_visibility_test(
+    name = "gn_visibility_pattern_matches_test",
+)
+
+# Tests `fx_compiled_manifest()` with the default `output_name`.
+fx_compiled_manifest(
+    name = "example_compiled_manifest",
+    component_name = "example_dynamic_dictionary",
+    manifest = "meta/example_dynamic_dictionary.cml",
+    restricted_features = ["dynamic_dictionaries"],
+)
+
+# Tests `fx_compiled_manifest()` with a custom `output_name`.
+fx_compiled_manifest(
+    name = "example_compiled_manifest_custom_output_name",
+    manifest = "meta/example_helper.cml",
+    output_name = "custom/example_helper.cm",
+)
+
+genrule(
+    name = "verify_example_compiled_manifest_paths",
+    testonly = True,
+    srcs = [
+        ":example_compiled_manifest",
+        ":example_compiled_manifest_custom_output_name",
+    ],
+    outs = ["verify_example_compiled_manifest_paths.stamp"],
+    cmd = """
+case "$(execpath :example_compiled_manifest)" in
+  */build/bazel/rules/packages/tests/cml/example_compiled_manifest/example_dynamic_dictionary.cm) ;;
+  *) echo "Unexpected default output path: $(execpath :example_compiled_manifest)" >&2; exit 1 ;;
+esac
+case "$(execpath :example_compiled_manifest_custom_output_name)" in
+  */build/bazel/rules/packages/tests/custom/example_helper.cm) ;;
+  *) echo "Unexpected custom output path: $(execpath :example_compiled_manifest_custom_output_name)" >&2; exit 1 ;;
+esac
+touch $@
+""",
+)
+
+# Embeds the compiled manifests in a Rust library, like component_manager does.
+rustc_library(
+    name = "example_compiled_manifest_consumer",
+    testonly = True,
+    srcs = ["example_compiled_manifest_consumer.rs"],
+    compile_data = [
+        ":example_compiled_manifest",
+        ":example_compiled_manifest_custom_output_name",
+    ],
+    edition = "2024",
+    rustc_env = {
+        "CUSTOM_OUTPUT_NAME_CM_PATH": "$(execpath :example_compiled_manifest_custom_output_name)",
+        "EXAMPLE_CM_PATH": "$(execpath :example_compiled_manifest)",
+    },
+)
+
+# `fx_compiled_manifest()` does not provide `FxComponentManifestSourcesInfo`,
+# which `fx_component()` requires via its `compiled_manifest` attribute.
+fx_component(
+    name = "example_component_with_compiled_manifest",
+    compiled_manifest = ":example_compiled_manifest",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_component_with_compiled_manifest_failure_test",
+    expected_message = "FxComponentManifestSourcesInfo",
+    target_under_test = ":example_component_with_compiled_manifest",
+)
+
+# Tests that shared libraries injected via `extra_linker_flags` (including when
+# nested under `build_flags(subflags = [...])` and
+# `compiler_build_flags(compiler_subflags = [...])`) propagate debug symbols to
+# `FuchsiaTestInfo.unstripped_binaries`, that `executable_link_deps` is ignored
+# for `fx_cc_binary(linkshared = True)` while `link_deps` is included, and that
+# `disable_build_flags` suppresses them.
+extra_linker_flags(
+    name = "example_extra_linker_flags",
+    testonly = True,
+    executable_link_deps = ["//sdk/lib/fdio"],
+)
+
+build_flags(
+    name = "example_extra_linker_flags_subflags",
+    testonly = True,
+    subflags = [":example_extra_linker_flags"],
+)
+
+compiler_build_flags(
+    name = "example_extra_linker_flags_wrapper",
+    testonly = True,
+    compiler_subflags = [":example_extra_linker_flags_subflags"],
+)
+
+alias(
+    name = "example_extra_linker_flags_alias",
+    testonly = True,
+    actual = ":example_extra_linker_flags_wrapper",
+)
+
+fx_cc_binary(
+    name = "example_extra_linker_flags_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    build_flags = [":example_extra_linker_flags_alias"],
+    disable_build_flags = ["//build/config/fuchsia:fdio_config"],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_extra_linker_flags_unittest_package",
+    package_name = "fx-extra-linker-flags-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_extra_linker_flags_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_extra_linker_flags_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_extra_linker_flags_bin",
+        "libfdio.so",
+    ],
+    test = ":example_extra_linker_flags_unittest_package",
+)
+
+extra_linker_flags(
+    name = "example_shared_lib_extra_linker_flags",
+    testonly = True,
+    link_deps = ["//sdk/lib/fdio"],
+)
+
+fx_cc_binary(
+    name = "libexample_shared_with_extra_linker_flags.so",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    build_flags = [
+        ":example_extra_linker_flags_wrapper",
+        ":example_shared_lib_extra_linker_flags",
+    ],
+    linkshared = True,
+    tags = ["manual"],
+)
+
+fx_cc_binary(
+    name = "example_shared_lib_host_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    data = [":libexample_shared_with_extra_linker_flags.so"],
+    disable_build_flags = ["//build/config/fuchsia:fdio_config"],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_extra_linker_flags_shared_lib_unittest_package",
+    package_name = "fx-extra-linker-flags-shared-lib-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_shared_lib_host_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_extra_linker_flags_shared_lib_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_shared_lib_host_bin",
+        "libexample_shared_with_extra_linker_flags.so",
+        "libfdio.so",
+    ],
+    test = ":example_extra_linker_flags_shared_lib_unittest_package",
+)
+
+fx_cc_binary(
+    name = "libexample_shared_with_exec_only_extra_linker_flags.so",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    build_flags = [":example_extra_linker_flags_wrapper"],
+    linkshared = True,
+    tags = ["manual"],
+)
+
+fx_cc_binary(
+    name = "example_disabled_extra_linker_flags_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    build_flags = [":example_extra_linker_flags_wrapper"],
+    data = [":libexample_shared_with_exec_only_extra_linker_flags.so"],
+    disable_build_flags = [
+        ":example_extra_linker_flags_wrapper",
+        "//build/config/fuchsia:fdio_config",
+    ],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "example_disabled_extra_linker_flags_unittest_package",
+    package_name = "fx-disabled-extra-linker-flags-unittest-package-example",
+    tags = ["manual"],
+    unit_tests = [":example_disabled_extra_linker_flags_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_disabled_extra_linker_flags_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_disabled_extra_linker_flags_bin",
+        "libexample_shared_with_exec_only_extra_linker_flags.so",
+    ],
+    test = ":example_disabled_extra_linker_flags_unittest_package",
+)
+
+# Tests `fx_cc_test_binary()` (implicit `testonly = True`, `no-fat-lto-objects-linking` by default)
+# with both `fx_unittest_package()` and `fx_packaged_binary(install_root = "test/")`
+# inside an `fx_test_component()`.
+fx_cc_test_binary(
+    name = "example_cc_test_bin",
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+    deps = ["@com_google_googletest//:gtest"],
+)
+
+fx_unittest_package(
+    name = "example_cc_test_unittest_package",
+    package_name = "fx-cc-test-unittest-package-example",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
+    unit_tests = [":example_cc_test_bin"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_cc_test_unittest_package_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_cc_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_cc_test_unittest_package",
+)
+
+fx_packaged_binary(
+    name = "example_cc_test_packaged_bin",
+    testonly = True,
+    binary = ":example_cc_test_bin",
+    binary_name = "example_cc_test",
+    install_root = "test/",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "example_cc_test_manifest_cml",
+    testonly = True,
+    outs = ["example_cc_test.cml"],
+    cmd = """cat > $@ <<'EOF'
+{
+    include: [
+        "//src/sys/test_runners/gtest/default.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        binary: "test/example_cc_test",
+    },
+}
+EOF
+""",
+    tags = ["manual"],
+)
+
+fx_component_manifest(
+    name = "example_cc_test_manifest",
+    testonly = True,
+    component_name = "example_cc_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = ":example_cc_test_manifest_cml",
+    tags = ["manual"],
+)
+
+fx_test_component(
+    name = "example_cc_test_component",
+    compiled_manifest = ":example_cc_test_manifest",
+    tags = ["manual"],
+    deps = [":example_cc_test_packaged_bin"],
+)
+
+fx_package(
+    name = "example_cc_test_package",
+    package_name = "fx-cc-test-package-example",
+    tags = ["manual"],
+    test_components = [":example_cc_test_component"],
+)
+
+fx_test(
+    name = "example_cc_test",
+    package = ":example_cc_test_package",
+    # example_test.cc is a plain ELF test with its own main(), so the
+    # gtest/zxtest runner can't enumerate its cases.
+    tags = ["manual"],
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_cc_test_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_cc_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_cc_test",
+)
+
+# Tests that `fx_component()` uses `compiled_manifest`'s `component_name` and
+# `fx_package()` defaults `package_name` (and `archive_name`) to `name`.
+fx_component(
+    name = "example_default_name_component",
+    compiled_manifest = ":example_helper_manifest",
+)
+
+fx_package(
+    name = "example_default_name_package",
+    components = [":example_default_name_component"],
+)
+
+verify_names_in_fx_package(
+    name = "verify_example_default_name_package",
+    expected_component_names = ["example_helper"],
+    expected_far_name = "example_default_name_package.far",
+    expected_package_name = "example_default_name_package",
+    package = ":example_default_name_package",
+)
+
+# Tests that `fx_component_manifest()` installs `meta/<component_name>.cm` when
+# passed in `fx_component(deps = ...)`, `fx_package(resources = ...)`, and
+# `fx_bootfs_files_package(resources = ...)`, without duplicating the
+# component's own manifest.
+fx_component_manifest(
+    name = "example_manifest_resource_a",
+    component_name = "example_dep_manifest",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component_manifest(
+    name = "example_manifest_resource_b",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component(
+    name = "example_component_with_manifest_dep",
+    compiled_manifest = ":example_helper_manifest",
+    deps = [":example_manifest_resource_a"],
+)
+
+fx_package(
+    name = "example_package_with_manifest_resources",
+    components = [":example_component_with_manifest_dep"],
+    resources = [":example_manifest_resource_b"],
+)
+
+verify_fx_package_resources(
+    name = "verify_example_package_with_manifest_resources",
+    expected_dests = [
+        "meta/example_dep_manifest.cm",
+        "meta/example_helper.cm",
+        "meta/example_manifest_resource_b.cm",
+    ],
+    package = ":example_package_with_manifest_resources",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_with_manifest_resource",
+    resources = [":example_manifest_resource_a"],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_files_package_with_manifest_resource",
+    expected_blob_paths = [
+        "bootfs/meta/example_dep_manifest.cm",
+    ],
+    expected_dests = [
+        "bootfs/meta/example_dep_manifest.cm",
+    ],
+    expected_package_name = "example_bootfs_files_package_with_manifest_resource",
+    forbidden_dests = [
+        "meta/example_dep_manifest.cm",
+    ],
+    package = ":example_bootfs_files_package_with_manifest_resource",
+)
+
+# Tests that structured configuration `cm_label` does not pull the target
+# manifest into another component's package (e.g. a test variant sharing the
+# same `component_name`).
+fx_component_manifest(
+    name = "example_prod_sc_manifest",
+    component_name = "example_shared_sc_component",
+    manifest = "meta/example_missing_config_values.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "example_prod_sc_config_lib",
+    cm_label = ":example_prod_sc_manifest",
+)
+
+fx_cc_binary(
+    name = "example_sc_consumer_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    deps = [":example_prod_sc_config_lib"],
+)
+
+fx_packaged_binary(
+    name = "example_sc_consumer_packaged_bin",
+    testonly = True,
+    binary = ":example_sc_consumer_bin",
+    binary_name = "example_sc_consumer",
+)
+
+fx_component_manifest(
+    name = "example_test_variant_sc_manifest",
+    testonly = True,
+    component_name = "example_shared_sc_component",
+    manifest = "meta/example_helper.cml",
+)
+
+fx_component(
+    name = "example_test_variant_sc_component",
+    testonly = True,
+    compiled_manifest = ":example_test_variant_sc_manifest",
+    deps = [":example_sc_consumer_packaged_bin"],
+)
+
+fx_package(
+    name = "example_package_with_structured_config_manifest_barrier",
+    testonly = True,
+    components = [":example_test_variant_sc_component"],
+)
+
+verify_fx_package_resources(
+    name = "verify_example_package_with_structured_config_manifest_barrier",
+    testonly = True,
+    expected_dests = [
+        "bin/example_sc_consumer",
+        "meta/example_shared_sc_component.cm",
+    ],
+    package = ":example_package_with_structured_config_manifest_barrier",
+)
+
+# Tests that `fx_test_component()` uses `compiled_manifest`'s `component_name`.
+fx_test_component(
+    name = "example_default_name_test_component",
+    compiled_manifest = ":example_test_manifest",
+    deps = [":example_test_packaged_bin"],
+)
+
+fx_package(
+    name = "example_default_name_test_package",
+    test_components = [":example_default_name_test_component"],
+)
+
+verify_names_in_fx_package(
+    name = "verify_example_default_name_test_package",
+    testonly = True,
+    expected_component_names = ["example_test"],
+    expected_far_name = "example_default_name_test_package.far",
+    expected_package_name = "example_default_name_test_package",
+    package = ":example_default_name_test_package",
+)
+
+# Tests that `fx_component()` and `fx_test_component()` use `compiled_manifest`'s `component_name`,
+# and explicit `package_name` and `archive_name` on `fx_package()` override `name`.
+fx_component(
+    name = "example_custom_name_component",
+    testonly = True,
+    compiled_manifest = ":example_helper_manifest",
+)
+
+fx_test_component(
+    name = "example_custom_name_test_component",
+    compiled_manifest = ":example_test_manifest",
+    deps = [":example_test_packaged_bin"],
+)
+
+fx_package(
+    name = "example_custom_names_package",
+    package_name = "custom_package_name",
+    archive_name = "custom_archive_name",
+    components = [":example_custom_name_component"],
+    test_components = [":example_custom_name_test_component"],
+)
+
+verify_names_in_fx_package(
+    name = "verify_example_custom_names_package",
+    testonly = True,
+    expected_component_names = [
+        "example_helper",
+        "example_test",
+    ],
+    expected_far_name = "custom_archive_name.far",
+    expected_package_name = "custom_package_name",
+    package = ":example_custom_names_package",
+)
+
+# Tests that two `fx_package()` targets in the same directory can share
+# `package_name` without colliding on `.far` archive outputs.
+fx_package(
+    name = "example_shared_name_package_a",
+    package_name = "example_shared_package_name",
+    testonly = True,
+    components = [":example_default_name_component"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_package(
+    name = "example_shared_name_package_b",
+    package_name = "example_shared_package_name",
+    testonly = True,
+    components = [":example_helper_component"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+verify_names_in_fx_package(
+    name = "verify_example_shared_name_package_a",
+    testonly = True,
+    expected_component_names = ["example_helper"],
+    expected_far_name = "example_shared_package_name.far",
+    expected_far_short_path = "build/bazel/rules/packages/tests/example_shared_name_package_a_pkg/example_shared_package_name.far",
+    expected_package_name = "example_shared_package_name",
+    package = ":example_shared_name_package_a",
+)
+
+verify_names_in_fx_package(
+    name = "verify_example_shared_name_package_b",
+    testonly = True,
+    expected_component_names = ["example_helper"],
+    expected_far_name = "example_shared_package_name.far",
+    expected_far_short_path = "build/bazel/rules/packages/tests/example_shared_name_package_b_pkg/example_shared_package_name.far",
+    expected_package_name = "example_shared_package_name",
+    package = ":example_shared_name_package_b",
+)
+
+# Tests `fx_bootfs_files_package()` with resources only (including rebasing
+# `meta/...` resources to `bootfs/meta/...` and not injecting runtime shared
+# libraries when no binaries are packaged).
+resource(
+    name = "example_bootfs_config_resource",
+    src = "example_test.cc",
+    dest = "config/profiles/example.profiles",
+)
+
+resource(
+    name = "example_bootfs_meta_resource",
+    src = "example_test.cc",
+    dest = "meta/example_meta.cfg",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_resources_only",
+    resources = [
+        ":example_bootfs_config_resource",
+        ":example_bootfs_meta_resource",
+    ],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_files_package_resources_only",
+    testonly = True,
+    expected_blob_paths = [
+        "bootfs/meta/example_meta.cfg",
+        "config/profiles/example.profiles",
+    ],
+    expected_dests = [
+        "bootfs/meta/example_meta.cfg",
+        "config/profiles/example.profiles",
+    ],
+    expected_package_name = "example_bootfs_files_package_resources_only",
+    forbidden_dests = [
+        "lib/ld.so.1",
+        "lib/libfdio.so",
+        "meta/example_meta.cfg",
+    ],
+    package = ":example_bootfs_files_package_resources_only",
+)
+
+# Tests `fx_bootfs_files_package()` with `fx_component()` in `components` and
+# C++, renamed Rust `fx_packaged_binary()`, and `resource()` targets in `resources`,
+# verifying standalone `package_manifest.json` blobs, Rust `libstd`, transitive
+# shared libraries (including shared libraries reached through an rlib's `link_deps`),
+# and `DebugSymbolManifestInfo` destination paths.
+fx_packaged_binary(
+    name = "example_bootfs_rust_packaged_bin",
+    testonly = True,
+    binary = ":example_rust_shared_lib_dep_test_bin",
+    binary_name = "renamed_rust_tool",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_full",
+    package_name = "fx-bootfs-files-package-full",
+    testonly = True,
+    components = [
+        ":example_helper_component",
+    ],
+    resources = [
+        ":example_bootfs_config_resource",
+        ":example_bootfs_rust_packaged_bin",
+        ":example_test_packaged_bin",
+    ],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_files_package_full",
+    testonly = True,
+    expected_blob_paths = [
+        "bin/example_test",
+        "bin/renamed_rust_tool",
+        "bootfs/meta/example_helper.cm",
+        "config/profiles/example.profiles",
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+    ],
+    expected_debug_dest_paths = {
+        "example_rust_shared_lib_dep_test_bin": "bin/renamed_rust_tool",
+        "example_test_bin": "bin/example_test",
+    },
+    expected_dest_prefixes = [
+        "lib/libstd-",
+    ],
+    expected_dests = [
+        "bin/example_test",
+        "bin/renamed_rust_tool",
+        "bootfs/meta/example_helper.cm",
+        "config/profiles/example.profiles",
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+    ],
+    expected_package_name = "fx-bootfs-files-package-full",
+    forbidden_dests = [
+        "meta/example_helper.cm",
+    ],
+    package = ":example_bootfs_files_package_full",
+)
+
+# Tests that `fx_bootfs_files_package()` rejects `fx_test_component()` in `components`.
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_test_component",
+    testonly = True,
+    components = [":example_test_component"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "example_bootfs_files_package_test_component_failure_test",
+    expected_message = "Please use `test_components` for test components.",
+    target_under_test = ":example_bootfs_files_package_test_component",
+)
+
+# Verify `fx_package()` defaults `target_compatible_with` to Fuchsia unless
+# overridden by `[]` or a `select()`.
+verify_target_compatible_with(
+    name = "verify_example_default_name_package_target_compatible_with",
+    expected = ["@platforms//os:fuchsia"],
+    target = ":example_default_name_package",
+)
+
+fx_package(
+    name = "example_unconstrained_package",
+    resources = [":example_bootfs_config_resource"],
+    target_compatible_with = [],
+)
+
+verify_target_compatible_with(
+    name = "verify_example_unconstrained_package_target_compatible_with",
+    expected = [],
+    target = ":example_unconstrained_package",
+)
+
+fx_package(
+    name = "example_select_compatible_package",
+    resources = [":example_bootfs_config_resource"],
+    target_compatible_with = select({"//conditions:default": []}),
+)
+
+verify_target_compatible_with(
+    name = "verify_example_select_compatible_package_target_compatible_with",
+    expected = [],
+    target = ":example_select_compatible_package",
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_files_package_full_target_compatible_with",
+    testonly = True,
+    expected = ["@platforms//os:fuchsia"],
+    target = ":example_bootfs_files_package_full",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_files_package_unconstrained",
+    resources = [":example_bootfs_config_resource"],
+    target_compatible_with = [],
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_files_package_unconstrained_target_compatible_with",
+    expected = [],
+    target = ":example_bootfs_files_package_unconstrained",
+)
+
+# Tests `fx_bootfs_test()` with C++ and Rust binaries, default and custom
+# `test_name`, environments, and packaging via
+# `fx_bootfs_files_package(resources = [...])`.
+fx_bootfs_test(
+    name = "example_bootfs_test",
+    binary = ":example_test_bin",
+    build_only = True,
+)
+
+verify_fx_bootfs_test_info(
+    name = "verify_example_bootfs_test",
+    testonly = True,
+    expected_test_path = "/boot/test/example_bootfs_test",
+    test = ":example_bootfs_test",
+)
+
+verify_fx_test_environments(
+    name = "verify_example_bootfs_test_default_environments",
+    testonly = True,
+    expected_build_only = True,
+    expected_environments = [],
+    test = ":example_bootfs_test",
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_bootfs_test_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_bootfs_test",
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_test_target_compatible_with",
+    testonly = True,
+    expected = ["@platforms//os:fuchsia"],
+    target = ":example_bootfs_test",
+)
+
+fx_bootfs_test(
+    name = "example_bootfs_test_custom",
+    binary = ":example_test_bin",
+    environments = ["//build/testing/environments:aemu_env"],
+    tags = ["manual"],
+    test_name = "custom-bootfs-test",
+)
+
+verify_fx_bootfs_test_info(
+    name = "verify_example_bootfs_test_custom",
+    testonly = True,
+    expected_test_path = "/boot/test/custom-bootfs-test",
+    test = ":example_bootfs_test_custom",
+)
+
+verify_fx_test_environments(
+    name = "verify_example_bootfs_test_custom_environments",
+    testonly = True,
+    expected_environments = [
+        {"dimensions": {"device_type": device_types.aemu}},
+    ],
+    test = ":example_bootfs_test_custom",
+)
+
+fx_bootfs_test(
+    name = "example_bootfs_test_rust",
+    binary = ":example_rust_shared_lib_dep_test_bin",
+    tags = ["manual"],
+    test_name = "renamed_rust_bootfs_test",
+)
+
+verify_fx_bootfs_test_info(
+    name = "verify_example_bootfs_test_rust",
+    testonly = True,
+    expected_test_path = "/boot/test/renamed_rust_bootfs_test",
+    test = ":example_bootfs_test_rust",
+)
+
+verify_fx_test_environments(
+    name = "verify_example_bootfs_test_rust_default_environments",
+    testonly = True,
+    expected_environments = [],
+    test = ":example_bootfs_test_rust",
+)
+
+fx_bootfs_test(
+    name = "example_bootfs_test_unconstrained",
+    binary = ":example_test_bin",
+    tags = ["manual"],
+    target_compatible_with = [],
+)
+
+verify_target_compatible_with(
+    name = "verify_example_bootfs_test_unconstrained_target_compatible_with",
+    testonly = True,
+    expected = [],
+    target = ":example_bootfs_test_unconstrained",
+)
+
+fx_bootfs_files_package(
+    name = "example_bootfs_test_package",
+    testonly = True,
+    resources = [
+        ":example_bootfs_test",
+        ":example_bootfs_test_rust",
+    ],
+)
+
+verify_bootfs_files_package(
+    name = "verify_example_bootfs_test_package",
+    testonly = True,
+    expected_blob_paths = [
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+        "test/example_bootfs_test",
+        "test/renamed_rust_bootfs_test",
+    ],
+    expected_debug_dest_paths = {
+        "example_rust_shared_lib_dep_test_bin": "test/renamed_rust_bootfs_test",
+        "example_test_bin": "test/example_bootfs_test",
+    },
+    expected_dest_prefixes = [
+        "lib/libstd-",
+    ],
+    expected_dests = [
+        "lib/ld.so.1",
+        "lib/libexample_rust_shared_lib_dep.so",
+        "lib/libfdio.so",
+        "test/example_bootfs_test",
+        "test/renamed_rust_bootfs_test",
+    ],
+    expected_package_name = "example_bootfs_test_package",
+    package = ":example_bootfs_test_package",
+)
+
+fx_bootfs_test_validation_tests(
+    name = "fx_bootfs_test_validation_tests",
+    binary = ":example_test_bin",
+)
+
+# Flagless platform matching the build's target_cpu so Fuchsia platform `flags`
+# (e.g. `enabled_features` on release or sanitizer builders) do not override the
+# `enabled_features` values configured by the disable_instrumentation analysis
+# tests below while still matching `@fuchsia_platform_sysroot`'s CPU constraint.
+platform(
+    name = "flagless_fuchsia_platform",
+    constraint_values = [
+        "@platforms//os:fuchsia",
+        {
+            "arm64": "@platforms//cpu:aarch64",
+            "riscv64": "@platforms//cpu:riscv64",
+            "x64": "@platforms//cpu:x86_64",
+        }[target_cpu],
+        "//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules",
+    ],
+    tags = ["manual"],
+)
+
+fx_cc_library(
+    name = "example_uninstrumented_dep",
+    testonly = True,
+    srcs = ["example_shared_lib.cc"],
+    tags = ["manual"],
+)
+
+fx_cc_binary(
+    name = "example_normal_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+    deps = [":example_uninstrumented_dep"],
+)
+
+fx_packaged_binary(
+    name = "example_normal_packaged_bin",
+    testonly = True,
+    binary = ":example_normal_bin",
+    binary_name = "example_normal",
+    tags = ["manual"],
+)
+
+fx_cc_binary(
+    name = "example_uninstrumented_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    disable_instrumentation = True,
+    tags = ["manual"],
+    deps = [":example_uninstrumented_dep"],
+)
+
+fx_packaged_binary(
+    name = "example_uninstrumented_packaged_bin",
+    testonly = True,
+    binary = ":example_uninstrumented_bin",
+    binary_name = "example_uninstrumented",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_mixed_instrumentation_package",
+    testonly = True,
+    resources = [
+        ":example_normal_packaged_bin",
+        ":example_uninstrumented_packaged_bin",
+    ],
+    tags = ["manual"],
+)
+
+uninstrumented_binary_runtime_info_test(
+    name = "uninstrumented_binary_runtime_info_test",
+    target_under_test = ":example_uninstrumented_bin",
+)
+
+uninstrumented_binary_runtime_info_features_test(
+    name = "uninstrumented_binary_runtime_info_features_test",
+    target_under_test = ":example_uninstrumented_bin",
+)
+
+uninstrumented_packaged_binary_test(
+    name = "uninstrumented_packaged_binary_test",
+    expected_bin_dest = "bin/example_uninstrumented",
+    target_under_test = ":example_uninstrumented_packaged_bin",
+)
+
+rustc_binary(
+    name = "example_uninstrumented_rust_bin",
+    testonly = True,
+    srcs = ["example_bin.rs"],
+    crate_root = "example_bin.rs",
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    tags = ["manual"],
+)
+
+fx_packaged_binary(
+    name = "example_uninstrumented_rust_packaged_bin",
+    testonly = True,
+    binary = ":example_uninstrumented_rust_bin",
+    binary_name = "uninstrumented_rust_bin",
+    tags = ["manual"],
+)
+
+uninstrumented_packaged_binary_test(
+    name = "uninstrumented_rust_packaged_binary_test",
+    expected_bin_dest = "bin/uninstrumented_rust_bin",
+    target_under_test = ":example_uninstrumented_rust_packaged_bin",
+)
+
+mixed_instrumentation_package_default_test(
+    name = "mixed_instrumentation_package_default_test",
+    target_under_test = ":example_mixed_instrumentation_package",
+)
+
+mixed_instrumentation_package_asan_test(
+    name = "mixed_instrumentation_package_asan_test",
+    target_under_test = ":example_mixed_instrumentation_package",
+)

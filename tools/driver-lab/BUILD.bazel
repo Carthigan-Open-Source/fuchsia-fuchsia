@@ -1,0 +1,141 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Transport-neutral host tooling for the driver-lab driver workflow:
+# models, operator read grants, and plan canonicalization. The
+# fuchsia-controller transport adapter over //src/devices/driver-lab/fidl
+# layers on top of this library.
+py_library(
+    name = "driver_lab",
+    srcs = [
+        "driver_lab/__init__.py",
+        "driver_lab/api.py",
+        "driver_lab/cli.py",
+        "driver_lab/consent.py",
+        "driver_lab/discovery.py",
+        "driver_lab/evidence.py",
+        "driver_lab/fidl_transport.py",
+        "driver_lab/models.py",
+        "driver_lab/permissions.py",
+        "driver_lab/plans.py",
+        "driver_lab/policy.py",
+        "driver_lab/recovery.py",
+        "driver_lab/session.py",
+        "driver_lab/transport.py",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/devices/driver-lab/fidl:fuchsia.driver.lab_python",
+    ],
+)
+
+# Use py_binary rather than py_zipapp_binary because :driver_lab transitively
+# depends on //src/developer/fuchsia-controller/cpp:fuchsia_controller_internal
+# (a python_c_extension whose native .so must remain in runfiles).
+# Preserve GN output_name = "driver-lab.pyz" for //tools/driver-lab:host so
+# host_x64/obj/tools/driver-lab/driver-lab.pyz remains unchanged for in-tree
+# docs and skills.
+# @bazel2gn:raw_attribute:output_name = "driver-lab.pyz"
+py_binary(
+    name = "driver_lab_cli",
+    srcs = ["driver_lab/cli.py"],
+    main = "driver_lab/cli.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_permissions_test",
+    srcs = ["tests/permissions_test.py"],
+    main = "tests/permissions_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_plans_test",
+    srcs = ["tests/plans_test.py"],
+    main = "tests/plans_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_evidence_test",
+    srcs = ["tests/evidence_test.py"],
+    main = "tests/evidence_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_api_test",
+    srcs = ["tests/api_test.py"],
+    main = "tests/api_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_fidl_transport_test",
+    srcs = ["tests/fidl_transport_test.py"],
+    main = "tests/fidl_transport_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_consent_test",
+    srcs = ["tests/consent_test.py"],
+    main = "tests/consent_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_cli_test",
+    srcs = ["tests/cli_test.py"],
+    main = "tests/cli_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_discovery_test",
+    srcs = ["tests/discovery_test.py"],
+    main = "tests/discovery_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_policy_test",
+    srcs = ["tests/policy_test.py"],
+    main = "tests/policy_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_recovery_test",
+    srcs = ["tests/recovery_test.py"],
+    main = "tests/recovery_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_session_test",
+    srcs = ["tests/session_test.py"],
+    main = "tests/session_test.py",
+    deps = [":driver_lab"],
+)
+
+host_py_test(
+    name = "driver_lab_in_situ_conformance_test",
+    srcs = ["tests/in_situ_conformance_test.py"],
+    main = "tests/in_situ_conformance_test.py",
+    deps = [":driver_lab"],
+)

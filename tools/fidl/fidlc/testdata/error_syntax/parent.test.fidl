@@ -1,0 +1,21 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library test.errorsyntax.parent;
+
+type ParentStrictError = strict enum {
+    ERR_A = 1;
+};
+
+type ParentFlexibleError = flexible enum {
+    ERR_A = 1;
+};
+
+closed protocol ParentUsesErrorSyntax {
+    strict ComposedCallWhichMayFail(struct {
+        s string;
+    }) -> (struct {
+        value int64;
+    }) error uint32;
+};

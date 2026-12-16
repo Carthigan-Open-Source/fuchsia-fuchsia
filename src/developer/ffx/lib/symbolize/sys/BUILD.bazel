@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "sys",
+    srcs = ["src/lib.rs"],
+    crate_name = "symbolizer_sys",
+    edition = "2024",
+    link_deps = [":wrapper"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/lib/symbolize:__pkg__"],
+)
+
+# Includes headers from //src/developer/debug/zxdb/format, which restricts
+# visibility to //src/developer/debug/zxdb/*.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "wrapper",
+    srcs = [
+        "wrapper.cc",
+        "wrapper.h",
+    ],
+    implementation_deps = [
+        "//src/developer/debug/ipc",
+        "//src/developer/debug/zxdb/common",
+        "//tools/symbolizer:src",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    alwayslink = True,
+)

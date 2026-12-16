@@ -1,0 +1,46 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/testing/cc_test_executable.gni")
+
+cc_test_executable("amlogic-decoder-unittest-bin") {
+  testonly = true
+  output_name = "amlogic-decoder-unittest"
+  deps = [
+    "../..:sources",
+    "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+    "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+    "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_cpp",
+    "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/driver/fake-bti/cpp",
+    "//sdk/lib/driver/fake-clock/cpp",
+    "//sdk/lib/driver/fake-platform-device/cpp",
+    "//sdk/lib/driver/mmio/testing/cpp",
+    "//src/devices/lib/amlogic",
+    "//src/devices/registers/testing/fake-registers",
+    "//src/devices/testing/mock-ddk",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/mmio-ptr",
+  ]
+  sources = [
+    "test_binding.cc",
+    "test_pts_manager.cc",
+    "test_vdec1.cc",
+    "test_vp9_utils.cc",
+  ]
+}
+
+fuchsia_unittest_package("amlogic-decoder-unittest") {
+  deps = [ ":amlogic-decoder-unittest-bin" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}

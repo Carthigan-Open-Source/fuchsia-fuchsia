@@ -1,0 +1,8 @@
+Name: pylibs platformdirs
+URL: https://fuchsia.googlesource.com/third_party/github.com/platformdirs/platformdirs
+Version: 4.1.0
+Revision: f772aab1dd35c9ba58e137aaf3bd8efb7d6f8b7b
+Security Critical: no
+
+License: MIT
+License File: src/LICENSE

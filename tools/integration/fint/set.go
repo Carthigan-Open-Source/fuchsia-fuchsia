@@ -1,0 +1,682 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package fint
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	fintpb "go.fuchsia.dev/fuchsia/tools/integration/fint/proto"
+	"go.fuchsia.dev/fuchsia/tools/lib/hostplatform"
+	"go.fuchsia.dev/fuchsia/tools/lib/isatty"
+	"go.fuchsia.dev/fuchsia/tools/lib/logger"
+	"go.fuchsia.dev/fuchsia/tools/lib/osmisc"
+	"go.fuchsia.dev/fuchsia/tools/lib/subprocess"
+)
+
+var (
+	// Path within a checkout to script which will run a hermetic Python interpreter.
+	vendoredPythonScriptPath = []string{"scripts", "fuchsia-vendored-python"}
+
+	// Path within a checkout to script which will clobber a build when new fences appear.
+	forceCleanScript = []string{"build", "force_clean", "force_clean_if_needed.py"}
+
+	// Known build event services (for set artifacts).
+	// GN args may name configurations like "sponge_infra", but as far as recipes
+	// are concerned, they only need to distinguish between the name prefixes
+	// "sponge" and "resultstore".
+	validBuildEventServices = []string{"sponge", "resultstore"} // constant
+
+	// Experiments supported by fint.
+	supportedExperiments = []string{"use_test_pilot"}
+)
+
+const (
+	CompilationModeGNArg     string = "compilation_mode"
+	CompilationModeDebug     string = "debug"
+	CompilationModeRelease   string = "release"
+	CompilationModeBalanced  string = "balanced"
+	CompilationModeSanitizer string = "sanitizer"
+)
+
+// for testability
+var randInt = func(n int) int {
+	return rand.Intn(n)
+}
+
+func GetEnabledExperiments(experiments []string) ([]string, error) {
+	enabledExperiments := []string{}
+	for _, exp := range experiments {
+		if exp == "" {
+			return nil, fmt.Errorf("Experiments must be non-empty")
+		}
+		split := strings.Split(exp, ":")
+		percentage := 100
+		if len(split) > 2 {
+			return nil, fmt.Errorf("Invalid experiment format: %q:\nExperiments format is <experiment_name>[:<percentage>]. experiment_names must not contain ':' characters", exp)
+		}
+		name := split[0]
+		if !slices.Contains(supportedExperiments, name) {
+			return nil, fmt.Errorf("unsupported experiment %q. Supported experiments: %q", name, supportedExperiments)
+		}
+		if len(split) == 2 {
+			var err error
+			percentage, err = strconv.Atoi(split[1])
+			if err != nil {
+				return nil, fmt.Errorf("Invalid experiment format: %q:\nExperiments format is <experiment_name>[:<percentage>]. Could not parse percentage: %s", exp, err)
+			}
+		}
+		if percentage < 0 || percentage > 100 {
+			return nil, fmt.Errorf("invalid experiment percentage %d, must be between 0 and 100", percentage)
+		}
+		r := randInt(100)
+		if r < percentage {
+			enabledExperiments = append(enabledExperiments, name)
+		}
+	}
+	return enabledExperiments, nil
+}
+
+// canonicalizeBuildEventService translates a GN configuration name for
+// build event services into a canonical name to be used in recipes.
+// For example, "resultstore_infra" maps to "resultstore".
+func canonicalizeBuildEventService(configName string) string {
+	for _, s := range validBuildEventServices {
+		if strings.HasPrefix(configName, s) {
+			return s
+		}
+	}
+	return configName
+}
+
+// FormatArgs computes and GN-formats the contents of args.gn for a static and
+// context spec without running `gn gen` or modifying the filesystem.
+func FormatArgs(
+	ctx context.Context,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	skipLocalArgs bool,
+	assemblyOverridesStrings []string,
+) (string, error) {
+	platform, err := hostplatform.Name()
+	if err != nil {
+		return "", err
+	}
+	// Use a bare runner rather than newRunner(contextSpec) so FormatArgs never
+	// creates or writes files (such as __pycache__) inside contextSpec.BuildDir.
+	return formatArgsImpl(ctx, &subprocess.Runner{}, staticSpec, contextSpec, platform, skipLocalArgs, assemblyOverridesStrings)
+}
+
+func formatArgsImpl(
+	ctx context.Context,
+	runner subprocessRunner,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	platform string,
+	skipLocalArgs bool,
+	assemblyOverridesStrings []string,
+) (string, error) {
+	if contextSpec.CheckoutDir == "" {
+		return "", fmt.Errorf("checkout_dir must be set")
+	}
+	enabledExperiments, err := GetEnabledExperiments(staticSpec.Experiments)
+	if err != nil {
+		return "", err
+	}
+	args, err := genArgs(ctx, staticSpec, contextSpec, skipLocalArgs, assemblyOverridesStrings, enabledExperiments)
+	if err != nil {
+		return "", err
+	}
+	gn := thirdPartyPrebuilt(contextSpec.CheckoutDir, platform, "gn")
+	return gnFormat(ctx, gn, runner, args)
+}
+
+// Set runs `gn gen` given a static and context spec. It's intended to be
+// consumed as a library function.
+func Set(
+	ctx context.Context,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	skipLocalArgs bool,
+	assemblyOverridesStrings []string,
+) (*fintpb.SetArtifacts, error) {
+	platform, err := hostplatform.Name()
+	if err != nil {
+		return nil, err
+	}
+
+	// TODO move to setImpl, add unit tests
+	if err := forceCleanIfNeeded(ctx, contextSpec, platform); err != nil {
+		return nil, err
+	}
+
+	artifacts, err := setImpl(ctx, newRunner(contextSpec), staticSpec, contextSpec, platform, skipLocalArgs, assemblyOverridesStrings)
+	if err != nil && artifacts != nil && artifacts.FailureSummary == "" {
+		// Fall back to using the error text as the failure summary if the
+		// failure summary is unset. It's better than failing without emitting
+		// any information.
+		artifacts.FailureSummary = err.Error()
+	}
+	return artifacts, err
+}
+
+// setImpl runs `gn gen` along with any post-processing steps, and returns a
+// SetArtifacts object containing metadata produced by GN and post-processing.
+func setImpl(
+	ctx context.Context,
+	runner subprocessRunner,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	platform string,
+	skipLocalArgs bool,
+	assemblyOverridesStrings []string,
+) (*fintpb.SetArtifacts, error) {
+	if contextSpec.CheckoutDir == "" {
+		return nil, fmt.Errorf("checkout_dir must be set")
+	}
+	if contextSpec.BuildDir == "" {
+		return nil, fmt.Errorf("build_dir must be set")
+	}
+
+	enabledExperiments, err := GetEnabledExperiments(staticSpec.Experiments)
+	if err != nil {
+		return nil, err
+	}
+
+	genArgs, err := genArgs(ctx, staticSpec, contextSpec, skipLocalArgs, assemblyOverridesStrings, enabledExperiments)
+	if err != nil {
+		return nil, err
+	}
+	if staticSpec.UseTemporaryGoCache {
+		if err := resetTemporaryGoCacheDir(); err != nil {
+			return nil, err
+		}
+	}
+
+	artifacts := &fintpb.SetArtifacts{
+		Metadata: &fintpb.SetArtifacts_Metadata{
+			Board: staticSpec.Board,
+			CompilationMode: strings.ToLower(
+				strings.TrimPrefix(staticSpec.CompilationMode.String(), "COMPILATION_MODE_")),
+			Product:    staticSpec.Product,
+			TargetArch: strings.ToLower(staticSpec.TargetArch.String()),
+			Variants:   staticSpec.Variants,
+		},
+		BuildEventService:      canonicalizeBuildEventService(staticSpec.BuildEventService),
+		BuildEventServiceNinja: canonicalizeBuildEventService(staticSpec.BuildEventServiceNinja),
+		// True if any toolchain is using RBE and needs reproxy to run.
+		// Note: bazel+RBE doesn't require reproxy.
+		EnableRbe:          staticSpec.RustRbeEnable || staticSpec.CxxRbeEnable || staticSpec.LinkRbeEnable,
+		ExperimentSpecs:    staticSpec.Experiments,
+		EnabledExperiments: enabledExperiments,
+	}
+
+	if contextSpec.ArtifactDir != "" {
+		artifacts.GnTracePath = filepath.Join(contextSpec.ArtifactDir, "gn_trace.json")
+	}
+	genOutput, err := runGen(ctx, runner, staticSpec, contextSpec, platform, artifacts.GnTracePath, genArgs)
+	if err != nil {
+		artifacts.FailureSummary = genOutput
+		return artifacts, err
+	}
+
+	// Only run build graph analysis if the result will be emitted via
+	// artifacts, and if we actually care about checking the result.
+	if contextSpec.ArtifactDir != "" && staticSpec.SkipIfUnaffected {
+		var changedFiles []string
+		for _, f := range contextSpec.ChangedFiles {
+			changedFiles = append(changedFiles, f.Path)
+		}
+		sb, err := shouldBuild(ctx, runner, contextSpec.BuildDir, contextSpec.CheckoutDir, platform, changedFiles)
+		if err != nil {
+			return artifacts, err
+		}
+		artifacts.SkipBuild = !sb
+	}
+	return artifacts, err
+}
+
+// forceCleanIfNeeded clobbers the build dir if new clean build fences are found, see
+// //build/force_clean/README.md for details.
+func forceCleanIfNeeded(ctx context.Context, contextSpec *fintpb.Context, platform string) (err error) {
+	if _, err := os.Stat(contextSpec.BuildDir); os.IsNotExist(err) {
+		// no need to clean anything if there's nothing there
+		return nil
+	}
+	scriptRunner := newRunner(contextSpec)
+	scriptRunner.Dir = contextSpec.CheckoutDir
+	return scriptRunner.Run(ctx, []string{
+		filepath.Join(append([]string{contextSpec.CheckoutDir}, vendoredPythonScriptPath...)...),
+		filepath.Join(append([]string{contextSpec.CheckoutDir}, forceCleanScript...)...),
+		"--gn-bin",
+		thirdPartyPrebuilt(contextSpec.CheckoutDir, platform, "gn"),
+		"--checkout-dir",
+		contextSpec.CheckoutDir,
+		"--build-dir",
+		contextSpec.BuildDir,
+	}, subprocess.RunOptions{})
+}
+
+func runGen(
+	ctx context.Context,
+	runner subprocessRunner,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	platform string,
+	gnTracePath string,
+	args []string,
+) (output string, err error) {
+	gn := thirdPartyPrebuilt(contextSpec.CheckoutDir, platform, "gn")
+
+	// Best-effort formatting in runGen: if `gn format` fails (e.g. due to a
+	// syntax error), fall back to unformatted args so `gn gen` surfaces the
+	// canonical error message.
+	formattedArgs, err := gnFormat(ctx, gn, runner, args)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		logger.Warningf(ctx, "gn format failed, using unformatted args: %v", err)
+		formattedArgs = strings.Join(args, "\n")
+	}
+	logger.Infof(ctx, "GN args:\n%s\n", formattedArgs)
+
+	// gn will return an error if the argument list is too long, so write the
+	// args directly to the build dir instead of using the --args flag.
+	if f, err := osmisc.CreateFile(filepath.Join(contextSpec.BuildDir, "args.gn")); err != nil {
+		return "", fmt.Errorf("failed to create args.gn: %w", err)
+	} else if _, err := io.WriteString(f, formattedArgs); err != nil {
+		return "", fmt.Errorf("failed to write args.gn: %w", err)
+	}
+
+	regenCmd := []string{
+		filepath.Join(contextSpec.CheckoutDir, "build", "regenerator"),
+		"--fuchsia-dir",
+		contextSpec.CheckoutDir,
+		"--fuchsia-build-dir",
+		contextSpec.BuildDir,
+	}
+	if isatty.IsTerminal() {
+		regenCmd = append(regenCmd, "--color")
+	}
+	if gnTracePath != "" {
+		regenCmd = append(regenCmd, fmt.Sprintf("--gn-tracelog=%s", gnTracePath))
+	}
+	if !staticSpec.ExportRustProject {
+		regenCmd = append(regenCmd, "--no-export-rust-project")
+	}
+	for _, f := range staticSpec.IdeFiles {
+		regenCmd = append(regenCmd, fmt.Sprintf("--gn-ide=%s", f))
+	}
+	for _, s := range staticSpec.JsonIdeScripts {
+		regenCmd = append(regenCmd, fmt.Sprintf("--gn-json-ide-script=%s", s))
+	}
+
+	// When `gn gen` fails, it outputs a brief helpful error message to stdout,
+	// but the regenerator prints errors from its post-GN steps (e.g.
+	// generating tests.json) to stderr, so the failure summary needs both.
+	var stdoutBuf, stderrBuf bytes.Buffer
+	err = runner.Run(ctx, regenCmd, subprocess.RunOptions{
+		Stdout: io.MultiWriter(&stdoutBuf, os.Stdout),
+		Stderr: io.MultiWriter(&stderrBuf, os.Stderr),
+	})
+	output = stdoutBuf.String() + stderrBuf.String()
+	if err != nil {
+		return output, fmt.Errorf("error running %q: %w", regenCmd[0], err)
+	}
+	return output, nil
+}
+
+func genArgs(
+	ctx context.Context,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	skipLocalArgs bool,
+	assemblyOverridesStrings []string,
+	enabledExperiments []string,
+) ([]string, error) {
+	// GN variables to set via args (mapping from variable name to value).
+	vars := make(map[string]any)
+	// GN list variables that could historically be set by products, and should go
+	// in their own block in args.gn.  Append or assign is controlled when these
+	// are formatted as lines.
+	targetLists := make(map[string][]string)
+	// GN targets to import.
+	var imports []string
+
+	if staticSpec.TargetArch == fintpb.Static_ARCH_UNSPECIFIED {
+		// Board files declare `target_cpu` so it's not necessary to set
+		// `target_cpu` as long as we have a board file.
+		if staticSpec.Board == "" {
+			return nil, fmt.Errorf("target_arch must be set if board is not")
+		}
+	} else {
+		vars["target_cpu"] = strings.ToLower(staticSpec.TargetArch.String())
+	}
+
+	if contextSpec.ClangToolchainDir != "" {
+		vars["clang_prefix"] = filepath.Join(contextSpec.ClangToolchainDir, "bin")
+	}
+	if contextSpec.GccToolchainDir != "" {
+		vars["gcc_tool_dir"] = filepath.Join(contextSpec.GccToolchainDir, "bin")
+	}
+	if contextSpec.RustToolchainDir != "" {
+		vars["rustc_prefix"] = filepath.Join(contextSpec.RustToolchainDir)
+	}
+	if contextSpec.RustBindgenDir != "" {
+		vars["rust_bindgen_prefix"] = filepath.Join(contextSpec.RustBindgenDir)
+	}
+
+	// Only set these GN variables if they are != the default value
+	// (which is false).
+	if staticSpec.RustRbeEnable {
+		vars["rust_rbe_enable"] = staticSpec.RustRbeEnable
+	}
+	if staticSpec.CxxRbeEnable {
+		vars["cxx_rbe_enable"] = staticSpec.CxxRbeEnable
+	}
+	if staticSpec.LinkRbeEnable {
+		vars["link_rbe_enable"] = staticSpec.LinkRbeEnable
+	}
+	if staticSpec.BazelRbeEnable {
+		vars["enable_bazel_remote_rbe"] = staticSpec.BazelRbeEnable
+	}
+	if staticSpec.DisableXattrForRbe {
+		vars["disable_xattr_for_rbe"] = staticSpec.DisableXattrForRbe
+	}
+
+	if slices.Contains(enabledExperiments, "use_test_pilot") {
+		vars["use_test_pilot"] = true
+	}
+
+	if staticSpec.Product != "" {
+		basename := filepath.Base(staticSpec.Product)
+		vars["build_info_product"] = strings.Split(basename, ".")[0]
+		imports = append(imports, staticSpec.Product)
+	}
+
+	if staticSpec.Board != "" {
+		basename := filepath.Base(staticSpec.Board)
+		vars["build_info_board"] = strings.Split(basename, ".")[0]
+		imports = append(imports, staticSpec.Board)
+	}
+
+	if staticSpec.MainPbLabel != "" {
+		vars["main_pb_label"] = staticSpec.MainPbLabel
+	}
+
+	if contextSpec.SdkId != "" {
+		vars["sdk_id"] = contextSpec.SdkId
+	}
+
+	if contextSpec.ReleaseVersion != "" {
+		vars["build_info_version"] = contextSpec.ReleaseVersion
+	}
+
+	if staticSpec.TestDurationsFile != "" {
+		testDurationsFile := staticSpec.TestDurationsFile
+		exists, err := osmisc.FileExists(filepath.Join(contextSpec.CheckoutDir, testDurationsFile))
+		if err != nil {
+			return nil, fmt.Errorf("failed to check if TestDurationsFile exists: %w", err)
+		}
+		if !exists {
+			testDurationsFile = staticSpec.DefaultTestDurationsFile
+		} else if staticSpec.DefaultTestDurationsFile != "" {
+			vars["default_test_durations_file"] = staticSpec.DefaultTestDurationsFile
+		}
+		vars["test_durations_file"] = testDurationsFile
+	}
+
+	// The following spec vars are all combined into a single set of target labels:
+	var targetLabels []string
+	targetLabels = append(targetLabels, staticSpec.TargetLabels...)
+	targetLabels = append(targetLabels, staticSpec.UniversePackages...)
+	targetLabels = append(targetLabels, staticSpec.HermeticTestPackages...)
+	targetLabels = append(targetLabels, staticSpec.TestPackages...)
+	targetLabels = append(targetLabels, staticSpec.E2ETestLabels...)
+	targetLabels = append(targetLabels, staticSpec.DeveloperTestLabels...)
+
+	for varName, values := range map[string][]string{
+		"host_labels":       append(staticSpec.HostLabels, staticSpec.HostTestLabels...),
+		"target_labels":     targetLabels,
+		"build_only_labels": staticSpec.BuildOnlyLabels,
+	} {
+		targetLists[varName] = values
+	}
+
+	if len(staticSpec.Variants) != 0 {
+		vars["select_variant"] = staticSpec.Variants
+	}
+	if contextSpec.CollectCoverage && len(contextSpec.ChangedFiles) > 0 {
+		var profileSourceFiles []string
+		for _, file := range contextSpec.ChangedFiles {
+			profileSourceFiles = append(profileSourceFiles, fmt.Sprintf("//%s", file.Path))
+		}
+		// Profile changed files, and only changed files.
+		vars["profile_source_files"] = profileSourceFiles
+		vars["dont_profile_source_files"] = []string{}
+	}
+
+	if contextSpec.PgoProfilePath != "" {
+		vars["pgo_profile_path"] = filepath.Join(contextSpec.PgoProfilePath)
+	}
+
+	if staticSpec.UseTemporaryGoCache {
+		// Use a predictable, deterministic path for the temporary Go cache so
+		// ninja action command lines stay cacheable across builds. The
+		// directory itself is reset in setImpl before `gn gen` so pure
+		// argument generation (e.g. FormatArgs) has no filesystem side effects.
+		vars["gocache_dir"] = temporaryGoCacheDir()
+	}
+
+	var importArgs, varArgs, targetListArgs, localArgs, overridesArgs, compileArgs []string
+
+	// Add comments to make args.gn more readable.
+	compileArgs = append(compileArgs, "\n\n# Compilation args:")
+	varArgs = append(varArgs, "\n\n# Basic args:")
+	targetListArgs = append(targetListArgs, "\n\n# Target lists:")
+
+	// compilation args are set in a single block
+	if staticSpec.CompilationMode == fintpb.Static_COMPILATION_MODE_UNSPECIFIED {
+		return nil, fmt.Errorf("compilation_mode is unspecified or invalid")
+	}
+	var compilationMode string
+	switch staticSpec.CompilationMode {
+	case fintpb.Static_COMPILATION_MODE_DEBUG:
+		compilationMode = CompilationModeDebug
+	case fintpb.Static_COMPILATION_MODE_BALANCED:
+		compilationMode = CompilationModeBalanced
+	case fintpb.Static_COMPILATION_MODE_RELEASE:
+		compilationMode = CompilationModeRelease
+	case fintpb.Static_COMPILATION_MODE_SANITIZER:
+		compilationMode = CompilationModeSanitizer
+	default:
+		return nil, fmt.Errorf("unknown compilation_mode value: %s", staticSpec.CompilationMode.String())
+	}
+	compileArgs = appendGNArg(compileArgs, CompilationModeGNArg, compilationMode)
+
+	// other vars are directly set in the "basic args" block
+	for k, v := range vars {
+		varArgs = appendGNArg(varArgs, k, v)
+	}
+
+	for _, arg := range staticSpec.GnArgs {
+		if strings.HasPrefix(arg, "import(") {
+			importArgs = append(importArgs, arg)
+		} else if strings.Contains(arg, "+=") {
+			// any list-append operation is almost always trying to change the target
+			// lists set by a product or board, so add it to that block:
+			targetListArgs = append(targetListArgs, arg)
+		} else {
+			// any directly-assigned args are more likely general build arguments.
+			varArgs = append(varArgs, arg)
+		}
+	}
+	sort.Strings(varArgs)
+
+	for k, v := range targetLists {
+		targetListArgs = appendGNArg(targetListArgs, k, v)
+	}
+	sort.Strings(targetListArgs)
+
+	for _, p := range imports {
+		importArgs = append(importArgs, fmt.Sprintf(`import("//%s")`, p))
+	}
+	sort.Strings(importArgs)
+
+	if !skipLocalArgs {
+		localArgsPath := filepath.Join(contextSpec.CheckoutDir, "local/args.gn")
+		localArgsBytes, err := os.ReadFile(localArgsPath)
+		localArgsContents := string(localArgsBytes)
+		if err == nil {
+			logger.Infof(ctx, "Including local args from %s.", localArgsPath)
+			localArgs = append(localArgs, fmt.Sprintf("\n\n# Local args from %s:", localArgsPath))
+			localArgs = append(localArgs, localArgsContents)
+		} else if errors.Is(err, os.ErrNotExist) {
+			logger.Infof(ctx, "No local args available.")
+		} else {
+			return nil, err
+		}
+	}
+
+	assemblyOverrides := make(map[string]string)
+	// Since map iteration order isn't stable, a separate list is needed to keep a consistent ordering
+	// of the entries (to match user expectations and to allow tests to properly validate which
+	// override target is used by each assembly target).
+	var assemblyTargetOrder []string
+	var mainTargetOverridesLabel string
+	for _, overrideString := range assemblyOverridesStrings {
+		pair := strings.Split(overrideString, "=")
+		if len(pair) == 1 {
+			if mainTargetOverridesLabel != "" {
+				return nil, fmt.Errorf("Only one overrides target can be set for the main assembly.  Found '%s' and '%s'.", mainTargetOverridesLabel, overrideString)
+			}
+			mainTargetOverridesLabel = overrideString
+		} else if len(pair) != 2 {
+			return nil, fmt.Errorf("assembly overrides must be a single OVERRIDE_TARGET label or in ASSEMBLY_TARGET=OVERRIDE_TARGET pairs")
+		} else {
+			_, duplicate := assemblyOverrides[pair[0]]
+			if duplicate {
+				return nil, fmt.Errorf("Only one override target can be provided for each assembly target: %s", pair[0])
+			}
+			assemblyOverrides[pair[0]] = pair[1]
+			assemblyTargetOrder = append(assemblyTargetOrder, pair[0])
+		}
+	}
+	if mainTargetOverridesLabel != "" {
+		overridesArgs = append(overridesArgs, fmt.Sprintf("\n\nproduct_assembly_overrides_label = %s", toGNValue(mainTargetOverridesLabel)))
+	}
+	overridesArgs = append(overridesArgs, "\n\nproduct_assembly_overrides = [")
+	for _, assembly_target := range assemblyTargetOrder {
+		override_target := assemblyOverrides[assembly_target]
+		overridesArgs = append(overridesArgs, "{")
+		overridesArgs = append(overridesArgs, fmt.Sprintf("assembly = %s", toGNValue(assembly_target)))
+		overridesArgs = append(overridesArgs, fmt.Sprintf("overrides = %s", toGNValue(override_target)))
+		overridesArgs = append(overridesArgs, "},")
+	}
+	overridesArgs = append(overridesArgs, "]")
+
+	// Ensure that imports come before args that set or modify variables, as
+	// otherwise the imported files might blindly redefine variables set or
+	// modified by other arguments.
+	var finalArgs []string
+	finalArgs = append(finalArgs, importArgs...)
+	finalArgs = append(finalArgs, compileArgs...)
+	finalArgs = append(finalArgs, varArgs...)
+	finalArgs = append(finalArgs, targetListArgs...)
+	finalArgs = append(finalArgs, overridesArgs...)
+	finalArgs = append(finalArgs, localArgs...)
+	finalArgs = append(finalArgs, "\n")
+	return finalArgs, nil
+}
+
+func temporaryGoCacheDir() string {
+	return filepath.Join(os.TempDir(), "fuchsia_go_cache")
+}
+
+func resetTemporaryGoCacheDir() error {
+	dir := temporaryGoCacheDir()
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o700)
+}
+
+// gnFormat formats the input GN arguments using `gn format --stdin`.
+func gnFormat(ctx context.Context, gn string, runner subprocessRunner, args []string) (string, error) {
+	unformatted := strings.Join(args, "\n")
+	var output, stderr bytes.Buffer
+	opts := subprocess.RunOptions{
+		Stdout: &output,
+		Stderr: &stderr,
+		Stdin:  strings.NewReader(unformatted),
+	}
+	if err := runner.Run(ctx, []string{gn, "format", "--stdin"}, opts); err != nil {
+		// `gn format --stdin` writes parse errors to stdout rather than stderr.
+		var details []string
+		if s := strings.TrimSpace(output.String()); s != "" {
+			details = append(details, s)
+		}
+		if s := strings.TrimSpace(stderr.String()); s != "" {
+			details = append(details, s)
+		}
+		if len(details) > 0 {
+			return "", fmt.Errorf("gn format failed: %w: %s", err, strings.Join(details, "\n"))
+		}
+		return "", fmt.Errorf("gn format failed: %w", err)
+	}
+	return output.String(), nil
+}
+
+// toGNValue converts a Go value to a string representation of the corresponding
+// GN value by inspecting the Go value's type. This makes the logic to set GN
+// args more readable and less error-prone, with no need for patterns like
+// fmt.Sprintf(`"%s"`) repeated everywhere.
+//
+// For example:
+// - toGNValue(true) => `true`
+// - toGNValue("foo") => `"foo"` (a string containing literal double-quotes)
+// - toGNValue([]string{"foo", "bar"}) => `["foo","bar"]`
+func toGNValue(x any) string {
+	switch val := x.(type) {
+	case bool:
+		return fmt.Sprintf("%v", val)
+	case string:
+		// Apply double-quotes to strings, but not to GN scopes like
+		// {variant="asan-fuzzer" target_type=["fuzzed_executable"]}
+		if strings.HasPrefix(val, "{") && strings.HasSuffix(val, "}") {
+			return val
+		}
+		// Escape GN string special characters (such as "${...}" in
+		// file paths) so GN does not treat them as string interpolations.
+		gnStringEscaper := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`)
+		return fmt.Sprintf(`"%s"`, gnStringEscaper.Replace(val))
+	case []string:
+		var values []string
+		for _, element := range val {
+			values = append(values, toGNValue(element))
+		}
+		return fmt.Sprintf("[%s]", strings.Join(values, ","))
+	default:
+		panic(fmt.Sprintf("unsupported arg value type %T", val))
+	}
+}
+
+// appendGNArg appends an argument to a list of GN arguments, which is one per
+// line.  The value is converted from a Go value to a string representation
+// using toGNValue.
+func appendGNArg(varlist []string, name string, value any) []string {
+	return append(varlist, fmt.Sprintf("%s=%s", name, toGNValue(value)))
+}

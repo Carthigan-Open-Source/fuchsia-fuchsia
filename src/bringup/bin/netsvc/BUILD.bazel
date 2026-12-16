@@ -1,0 +1,184 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/netsvc.shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "netsvc",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/netsvc.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "netsvc_config",
+    cm_label = ":manifest",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":netsvc_packaged"],
+)
+
+fx_cc_binary(
+    name = "netsvc",
+    srcs = [
+        "debug-command.cc",
+        "netsvc.cc",
+    ],
+    # netsvc launches /boot/bin/sh for netruncmd.
+    data = ["//src/developer/zxsh:bin"],
+    deps = [
+        ":args",
+        ":inet6",
+        ":netsvc_common",
+        ":netsvc_config",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/fdio",
+        "//src/sys/lib/stdout-to-debuglog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "netsvc_packaged",
+    binary = ":netsvc",
+    binary_name = "netsvc",
+)
+
+fx_cc_library(
+    name = "args",
+    srcs = ["args.cc"],
+    hdrs = ["args.h"],
+    deps = [":netsvc_config"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "netsvc_common",
+    srcs = [
+        "debuglog.cc",
+        "netboot.cc",
+    ],
+    hdrs = [
+        "debuglog.h",
+        "netboot.h",
+        "netsvc.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+    ],
+    deps = [
+        ":inet6",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//src/bringup/lib/netboot",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "netsvc-test",
+    srcs = [
+        "test/args-test.cc",
+        "test/debuglog-test.cc",
+        "test/match-test.cc",
+        "test/netifc-discover-test.cc",
+    ],
+    deps = [
+        ":args",
+        ":netifc-discover",
+        ":netsvc_common",
+        ":netsvc_config",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+# This component only exists to be included in the integration tests.
+fx_component(
+    name = "test-component",
+    testonly = True,
+    compiled_manifest = ":manifest",
+    visibility = ["//src/bringup/bin/netsvc/test/integration:__pkg__"],
+    deps = [":netsvc_packaged"],
+)
+
+# NB: These sources were historically part of a zircon library called inet6.
+fx_cc_library(
+    name = "inet6",
+    srcs = [
+        "checksum.cc",
+        "inet6.cc",
+        "netifc.cc",
+    ],
+    hdrs = ["netifc.h"],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    deps = [
+        ":netifc-discover",
+        "//sdk/lib/fit",
+        "//src/connectivity/lib/network-device/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "netifc-discover",
+    srcs = [
+        "match.cc",
+        "netifc-discover.cc",
+    ],
+    hdrs = [
+        "inet6.h",
+        "match.h",
+        "netifc-discover.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/fbl",
+    ],
+    visibility = ["//src/bringup/bin/device-name-provider:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

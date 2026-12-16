@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+[package]
+name = "os_features"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+top_crate = { version = "1.0.0", path = "top_crate" }
+
+[target.'cfg(kernel)'.dependencies]
+top_crate = { version = "1.0.0", path = "top_crate", default-features = false }
+
+[target.'cfg(target_os = "fuchsia")'.dependencies]
+fuchsia_only = { version = "1.0.0", path = "fuchsia_only" }
+top_crate = { version = "1.0.0", path = "top_crate", features = ["fuchsia_feature"] }
+
+[target.'cfg(not(target_os = "fuchsia"))'.dependencies]
+macro_support = { version = "1.0.0", path = "macro_support" }
+top_crate = { version = "1.0.0", path = "top_crate", features = ["host_feature"] }

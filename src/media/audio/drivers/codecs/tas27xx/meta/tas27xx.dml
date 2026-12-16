@@ -1,0 +1,45 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "tas27xx",
+    composite_name: "audio_codec_tas27xx",
+    program: {
+        compat: "driver/tas27xx.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.audio.CodecService" },
+    ],
+    use: [
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "gpio-fault",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pdev",
+            bind: { compat: "ti,tas2770" },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.audio.CodecService",
+            from: "self",
+        },
+    ],
+}

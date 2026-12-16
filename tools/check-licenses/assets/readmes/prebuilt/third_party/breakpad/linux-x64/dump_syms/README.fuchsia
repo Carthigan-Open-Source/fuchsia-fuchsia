@@ -1,0 +1,4 @@
+Name: third_party breakpad linux-x64 dump_syms
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/tools/breakpad/linux-amd64
+Revision: 94c818ea27482d8a8d32b0c8de50cbca0270db9a
+Security Critical: no

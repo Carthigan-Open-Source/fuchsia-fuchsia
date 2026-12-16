@@ -1,0 +1,8 @@
+Name: igc
+URL: https://github.com/freebsd/freebsd-src
+Revision: c401e07c8f851e11ec7bf5713569df61f856642b
+Security Critical: yes
+
+License: BSD-2-Clause, ISC
+License File: LICENSE
+Generated Notice File: NOTICE.fuchsia

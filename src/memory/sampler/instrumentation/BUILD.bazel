@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl", "idk_cc_shared_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "allocation_table",
+    srcs = ["allocation_table.cc"],
+    hdrs = ["allocation_table.h"],
+    visibility = ["//src/memory/sampler/instrumentation/tests:__pkg__"],
+    alwayslink = True,
+)
+
+# Note: Fuchsia-only target matching unguarded Zircon/FIDL headers and Fuchsia-only deps.
+fx_cc_library(
+    name = "recorder",
+    srcs = ["recorder.cc"],
+    hdrs = ["recorder.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/memory/sampler/instrumentation/tests:__pkg__"],
+    deps = [
+        ":allocation_table",
+        ":poisson_sampler",
+        "//sdk/fidl/fuchsia.memory.sampler:fuchsia.memory.sampler_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "scoped_reentrancy_guard",
+    hdrs = ["scoped_reentrancy_guard.h"],
+    visibility = ["//src/memory/sampler/instrumentation/tests:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "poisson_sampler",
+    srcs = ["poisson_sampler.cc"],
+    hdrs = ["poisson_sampler.h"],
+    visibility = ["//src/memory/sampler/instrumentation/tests:__pkg__"],
+    alwayslink = True,
+)
+
+# Note: Fuchsia-only target matching unguarded Zircon headers and Fuchsia-only deps.
+idk_cc_shared_library(
+    name = "instrumentation",
+    srcs = ["instrumentation.cc"],
+    hdrs = [],
+    api_area = "Diagnostics",
+    category = "partner",
+    idk_name = "sampler_instrumentation",
+    implementation_deps = [
+        ":recorder",
+        ":scoped_reentrancy_guard",
+    ],
+    libcxx_linkage = "static",
+    no_headers = True,
+    output_name = "sampler_instrumentation",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    runtime_deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
+    ],
+)

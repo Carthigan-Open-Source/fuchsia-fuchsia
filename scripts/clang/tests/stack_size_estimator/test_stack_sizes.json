@@ -1,0 +1,42 @@
+[
+    {
+        "StackSizes": [
+            {
+                "Entry": {
+                    "Functions": [
+                        "foo"
+                    ],
+                    "Address": 6032,
+                    "Size": 16
+                }
+            },
+            {
+                "Entry": {
+                    "Functions": [
+                        "bar"
+                    ],
+                    "Address": 6048,
+                    "Size": 32
+                }
+            },
+            {
+                "Entry": {
+                    "Functions": [
+                        "baz"
+                    ],
+                    "Address": 6064,
+                    "Size": 8
+                }
+            },
+            {
+                "Entry": {
+                    "Functions": [
+                        "main"
+                    ],
+                    "Address": 6080,
+                    "Size": 64
+                }
+            }
+        ]
+    }
+]

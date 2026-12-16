@@ -1,0 +1,35 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "leaf",
+    program: {
+        binary: "driver/nodegroup_leaf.so",
+        service_connect_validation: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        { protocol: "fuchsia.nodegroup.test.Waiter" },
+        { service: "fuchsia.nodegroup.test.Service" },
+        {
+            name: "left",
+            primary: true,
+            bind: {
+                rules: { "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY": "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_LEFT" },
+            },
+        },
+        {
+            name: "right",
+            bind: {
+                rules: { "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY": "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_RIGHT" },
+            },
+        },
+        {
+            name: "opt",
+            availability: "optional",
+            bind: {
+                rules: { "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY": "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_OPTIONAL" },
+            },
+        },
+    ],
+}

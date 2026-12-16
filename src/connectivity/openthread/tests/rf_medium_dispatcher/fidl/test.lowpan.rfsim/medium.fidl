@@ -1,0 +1,99 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/// Simulated IEEE 802.15.4 medium for hermetic OpenThread tests.
+library test.lowpan.rfsim;
+
+using zx;
+
+/// Maximum size of an IEEE 802.15.4 PSDU (aMaxPhyPacketSize).
+const MAX_PSDU_SIZE uint32 = 127;
+
+/// Upper bound on nodes attached at once.
+const MAX_NODES uint32 = 64;
+
+/// Identifies a node on the medium. Chosen by the node when it attaches and
+/// unique among attached nodes.
+alias NodeId = uint32;
+
+/// An IEEE 802.15.4 channel number. The medium models the 2.4 GHz O-QPSK
+/// band, channels 11 to 26.
+alias Channel = uint8;
+
+/// A PSDU together with the PHY parameters a node transmits it with.
+type Frame = struct {
+    /// Channel to transmit on.
+    channel Channel;
+    /// The PSDU, FCS included.
+    psdu vector<uint8>:MAX_PSDU_SIZE;
+    /// Transmit power, in dBm.
+    tx_power_dbm int8;
+};
+
+/// A frame the medium delivers to a node, with what that node observes of it.
+type ReceivedFrame = struct {
+    /// The frame as transmitted. The receiving radio uses `channel` and `psdu`;
+    /// `tx_power_dbm` is the transmitter's setting, which a real radio could
+    /// not observe, and is carried for completeness only.
+    frame Frame;
+    /// Received signal strength this node observes, in dBm.
+    rssi_dbm int8;
+    /// Link quality indicator this node observes, 0 to 255.
+    lqi uint8;
+};
+
+/// The medium that nodes are attached to. Each node is identified by a `node_id`
+/// that is unique on the medium. Attached nodes transmit through their own
+/// `MediumTransmitter` connection, and the medium delivers what they hear to
+/// their own `NodeReceiver`.
+@discoverable
+closed protocol Medium {
+    /// Attaches the node `node_id` to the medium. The medium serves
+    /// `transmitter` and the node serves `receiver` for the lifetime of the
+    /// attachment; the node detaches by closing `transmitter`.
+    ///
+    /// Errors:
+    ///  * `ZX_ERR_ALREADY_EXISTS`: `node_id` is already attached.
+    ///  * `ZX_ERR_NO_RESOURCES`: `MAX_NODES` nodes are already attached.
+    ///  * `ZX_ERR_NOT_FOUND`: the medium's topology has no such node and the
+    ///    medium does not accept unknown nodes.
+    strict Attach(resource struct {
+        /// Identifies the node on the medium and in `Monitor` records.
+        node_id NodeId;
+        /// Where the node transmits, served until the node detaches.
+        transmitter server_end:MediumTransmitter;
+        /// Where the medium delivers the frames the node hears.
+        receiver client_end:NodeReceiver;
+    }) -> () error zx.Status;
+};
+
+/// Served by the medium to an attached node: where the node transmits.
+closed protocol MediumTransmitter {
+    /// Transmits `frame`: delivers it to every node that hears it, through
+    /// their `NodeReceiver.Deliver`. Replies once each of them has answered,
+    /// with how many acknowledged the frame; a delivery that fails, e.g.
+    /// because the node closed its `NodeReceiver`, is not acknowledged. A node
+    /// transmits one frame at a time: it waits for the reply before
+    /// transmitting again.
+    strict Transmit(Frame) -> (struct {
+        /// How many nodes acknowledged the frame. 0 when nobody did, e.g. when
+        /// the frame does not ask for an acknowledgment, or its destination
+        /// does not hear it.
+        acks uint32;
+    });
+};
+
+/// Served by an attached node: the frames the medium decided it hears.
+closed protocol NodeReceiver {
+    /// Delivers `frame` to the node. The node replies once it has handed the
+    /// frame to its radio stack, with whether it acknowledges the frame: it is
+    /// addressed to the node and asks for an acknowledgment.
+    ///
+    /// Frames from different transmitters may be delivered concurrently, so
+    /// calls may overlap. The sender's `MediumTransmitter.Transmit` waits for
+    /// the reply, so the node should reply without waiting on anything else.
+    strict Deliver(ReceivedFrame) -> (struct {
+        acked bool;
+    });
+};

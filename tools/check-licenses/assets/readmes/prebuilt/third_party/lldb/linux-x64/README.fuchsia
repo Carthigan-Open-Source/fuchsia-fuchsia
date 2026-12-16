@@ -1,0 +1,11 @@
+Name: lldb
+URL: https://llvm.googlesource.com/llvm-project
+Revision: 0f61051f541a5b8cfce25c84262dfdbadb9ca688
+Security Critical: no
+
+License: 0BSD, Apache-2.0, Apache-2.0-with-LLVM-Exception, BSD-3-Clause, ISC, MIT, NCSA, OpenSSL, PIL, Python-2.0, Unicode-DFS-2016, Zlib, curl
+License File: LICENSE
+License File: python3/lib/python3.11/LICENSE.txt
+License File: python3/lib/python3.11/site-packages/pip-23.1.2.dist-info/LICENSE.txt
+License File: python3/lib/python3.11/site-packages/setuptools-65.5.0.dist-info/LICENSE
+Generated Notice File: NOTICE.fuchsia

@@ -1,0 +1,11 @@
+Name: broadcom
+URL: https://fuchsia.googlesource.com/fuchsia
+Revision: HEAD
+Security Critical: yes
+First Party: yes
+
+License: BSD-2-Clause
+License File: ../../../../../../LICENSE
+
+Description:
+  Notes - The source code is Fuchsia authored

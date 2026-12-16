@@ -1,0 +1,33 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ahci_bind",
+    composite_name: "ahci",
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        binary: "driver/ahci.so",
+    },
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    class: "pci.CLASS.MASS_STORAGE",
+                    subclass: "pci.MASS_STORAGE_SUBCLASS.SATA",
+                    interface: "0x01",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+}

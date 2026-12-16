@@ -1,0 +1,43 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "virtio_console_bind",
+    composite_name: "virtio_console",
+    include: [ "driver/dml/pci.constants.dml" ],
+    program: {
+        compat: "driver/virtio_console.so",
+    },
+    capabilities: [
+        {
+            service: [ "fuchsia.hardware.pty.Service" ],
+        },
+    ],
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    vid: "pci.VID.VIRTIO",
+                    did: [
+                        "pci.DID.VIRTIO_DEV_TYPE_CONSOLE",
+                        "pci.DID.VIRTIO_DEV_TYPE_T_CONSOLE",
+                    ],
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: [ "fuchsia.hardware.pty.Service" ],
+            from: "self",
+        },
+    ],
+}

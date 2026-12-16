@@ -1,0 +1,206 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "util",
+    testonly = True,
+    srcs = ["util.cc"],
+    hdrs = ["util.h"],
+    implementation_deps = [
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp",
+            "//sdk/lib/fdio",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//sdk/lib/fdio/tests:__pkg__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/connectivity/network/tests:os",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "netstack_name_provider_service_not_present_test",
+    srcs = ["name_provider_service_not_present_test.cc"],
+    # Includes unguarded <fuchsia/device/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_hlcpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "netstack_bsdsocket_test",
+    srcs = [
+        "bsdsocket_test.cc",
+        "no_network_test.cc",
+    ],
+    deps = [
+        ":util",
+        "//src/connectivity/network/tests:os",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp",
+            "//sdk/lib/fdio",
+            "//sdk/lib/zxio",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "netstack_bsdsocket_test_host_test",
+    binary = ":netstack_bsdsocket_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+fx_cc_test_binary(
+    name = "netstack_dgramsocket_test",
+    srcs = ["dgramsocket_test.cc"],
+    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+    copts = ["-Wno-vla-cxx-extension"],
+    deps = [
+        ":util",
+        "//src/connectivity/network/tests:os",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp",
+            "//sdk/lib/fdio",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "netstack_dgramsocket_test_host_test",
+    binary = ":netstack_dgramsocket_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+fx_cc_test_binary(
+    name = "netstack_if_nameindex_test",
+    srcs = ["if_nameindex_test.cc"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp",
+            "//src/lib/testing/predicates",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "netstack_if_nameindex_test_host_test",
+    binary = ":netstack_if_nameindex_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+fx_cc_test_binary(
+    name = "netstack_streamsocket_test",
+    srcs = ["streamsocket_test.cc"],
+    deps = [
+        ":util",
+        "//src/connectivity/network/tests:os",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "netstack_streamsocket_test_host_test",
+    binary = ":netstack_streamsocket_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+fx_cc_test_binary(
+    name = "netstack_fuchsia_test",
+    srcs = ["fdio_test.cc"],
+    # Includes unguarded Zircon, fdio, sync, and FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":util",
+        "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "netstack_packetsocket_test",
+    srcs = ["packetsocket_test.cc"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "netstack_packetsocket_test_host_test",
+    binary = ":netstack_packetsocket_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+fx_cc_test_binary(
+    name = "netstack_rawsocket_test",
+    srcs = ["rawsocket_test.cc"],
+    deps = [
+        ":util",
+        "//src/connectivity/network/tests:os",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+# Mirrors GN group("tests") if (host_os == "linux").
+host_test(
+    name = "netstack_rawsocket_test_host_test",
+    binary = ":netstack_rawsocket_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)

@@ -1,0 +1,13 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+resource(
+    name = "bringup-config",
+    src = "config/bringup.profiles",
+    dest = "config/profiles/bringup.profiles",
+)

@@ -1,0 +1,26 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+# Kept in GN for downstream vendor test targets and
+# //src/graphics/tests:hw_tests that do not include //src/graphics:bazel_tests.
+if (is_hwasan) {
+  # Intentionally empty: VkLayer_khronos_validation OOMs during CppCompile
+  # under HWASan, and bazel_test_suite cannot be empty.
+  group("init-only") {
+    testonly = true
+  }
+} else {
+  bazel_test_suite("init-only") {
+    tests = [ "//src/graphics/examples/vkproto/init_only:init-only_test" ]
+  }
+}
+
+# Intentionally empty: empty only under HWASan when :init-only is gated out
+# above due to Vulkan-ValidationLayers OOM.
+group("init_only") {
+  testonly = true
+  deps = [ ":init-only" ]
+}

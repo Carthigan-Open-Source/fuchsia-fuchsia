@@ -1,0 +1,8 @@
+Name: arm-trusted-firmware-qemu-bios
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/firmware/arm-trusted-firmware-qemu-bios
+Revision: version:arm-trusted-firmware=da738d5eae93af342fdc4995dd3c05acb4c9d757;u-boot=127a42c7257a6ffbbd1575ed1cbaa8f5408a44b3,1
+Security Critical: no
+
+License: BSD-3-Clause, GPL-2.0
+License File: licenses/arm-trusted-firmware/license.rst
+License File: licenses/u-boot/COPYING

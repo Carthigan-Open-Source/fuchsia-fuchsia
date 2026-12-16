@@ -1,0 +1,25 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <0x01>;
+	#size-cells = <0x01>;
+	compatible = "fuchsia,test-dt";
+	model = "preprocessed";
+
+	first@2000 {
+		reg = <0x2000 0x400>;
+		status = "okay";
+	};
+
+	fragment-node@3000 {
+		reg = <0x3000 0x100>;
+	};
+
+	second@2000 {
+		reg = <0x2000 0x400>;
+	};
+
+	subdir-fragment-node@5000 {
+		reg = <0x5000 0x80>;
+	};
+};

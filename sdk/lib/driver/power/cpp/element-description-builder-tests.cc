@@ -1,0 +1,144 @@
+// Copyright 2024 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <fidl/fuchsia.power.broker/cpp/fidl.h>
+#include <lib/driver/power/cpp/element-description-builder.h>
+#include <lib/driver/power/cpp/power-support.h>
+#include <zircon/syscalls/object.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+
+namespace power_lib_test {
+class ElementBuilderTests : public gtest::TestLoopFixture {};
+
+void check_channels_peered(zx_handle_t c1, zx_handle_t c2) {
+  zx_info_handle_basic_t basic1;
+  size_t actual1;
+  size_t handles1;
+
+  zx_info_handle_basic_t basic2;
+  size_t actual2;
+  size_t handles2;
+
+  zx_object_get_info(c1, ZX_INFO_HANDLE_BASIC, &basic1, sizeof(zx_info_handle_basic_t), &actual1,
+                     &handles1);
+  zx_object_get_info(c2, ZX_INFO_HANDLE_BASIC, &basic2, sizeof(zx_info_handle_basic_t), &actual2,
+                     &handles2);
+  ASSERT_EQ(basic1.koid, basic2.related_koid);
+}
+
+TEST_F(ElementBuilderTests, ElementBuilderElementRunnerFilledOut) {
+  fdf_power::PowerElementConfiguration config;
+  fdf_power::TokenMap tokens;
+
+  zx_handle_t active;
+  zx_event_create(0, &active);
+  zx::event active_event(active);
+  fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
+      fidl::CreateEndpoints<fuchsia_power_broker::ElementControl>().value();
+  fidl::Endpoints<fuchsia_power_broker::ElementRunner> element_runner =
+      fidl::CreateEndpoints<fuchsia_power_broker::ElementRunner>().value();
+
+  fdf_power::ElementDesc desc = fdf_power::ElementDescBuilder(config, std::move(tokens))
+                                    .SetAssertiveToken(active_event.borrow())
+                                    .SetElementControl(std::move(element_control.server))
+                                    .SetElementRunner(std::move(element_runner.client))
+                                    .Build();
+
+  ASSERT_TRUE(desc.element_control_server.is_valid());
+  ASSERT_TRUE(desc.element_runner_client->is_valid());
+
+  ASSERT_TRUE(desc.assertive_token.is_valid());
+
+  ASSERT_EQ(desc.element_control_client, std::nullopt);
+
+  check_channels_peered(element_control.client.handle()->get(),
+                        desc.element_control_server.handle()->get());
+  check_channels_peered(element_runner.server.handle()->get(),
+                        desc.element_runner_client->handle()->get());
+  ASSERT_FALSE(desc.initial_lease_token_broker.has_value());
+  ASSERT_FALSE(desc.initial_lease_token_client.has_value());
+}
+
+TEST_F(ElementBuilderTests, ElementBuilderMin) {
+  fdf_power::PowerElementConfiguration config;
+  fdf_power::TokenMap tokens;
+  fdf_power::ElementDesc desc = fdf_power::ElementDescBuilder(config, std::move(tokens)).Build();
+
+  ASSERT_NE(desc.element_control_client, std::nullopt);
+
+  ASSERT_TRUE(desc.element_control_server.is_valid());
+
+  ASSERT_TRUE(desc.assertive_token.is_valid());
+
+  ASSERT_TRUE(desc.element_runner_server->is_valid());
+  ASSERT_TRUE(desc.element_runner_client->is_valid());
+
+  check_channels_peered(desc.element_control_client->handle()->get(),
+                        desc.element_control_server.handle()->get());
+  check_channels_peered(desc.element_runner_server->handle()->get(),
+                        desc.element_runner_client->handle()->get());
+  ASSERT_FALSE(desc.initial_lease_token_broker.has_value());
+  ASSERT_FALSE(desc.initial_lease_token_client.has_value());
+}
+
+TEST_F(ElementBuilderTests, InitialLevelZeroDoesNotCreateLeaseTokens) {
+  fdf_power::PowerElementConfiguration config;
+  config.initial_level = 0;
+  fdf_power::TokenMap tokens;
+
+  fdf_power::ElementDesc desc = fdf_power::ElementDescBuilder(config, std::move(tokens)).Build();
+
+  ASSERT_TRUE(desc.element_config.initial_level.has_value());
+  ASSERT_EQ(*desc.element_config.initial_level, 0u);
+  ASSERT_FALSE(desc.initial_lease_token_broker.has_value());
+  ASSERT_FALSE(desc.initial_lease_token_client.has_value());
+}
+
+TEST_F(ElementBuilderTests, SetInitialLease) {
+  fdf_power::PowerElementConfiguration config;
+  config.initial_level = 5;
+  fdf_power::TokenMap tokens;
+
+  fuchsia_power_broker::LeaseToken lease_token, lease_token_broker;
+  ASSERT_EQ(fuchsia_power_broker::LeaseToken::create(0, &lease_token, &lease_token_broker), ZX_OK);
+
+  fdf_power::ElementDesc desc = fdf_power::ElementDescBuilder(config, std::move(tokens))
+                                    .SetInitialLeaseToken(std::move(lease_token_broker))
+                                    .Build();
+
+  ASSERT_TRUE(desc.initial_lease_token_broker.has_value());
+  ASSERT_TRUE(desc.initial_lease_token_broker->is_valid());
+  // initial_lease_token_client should not be set if SetInitialLeaseToken was used
+  ASSERT_FALSE(desc.initial_lease_token_client.has_value());
+  ASSERT_TRUE(desc.element_config.initial_level.has_value());
+  ASSERT_EQ(*desc.element_config.initial_level, 5);
+
+  check_channels_peered(lease_token.get(), desc.initial_lease_token_broker->get());
+}
+
+TEST_F(ElementBuilderTests, InitialLevelFromConfig) {
+  fdf_power::PowerElementConfiguration config;
+  config.initial_level = 3;
+  fdf_power::TokenMap tokens;
+
+  fdf_power::ElementDesc desc = fdf_power::ElementDescBuilder(config, std::move(tokens)).Build();
+
+  ASSERT_TRUE(desc.initial_lease_token_broker.has_value());
+  ASSERT_TRUE(desc.initial_lease_token_broker->is_valid());
+  ASSERT_TRUE(desc.element_config.initial_level.has_value());
+  ASSERT_EQ(*desc.element_config.initial_level, 3);
+
+  ASSERT_TRUE(desc.initial_lease_token_client.has_value());
+  ASSERT_TRUE(desc.initial_lease_token_client->is_valid());
+
+  check_channels_peered(desc.initial_lease_token_client->get(),
+                        desc.initial_lease_token_broker->get());
+}
+
+}  // namespace power_lib_test
+
+#endif

@@ -1,0 +1,501 @@
+#!/bin/bash
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### Test expected behavior of fx sync
+
+BT_FILE_DEPS=(
+  "scripts/fx"
+  "scripts/fx-env.sh"
+  "tools/devshell/sync"
+  "tools/devshell/lib/agent_session_ids.txt"
+  "tools/devshell/lib/agents.txt"
+  "tools/devshell/lib/fx-cmd-locator.sh"
+  "tools/devshell/lib/fx-optional-features.sh"
+  "tools/devshell/lib/generate-ssh-config.sh"
+  "tools/devshell/lib/is_invoked_by_agent.sh"
+  "tools/devshell/lib/platform.sh"
+  "tools/devshell/lib/vars.sh"
+)
+
+declare fx
+
+declare -ra _PLATFORM_HOOKS=(
+  "scripts/devshell/lib/add_symlink_to_bin.sh"
+)
+
+_create_stub_platform_hooks() {
+  local hook
+  for hook in "${_PLATFORM_HOOKS[@]}"; do
+    local path="${BT_TEMP_DIR}/${hook}"
+    mkdir -p "$(dirname "${path}")"
+    cat > "${path}" <<EOF
+#!/bin/bash
+echo "${hook} path0=\${PATH%%:*}" >> "${BT_TEMP_DIR}/hook_calls.txt"
+echo "noisy stdout from ${hook}"
+if [[ "\${MOCK_FAIL_HOOK:-}" == "${hook}" ]]; then
+  echo "simulated failure in ${hook}" >&2
+  exit 42
+fi
+EOF
+    chmod +x "${path}"
+  done
+}
+
+_setup_jiri_bootstrap_mocks() {
+  local curl_mock
+  curl_mock="$(btf::make_mock_binary curl)"
+  cat > "${curl_mock}.mock_side_effects" <<EOF
+echo "\$@" >> "${BT_TEMP_DIR}/curl_calls.txt"
+out_file=""
+while [[ \$# -gt 0 ]]; do
+  if [[ "\$1" == "-o" ]]; then
+    out_file="\$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if [[ -n "\${out_file}" ]]; then
+  dirname "\${out_file}" > "${BT_TEMP_DIR}/bootstrap_tmp_dir.txt"
+fi
+if [[ -n "\${MOCK_FAIL_CURL:-}" ]]; then
+  echo "simulated curl failure" >&2
+  exit 22
+fi
+echo "mock-jiri-zip" > "\${out_file}"
+EOF
+  btf::add_binary_to_path "${curl_mock}"
+
+  local sha256sum_mock
+  sha256sum_mock="$(btf::make_mock_binary sha256sum)"
+  cat > "${sha256sum_mock}.mock_side_effects" <<EOF
+read -r expected_hash target_file
+echo "\${expected_hash}" > "${BT_TEMP_DIR}/sha256_expected.txt"
+[[ -f "\${target_file}" && -z "\${MOCK_FAIL_SHA256:-}" ]]
+EOF
+  btf::add_binary_to_path "${sha256sum_mock}"
+
+  local unzip_mock
+  unzip_mock="$(btf::make_mock_binary unzip)"
+  cat > "${unzip_mock}.mock_side_effects" <<EOF
+dest_dir=""
+zip_file=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -d)
+      dest_dir="\$2"
+      shift 2
+      ;;
+    -*)
+      shift
+      ;;
+    *)
+      if [[ -z "\${zip_file}" ]]; then
+        zip_file="\$1"
+      fi
+      shift
+      ;;
+  esac
+done
+[[ "\$(<"\${zip_file}")" == "mock-jiri-zip" ]] || exit 1
+echo "\${dest_dir}/jiri" > "${BT_TEMP_DIR}/bootstrap_jiri_path.txt"
+cat > "\${dest_dir}/jiri" <<'EOJ'
+#!/bin/bash
+echo "\$0 | \${PWD}: \$@" >> "${BT_TEMP_DIR}/jiri_calls.txt"
+if [[ "\$1" == "init" ]]; then
+  mkdir -p "${BT_TEMP_DIR}/.jiri_root"
+elif [[ "\$1" == "bootstrap" && "\$2" == "cipd" ]]; then
+  mkdir -p "${BT_TEMP_DIR}/.jiri_root/bin"
+  cat > "${BT_TEMP_DIR}/.jiri_root/bin/cipd" <<'EOC'
+#!/bin/bash
+echo "\$@" >> "${BT_TEMP_DIR}/cipd_calls.txt"
+[[ "\$1" != "auth-info" || -n "\${MOCK_CIPD_LOGGED_IN:-}" ]]
+EOC
+  chmod +x "${BT_TEMP_DIR}/.jiri_root/bin/cipd"
+elif [[ "\$1" == "update" ]]; then
+  mkdir -p "${BT_TEMP_DIR}/.jiri_root/update_history"
+  touch "${BT_TEMP_DIR}/.jiri_root/update_history/latest"
+  if [[ -z "\${MOCK_SKIP_PREBUILT_JIRI:-}" ]]; then
+    mkdir -p "${BT_TEMP_DIR}/prebuilt/tools/jiri"
+    if [[ "\$0" != "${BT_TEMP_DIR}/prebuilt/tools/jiri/jiri" ]]; then
+      cp -f "\$0" "${BT_TEMP_DIR}/prebuilt/tools/jiri/jiri"
+      chmod +x "${BT_TEMP_DIR}/prebuilt/tools/jiri/jiri"
+    fi
+  fi
+  if [[ -n "\${MOCK_CIPD_LOGGED_IN:-}" ]]; then
+    if [[ -n "\${MOCK_NO_INTERNAL_ACCESS:-}" ]]; then
+      echo '{"internal_access": false}' > "${BT_TEMP_DIR}/.jiri_root/prebuilt.json"
+    else
+      echo '{"internal_access": true}' > "${BT_TEMP_DIR}/.jiri_root/prebuilt.json"
+    fi
+  fi
+fi
+EOJ
+EOF
+  btf::add_binary_to_path "${unzip_mock}"
+}
+
+BT_SET_UP() {
+  # Don't inherit the state of an outer fx invocation that already synced.
+  unset _FX_SYNC_RAN
+  source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
+  fx="$(btf::setup_fx)"
+}
+
+TEST_sync_help() {
+  local out="${BT_TEMP_DIR}/sync_help.out"
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync --help > "${out}"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "usage: fx sync"
+}
+
+TEST_sync_short_help() {
+  local out="${BT_TEMP_DIR}/sync_short_help.out"
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync -h > "${out}"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "usage: fx sync"
+}
+
+TEST_sync_unknown_argument() {
+  local out="${BT_TEMP_DIR}/sync_unknown_arg.out"
+  BT_EXPECT_FAIL _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync --unknown-arg > "${out}" 2>&1
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "Unknown argument: --unknown-arg"
+}
+
+TEST_sync_skips_existing_jiri_root() {
+  mkdir -p "${BT_TEMP_DIR}/.git" "${BT_TEMP_DIR}/manifests"
+  touch "${BT_TEMP_DIR}/manifests/platform"
+
+  # btf::setup_fx creates a real .jiri_root directory by default.
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/.fxsync/manifest_state"
+}
+
+TEST_sync_fails_without_git_checkout() {
+  rm -rf "${BT_TEMP_DIR}/.jiri_root"
+  local out="${BT_TEMP_DIR}/sync_no_git.out"
+  BT_EXPECT_FAIL _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "is not a fuchsia.git checkout"
+}
+
+TEST_sync_bootstraps_and_updates_fxsync() {
+  rm -rf "${BT_TEMP_DIR}/.jiri_root"
+  mkdir -p "${BT_TEMP_DIR}/.git" "${BT_TEMP_DIR}/manifests"
+  touch "${BT_TEMP_DIR}/manifests/platform"
+  _create_stub_platform_hooks
+  _setup_jiri_bootstrap_mocks
+
+  local git_mock
+  git_mock="$(btf::make_mock_binary git)"
+  cat >"${git_mock}.mock_side_effects" <<EOF
+if [[ "\$*" == *"HEAD:manifests"* ]]; then
+  printf "%s\\ncobalt_rev_123\\ncobalt_config_rev_456\\n" "\${MOCK_MANIFEST_TREE:-manifests_tree_1}"
+elif [[ "\$*" == *"HEAD:third_party/cobalt_config"* ]]; then
+  echo "cobalt_config_rev_456"
+elif [[ "\$*" == *"HEAD:third_party/cobalt"* ]]; then
+  echo "cobalt_rev_123"
+elif [[ "\$*" == *"update-ref"* ]]; then
+  echo "git \$*" >> "${BT_TEMP_DIR}/git_calls.txt"
+fi
+EOF
+  btf::add_binary_to_path "${git_mock}"
+
+  # First invocation: bootstraps jiri into a temporary directory from the
+  # pinned CIPD hash, initializes stub integration and .fxsync, runs jiri init
+  # + jiri update -autoupdate=false (which populates prebuilt/tools/jiri/jiri),
+  # cleans up the temporary directory, updates JIRI_HEAD, and runs the platform
+  # hooks quietly without populating .jiri_root/bin/jiri.
+  local out="${BT_TEMP_DIR}/sync_first.out"
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${out}" "noisy stdout from"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/integration/MILESTONE"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/integration/ctf/all"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/.fxsync/manifest_state"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/.jiri_manifest"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/prebuilt/tools/jiri/jiri"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/bootstrap_jiri_path.txt"
+  local bootstrap_jiri_path
+  bootstrap_jiri_path="$(<"${BT_TEMP_DIR}/bootstrap_jiri_path.txt")"
+  BT_EXPECT [[ "${bootstrap_jiri_path}" == "${BT_TEMP_DIR}/.fxsync/bootstrap."*"/jiri" ]]
+  BT_EXPECT [[ ! -e "$(dirname "${bootstrap_jiri_path}")" ]]
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/.jiri_root/bin/jiri"
+  BT_EXPECT [[ -d "${BT_TEMP_DIR}/.jiri_root/bin" ]]
+  local curl_calls
+  curl_calls="$(<"${BT_TEMP_DIR}/curl_calls.txt")"
+  BT_EXPECT_EQ "${curl_calls%% -o *}" "-fsSL --proto =https --proto-redir =https"
+  case "${MACHTYPE}" in
+    aarch64*|arm64*)
+      BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/curl_calls.txt" \
+        "https://chrome-infra-packages.appspot.com/dl/fuchsia/tools/jiri/linux-arm64/+/5MyQObfAXb8zwacNbPuFSB35ApIHSpwZ_eS9rghbFDAC"
+      BT_EXPECT_EQ "$(<"${BT_TEMP_DIR}/sha256_expected.txt")" \
+        "e4cc9039b7c05dbf33c1a70d6cfb85481df90292074a9c19fde4bdae085b1430"
+      ;;
+    *)
+      BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/curl_calls.txt" \
+        "https://chrome-infra-packages.appspot.com/dl/fuchsia/tools/jiri/linux-amd64/+/OEkCx2Zi5R0zwgXWcYgdb-34Y0X0gobyKhasTwInW0AC"
+      BT_EXPECT_EQ "$(<"${BT_TEMP_DIR}/sha256_expected.txt")" \
+        "384902c76662e51d33c205d671881d6fedf86345f48286f22a16ac4f02275b40"
+      ;;
+  esac
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" '<localimport file="manifests/third_party/all"/>'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" '<localimport file="manifests/prebuilts"/>'
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" "manifests/platform"
+  BT_EXPECT_FAIL grep -q '^$' "${BT_TEMP_DIR}/.jiri_manifest"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" "cobalt_rev_123"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" "cobalt_config_rev_456"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/.git/jiri"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "${bootstrap_jiri_path} | ${BT_TEMP_DIR}: init -analytics-opt=false -keep-git-hooks=true"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "rewrite-sso-to-https"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "project-config"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "${bootstrap_jiri_path} | ${BT_TEMP_DIR}: update -autoupdate=false"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/git_calls.txt" "git update-ref JIRI_HEAD HEAD"
+  local expected_hooks=""
+  local hook
+  for hook in "${_PLATFORM_HOOKS[@]}"; do
+    expected_hooks+="${hook} path0=${BT_TEMP_DIR}/.jiri_root/bin"$'\n'
+  done
+  BT_EXPECT_EQ "$(<"${BT_TEMP_DIR}/hook_calls.txt")"$'\n' "${expected_hooks}"
+
+  # Second invocation (same manifest state): does not re-run jiri update or hooks.
+  rm -f "${BT_TEMP_DIR}/curl_calls.txt" "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/curl_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/jiri_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/git_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/hook_calls.txt"
+
+  # Third invocation (new commit with changed manifests tree): uses
+  # prebuilt/tools/jiri/jiri directly without re-bootstrapping via curl, updates
+  # JIRI_HEAD, and re-runs hooks.
+  BT_EXPECT MOCK_MANIFEST_TREE=manifests_tree_2 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/curl_calls.txt"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/prebuilt/tools/jiri/jiri | ${BT_TEMP_DIR}: update -autoupdate=false"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/git_calls.txt" "git update-ref JIRI_HEAD HEAD"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/hook_calls.txt" "scripts/devshell/lib/add_symlink_to_bin.sh"
+
+  # Hook failure: exits with the hook's status, reports its output, and does
+  # not record the new manifest state so the next invocation retries.
+  rm -f "${BT_TEMP_DIR}/hook_calls.txt"
+  out="${BT_TEMP_DIR}/sync_hook_fail.out"
+  local rc=0
+  MOCK_MANIFEST_TREE=manifests_tree_3 \
+    MOCK_FAIL_HOOK=scripts/devshell/lib/add_symlink_to_bin.sh \
+    _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 || rc=$?
+  BT_EXPECT_EQ "${rc}" 42
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "Hook scripts/devshell/lib/add_symlink_to_bin.sh failed (exit code 42):"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "simulated failure in scripts/devshell/lib/add_symlink_to_bin.sh"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "manifests_tree_3"
+
+  # Next invocation without hook failure retries and records the new state.
+  rm -f "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT MOCK_MANIFEST_TREE=manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "manifests_tree_3"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/hook_calls.txt" "scripts/devshell/lib/add_symlink_to_bin.sh"
+}
+
+TEST_sync_imports_vendor_google_checkout() {
+  rm -rf "${BT_TEMP_DIR}/.jiri_root"
+  mkdir -p "${BT_TEMP_DIR}/.git" "${BT_TEMP_DIR}/manifests"
+  touch "${BT_TEMP_DIR}/manifests/platform"
+  _create_stub_platform_hooks
+  _setup_jiri_bootstrap_mocks
+
+  local git_mock
+  git_mock="$(btf::make_mock_binary git)"
+  cat >"${git_mock}.mock_side_effects" <<EOF
+if [[ "\$*" == "-C vendor/google rev-parse HEAD:manifests" ]]; then
+  echo "\${MOCK_VENDOR_MANIFEST_TREE:-vendor_manifests_tree_1}"
+elif [[ "\$*" == *"HEAD:manifests"* ]]; then
+  printf "%s\\ncobalt_rev_123\\ncobalt_config_rev_456\\n" "manifests_tree_1"
+elif [[ "\$*" == *"HEAD:third_party/cobalt_config"* ]]; then
+  echo "cobalt_config_rev_456"
+elif [[ "\$*" == *"HEAD:third_party/cobalt"* ]]; then
+  echo "cobalt_rev_123"
+elif [[ "\$*" == *"update-ref"* ]]; then
+  echo "git \$*" >> "${BT_TEMP_DIR}/git_calls.txt"
+fi
+EOF
+  btf::add_binary_to_path "${git_mock}"
+
+  # Without vendor/google: only the public manifests are imported.
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" "vendor/google"
+  BT_EXPECT_FAIL grep -q '^$' "${BT_TEMP_DIR}/.jiri_manifest"
+
+  # Adding a vendor/google checkout when CIPD is not yet bootstrapped and the
+  # user is logged out: runs `jiri bootstrap cipd` and fails fast before
+  # `jiri update`, printing the auth-login command without recording state.
+  mkdir -p "${BT_TEMP_DIR}/vendor/google/.git"
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt"
+  local out="${BT_TEMP_DIR}/sync_first_logged_out.out"
+  BT_EXPECT_FAIL _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": bootstrap cipd"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": update"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/git_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "cipd auth-login"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "vendor/google"
+
+  # Once logged in, syncing imports vendor/google's dependency manifests
+  # directly and updates JIRI_HEAD without registering vendor/google as a Jiri
+  # project (and skips `bootstrap cipd` since `.jiri_root/bin/cipd` exists).
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT MOCK_CIPD_LOGGED_IN=1 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync < /dev/null
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": bootstrap cipd"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" \
+    '<localimport file="vendor/google/manifests/third_party/all"/>'
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" \
+    '<localimport file="vendor/google/manifests/prebuilts"/>'
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.jiri_manifest" "platform_internal"
+  BT_EXPECT_FAIL grep -q '^$' "${BT_TEMP_DIR}/.jiri_manifest"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/vendor/google/.git/jiri"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "project-config"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/git_calls.txt" "git update-ref JIRI_HEAD HEAD"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/git_calls.txt" "git -C vendor/google update-ref JIRI_HEAD HEAD"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" \
+    "vendor/google:vendor_manifests_tree_1"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/hook_calls.txt" "scripts/devshell/lib/add_symlink_to_bin.sh"
+
+  # Unchanged vendor/google manifests: no re-sync.
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/jiri_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/git_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/hook_calls.txt"
+
+  # Changed vendor/google manifests: re-sync.
+  BT_EXPECT MOCK_CIPD_LOGGED_IN=1 MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_2 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" "update"
+
+  # In an internal checkout, being logged in to CIPD is required. When CIPD is
+  # bootstrapped and the user is not logged in, a sync fails before updating
+  # and prints the command to run (never prompting or running auth-login
+  # itself).
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt" "${BT_TEMP_DIR}/cipd_calls.txt"
+  out="${BT_TEMP_DIR}/sync_logged_out.out"
+  BT_EXPECT_FAIL MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 < /dev/null
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": update"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/git_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/cipd_calls.txt" "auth-login"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "cipd auth-login"
+  # The failed sync does not record the new state...
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "vendor_manifests_tree_3"
+
+  # ...so the next invocation retries, and fails again while still logged out.
+  BT_EXPECT_FAIL MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "cipd auth-login"
+
+  # Once the user has logged in, the next invocation syncs and records the
+  # state.
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT MOCK_CIPD_LOGGED_IN=1 MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": update"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/git_calls.txt" "git -C vendor/google update-ref JIRI_HEAD HEAD"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/hook_calls.txt" "scripts/devshell/lib/add_symlink_to_bin.sh"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "vendor_manifests_tree_3"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/cipd_calls.txt" "auth-login"
+
+  # Logged in, but Jiri still could not fetch internal packages: fails after
+  # the update and BEFORE updating JIRI_HEAD or running hooks, with a different
+  # message, without recording the state.
+  rm -f "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt"
+  out="${BT_TEMP_DIR}/sync_no_access.out"
+  BT_EXPECT_FAIL MOCK_CIPD_LOGGED_IN=1 MOCK_NO_INTERNAL_ACCESS=1 MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_4 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1 < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "even though you are logged in to CIPD"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/git_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${BT_TEMP_DIR}/.fxsync/manifest_state" "vendor_manifests_tree_4"
+
+  # --force re-syncs even if nothing changed.
+  rm -f "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/git_calls.txt" "${BT_TEMP_DIR}/hook_calls.txt"
+  BT_EXPECT MOCK_CIPD_LOGGED_IN=1 MOCK_VENDOR_MANIFEST_TREE=vendor_manifests_tree_3 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync --force < /dev/null
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" ": update"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/git_calls.txt" "git update-ref JIRI_HEAD HEAD"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/hook_calls.txt" "scripts/devshell/lib/add_symlink_to_bin.sh"
+}
+
+TEST_sync_rebootstraps_when_prebuilt_jiri_missing() {
+  rm -rf "${BT_TEMP_DIR}/.jiri_root"
+  mkdir -p "${BT_TEMP_DIR}/.git" "${BT_TEMP_DIR}/manifests"
+  touch "${BT_TEMP_DIR}/manifests/platform"
+  _create_stub_platform_hooks
+  _setup_jiri_bootstrap_mocks
+
+  local git_mock
+  git_mock="$(btf::make_mock_binary git)"
+  cat >"${git_mock}.mock_side_effects" <<EOF
+if [[ "\$*" == *"HEAD:manifests"* ]]; then
+  printf "%s\\ncobalt_rev_123\\ncobalt_config_rev_456\\n" "\${MOCK_MANIFEST_TREE:-manifests_tree_1}"
+elif [[ "\$*" == *"HEAD:third_party/cobalt_config"* ]]; then
+  echo "cobalt_config_rev_456"
+elif [[ "\$*" == *"HEAD:third_party/cobalt"* ]]; then
+  echo "cobalt_rev_123"
+elif [[ "\$*" == *"update-ref"* ]]; then
+  echo "git \$*" >> "${BT_TEMP_DIR}/git_calls.txt"
+fi
+EOF
+  btf::add_binary_to_path "${git_mock}"
+
+  # First invocation when jiri update does not materialize prebuilt/tools/jiri/jiri.
+  BT_EXPECT MOCK_SKIP_PREBUILT_JIRI=1 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/prebuilt/tools/jiri/jiri"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/curl_calls.txt"
+  local first_bootstrap_jiri
+  first_bootstrap_jiri="$(<"${BT_TEMP_DIR}/bootstrap_jiri_path.txt")"
+  BT_EXPECT [[ ! -e "$(dirname "${first_bootstrap_jiri}")" ]]
+
+  # Next invocation re-bootstraps via curl because prebuilt/tools/jiri/jiri is
+  # still absent, then materializes it.
+  rm -f "${BT_TEMP_DIR}/curl_calls.txt" "${BT_TEMP_DIR}/jiri_calls.txt" "${BT_TEMP_DIR}/bootstrap_jiri_path.txt"
+  BT_EXPECT MOCK_MANIFEST_TREE=manifests_tree_2 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/curl_calls.txt"
+  BT_EXPECT_FILE_EXISTS "${BT_TEMP_DIR}/prebuilt/tools/jiri/jiri"
+  local second_bootstrap_jiri
+  second_bootstrap_jiri="$(<"${BT_TEMP_DIR}/bootstrap_jiri_path.txt")"
+  BT_EXPECT [[ ! -e "$(dirname "${second_bootstrap_jiri}")" ]]
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/jiri_calls.txt" \
+    "${second_bootstrap_jiri} | ${BT_TEMP_DIR}: update -autoupdate=false"
+}
+
+TEST_sync_bootstrap_failures_clean_up_temp_dir() {
+  rm -rf "${BT_TEMP_DIR}/.jiri_root"
+  mkdir -p "${BT_TEMP_DIR}/.git" "${BT_TEMP_DIR}/manifests"
+  touch "${BT_TEMP_DIR}/manifests/platform"
+  _create_stub_platform_hooks
+  _setup_jiri_bootstrap_mocks
+
+  local git_mock
+  git_mock="$(btf::make_mock_binary git)"
+  cat >"${git_mock}.mock_side_effects" <<EOF
+if [[ "\$*" == *"HEAD:manifests"* ]]; then
+  printf "manifests_tree_1\\ncobalt_rev_123\\ncobalt_config_rev_456\\n"
+elif [[ "\$*" == *"HEAD:third_party/cobalt_config"* ]]; then
+  echo "cobalt_config_rev_456"
+elif [[ "\$*" == *"HEAD:third_party/cobalt"* ]]; then
+  echo "cobalt_rev_123"
+fi
+EOF
+  btf::add_binary_to_path "${git_mock}"
+
+  # Failure 1: curl fails.
+  local out="${BT_TEMP_DIR}/sync_curl_fail.out"
+  BT_EXPECT_FAIL MOCK_FAIL_CURL=1 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "Failed to download Jiri"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/.fxsync/manifest_state"
+  local tmp_dir
+  tmp_dir="$(<"${BT_TEMP_DIR}/bootstrap_tmp_dir.txt")"
+  BT_EXPECT [[ "${tmp_dir}" == "${BT_TEMP_DIR}/.fxsync/bootstrap."* ]]
+  BT_EXPECT [[ ! -e "${tmp_dir}" ]]
+
+  # Failure 2: downloaded archive fails SHA-256 verification.
+  rm -f "${BT_TEMP_DIR}/bootstrap_tmp_dir.txt"
+  out="${BT_TEMP_DIR}/sync_sha_fail.out"
+  BT_EXPECT_FAIL MOCK_FAIL_SHA256=1 _FX_PROC_STATUS="${BT_TEMP_DIR}/nonexistent" "${fx}" sync > "${out}" 2>&1
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${out}" "failed SHA-256 verification"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${BT_TEMP_DIR}/.fxsync/manifest_state"
+  tmp_dir="$(<"${BT_TEMP_DIR}/bootstrap_tmp_dir.txt")"
+  BT_EXPECT [[ ! -e "${tmp_dir}" ]]
+}
+
+BT_RUN_TESTS "$@"

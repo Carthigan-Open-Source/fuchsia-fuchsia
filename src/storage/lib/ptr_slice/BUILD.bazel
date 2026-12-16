@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "ptr_slice",
+    srcs = ["src/lib.rs"],
+    crate_name = "storage_ptr_slice",
+    edition = "2024",
+    visibility = [
+        "//src/storage/fvm:__pkg__",
+        "//src/storage/fxfs:__subpackages__",
+        "//src/storage/lib:__subpackages__",
+        "//src/sys/pkg/lib/fuchsia-merkle:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = ["//third_party/rust_crates/vendor:zerocopy"] + select({
+        "@platforms//os:fuchsia": ["//sdk/rust/zx"],
+        "//conditions:default": [],
+    }),
+)
+
+rustc_library(
+    name = "sha",
+    srcs = ["src/sha.rs"],
+    crate_name = "storage_ptr_slice_sha",
+    crate_root = "src/sha.rs",
+    edition = "2024",
+    visibility = [
+        "//src/storage/lib/fsverity-merkle:__pkg__",
+        "//src/sys/pkg/lib/fuchsia-merkle:__pkg__",
+    ],
+    deps = [
+        ":ptr_slice",
+        "//third_party/boringssl/rust:bssl-sys.no-ssl",
+    ],
+)
+
+rustc_test(
+    name = "ptr_slice_test",
+    crate = ":ptr_slice",
+    tags = ["manual"],
+)
+
+wrap_host_rust_test(
+    name = "ptr_slice_host_test",
+    binary_name = "ptr_slice_test",
+)
+
+fx_unittest_package(
+    name = "ptr-slice-test",
+    unit_tests = [":ptr_slice_test"],
+)
+
+rustc_test(
+    name = "ptr_slice_sha_test",
+    crate = ":sha",
+    tags = ["manual"],
+)
+
+wrap_host_rust_test(
+    name = "ptr_slice_sha_host_test",
+    binary_name = "ptr_slice_sha_test",
+)
+
+fx_unittest_package(
+    name = "ptr-slice-sha-test",
+    unit_tests = [":ptr_slice_sha_test"],
+)

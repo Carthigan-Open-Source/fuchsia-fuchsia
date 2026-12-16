@@ -1,0 +1,641 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for the platform Bazel C++ rules and macros."""
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
+    "fx_cc_shared_library",
+)
+load(
+    "//build/bazel/rules/cc:fx_cc_shared_library_no_import.bzl",
+    "fx_cc_shared_library_no_import",
+)
+load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+load(
+    "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
+    "built_cc_shared_library_import",
+)
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
+load(
+    ":built_cc_shared_library_import_test.bzl",
+    "built_cc_shared_library_import_info_test",
+)
+load(
+    ":fx_cc_shared_library_test.bzl",
+    "fx_cc_shared_library_link_actions_test",
+    "fx_cc_shared_library_no_import_info_test",
+)
+load(
+    ":shared_library_test.bzl",
+    "cc_link_stub_from_ifs_file_name_test",
+    "cc_shared_library_transitive_features_test",
+    "shared_library_gn_outputs_novariant_test",
+    "verify_elf_dt_needed",
+)
+load(
+    ":zx_library_utils_test.bzl",
+    "zx_library_utils_unit_test",
+    "zx_public_headers_propagation_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_shared_library_only(
+    name = "test_empty_shared_library",
+    shared_lib_name = "libtest_empty_shared.so",
+)
+
+fx_cc_shared_library_only(
+    name = "test_empty_deps_shared_library",
+    shared_lib_name = "libtest_empty_deps_shared.so",
+    deps = [],
+)
+
+fx_cc_shared_library(
+    name = "test_empty_fx_cc_shared_library",
+    shared_lib_name = "libtest_empty_fx_cc_shared.so",
+)
+
+fx_cc_shared_library(
+    name = "test_subdir_fx_cc_shared_library",
+    shared_lib_name = "subdir/libcustom_fx_shlib.so",
+)
+
+fx_cc_shared_library_no_import(
+    name = "test_no_import_shared_library",
+    shared_lib_name = "libtest_no_import_shlib.so",
+    user_link_flags = ["-Wl,-z,defs"],
+)
+
+fx_cc_shared_library_only(
+    name = "test_transitive_features_shared_library",
+    shared_lib_name = "libtest_transitive_features_shared.so",
+    transitive_features = ["_cc_shared_lib_transition_test_feature"],
+)
+
+cc_shared_library_transitive_features_test(
+    name = "test_transitive_features_shared_library_test",
+    target_under_test = ":test_transitive_features_shared_library",
+)
+
+# `cc_link_stub_from_ifs_file()` tests. Each `.ifs` file declares a single
+# function so that the generated link stub is a valid ELF shared library.
+[
+    write_file(
+        name = ifs_name + "_ifs",
+        testonly = True,
+        out = ifs_name + ".ifs",
+        content = [
+            "--- !ifs-v1",
+            "IfsVersion:      3.0",
+            "SoName:          " + ifs_name + ".so.1",
+            "Symbols:",
+            "  - { Name: test_stub_function, Type: Func }",
+            "...",
+            "",
+        ],
+    )
+    for ifs_name in [
+        "test_stub",
+        "libtest_prefixed_stub",
+    ]
+]
+
+# The `.ifs` file name lacks a `lib` prefix, so one is added.
+cc_link_stub_from_ifs_file(
+    name = "test_stub_without_lib_prefix",
+    testonly = True,
+    ifs_file = ":test_stub.ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file_name_test(
+    name = "test_stub_without_lib_prefix_name_test",
+    expected_stub_basename = "libtest_stub.so",
+    target_under_test = ":test_stub_without_lib_prefix",
+)
+
+# The `.ifs` file name already has a `lib` prefix, so it is used as is.
+cc_link_stub_from_ifs_file(
+    name = "test_stub_with_lib_prefix",
+    testonly = True,
+    ifs_file = ":libtest_prefixed_stub.ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file_name_test(
+    name = "test_stub_with_lib_prefix_name_test",
+    expected_stub_basename = "libtest_prefixed_stub.so",
+    target_under_test = ":test_stub_with_lib_prefix",
+)
+
+# An explicit `stub_name` is used as is.
+cc_link_stub_from_ifs_file(
+    name = "test_stub_with_stub_name",
+    testonly = True,
+    ifs_file = ":test_stub.ifs",
+    stub_name = "libtest_explicit_stub",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file_name_test(
+    name = "test_stub_with_stub_name_name_test",
+    expected_stub_basename = "libtest_explicit_stub.so",
+    target_under_test = ":test_stub_with_stub_name",
+)
+
+built_cc_shared_library_import_info_test(
+    name = "top_shlib_info_test",
+    expected_additional_inputs = ["libzircon.so"],
+    expected_aspect_hints = ["//build/bazel/rules/cc/tests/src/top_shlib:test_aspect_hint"],
+    expected_default_files_basenames = ["libtop_shlib.so"],
+    expected_defines = [
+        "STATIC_LIB_DEFINE=1",
+        "TOP_SHLIB_DEFINE=1",
+    ],
+    expected_headers = [
+        "internal.h",
+        "shared_lib.h",
+        "static_lib.h",
+        "top_shlib.h",
+    ],
+    expected_linked_interface_only_libs = ["libzircon.so"],
+    expected_linked_shared_libs_in_topological_order = [
+        "libtop_shlib.so",
+        "libshared_lib.so",
+    ],
+    expected_runfile_shared_libs = [
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+        "libtop_shlib.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/top_shlib",
+    unexpected_headers = [
+        "leaf_shlib.h",
+        "mid_shlib.h",
+    ],
+)
+
+# Exercises Bazel 8 runfiles propagation for a raw `cc_import()` in private
+# `implementation_deps`, whose `default_runfiles` are empty on Bazel 8.
+# TODO(https://fxbug.dev/590592070): Replace `test_raw_cc_import` (and the
+# direct `cc_import` load) with a
+# `cc_link_stub_from_ifs_file(system_provided = False, dynamic_link_for_side_effects = True)`
+# target, update `raw_cc_import_dep_shlib_info_test`'s
+# `expected_runfile_shared_libs`, and add a
+# `cc_link_stub_from_ifs_file_name_test` for it.
+cc_import(
+    name = "test_raw_cc_import",
+    testonly = True,
+    shared_library = ":test_empty_shared_library",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_library(
+    name = "test_raw_cc_import_dep_shlib.inner_impl",
+    testonly = True,
+    implementation_deps = [":test_raw_cc_import"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_shared_library_only(
+    name = "test_raw_cc_import_dep_shlib_export",
+    testonly = True,
+    shared_lib_name = "libtest_raw_cc_import_dep_shlib.so",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_raw_cc_import_dep_shlib.inner_impl"],
+)
+
+built_cc_shared_library_import(
+    name = "test_raw_cc_import_dep_shlib",
+    testonly = True,
+    cc_library = ":test_raw_cc_import_dep_shlib.inner_impl",
+    shared_library = ":test_raw_cc_import_dep_shlib_export",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+built_cc_shared_library_import_info_test(
+    name = "raw_cc_import_dep_shlib_info_test",
+    expected_default_files_basenames = ["libtest_raw_cc_import_dep_shlib.so"],
+    expected_linked_shared_libs_in_topological_order = [
+        "libtest_raw_cc_import_dep_shlib.so",
+    ],
+    expected_runfile_shared_libs = [
+        "libtest_empty_shared.so",
+        "libtest_raw_cc_import_dep_shlib.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_raw_cc_import_dep_shlib",
+)
+
+zx_library_utils_unit_test(
+    name = "zx_library_utils_test",
+)
+
+zx_public_headers_propagation_test(
+    name = "headers_overlap_propagation_test",
+    expected_header_suffix = "lib/fit/function.h",
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_source_library_headers_overlap_zx",
+)
+
+zx_public_headers_propagation_test(
+    name = "platform_overlap_propagation_test",
+    expected_header_suffix = "lib/fit/function.h",
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_source_library_platform_overlap_zx",
+)
+
+zx_public_headers_propagation_test(
+    name = "fuchsia_only_overlap_propagation_test",
+    expected_header_suffix = "lib/fit/function.h",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_source_library_fuchsia_only_overlap_zx",
+)
+
+built_cc_shared_library_import_info_test(
+    name = "fx_shlib_info_test",
+    expected_additional_inputs = ["libzircon.so"],
+    expected_aspect_hints = ["//build/bazel/rules/cc/tests/src/fx_shlib:test_aspect_hint"],
+    expected_default_files_basenames = ["libfx_shlib.so"],
+    expected_defines = [
+        "FX_SHLIB_PUBLIC_DEFINE=10",
+        "STATIC_LIB_DEFINE=1",
+    ],
+    expected_headers = [
+        "fx_shlib.h",
+        "internal.h",
+        "shared_lib.h",
+        "static_lib.h",
+    ],
+    expected_linked_interface_only_libs = ["libzircon.so"],
+    expected_linked_shared_libs_in_topological_order = [
+        "libfx_shlib.so",
+        "libshared_lib.so",
+    ],
+    expected_runfile_shared_libs = [
+        "libfx_shlib.so",
+        "libleaf_shlib.so",
+        "libmid_shlib.so",
+        "libshared_lib.so",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib",
+    unexpected_headers = [
+        "leaf_shlib.h",
+        "mid_shlib.h",
+    ],
+)
+
+built_cc_shared_library_import_info_test(
+    name = "subdir_fx_shlib_info_test",
+    expected_default_files_basenames = ["libcustom_fx_shlib.so"],
+    expected_headers = [],
+    expected_linked_shared_libs_in_topological_order = [
+        "libcustom_fx_shlib.so",
+    ],
+    expected_runfile_shared_libs = ["libcustom_fx_shlib.so"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_subdir_fx_cc_shared_library",
+)
+
+built_cc_shared_library_import_info_test(
+    name = "zx_shlib_info_test",
+    expected_default_files_basenames = ["libtest_shared_library_zx.so"],
+    expected_defines = ["_ALL_SOURCE"],
+    expected_headers = ["public.h"],
+    expected_linked_shared_libs_in_topological_order = [
+        "libtest_shared_library_zx.so",
+    ],
+    expected_runfile_shared_libs = ["libtest_shared_library_zx.so"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_shared_library_zx",
+)
+
+fx_cc_shared_library_no_import_info_test(
+    name = "no_import_shlib_info_test",
+    expected_default_files = ["libtest_no_import_shlib.so"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_shared_library",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "fx_shlib_link_actions_test",
+    expected_link_flag_substrings = ["-Wl,--version-script="],
+    expected_linker_input_basenames = ["fx_shlib.ld"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib",
+)
+
+shared_library_gn_outputs_novariant_test(
+    name = "fx_shlib_gn_outputs_novariant_test",
+    expected_dir = "fx_shlib.gn_outputs.novariant",
+    expected_relative_outputs = [
+        "libfx_shlib.so",
+        "lib.unstripped/libfx_shlib.so",
+        "link_stub/libfx_shlib.so",
+        "libfx_shlib.full_ifs.ifs",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs.novariant",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "no_import_shlib_link_actions_test",
+    expected_link_flag_substrings = ["-Wl,-z,defs"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_shared_library",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "fuchsia_shlib_pic_link_flag_test",
+    expected_link_flags = ["-fPIC"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_shared_library",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "linux_shlib_no_pic_link_flag_test",
+    target_compatible_with = ["@platforms//os:linux"],
+    target_under_test = ":test_no_import_shared_library",
+    unexpected_link_flags = ["-fPIC"],
+)
+
+# Tests the `dynamic_link_for_side_effects = True` opt-in, which links the raw
+# ELF stub directly without an `INPUT(AS_NEEDED(...))` wrapper.
+cc_link_stub_from_ifs_file(
+    name = "test_stub_eager",
+    testonly = True,
+    dynamic_link_for_side_effects = True,
+    ifs_file = ":test_stub.ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file_name_test(
+    name = "test_stub_eager_name_test",
+    expected_dynamic_link_for_side_effects = True,
+    expected_stub_basename = "libtest_stub.so",
+    target_under_test = ":test_stub_eager",
+)
+
+# Analysis tests to be run in the Fuchsia configuration.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":fuchsia_only_overlap_propagation_test",
+        ":fuchsia_shlib_pic_link_flag_test",
+        ":fx_shlib_gn_outputs_novariant_test",
+        ":fx_shlib_info_test",
+        ":fx_shlib_link_actions_test",
+        ":headers_overlap_propagation_test",
+        ":no_import_shlib_info_test",
+        ":no_import_shlib_link_actions_test",
+        ":platform_overlap_propagation_test",
+        ":raw_cc_import_dep_shlib_info_test",
+        ":subdir_fx_shlib_info_test",
+        ":test_stub_eager_name_test",
+        ":test_stub_with_lib_prefix_name_test",
+        ":test_stub_with_stub_name_name_test",
+        ":test_stub_without_lib_prefix_name_test",
+        ":test_transitive_features_shared_library_test",
+        ":top_shlib_info_test",
+        ":zx_library_utils_test",
+        ":zx_shlib_info_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Exercises linking a real Fuchsia shared library against a default
+# `cc_link_stub_from_ifs_file()` target through Bazel's `_solib_*` symlinks.
+write_file(
+    name = "test_shlib_with_as_needed_stub_cc",
+    testonly = True,
+    out = "test_shlib_with_as_needed_stub.cc",
+    content = [
+        '__attribute__((visibility("default"))) int test_shlib_fn() { return 0; }',
+        "",
+    ],
+)
+
+fx_cc_library(
+    name = "test_shlib_with_as_needed_stub_lib",
+    testonly = True,
+    srcs = [":test_shlib_with_as_needed_stub_cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_stub_without_lib_prefix"],
+)
+
+fx_cc_shared_library_only(
+    name = "test_shlib_with_as_needed_stub",
+    testonly = True,
+    shared_lib_name = "libtest_shlib_with_as_needed_stub.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_shlib_with_as_needed_stub_lib"],
+)
+
+verify_elf_dt_needed(
+    name = "test_shlib_with_as_needed_stub_dt_needed",
+    testonly = True,
+    binary = ":test_shlib_with_as_needed_stub",
+    forbidden_needed = ["test_stub.so.1"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Positive control: referencing a symbol from a default `AS_NEEDED` stub must
+# emit `DT_NEEDED`.
+write_file(
+    name = "test_shlib_with_referenced_as_needed_stub_cc",
+    testonly = True,
+    out = "test_shlib_with_referenced_as_needed_stub.cc",
+    content = [
+        'extern "C" void test_stub_function();',
+        '__attribute__((visibility("default"))) void call_test_stub_function() { test_stub_function(); }',
+        "",
+    ],
+)
+
+fx_cc_library(
+    name = "test_shlib_with_referenced_as_needed_stub_lib",
+    testonly = True,
+    srcs = [":test_shlib_with_referenced_as_needed_stub_cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_stub_without_lib_prefix"],
+)
+
+fx_cc_shared_library_only(
+    name = "test_shlib_with_referenced_as_needed_stub",
+    testonly = True,
+    shared_lib_name = "libtest_shlib_with_referenced_as_needed_stub.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_shlib_with_referenced_as_needed_stub_lib"],
+)
+
+verify_elf_dt_needed(
+    name = "test_shlib_with_referenced_as_needed_stub_dt_needed",
+    testonly = True,
+    binary = ":test_shlib_with_referenced_as_needed_stub",
+    expected_needed = ["test_stub.so.1"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Exercises linking against a `dynamic_link_for_side_effects = True` stub,
+# verifying `DT_NEEDED` is emitted even when no symbol is referenced.
+fx_cc_library(
+    name = "test_shlib_with_eager_stub_lib",
+    testonly = True,
+    srcs = [":test_shlib_with_as_needed_stub_cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_stub_eager"],
+)
+
+fx_cc_shared_library_only(
+    name = "test_shlib_with_eager_stub",
+    testonly = True,
+    shared_lib_name = "libtest_shlib_with_eager_stub.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_shlib_with_eager_stub_lib"],
+)
+
+verify_elf_dt_needed(
+    name = "test_shlib_with_eager_stub_dt_needed",
+    testonly = True,
+    binary = ":test_shlib_with_eager_stub",
+    expected_needed = ["test_stub.so.1"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Exercises downstream `dynamic_deps` consumers of a shared library that
+# depends on a default `AS_NEEDED` stub, ensuring `CcSharedLibraryInfo`
+# propagates `additional_inputs` for the underlying real `.so` stub.
+write_file(
+    name = "test_bin_with_dynamic_dep_cc",
+    testonly = True,
+    out = "test_bin_with_dynamic_dep.cc",
+    content = [
+        "extern int test_shlib_fn();",
+        "int main() { return test_shlib_fn(); }",
+        "",
+    ],
+)
+
+fx_cc_binary(
+    name = "test_bin_with_dynamic_dep_on_as_needed_shlib",
+    testonly = True,
+    srcs = [":test_bin_with_dynamic_dep_cc"],
+    dynamic_deps = [":test_shlib_with_as_needed_stub"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_shlib_with_as_needed_stub_lib"],
+)
+
+verify_elf_dt_needed(
+    name = "test_bin_with_dynamic_dep_on_as_needed_shlib_dt_needed",
+    testonly = True,
+    binary = ":test_bin_with_dynamic_dep_on_as_needed_shlib",
+    expected_needed = ["libtest_shlib_with_as_needed_stub.so"],
+    forbidden_needed = ["test_stub.so.1"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+write_file(
+    name = "test_shlib_with_dynamic_dep_cc",
+    testonly = True,
+    out = "test_shlib_with_dynamic_dep.cc",
+    content = [
+        "extern int test_shlib_fn();",
+        "int test_downstream_fn() { return test_shlib_fn(); }",
+        "",
+    ],
+)
+
+fx_cc_library(
+    name = "test_shlib_with_dynamic_dep_lib",
+    testonly = True,
+    srcs = [":test_shlib_with_dynamic_dep_cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_shlib_with_as_needed_stub_lib"],
+)
+
+fx_cc_shared_library_only(
+    name = "test_shlib_with_dynamic_dep_on_as_needed_shlib",
+    testonly = True,
+    dynamic_deps = [":test_shlib_with_as_needed_stub"],
+    shared_lib_name = "libtest_shlib_with_dynamic_dep_on_as_needed_shlib.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_shlib_with_dynamic_dep_lib"],
+)
+
+verify_elf_dt_needed(
+    name = "test_shlib_with_dynamic_dep_on_as_needed_shlib_dt_needed",
+    testonly = True,
+    binary = ":test_shlib_with_dynamic_dep_on_as_needed_shlib",
+    expected_needed = ["libtest_shlib_with_as_needed_stub.so"],
+    forbidden_needed = ["test_stub.so.1"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":test_bin_with_dynamic_dep_on_as_needed_shlib",
+        ":test_bin_with_dynamic_dep_on_as_needed_shlib_dt_needed",
+        ":test_empty_deps_shared_library",
+        ":test_empty_fx_cc_shared_library",
+        ":test_empty_shared_library",
+        ":test_no_import_shared_library",
+        ":test_shlib_with_as_needed_stub",
+        ":test_shlib_with_as_needed_stub_dt_needed",
+        ":test_shlib_with_dynamic_dep_on_as_needed_shlib",
+        ":test_shlib_with_dynamic_dep_on_as_needed_shlib_dt_needed",
+        ":test_shlib_with_eager_stub",
+        ":test_shlib_with_eager_stub_dt_needed",
+        ":test_shlib_with_referenced_as_needed_stub",
+        ":test_shlib_with_referenced_as_needed_stub_dt_needed",
+        ":test_stub_with_lib_prefix.link_stub",
+        ":test_stub_with_stub_name.link_stub",
+        ":test_stub_without_lib_prefix.link_stub",
+        ":test_subdir_fx_cc_shared_library",
+        "//build/bazel/rules/cc/tests/src/fx_shlib",
+        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs",
+        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs.novariant",
+        "//build/bazel/rules/cc/tests/src/fx_shlib_consumer",
+        "//build/bazel/rules/cc/tests/src/shlib_consumer",
+        "//build/bazel/rules/cc/tests/src/top_shlib",
+        "//build/bazel/rules/cc/tests/src/zx_lib:build_only_tests",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "targets_to_build_in_host_configurations",
+    testonly = True,
+    srcs = [
+        ":headers_overlap_propagation_test",
+        ":platform_overlap_propagation_test",
+        ":zx_library_utils_test",
+        "//build/bazel/rules/cc/tests/src/zx_lib:targets_to_build_in_host_configurations",
+    ] + select({
+        "@platforms//os:linux": [":linux_shlib_no_pic_link_flag_test"],
+        "//conditions:default": [],
+    }),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

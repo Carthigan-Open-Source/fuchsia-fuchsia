@@ -1,0 +1,8 @@
+Name: rustversion compat
+First Party: yes
+
+License: BSD-2-Clause
+License File: LICENSE
+
+Description:
+  First-party GN build compatibility target for the vendored `rustversion` crate.

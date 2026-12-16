@@ -1,0 +1,42 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("tests") {
+  testonly = true
+
+  # This preserves the default audio driver testing (for now).
+  deps = [ ":basic" ]
+}
+
+group("all") {
+  testonly = true
+
+  deps = [
+    ":admin",
+    ":basic",
+  ]
+
+  # Certain test cases (e.g. position accuracy) are disabled by default (enabled
+  # by cmdline flag). They have hard realtime constraints; debug and asan builds
+  # are too slow.
+  if (!is_debug && !is_asan) {
+    deps += [ ":realtime" ]
+  }
+}
+
+# LINT.IfChange
+bazel_test_suite("basic") {
+  tests = [ "//src/media/audio/drivers/tests:basic_test" ]
+}
+
+bazel_test_suite("admin") {
+  tests = [ "//src/media/audio/drivers/tests:admin_test" ]
+}
+
+bazel_test_suite("realtime") {
+  tests = [ "//src/media/audio/drivers/tests:realtime_test" ]
+}
+# LINT.ThenChange(BUILD.bazel)

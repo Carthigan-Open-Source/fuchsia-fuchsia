@@ -1,0 +1,246 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//src/lib/testing/expectation/rules:fx_generated_expectations.bzl",
+    "fx_generated_expectations",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/syscalls_gtest.cml"],
+    visibility = ["//src/starnix/tests/syscalls/cpp:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "test_utils",
+    testonly = True,
+    srcs = [
+        "binder/client.cc",
+        "binder/common.cc",
+        "binder/manager.cc",
+        "binder/provider.cc",
+        "binder_helper.cc",
+        "capabilities_helper.cc",
+        "io_uring_helper.cc",
+        "posix_acl_helper.cc",
+        "test_helper.cc",
+    ],
+    hdrs = [
+        "binder/client.h",
+        "binder/common.h",
+        "binder/manager.h",
+        "binder/manager_provider_client_test.h",
+        "binder/provider.h",
+        "binder_helper.h",
+        "capabilities_helper.h",
+        "cgroup_test_base.h",
+        "fault_test.h",
+        "fault_test_suite.h",
+        "io_uring_helper.h",
+        "posix_acl_helper.h",
+        "proc_test_base.h",
+        "syscall_matchers.h",
+        "task_test.h",
+        "test_helper.h",
+    ],
+    build_flags = ["//build/config:rtti"],
+    implementation_deps = ["//src/lib/fxl"],
+    # Linux-only test utilities (<sys/syscall.h>, <linux/io_uring.h>); bazel2gn
+    # does not map @platforms//os:linux in target_compatible_with.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = [
+        "//src/starnix/tests/selinux/userspace:__pkg__",
+        "//src/starnix/tests/syscalls/cpp:__subpackages__",
+        "//src/starnix/tests/syscalls/cpp/test_programs:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/lib/files",
+        "//third_party/rapidjson",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "crash",
+    srcs = ["crash.cc"],
+    # Depends on Linux-only :test_utils; bazel2gn does not map @platforms//os:linux.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":test_utils",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# Mirror kept GN config("march") (also applied by syscall_test() in syscall_test.gni).
+# LINT.IfChange(march)
+# @bazel2gn:skip
+build_flags(
+    name = "march",
+    testonly = True,
+    cflags = select({
+        "@platforms//cpu:riscv64": ["-march=rv64gcv_zba_zbb_zbs"],
+        "//conditions:default": [],
+    }),
+)
+# LINT.ThenChange(BUILD.gn:march)
+
+# TODO(https://fxbug.dev/570694755): Preserve GN cflags = [ "-fno-builtin" ]
+# until bazel2gn can map copts to cflags, and omit tool_paths.json entry.
+# @bazel2gn:raw_attribute:cflags = [ "-fno-builtin" ]
+# @bazel2gn:raw_attribute:disable_syslog_backend = true
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "extended_pstate_initial_state_child",
+    testonly = True,
+    srcs = ["extended_pstate_initial_state_child.cc"],
+    # This config is also applied by the syscall_test() template and is
+    # necessary for vector instructions to compile on riscv64.
+    build_flags = [":march"],
+    # TODO(https://fxbug.dev/570694755): bazel2gn maps copts to GN
+    # configs += [...]; cflags is emitted via raw_attribute above.
+    # @bazel2gn:skip
+    copts = ["-fno-builtin"],
+    disable_build_flags = [
+        "//build/config/linux:default-pie",
+        "//build/config/linux:implicit-host-libs",
+    ],
+    # TODO(https://fxbug.dev/297293167) enable ASan instrumentation for Linux binaries in Starnix
+    disable_instrumentation = True,
+    # This binary does not use libc or a dynamic linker since it is testing the
+    # state presented to _start. Emitted to GN via raw_attribute above.
+    # @bazel2gn:skip
+    disable_syslog_backend = True,
+    linkopts = [
+        "-nostdlib",
+        "-nostartfiles",
+        "-static-pie",
+    ],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
+)
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "procfs_test_exec_child",
+    testonly = True,
+    srcs = ["procfs_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
+    deps = [":test_utils"],
+)
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "signal_handling_test_exec_child",
+    testonly = True,
+    srcs = ["signal_handling_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
+    deps = [":test_utils"],
+)
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "syscall_test_exec_child",
+    testonly = True,
+    srcs = ["syscall_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
+    deps = [":test_utils"],
+)
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "timers_test_exec_child",
+    testonly = True,
+    srcs = ["timers_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
+    deps = [":test_utils"],
+)
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "exec_test_exec_child",
+    testonly = True,
+    srcs = ["exec_test_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
+)
+
+# GN target omits tool_paths.json entry.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "print_uid_gid_exec_child",
+    testonly = True,
+    srcs = ["print_uid_gid_exec_child.cc"],
+    exclude_toolchain_tags = ["coverage"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    visibility = ["//src/starnix/tests/syscalls:__pkg__"],
+    deps = [":test_utils"],
+)
+
+fx_component_manifest(
+    name = "null_renderer_config_manifest",
+    testonly = True,
+    component_name = "null_renderer_config",
+    manifest = "meta/null_renderer_config.cml",
+)
+
+fx_component(
+    name = "null_renderer_config",
+    testonly = True,
+    compiled_manifest = ":null_renderer_config_manifest",
+    visibility = [
+        "//src/starnix/tests/syscalls/cpp:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_generated_expectations(
+    name = "syscalls_cpp_test_expectations",
+    testonly = True,
+    includes = ["expectations/syscalls_cpp_test.json5"] + select({
+        "@platforms//cpu:x86_64": ["expectations/syscalls_cpp_test_x64.json5"],
+        "@platforms//cpu:arm64": ["expectations/syscalls_cpp_test_arm64.json5"],
+        "@platforms//cpu:riscv64": ["expectations/syscalls_cpp_test_riscv64.json5"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//src/starnix/tests/syscalls/cpp:__subpackages__"],
+)
+
+fx_generated_expectations(
+    name = "linux_cpp_test_expectations",
+    testonly = True,
+    includes = ["expectations/linux_syscalls_cpp_test.json5"],
+    visibility = ["//src/starnix/tests/syscalls/cpp:__subpackages__"],
+)

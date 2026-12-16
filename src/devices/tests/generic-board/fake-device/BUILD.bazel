@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fake-device-dml",
+    dml = "meta/fake-device.dml",
+    driver_name = "fake-device",
+)
+
+driver_bind_bytecode(
+    name = "fake-device-bind",
+    bind_output = "fake-device.bindbc",
+    dml = ":fake-device-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+cc_driver(
+    name = "fake-device-driver",
+    srcs = ["fake-device.cc"],
+    output_name = "fake-device",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "fake-device-component",
+    component_name = "fake-device",
+    dml = ":fake-device-dml",
+    visibility = ["//src/devices/tests/generic-board:__subpackages__"],
+    deps = [
+        ":fake-device-bind",
+        ":fake-device-driver",
+    ],
+)

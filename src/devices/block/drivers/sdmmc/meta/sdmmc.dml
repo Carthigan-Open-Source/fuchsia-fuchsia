@@ -1,0 +1,90 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "sdmmc",
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        allowed_scheduler_roles: [ "fuchsia.devices.block.drivers.sdmmc.worker" ],
+        colocate: "true",
+        suspend_enabled: "true",
+        bind: { service: "fuchsia.hardware.sdmmc.SdmmcService" },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.block.volume.Service" },
+        { service: "fuchsia.hardware.cqhci.Service" },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
+        { service: "fuchsia.hardware.rpmb.Service" },
+        {
+            service: "fuchsia.hardware.sdio.Service",
+            constraints: {
+                function: { type: "uint32" },
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+            },
+            required: [ "function" ],
+        },
+        {
+            driver_config: "fuchsia.hardware.sdio.Metadata",
+            properties: {
+                functions: {
+                    type: "vector",
+                    element: { ref: "fuchsia.hardware.sdio.Service/constraints" },
+                    max_count: "MAX",
+                },
+            },
+            required: [ "functions" ],
+        },
+        { service: "fuchsia.hardware.sdio.DriverService" },
+        { service: "fuchsia.driver.compat.Service" },
+        { devfs_class: "sdio" },
+    ],
+    use: [
+        {
+            config: "fuchsia.power.StoragePowerManagementEnabled",
+            key: "storage_power_management_enabled",
+            type: "bool",
+        },
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "enable_suspend",
+            type: "bool",
+        },
+        {
+            config: "fuchsia.storage.SdmmcCommandQueueingEnabled",
+            key: "command_queueing_enabled",
+            type: "bool",
+        },
+        { protocol: "fuchsia.power.broker.Topology" },
+        { protocol: "fuchsia.power.system.ActivityGovernor" },
+        { protocol: "fuchsia.power.system.CpuElementManager" },
+        {
+            service: "fuchsia.driver.compat.Service",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
+        { service: "fuchsia.hardware.sdmmc.SdmmcMetadata" },
+        { service: "fuchsia.hardware.sdio.Metadata" },
+        { service: "fuchsia.hardware.sdmmc.SdmmcService" },
+    ],
+    expose: [
+        {
+            service: [
+                "fuchsia.hardware.block.volume.Service",
+                "fuchsia.hardware.cqhci.Service",
+                "fuchsia.hardware.power.PowerTokenService",
+                "fuchsia.hardware.rpmb.Service",
+                "fuchsia.hardware.sdio.DriverService",
+                "fuchsia.hardware.sdio.Service",
+            ],
+            from: "self",
+        },
+        {
+            service: "fuchsia.driver.compat.Service",
+            from: "self",
+        },
+    ],
+}

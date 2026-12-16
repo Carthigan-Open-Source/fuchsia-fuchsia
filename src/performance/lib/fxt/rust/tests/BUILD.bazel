@@ -1,0 +1,170 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "rust_fxt_integration_test_bin",
+    testonly = True,
+    srcs = ["src/integration_test.rs"],
+    crate_root = "src/integration_test.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.tracing.controller:fuchsia.tracing.controller_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/performance/lib/fxt/rust",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "rust_fxt_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":rust_fxt_integration_test_bin",
+    binary_name = "rust_fxt_integration_test_bin",
+)
+
+fx_component_manifest(
+    name = "integration_test_manifest",
+    testonly = True,
+    component_name = "integration_test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/integration_test.cml",
+)
+
+fx_test_component(
+    name = "integration_test",
+    compiled_manifest = ":integration_test_manifest",
+    deps = [":rust_fxt_integration_test_packaged_bin"],
+)
+
+fx_cc_binary(
+    name = "provider_puppet_cpp_bin",
+    testonly = True,
+    srcs = ["src/provider_puppet.cc"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-provider",
+    ],
+)
+
+fx_packaged_binary(
+    name = "provider_puppet_cpp_packaged_bin",
+    testonly = True,
+    binary = ":provider_puppet_cpp_bin",
+    binary_name = "provider_puppet_cpp_bin",
+)
+
+fx_component_manifest(
+    name = "provider_puppet_cpp_manifest",
+    testonly = True,
+    component_name = "provider_puppet_cpp",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/provider_puppet_cpp.cml",
+)
+
+fx_component(
+    name = "provider_puppet_cpp",
+    testonly = True,
+    compiled_manifest = ":provider_puppet_cpp_manifest",
+    deps = [":provider_puppet_cpp_packaged_bin"],
+)
+
+rustc_binary(
+    name = "provider_puppet_rust_bin",
+    testonly = True,
+    srcs = ["src/provider_puppet.rs"],
+    crate_root = "src/provider_puppet.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/trace/rust:trace",
+        "//src/lib/trace/rust:trace-provider",
+    ],
+)
+
+fx_packaged_binary(
+    name = "provider_puppet_rust_packaged_bin",
+    testonly = True,
+    binary = ":provider_puppet_rust_bin",
+    binary_name = "provider_puppet_rust_bin",
+)
+
+fx_component_manifest(
+    name = "provider_puppet_rust_manifest",
+    testonly = True,
+    component_name = "provider_puppet_rust",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/provider_puppet_rust.cml",
+)
+
+fx_component(
+    name = "provider_puppet_rust",
+    testonly = True,
+    compiled_manifest = ":provider_puppet_rust_manifest",
+    deps = [":provider_puppet_rust_packaged_bin"],
+)
+
+fx_package(
+    name = "fxt_integration_test_cpp_puppet",
+    components = [
+        ":provider_puppet_cpp",
+        "//src/performance/trace_manager:component_hermetic",
+    ],
+    test_components = [":integration_test"],
+)
+
+fx_test(
+    name = "fxt_integration_test_cpp_puppet_test",
+    package = ":fxt_integration_test_cpp_puppet",
+)
+
+fx_package(
+    name = "fxt_integration_test_rust_puppet",
+    components = [
+        ":provider_puppet_rust",
+        "//src/performance/trace_manager:component_hermetic",
+    ],
+    test_components = [":integration_test"],
+)
+
+fx_test(
+    name = "fxt_integration_test_rust_puppet_test",
+    package = ":fxt_integration_test_rust_puppet",
+)

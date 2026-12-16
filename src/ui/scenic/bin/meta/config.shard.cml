@@ -1,0 +1,218 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// Required configuration capabilities used by Scenic in production.
+// See `test-config.shard.cml` for test-only default values.
+{
+    use: [
+        // LINT.IfChange
+        {
+            config: "fuchsia.scenic.Renderer",
+            key: "renderer",
+            type: "string",
+            max_size: 16,
+        },
+        {
+            config: "fuchsia.scenic.FrameSchedulerMinPredictedFrameDurationInUs",
+            key: "frame_scheduler_min_predicted_frame_duration_in_us",
+            type: "uint64",
+        },
+        {
+            config: "fuchsia.scenic.FramePredictionMarginInUs",
+            key: "frame_prediction_margin_in_us",
+            type: "uint64",
+        },
+        {
+            config: "fuchsia.scenic.PointerAutoFocus",
+            key: "pointer_auto_focus",
+            type: "bool",
+        },
+        {
+            config: "fuchsia.scenic.DisplayComposition",
+            key: "display_composition",
+            type: "bool",
+        },
+        {
+            config: "fuchsia.scenic.DisplayCompositionEnableHeuristics",
+            key: "display_composition_enable_heuristics",
+            type: "bool",
+        },
+        {
+            // Number of background GPU worker threads for client image import (0 runs inline on the
+            // main thread). Assembly sets it, default 1 (`ui_config.rs`).
+            config: "fuchsia.scenic.ImageImportWorkers",
+            key: "image_import_workers",
+            type: "uint8",
+        },
+
+        // LINT.ThenChange(//src/ui/scenic/bin/meta/test-config.shard.cml)
+        {
+            // LINT.IfChange(image_import_policy)
+            // Comma-separated `key=value` overrides of the client image import policy. An empty
+            // string or an omitted key uses the default; duplicate keys are rejected. Assembly
+            // formats this string from typed `ImageImportConfig` fields at build time and Scenic
+            // rejects a malformed string at startup.
+            // What each key trades is in src/ui/scenic/lib/flatland/image_import/DESIGN.md#config.
+            //   kinds:        predicted_kind_first (default) | concurrent
+            //   off_screen:   most_recent_first (default) | least_recent_first
+            //   never_shown:  when_idle (default) | when_free | never
+            //   idle_ms:      uint32 milliseconds, no leading zeros on multi-digit values (default 100)
+            //   display_cap:  uint32 >= 1, no leading zeros (default 1)
+            //   reply_thread: false (default) | true
+            config: "fuchsia.scenic.ImageImportPolicy",
+            key: "image_import_policy",
+            type: "string",
+
+            // The grammar bounds valid strings to 139 bytes (< 256).
+            max_size: 256,
+
+            // This entry sits between the blocks paired with test-config.shard.cml because
+            // IfThisThenThat blocks cannot nest.
+            // LINT.ThenChange(
+            //     //src/ui/scenic/bin/meta/test-config.shard.cml,
+            //     //src/ui/scenic/lib/flatland/image_import/image_importer_impl.h:config,
+            //     //src/ui/scenic/lib/flatland/image_import/image_importer_impl.cc,
+            //     //src/lib/assembly/platform_configuration/src/subsystems/ui.rs,
+            //     //src/lib/assembly/config_schema/src/platform_settings/ui_config.rs,
+            // )
+        },
+
+        // LINT.IfChange
+        {
+            config: "fuchsia.scenic.ICanHazDisplayId",
+            key: "i_can_haz_display_id",
+            type: "int64",
+        },
+        {
+            // The index to the display mode selected by Scenic if not -1. It
+            // overrides all the other display mode constraints.
+            //
+            // If -1, Scenic ignores this field and selects the display mode using
+            // other constraints.
+            //
+            // TODO(https://fxbug.dev/42156949): Replace it with fields that support
+            // multiple displays.
+            config: "fuchsia.scenic.ICanHazDisplayMode",
+            key: "i_can_haz_display_mode",
+            type: "int64",
+        },
+        {
+            config: "fuchsia.scenic.DisplayRotation",
+            key: "display_rotation",
+            type: "uint64",
+        },
+
+        // The following fields specify the constraints of the display modes
+        // allowed by Scenic. Scenic will exit if none of the display modes
+        // provided by the display device satisfy all the constraints.
+        {
+            // The minimum allowed display horizontal resolution (width) in pixels,
+            // if not -1.
+            // Otherwise there's no minimum limit on the display horizontal
+            // resolution.
+            //
+            // Must be non-negative or -1.
+            //
+            // Must be <= `max_display_horizontal_resolution_px` if both fields are
+            // non-negative.
+            config: "fuchsia.scenic.MinDisplayHorizontalResolutionPx",
+            key: "min_display_horizontal_resolution_px",
+            type: "int32",
+        },
+        {
+            // The maximum allowed display horizontal resolution (width) in pixels,
+            // if not -1.
+            // Otherwise there's no maximum limit on the display horizontal
+            // resolution.
+            //
+            // Must be non-negative or -1.
+            //
+            // Must be >= `min_display_horizontal_resolution_px` if both fields are
+            // non-negative.
+            config: "fuchsia.scenic.MaxDisplayHorizontalResolutionPx",
+            key: "max_display_horizontal_resolution_px",
+            type: "int32",
+        },
+        {
+            // The minimum allowed display vertical resolution (height) in pixels,
+            // if not -1.
+            // Otherwise there's no minimum limit on the display vertical
+            // resolution.
+            //
+            // Must be non-negative or -1.
+            //
+            // Must be <= `max_display_vertical_resolution_px` if both fields are
+            // non-negative.
+            config: "fuchsia.scenic.MinDisplayVerticalResolutionPx",
+            key: "min_display_vertical_resolution_px",
+            type: "int32",
+        },
+        {
+            // The maximum allowed display vertical resolution (height) in pixels,
+            // if not -1.
+            // Otherwise there's no maximum limit on the display vertical
+            // resolution.
+            //
+            // Must be non-negative or -1.
+            //
+            // Must be >= `min_display_vertical_resolution_px` if both fields are
+            // non-negative.
+            config: "fuchsia.scenic.MaxDisplayVerticalResolutionPx",
+            key: "max_display_vertical_resolution_px",
+            type: "int32",
+        },
+        {
+            // The minimum allowed display refresh rate in millihertz (10^-3 hertz),
+            // if not -1.
+            // Otherwise there's no minimum limit on the display refresh rate.
+            //
+            // Must be non-negative or -1.
+            //
+            // Must be <= `max_display_refresh_rate_millihertz` if both fields are
+            // non-negative.
+            config: "fuchsia.scenic.MinDisplayRefreshRateMillihertz",
+            key: "min_display_refresh_rate_millihertz",
+            type: "int32",
+        },
+        {
+            // The maximum allowed display refresh rate in millihertz (10^-3 hertz),
+            // if not -1.
+            // Otherwise there's no maximum limit on the display refresh rate.
+            //
+            // Must be non-negative or -1.
+            //
+            // Must be >= `min_display_refresh_rate_millihertz` if both fields are
+            // non-negative.
+            config: "fuchsia.scenic.MaxDisplayRefreshRateMillihertz",
+            key: "max_display_refresh_rate_millihertz",
+            type: "int32",
+        },
+        {
+            // If true, then a frame counter will be displayed above all client images.
+            config: "fuchsia.scenic.FrameCounterOverlay",
+            key: "enable_frame_counter_overlay",
+            type: "bool",
+        },
+        {
+            config: "fuchsia.scenic.UseSeparateInputThread",
+            key: "use_separate_input_thread",
+            type: "bool",
+        },
+        {
+            // If this value is >= 2, then client images will be tinted whenever Flatland falls back
+            // to GPU composition.  If this value is >= 3, then a frame counter will be displayed
+            // above all client images (equivalent to `fuchsia.scenic.FrameCounterOverlay`).
+            config: "fuchsia.ui.VisualDebuggingLevel",
+            key: "visual_debugging_level",
+            type: "uint8",
+        },
+        {
+            config: "fuchsia.ui.Prefetch",
+            key: "prefetch",
+            type: "bool",
+        },
+
+        // LINT.ThenChange(//src/ui/scenic/bin/meta/test-config.shard.cml)
+    ],
+}

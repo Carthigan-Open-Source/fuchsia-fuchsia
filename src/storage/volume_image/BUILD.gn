@@ -1,0 +1,226 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/test.gni")
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:tests migrate
+test("storage-volume-image-test") {
+  deps = [
+    ":volume-descriptor-test",
+    "ftl:tests",
+    "fvm:fvm-test",
+    "serialization:tests",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+
+  if (is_fuchsia) {
+    deps += [ "//sdk/lib/fdio" ]
+  }
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-tests migrate
+test("storage-volume-image-adapter-test") {
+  deps = [
+    "adapter:adapter-tests",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+
+  if (is_fuchsia) {
+    deps += [ "//sdk/lib/fdio" ]
+  }
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:tests migrate
+test("storage-volume-image-utils-test") {
+  deps = [
+    "utils:tests",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+
+  if (is_fuchsia) {
+    deps += [ "//sdk/lib/fdio" ]
+  }
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:integration-tests migrate
+test("storage-volume-image-integration-test") {
+  deps = [
+    "ftl:integration-tests",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/sys/test_runners:tmp_storage",
+  ]
+
+  if (is_fuchsia) {
+    deps += [ "//sdk/lib/fdio" ]
+  }
+}
+
+resource("serialization-schemas") {
+  sources = [
+    "serialization/address_descriptor.schema.json",
+    "serialization/blob_manifest.schema.json",
+    "serialization/volume_descriptor.schema.json",
+    "serialization/volume_image.schema.json",
+  ]
+  outputs = [ "data/schema/{{source_file_part}}" ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:tests migrate
+fuchsia_unittest_component("storage-volume-image-test-component") {
+  deps = [
+    ":serialization-schemas",
+    ":storage-volume-image-test",
+  ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:integration-tests migrate
+fuchsia_unittest_component("storage-volume-image-integration-test-component") {
+  deps = [ ":storage-volume-image-integration-test" ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-test-images, //src/storage/volume_image/adapter:adapter-tests migrate
+fuchsia_unittest_component("storage-volume-image-adapter-test-component") {
+  deps = [
+    ":storage-volume-image-adapter-test",
+    "adapter:adapter-test-images",
+  ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:tests migrate
+fuchsia_unittest_component("storage-volume-image-utils-test-component") {
+  deps = [
+    ":storage-volume-image-utils-test",
+    "adapter:adapter-test-images",
+  ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:integration-tests, //src/storage/volume_image/ftl:tests migrate
+fuchsia_test_package("storage-volume-image-tests") {
+  test_components = [
+    ":storage-volume-image-test-component",
+    ":storage-volume-image-integration-test-component",
+    ":storage-volume-image-utils-test-component",
+  ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/adapter:adapter-test-images, //src/storage/volume_image/adapter:adapter-tests migrate
+fuchsia_test_package("storage-volume-image-adapter-tests") {
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+  test_components = [ ":storage-volume-image-adapter-test-component" ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":storage-volume-image-adapter-tests",
+    ":storage-volume-image-integration-test($host_toolchain)",
+    ":storage-volume-image-test($host_toolchain)",
+    ":storage-volume-image-tests",
+    "adapter:tests",
+    "fvm:tests",
+  ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("options") {
+  sources = [ "options.cc" ]
+  public = [ "options.h" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/utils:*",
+  ]
+  public_deps = [ "//sdk/lib/fit-promise" ]
+}
+
+source_set("address-descriptor") {
+  sources = [ "address_descriptor.cc" ]
+  public = [ "address_descriptor.h" ]
+  deps = [ "//third_party/rapidjson" ]
+  public_deps = [
+    "//sdk/lib/fit-promise",
+    "//zircon/system/ulib/fbl",
+  ]
+}
+
+source_set("volume-descriptor") {
+  sources = [ "volume_descriptor.cc" ]
+  public = [ "volume_descriptor.h" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/fvm:*",
+  ]
+  public_deps = [
+    ":options",
+    "//sdk/lib/fit-promise",
+    "//src/storage/volume_image/utils:guid",
+    "//third_party/rapidjson",
+  ]
+}
+
+source_set("partition") {
+  sources = [ "partition.cc" ]
+  public = [ "partition.h" ]
+  deps = [ "//third_party/rapidjson" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/adapter:*",
+    "//src/storage/volume_image/ftl:*",
+    "//src/storage/volume_image/fvm:*",
+  ]
+  public_deps = [
+    ":address-descriptor",
+    ":volume-descriptor",
+    "//src/storage/volume_image/utils:io-interfaces",
+  ]
+}
+
+source_set("volume-descriptor-test") {
+  testonly = true
+  sources = [
+    "address_descriptor_test.cc",
+    "options_test.cc",
+    "partition_test.cc",
+    "volume_descriptor_test.cc",
+  ]
+  deps = [
+    ":address-descriptor",
+    ":partition",
+    ":volume-descriptor",
+    "//src/lib/json_parser",
+    "//src/storage/volume_image/serialization:schema",
+    "//third_party/googletest:gtest",
+  ]
+}

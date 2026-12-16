@@ -1,0 +1,8 @@
+Name: yxml
+URL: https://fuchsia.googlesource.com/third_party/yxml
+Version: git
+Revision: e89df295ee752971ea3f390ca353226962bfc93f
+Security Critical: yes
+
+License: MIT
+License File: COPYING

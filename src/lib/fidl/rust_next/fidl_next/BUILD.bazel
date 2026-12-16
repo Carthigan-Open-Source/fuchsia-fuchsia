@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//build/rust:fidl_rust_next.bzl", "fidl_rust_next_allowlist")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "fidl_next_internal",
+    srcs = ["src/lib.rs"],
+    crate_name = "fidl_next",
+    edition = "2024",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//src/lib/fidl/rust_next/fidl_next_bind",
+        "//src/lib/fidl/rust_next/fidl_next_codec",
+        "//src/lib/fidl/rust_next/fidl_next_protocol",
+        "//src/lib/fidl/rust_next/fidl_next_util",
+    ],
+)
+
+alias(
+    name = "fidl_next",
+    actual = ":fidl_next_internal",
+    visibility = fidl_rust_next_allowlist,
+)
+
+rustc_test(
+    name = "fidl_next_internal_test",
+    crate = ":fidl_next_internal",
+)
+
+wrap_host_rust_test(
+    name = "fidl_next_internal_host_test",
+    binary_name = "fidl_next_internal_test",
+)
+
+fx_unittest_package(
+    name = "fidl_next_test_package",
+    unit_tests = [":fidl_next_internal_test"],
+)

@@ -1,0 +1,26 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"])
+
+cc_library(
+    name = "cfg",
+    srcs = [
+        "22000.c",
+        "7000.c",
+        "8000.c",
+        "9000.c",
+    ],
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:__pkg__",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__",
+    ],
+    deps = [
+        "//src/connectivity/wlan/drivers/lib-iwlwifi/log/cpp:dfv2",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:core",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/fw:api",
+    ],
+)

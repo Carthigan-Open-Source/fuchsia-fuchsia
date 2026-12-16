@@ -1,0 +1,39 @@
+Subject: [rules_rust] Preserve dynamic-only additional_inputs across cdylib boundaries
+
+In upstream rules_rust, `establish_cc_info()` calls
+`_collect_nonstatic_linker_inputs(..., include_final_link_requirements = False)`
+for `cdylib` (`rust_shared_library`) targets. That forwards dynamic
+`LibraryToLink` entries in `CcInfo` while dropping all `additional_inputs`.
+
+When a dynamic-only dependency is an `INPUT(AS_NEEDED(...))` wrapper
+linker script whose underlying real ELF `.so` stub is supplied via
+`additional_inputs` (as in Fuchsia's `cc_link_stub_from_ifs_file()`),
+downstream targets linking against the `cdylib` fail to find the
+companion `.so` stub in their link sandbox.
+
+Preserve `additional_inputs` for purely dynamic flag-free `LinkerInput`s
+even when `include_final_link_requirements` is False.
+---
+diff --git a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
+--- a/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
++++ b/third_party/bazel_vendor/rules_rust+/rust/private/rustc.bzl
+@@ -2424,7 +2424,18 @@ def _collect_nonstatic_linker_inputs(cc_info, include_final_link_requirements):
+             if _is_dylib(lib)
+         ]
+         user_link_flags = linker_input.user_link_flags if include_final_link_requirements else []
+-        additional_inputs = linker_input.additional_inputs if include_final_link_requirements else []
++        # Fuchsia: Preserve additional_inputs for purely dynamic flag-free
++        # LinkerInputs (such as default cc_link_stub_from_ifs_file()
++        # INPUT(AS_NEEDED(...)) wrapper scripts referencing a companion ELF
++        # stub via additional_inputs) even when include_final_link_requirements
++        # is False (e.g. cdylib).
++        dynamic_only_input = (
++            bool(dylibs) and
++            len(dylibs) == len(linker_input.libraries) and
++            not linker_input.user_link_flags and
++            all([not (lib.objects or lib.pic_objects) for lib in dylibs])
++        )
++        additional_inputs = linker_input.additional_inputs if (include_final_link_requirements or dynamic_only_input) else []
+         if dylibs or user_link_flags or additional_inputs:
+             nonstatic_linker_inputs.append(cc_common.create_linker_input(
+                 owner = linker_input.owner,

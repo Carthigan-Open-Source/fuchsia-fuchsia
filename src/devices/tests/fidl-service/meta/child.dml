@@ -1,0 +1,15 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "child-driver-bind",
+    program: {
+        compat: "driver/fidl-service-child.so",
+        bind: { service: "fidl.examples.echo.EchoService" },
+    },
+    use: [
+        {
+            service: [ "fidl.examples.echo.EchoService" ],
+        },
+    ],
+}

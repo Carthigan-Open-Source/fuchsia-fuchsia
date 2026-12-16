@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+load(
+    "//build/bazel/rules/drivers:legacy_dfv1_allowlist.bzl",
+    "DEPRECATED_LEGACY_DFV1_TARGET_VISIBILITY",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+# New Fuchsia drivers must use `cc_driver()` or `rust_driver()`. Only existing
+# legacy drivers in `//build/bazel/rules/drivers:legacy_dfv1_allowlist.bzl` may
+# depend on this target.
+#
+# Like GN's `shared_library("driver")`, this packages the `libdriver.so` stub
+# wherever it is linked. In driver hosts, compat's `loader_overrides` resolve
+# `libdriver.so` to `driver/compat.so` instead, so the packaged stub is unused.
+fx_cc_shared_library(
+    name = "driver",
+    srcs = ["api.cc"],
+    implementation_deps = ["//src/lib/ddk"],
+    shared_lib_name = "libdriver.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = DEPRECATED_LEGACY_DFV1_TARGET_VISIBILITY,
+)
+
+# LINT.IfChange
+cc_link_stub_from_ifs_file(
+    name = "driver_runtime",
+    ifs_file = "//src/devices/bin/driver_runtime:libdriver_runtime.ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(BUILD.gn)

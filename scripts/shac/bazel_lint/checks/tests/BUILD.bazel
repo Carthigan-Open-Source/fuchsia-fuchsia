@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(all_check_test_files)
+_CHECKS = [
+    "build_settings",
+    "bzl_require_load_visibility",
+    "fuchsia_wrappers",
+    "fx_test_unique_package",
+    "host_constraints",
+    "load_visibility",
+    "migration_bazel2gn_overwrites",
+    "no_test_suite_rollups",
+    "no_undiscovered_test_targets",
+    "package_default_visibility",
+    "registered_repository_labels",
+    "repository_paths",
+    "root_package_labels",
+    "target_visibility",
+    "test_visibility",
+    "vendor_paths",
+    "visibility_for_public_by_default_types",
+]
+# LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)
+
+_EXTRA_DATA = {
+    "no_undiscovered_test_targets": ["//build/prebuilt/third_party/gn"],
+    "registered_repository_labels": ["//build/bazel:toplevel.MODULE.bazel"],
+}
+
+# One target per check, rather than a single target that runs every check's
+# tests, because `shac test` only runs separate `test_*` functions in
+# parallel, and each test case runs the check's Python helper for real.
+[
+    host_shac_test(
+        name = "%s_test" % check,
+        src = "%s_test.star" % check,
+        data = [
+            "base_test.star",
+            # Executed for real, rather than mocked.
+            "//:prebuilt_python_files",
+            "//scripts/shac:starlark_files",
+            "//scripts/shac/bazel_lint:files",
+        ] + _EXTRA_DATA.get(check, []),
+    )
+    for check in _CHECKS
+]

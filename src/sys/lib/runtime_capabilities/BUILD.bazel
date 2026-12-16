@@ -1,0 +1,85 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "runtime_capabilities",
+    srcs = [
+        "src/capability.rs",
+        "src/connector.rs",
+        "src/data.rs",
+        "src/dictionary.rs",
+        "src/dir_connector.rs",
+        "src/fidl/capability.rs",
+        "src/fidl/dictionary.rs",
+        "src/fidl/dir_connector.rs",
+        "src/fidl/mod.rs",
+        "src/fidl/router.rs",
+        "src/handle.rs",
+        "src/instance_token.rs",
+        "src/lib.rs",
+        "src/receiver.rs",
+        "src/router.rs",
+    ],
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+        "//third_party/rust_crates/vendor:derivative",
+    ],
+    visibility = [
+        "//src/security/lib/scrutiny/frontend:__pkg__",
+        "//src/sys/component_manager:__subpackages__",
+        "//src/sys/lib/routing:__pkg__",
+        "//tools/lib/cm_fidl_analyzer:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust_common",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
+        "//src/lib/from-enum",
+        "//src/lib/fuchsia-sync",
+        "//src/sys/component_manager/lib/router_error",
+        "//src/sys/lib/capability_source",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/cm_types",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:smallbox",
+        "//third_party/rust_crates/vendor:thiserror",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+            "//sdk/rust/zx",
+            "//src/lib/fidl/rust/fidl",
+            "//src/storage/lib/vfs/rust:vfs",
+            "//third_party/rust_crates/vendor:log",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rustc_test(
+    name = "runtime_capabilities_test",
+    crate = ":runtime_capabilities",
+    edition = "2024",
+    deps = [
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/test_util",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_unittest_package(
+    name = "runtime_capabilities-unittests",
+    unit_tests = [":runtime_capabilities_test"],
+)

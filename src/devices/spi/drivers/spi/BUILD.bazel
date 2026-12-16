@@ -1,0 +1,144 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "spi-dml",
+    dml = "meta/spi.dml",
+    driver_name = "spi",
+)
+
+dml_parser_cc_library(
+    name = "spi-metadata",
+    dml = ":spi-dml",
+)
+
+driver_bind_bytecode(
+    name = "spi_bind",
+    bind_output = "spi.bindbc",
+    dml = ":spi-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "spi-config",
+    cm_label = ":spi-dml_manifest",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "spi.cc",
+        "spi-child.cc",
+    ],
+    hdrs = [
+        "spi.h",
+        "spi-child.h",
+    ],
+    implementation_deps = [
+        ":spi-metadata",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        ":spi-config",
+        "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.spi:fuchsia.hardware.spi_cpp",
+        "//sdk/fidl/fuchsia.hardware.spiimpl:fuchsia.hardware.spiimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "spi-driver",
+    output_name = "spi",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "spi",
+    dml = ":spi-dml",
+    visibility = [
+        "//src/devices/bus/drivers/platform/test:__pkg__",
+        "//src/devices/spi:__pkg__",
+    ],
+    deps = [
+        ":spi-driver",
+        ":spi_bind",
+    ],
+)
+
+# Included in the `bootstrap` Assembly Input Bundle.
+fx_package(
+    name = "package",
+    package_name = "spi",
+    components = [":spi"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "spi-test-bin",
+    srcs = ["spi-test.cc"],
+    gn_output_name = "spi-test",
+    deps = [
+        ":common",
+        ":spi-config",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.spiimpl:fuchsia.hardware.spiimpl_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/spi",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "spi-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":spi-test-bin"],
+)

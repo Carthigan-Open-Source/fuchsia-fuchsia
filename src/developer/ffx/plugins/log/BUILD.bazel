@@ -1,0 +1,104 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/idk:idk_ffx_tool.bzl", "idk_ffx_tool")
+load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Needed for Honeydew's SDK inclusion
+#
+# TODO(https://fxbug.dev/330934833): Remove when IDK allows for `testonly`
+# targets in dep tree or when we can separate the concept of data_dep from
+# host_test_data.
+# LINT.IfChange
+# @bazel2gn:skip
+idk_ffx_tool(
+    name = "ffx_log_tool",
+    testonly = False,
+    srcs = ["src/main.rs"],
+    category = "partner",
+    description = "Display logs from a target device",
+    edition = "2024",
+    idk_name = "ffx-log",
+    runtime_test_data = ["//tools/symbolizer:symbolizer_test_data"],
+    visibility = [
+        "//src/developer/ffx/build/tests:__pkg__",
+        "//src/sys/pkg/tests/system-tests:__pkg__",
+        "//src/testing/end_to_end/honeydew:__pkg__",
+    ],
+    deps = [
+        ":ffx_log",
+        "//src/developer/ffx/lib/fho:lib",
+        "//src/lib/fuchsia-async",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)
+
+ffx_plugin(
+    name = "ffx_log",
+    srcs = [
+        "src/condition_variable.rs",
+        "src/error.rs",
+        "src/lib.rs",
+        "src/mutex.rs",
+        "src/testing_utils.rs",
+        "src/transactional_symbolizer.rs",
+    ],
+    args_deps = ["//src/diagnostics/lib/log-command:log-command_fdomain"],
+    args_srcs = ["src/args.rs"],
+    config_data = ["data/config.json"],
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:derivative"],
+    sdk_category = "not-yet-specified",
+    version = "0.1.0",
+    visibility = ["//src/developer/ffx:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_fdomain",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust_fdomain",
+        "//sdk/fidl/fuchsia.diagnostics.host:fuchsia.diagnostics.host_rust_fdomain",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust_fdomain",
+        "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/rcs:lib",
+        "//src/developer/ffx/lib/symbol-index:lib",
+        "//src/developer/ffx/lib/target/connector:lib",
+        "//src/developer/ffx/lib/target/holders:lib",
+        "//src/developer/ffx/lib/writer:lib",
+        "//src/developer/ffx/plugins/log/command_output",
+        "//src/diagnostics/lib/log-command:log-command_fdomain",
+        "//src/lib/agents:lib",
+        "//src/lib/diagnostics/data/rust",
+        "//src/lib/fdomain/client",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:pin-project",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:tokio",
+    ],
+)
+
+host_rustc_test(
+    name = "ffx_log_test",
+    crate = ":ffx_log",
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_fdomain",
+        "//src/developer/ffx/lib/target:lib",
+        "//src/lib/diagnostics/log/encoding/rust",
+        "//src/lib/diagnostics/selectors",
+        "//src/lib/fdomain/local",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-sync",
+        "//src/sys/lib/moniker",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:chrono",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:test-case",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)

@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+alias(
+    name = "testing",
+    testonly = True,
+    actual = ":ld-testing",
+    visibility = [
+        "//sdk/lib:__subpackages__",
+        "//src/lib/zxdump:__pkg__",
+    ],
+)
+
+fx_cc_library_headers(
+    name = "headers",
+    testonly = True,
+    hdrs = [
+        "include/lib/ld/testing/interp.h",
+        "include/lib/ld/testing/test-elf-object.h",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "include/lib/ld/testing/get-test-vmo.h",
+            "include/lib/ld/testing/mock-debugdata.h",
+            "include/lib/ld/testing/mock-loader-service.h",
+            "include/lib/ld/testing/test-processargs.h",
+            "include/lib/ld/testing/vdso.h",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":abi-headers",
+        "//src/lib/elfldltl:headers",
+        "//src/lib/elfldltl/testing:headers",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.debugdata:fuchsia.debugdata_cpp",
+            "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+            "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/zx",
+            "@com_google_googletest//:gtest",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_library(
+    name = "ld-testing",
+    testonly = True,
+    srcs = [
+        "interp.cc",
+        "test-elf-object.cc",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "get-test-vmo.cc",
+            "mock-debugdata.cc",
+            "mock-loader-service.cc",
+            "test-processargs.cc",
+            "vdso.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        "//src/lib/elfldltl/testing",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/lib/async",
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/async-loop",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+            "//sdk/lib/fdio",
+            "//sdk/lib/fit",
+            "//src/storage/lib/vfs/cpp",
+            "//zircon/system/ulib/zx",
+            "@com_google_googletest//:gtest",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//sdk/lib:__subpackages__",
+        "//src/lib/zxdump:__pkg__",
+    ],
+    deps = [
+        ":headers",
+        ":ld-abi-testing",
+    ],
+)
+
+# This is implicit in :headers and :ld-testing, but it's separate for use in
+# contexts that don't want all the rest of the deps :ld-testing brings in.
+fx_cc_library_headers(
+    name = "abi-headers",
+    testonly = True,
+    hdrs = ["include/lib/ld/testing/startup-ld-abi.h"],
+    deps = ["//sdk/lib/ld:abi-headers"],
+)
+
+fx_cc_library(
+    name = "ld-abi-testing",
+    testonly = True,
+    srcs = ["startup-ld-abi.cc"],
+    implementation_deps = ["//sdk/lib/ld:headers"],
+    visibility = [
+        "//sdk/lib/c:__subpackages__",
+    ],
+    deps = [":abi-headers"],
+)

@@ -1,0 +1,158 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "test-dai_dml",
+    dml = "meta/test-dai.dml",
+    driver_name = "test-dai",
+)
+
+dml_outputs(
+    name = "test-codec_dml",
+    dml = "meta/test-codec.dml",
+    driver_name = "test-codec",
+)
+
+dml_outputs(
+    name = "test-codec2_dml",
+    dml = "meta/test-codec2.dml",
+    driver_name = "test-codec2",
+)
+
+dml_outputs(
+    name = "audio-test-root_dml",
+    dml = "meta/audio-test-root.dml",
+    driver_name = "audio-test-root",
+)
+
+driver_bind_bytecode(
+    name = "codec_test-bind",
+    bind_output = "test-codec.bindbc",
+    dml = ":test-codec_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+driver_bind_bytecode(
+    name = "codec_test2-bind",
+    bind_output = "test-codec2.bindbc",
+    dml = ":test-codec2_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+driver_bind_bytecode(
+    name = "dai_test-bind",
+    bind_output = "test-dai.bindbc",
+    dml = ":test-dai_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+driver_bind_bytecode(
+    name = "root_test-bind",
+    dml = ":audio-test-root_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "audio-test-root-driver",
+    srcs = ["test-root.cc"],
+    deps = [
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "audio-test-root",
+    dml = ":audio-test-root_dml",
+    visibility = ["//src/media/audio/drivers/testing:__pkg__"],
+    deps = [
+        ":audio-test-root-driver",
+        ":root_test-bind",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "codec-test-driver",
+    srcs = ["test-codec.cc"],
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "codec-test-driver2",
+    srcs = ["test-codec2.cc"],
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "dai-test-driver",
+    srcs = ["test-dai.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test-codec",
+    dml = ":test-codec_dml",
+    visibility = ["//src/media/audio/drivers/testing:__pkg__"],
+    deps = [
+        ":codec-test-driver",
+        ":codec_test-bind",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test-codec2",
+    dml = ":test-codec2_dml",
+    visibility = ["//src/media/audio/drivers/testing:__pkg__"],
+    deps = [
+        ":codec-test-driver2",
+        ":codec_test2-bind",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test-dai",
+    dml = ":test-dai_dml",
+    visibility = ["//src/media/audio/drivers/testing:__pkg__"],
+    deps = [
+        ":dai-test-driver",
+        ":dai_test-bind",
+    ],
+)

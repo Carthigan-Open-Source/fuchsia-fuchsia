@@ -1,0 +1,13 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# //src/diagnostics/archivist/tests/integration:archivist_integration_tests and
+# //sdk/ctf/build/generate_ctf_tests.gni still subpackage this package from GN.
+bazel_fuchsia_package("pkg") {
+  bazel_config = "fuchsia_platform"
+  package_name = "archivist_realm_factory"
+  testonly = true
+}

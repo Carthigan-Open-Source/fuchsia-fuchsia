@@ -1,0 +1,30 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "input_device_constants",
+    edition = "2024",
+    visibility = [
+        "//src/lib/assembly/config_schema:__pkg__",
+        "//src/ui/lib/input_pipeline:__pkg__",
+    ],
+    with_unit_tests = True,
+    deps = [
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:schemars",
+        "//third_party/rust_crates/vendor:serde",
+    ],
+)
+
+fx_unittest_package(
+    name = "lib-tests",
+    unit_tests = [":lib_test"],
+)

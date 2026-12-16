@@ -1,0 +1,79 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/python/python_binary.gni")
+import("//build/python/python_library.gni")
+import("//build/testing/python_build_time_tests.gni")
+
+if (is_host) {
+  python_library("path_normalizer") {
+    sources = [ "path_normalizer.py" ]
+    library_deps = [ "//build/bazel/scripts:build_utils" ]
+  }
+
+  python_library("normalize_clang_args") {
+    sources = [ "normalize_clang_args.py" ]
+    library_deps = [ ":path_normalizer" ]
+  }
+
+  python_library("flags_differences") {
+    sources = [ "flags_differences.py" ]
+  }
+
+  python_library("normalize_rustc_args") {
+    sources = [ "normalize_rustc_args.py" ]
+    library_deps = [
+      ":flags_differences",
+      ":path_normalizer",
+    ]
+  }
+
+  python_library("cutover_utils") {
+    sources = [ "cutover_utils.py" ]
+  }
+
+  python_build_time_tests("cutover_utils_test") {
+    tests = [ "cutover_utils_test.py" ]
+    deps = [ ":cutover_utils" ]
+    inputs = [ "//build/beads/verifications/cutover_categories.json" ]
+  }
+
+  python_library("shell_utils") {
+    sources = [ "shell_utils.py" ]
+  }
+
+  python_library("compare_utils") {
+    sources = [ "compare_utils.py" ]
+    library_deps = [
+      ":normalize_clang_args",
+      ":normalize_rustc_args",
+      ":shell_utils",
+      "//build/api:gn_ninja_outputs",
+      "//build/bazel/scripts:bazel_build_args",
+      "//build/bazel/scripts:build_utils",
+    ]
+  }
+
+  python_binary("compare_commands") {
+    testonly = true
+    main_source = "compare_commands.py"
+    sources = [
+      "//build/api/gn_ninja_outputs.py",
+      "//build/bazel/scripts/bazel_build_args.py",
+      "//build/bazel/scripts/build_utils.py",
+      "compare_utils.py",
+      "flags_differences.py",
+      "gn_runner.py",
+      "normalize_clang_args.py",
+      "normalize_rustc_args.py",
+      "path_normalizer.py",
+      "shell_utils.py",
+    ]
+  }
+
+  group("tests") {
+    testonly = true
+    deps = [ ":cutover_utils_test" ]
+  }
+}

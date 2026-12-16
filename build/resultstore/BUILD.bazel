@@ -1,0 +1,113 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rsclient",
+    srcs = ["rsclient.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+        "//build/tui:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "related_invocations",
+    srcs = ["related_invocations.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/scripts:__pkg__"],
+    deps = ["//build/scripts:luci"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "rs_profile",
+    srcs = ["rs_profile.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/scripts:__pkg__",
+        "//build/rbe:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+    deps = [
+        "//build/python/modules/serialization",
+        "//build/scripts:service_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "rsninja",
+    srcs = ["rsninja.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":related_invocations",
+        ":rs_profile",
+        ":rsclient",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "rsproxy_wrap",
+    srcs = ["rsproxy_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":related_invocations",
+        ":rs_profile",
+        ":rsclient",
+        "//build/auth:auth_env",
+    ],
+)
+
+host_py_test(
+    name = "rsclient_test",
+    srcs = ["rsclient_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rsclient"],
+)
+
+host_py_test(
+    name = "related_invocations_test",
+    srcs = ["related_invocations_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":related_invocations"],
+)
+
+host_py_test(
+    name = "rs_profile_test",
+    srcs = ["rs_profile_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rs_profile"],
+)
+
+host_py_test(
+    name = "rsninja_test",
+    srcs = ["rsninja_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rsninja"],
+)
+
+host_py_test(
+    name = "rsproxy_wrap_test",
+    srcs = ["rsproxy_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":rsproxy_wrap",
+        "//build/auth:auth_env",
+        "//build/auth:select_auth_method",
+    ],
+)

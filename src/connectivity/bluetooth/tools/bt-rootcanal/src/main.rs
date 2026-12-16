@@ -1,0 +1,496 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use anyhow::{Context, Error, anyhow};
+use fidl_fuchsia_bluetooth_pandora::{
+    RootcanalClientControllerRequest, RootcanalClientControllerRequestStream, ServiceError,
+};
+use fidl_fuchsia_hardware_bluetooth::{
+    VirtualControllerCreateLoopbackDeviceRequest, VirtualControllerServiceMarker,
+};
+use fuchsia_async::net::TcpStream;
+use fuchsia_async::{self as fasync};
+use fuchsia_component::server::ServiceFs;
+use fuchsia_sync::Mutex;
+
+use futures::future::Either;
+use futures::io::{ReadHalf, WriteHalf};
+use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt, TryFutureExt};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
+use std::str::FromStr;
+use std::sync::Arc;
+
+// Across all three link types, ACL has the largest frame at 1028. Add a byte of UART header.
+const UART_MAX_FRAME_BUFFER_SIZE: usize = 1029;
+
+// Read from `read_stream` exactly as many bytes as fit in `buf`. Returns error if EOF encountered
+// before that number of bytes can be read.
+async fn read_exact(
+    read_stream: &mut ReadHalf<impl AsyncRead>,
+    buf: &mut [u8],
+) -> Result<(), Error> {
+    read_stream.read_exact(buf).await.map_err(|e| anyhow!("Unable to read channel {:?}", e))
+}
+
+// Read next HCI packet from `read_stream` into `buf`. Assumes that the last field of the packet
+// header at octet position `length_field_pos` encodes the length of the subsequent data segment
+// beginning at octet position `data_segment_start`. Only supports length fields of 1 or 2 octets.
+//
+// Returns the size of the HCI packet.
+async fn read_hci_packet(
+    mut read_stream: &mut ReadHalf<impl AsyncRead>,
+    buf: &mut [u8],
+    length_field_pos: usize,
+    data_segment_start: usize,
+) -> Result<usize, Error> {
+    // Read header.
+    read_exact(&mut read_stream, &mut buf[..data_segment_start]).await?;
+
+    let data_total_length = match data_segment_start - length_field_pos {
+        1 => buf[length_field_pos] as usize,
+        2 => u16::from_le_bytes(buf[length_field_pos..data_segment_start].try_into().unwrap())
+            as usize,
+        _ => return Err(anyhow!("Cannot read length fields greater than 2 octets")),
+    };
+
+    // Read data.
+    read_exact(
+        &mut read_stream,
+        &mut buf[data_segment_start..data_segment_start + data_total_length],
+    )
+    .await?;
+    Ok(data_segment_start + data_total_length)
+}
+
+/// Reads the TCP stream from the host from the `read_stream` and writes all data to the loopback
+/// device over `channel`.
+async fn stream_reader(
+    mut read_stream: ReadHalf<impl AsyncRead>,
+    channel: &fasync::Channel,
+) -> Result<(), Error> {
+    let mut buf = [0u8; UART_MAX_FRAME_BUFFER_SIZE];
+    let mut handles = Vec::new();
+    loop {
+        // Read H4 packet type byte.
+        read_exact(&mut read_stream, &mut buf[..1]).await?;
+
+        let hci_packet_size = match buf[0] {
+            // HCI ACL packet.
+            2 => {
+                read_hci_packet(
+                    &mut read_stream,
+                    &mut buf[1..],
+                    /*length_field_pos=*/ 2,
+                    /*data_segment_start=*/ 4,
+                )
+                .await?
+            }
+            // HCI Event packet.
+            4 => {
+                read_hci_packet(
+                    &mut read_stream,
+                    &mut buf[1..],
+                    /*length_field_pos=*/ 1,
+                    /*data_segment_start=*/ 2,
+                )
+                .await?
+            }
+            unsupported_type => {
+                return Err(anyhow!("Received unsupported packet type: {}", unsupported_type));
+            }
+        };
+
+        channel
+            .write(&buf[0..hci_packet_size + 1], &mut handles)
+            .map_err(|e| anyhow!("Unable to write to emulator channel {:?}", e))?;
+    }
+}
+
+/// Reads the `channel` from the loopback device and writes all data to TCP stream to the host
+/// over the `write_stream`.
+async fn channel_reader(
+    mut write_stream: WriteHalf<impl AsyncWrite>,
+    channel: &fasync::Channel,
+) -> Result<(), Error> {
+    loop {
+        let mut buffer = zx::MessageBuf::new();
+        channel
+            .recv_msg(&mut buffer)
+            .await
+            .map_err(|e| anyhow!("Error read from channel {:?}", e))?;
+        let _size = write_stream
+            .write(buffer.bytes())
+            .await
+            .map_err(|e| anyhow!("Unable to write to TCP stream {:?}", e))?;
+    }
+}
+
+/// Opens the virtual loopback device, creates a channel to pass to it and returns that channel.
+async fn open_virtual_device() -> Result<fasync::Channel, Error> {
+    let controller = fuchsia_component::client::Service::open(VirtualControllerServiceMarker)
+        .context("failed to open VirtualControllerService")?
+        .watch_for_any()
+        .await
+        .context("failed to find VirtualControllerService instance")?
+        .connect_to_device()
+        .context("failed to connect to VirtualController protocol")?;
+
+    let (remote_channel, local_channel) = zx::Channel::create();
+    let request = VirtualControllerCreateLoopbackDeviceRequest {
+        uart_channel: Some(remote_channel),
+        __source_breaking: fidl::marker::SourceBreaking,
+    };
+    controller.create_loopback_device(request)?;
+    Ok(fasync::Channel::from_channel(local_channel))
+}
+
+async fn connect_tcp(socket_addr: SocketAddr) -> Result<TcpStream, Error> {
+    log::debug!("Opening host {}", socket_addr);
+    let tcp_connector = TcpStream::connect(socket_addr)?;
+    let tcp_stream = tcp_connector.await?;
+    log::debug!("Connected");
+    Ok(tcp_stream)
+}
+
+#[derive(Debug)]
+enum ClientTask {
+    None,
+    Starting,
+    Running { _task: fasync::Task<()> },
+}
+
+impl ClientTask {
+    // Set state to Starting if it is previously None. Return Err otherwise.
+    fn set_starting(&mut self) -> Result<(), (ServiceError, Error)> {
+        if matches!(self, Self::None) {
+            *self = Self::Starting;
+            return Ok(());
+        }
+        return Err((ServiceError::AlreadyRunning, anyhow!("Rootcanal task already running")));
+    }
+
+    // Set state to None if it is previously Starting or Running, clearing the contained Task.
+    fn stop(&mut self) {
+        *self = Self::None;
+    }
+}
+
+/// Abstracts a connection to a Rootcanal server.
+struct RootcanalClient {
+    task: Arc<Mutex<ClientTask>>,
+}
+
+impl RootcanalClient {
+    pub fn new() -> Self {
+        RootcanalClient { task: Arc::new(Mutex::new(ClientTask::None)) }
+    }
+
+    /// Connect to Rootcanal server at `socket_addr` & loopback device and begin proxying data
+    /// between them.
+    async fn connect(&self, socket_addr: SocketAddr) -> Result<(), (ServiceError, Error)> {
+        self.connect_with(|| connect_tcp(socket_addr), open_virtual_device).await
+    }
+
+    async fn connect_with<S, ConnectFn, ConnectFut, OpenFn, OpenFut>(
+        &self,
+        connect_stream: ConnectFn,
+        open_device: OpenFn,
+    ) -> Result<(), (ServiceError, Error)>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+        ConnectFn: FnOnce() -> ConnectFut,
+        ConnectFut: std::future::Future<Output = Result<S, Error>>,
+        OpenFn: FnOnce() -> OpenFut,
+        OpenFut: std::future::Future<Output = Result<fasync::Channel, Error>>,
+    {
+        self.task.lock().set_starting()?;
+
+        let tcp_stream = connect_stream().await.map_err(|e| {
+            self.task.lock().stop();
+            (ServiceError::ConnectionFailed, e)
+        })?;
+
+        let channel = open_device().await.map_err(|e| {
+            self.task.lock().stop();
+            (ServiceError::Failed, e)
+        })?;
+
+        let task_state = Arc::clone(&self.task);
+        let task = fuchsia_async::Task::spawn(async move {
+            if let Err(e) = Self::run(tcp_stream, channel).await {
+                log::info!("Rootcanal client session ended: {:?}", e);
+            }
+            task_state.lock().stop();
+        });
+        *self.task.lock() = ClientTask::Running { _task: task };
+
+        Ok(())
+    }
+
+    /// Disconnect this client from the server if connected.
+    async fn disconnect(&self) {
+        self.task.lock().stop();
+    }
+
+    /// Run reader futures on both ends.
+    async fn run(
+        stream: impl AsyncRead + AsyncWrite + Sized,
+        channel: fasync::Channel,
+    ) -> Result<(), Error> {
+        let (read_stream, write_stream) = stream.split();
+
+        let chan_fut = pin!(channel_reader(write_stream, &channel));
+
+        let stream_fut = pin!(stream_reader(read_stream, &channel));
+
+        match futures::future::select(chan_fut, stream_fut).await {
+            Either::Left((res, _)) => res,
+            Either::Right((res, _)) => res,
+        }
+    }
+}
+
+async fn run_fidl_server(
+    mut stream: RootcanalClientControllerRequestStream,
+    rootcanal_client: Arc<RootcanalClient>,
+) -> Result<(), Error> {
+    while let Ok(request) = stream.next().await.context("failed FIDL request")? {
+        match request {
+            // ffx bluetooth pandora start --rootcanal-ip |ip| --rootcanal-port |port|
+            RootcanalClientControllerRequest::Start { payload, responder, .. } => {
+                let ip_res = IpAddr::from_str(&payload.ip.unwrap());
+                let Ok(ip) = ip_res else {
+                    let _ = responder.send(Err(ServiceError::InvalidIp));
+                    return Err(ip_res.unwrap_err().into());
+                };
+                let socket_addr: SocketAddr = (ip, payload.port.unwrap()).into();
+
+                if let Err(err) = rootcanal_client.connect(socket_addr).await {
+                    let _ = responder.send(Err(err.0));
+                    return Err(err.1);
+                }
+                let _ = responder.send(Ok(()));
+            }
+
+            // ffx bluetooth pandora stop
+            RootcanalClientControllerRequest::Stop { responder } => {
+                rootcanal_client.disconnect().await;
+                let _ = responder.send();
+            }
+
+            _ => return Err(anyhow!("unknown FIDL request")),
+        }
+    }
+    Ok(())
+}
+
+#[fuchsia::main(logging_tags = ["bt-rootcanal"])]
+async fn main() -> Result<(), Error> {
+    let mut fs = ServiceFs::new_local();
+    let _ = fs.dir("svc").add_fidl_service(|s: RootcanalClientControllerRequestStream| s);
+    let _ = fs.take_and_serve_directory_handle()?;
+
+    log::debug!("Listening for incoming Rootcanal FIDL connections...");
+    let rootcanal_client = Arc::new(RootcanalClient::new());
+    fs.for_each(|stream| {
+        run_fidl_server(stream, Arc::clone(&rootcanal_client))
+            .unwrap_or_else(|e| log::info!("FIDL server encountered an error: {:?}", e))
+    })
+    .await;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Poll;
+
+    #[fuchsia::test]
+    fn test_bidirectional_comms() {
+        let mut exec = fasync::TestExecutor::new();
+
+        // Mock channel setup
+        let (txc, rxc) = zx::Channel::create();
+        let async_channel = fasync::Channel::from_channel(rxc);
+
+        let (txs, rxs) = zx::Socket::create_stream();
+        let async_socket = fasync::Socket::from_socket(rxs);
+
+        let mut fut = Box::pin(RootcanalClient::run(async_socket, async_channel));
+
+        // Run with nothing to read yet. Futures should be waiting on both streams.
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+        // Write to the channel
+        let mut handles = Vec::new();
+        let bytes = [0x01, 0x02, 0x03, 0x04];
+        txc.write(&bytes, &mut handles).expect("write failed");
+
+        // Pump to read bytes from channel and write to the socket.
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+        // Read from the socket
+        let mut read_buf: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+        assert_eq!(txs.read(&mut read_buf).expect("unable to read"), 4);
+        assert_eq!(bytes, read_buf);
+
+        // Write HCI Event to the socket
+        let bytes = [0x04, 0x01, 0x02, 0x16, 0x17];
+        assert_eq!(txs.write(&bytes).expect("write failed"), 5);
+
+        // Pump to read bytes from socket and write to the channel.
+        assert!(exec.run_until_stalled(&mut fut).is_pending());
+
+        // Read from the channel
+        let mut buffer = zx::MessageBuf::new();
+        txc.read(&mut buffer).expect("unable to read");
+        assert_eq!(bytes, buffer.bytes());
+
+        // Drop channel and expect the futures to return.
+        txs.half_close().expect("should close");
+        drop(txs);
+        match exec.run_until_stalled(&mut fut) {
+            Poll::Ready(Err(_)) => {}
+            _ => {
+                assert!(false, "still pending");
+            }
+        };
+    }
+
+    #[fuchsia::test]
+    fn test_connect_tcp_error_resets_state() {
+        let mut exec = fasync::TestExecutor::new();
+        let client = RootcanalClient::new();
+
+        let mut tcp_err_fut = Box::pin(client.connect_with(
+            || futures::future::ready(Err::<fasync::Socket, Error>(anyhow!("tcp connect failed"))),
+            || async { panic!("open_device should not be called when connect_stream fails") },
+        ));
+        match exec.run_until_stalled(&mut tcp_err_fut) {
+            Poll::Ready(Err((ServiceError::ConnectionFailed, _))) => {}
+            res => panic!("expected ConnectionFailed, got {:?}", res),
+        }
+        assert!(matches!(*client.task.lock(), ClientTask::None));
+
+        // Subsequent connect succeeds without requiring an intervening disconnect.
+        let (_txc, rxc) = zx::Channel::create();
+        let async_channel = fasync::Channel::from_channel(rxc);
+        let (_txs, rxs) = zx::Socket::create_stream();
+        let async_socket = fasync::Socket::from_socket(rxs);
+        let mut ok_fut = Box::pin(client.connect_with(
+            move || futures::future::ready(Ok(async_socket)),
+            move || futures::future::ready(Ok(async_channel)),
+        ));
+        assert!(matches!(exec.run_until_stalled(&mut ok_fut), Poll::Ready(Ok(()))));
+        assert!(matches!(*client.task.lock(), ClientTask::Running { .. }));
+    }
+
+    #[fuchsia::test]
+    fn test_connect_open_device_error_resets_state() {
+        let mut exec = fasync::TestExecutor::new();
+        let client = RootcanalClient::new();
+
+        let (_txs, rxs) = zx::Socket::create_stream();
+        let async_socket = fasync::Socket::from_socket(rxs);
+        let mut dev_err_fut = Box::pin(client.connect_with(
+            move || futures::future::ready(Ok(async_socket)),
+            || futures::future::ready(Err(anyhow!("open_virtual_device failed"))),
+        ));
+        match exec.run_until_stalled(&mut dev_err_fut) {
+            Poll::Ready(Err((ServiceError::Failed, _))) => {}
+            res => panic!("expected Failed, got {:?}", res),
+        }
+        assert!(matches!(*client.task.lock(), ClientTask::None));
+
+        // Subsequent connect succeeds without requiring an intervening disconnect.
+        let (_txc, rxc) = zx::Channel::create();
+        let async_channel = fasync::Channel::from_channel(rxc);
+        let (_txs2, rxs2) = zx::Socket::create_stream();
+        let async_socket2 = fasync::Socket::from_socket(rxs2);
+        let mut ok_fut = Box::pin(client.connect_with(
+            move || futures::future::ready(Ok(async_socket2)),
+            move || futures::future::ready(Ok(async_channel)),
+        ));
+        assert!(matches!(exec.run_until_stalled(&mut ok_fut), Poll::Ready(Ok(()))));
+        assert!(matches!(*client.task.lock(), ClientTask::Running { .. }));
+    }
+
+    #[fuchsia::test]
+    fn test_connect_while_running_fails() {
+        let mut exec = fasync::TestExecutor::new();
+        let client = RootcanalClient::new();
+
+        let (txc, rxc) = zx::Channel::create();
+        let async_channel = fasync::Channel::from_channel(rxc);
+        let (_txs, rxs) = zx::Socket::create_stream();
+        let async_socket = fasync::Socket::from_socket(rxs);
+
+        let mut connect_fut = Box::pin(client.connect_with(
+            move || futures::future::ready(Ok(async_socket)),
+            move || futures::future::ready(Ok(async_channel)),
+        ));
+        assert!(matches!(exec.run_until_stalled(&mut connect_fut), Poll::Ready(Ok(()))));
+        assert!(matches!(*client.task.lock(), ClientTask::Running { .. }));
+
+        let mut dup_fut = Box::pin(client.connect_with(
+            || async {
+                panic!("connect_stream should not run when AlreadyRunning")
+                    as Result<fasync::Socket, Error>
+            },
+            || async { panic!("open_device should not run when AlreadyRunning") },
+        ));
+        match exec.run_until_stalled(&mut dup_fut) {
+            Poll::Ready(Err((ServiceError::AlreadyRunning, _))) => {}
+            res => panic!("expected AlreadyRunning, got {:?}", res),
+        }
+
+        let mut disconnect_fut = Box::pin(client.disconnect());
+        assert!(matches!(exec.run_until_stalled(&mut disconnect_fut), Poll::Ready(())));
+        assert!(matches!(*client.task.lock(), ClientTask::None));
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(
+            txc.wait_one(zx::Signals::CHANNEL_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::CHANNEL_PEER_CLOSED)
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_session_exit_resets_state() {
+        let mut exec = fasync::TestExecutor::new();
+        let client = RootcanalClient::new();
+
+        let (txc, rxc) = zx::Channel::create();
+        let async_channel = fasync::Channel::from_channel(rxc);
+        let (_txs, rxs) = zx::Socket::create_stream();
+        let async_socket = fasync::Socket::from_socket(rxs);
+
+        let mut connect_fut = Box::pin(client.connect_with(
+            move || futures::future::ready(Ok(async_socket)),
+            move || futures::future::ready(Ok(async_channel)),
+        ));
+        assert!(matches!(exec.run_until_stalled(&mut connect_fut), Poll::Ready(Ok(()))));
+        assert!(matches!(*client.task.lock(), ClientTask::Running { .. }));
+
+        // Closing the peer end of the loopback channel causes the spawned session task to exit and
+        // reset ClientTask to None.
+        drop(txc);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(matches!(*client.task.lock(), ClientTask::None));
+
+        // A new connect now succeeds without requiring disconnect().
+        let (_txc2, rxc2) = zx::Channel::create();
+        let async_channel2 = fasync::Channel::from_channel(rxc2);
+        let (_txs2, rxs2) = zx::Socket::create_stream();
+        let async_socket2 = fasync::Socket::from_socket(rxs2);
+        let mut reconnect_fut = Box::pin(client.connect_with(
+            move || futures::future::ready(Ok(async_socket2)),
+            move || futures::future::ready(Ok(async_channel2)),
+        ));
+        assert!(matches!(exec.run_until_stalled(&mut reconnect_fut), Poll::Ready(Ok(()))));
+        assert!(matches!(*client.task.lock(), ClientTask::Running { .. }));
+    }
+}

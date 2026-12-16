@@ -1,0 +1,11 @@
+{
+    "ignored_prefixes": [
+        "third_party/rust_crates/",
+        "tools/check-licenses/assets/readmes/",
+        "vendor/"
+    ],
+    "ignored_files": [
+        "third_party/pigweed/README.fuchsia",
+        "tools/check-licenses/readme/testdata/readme/README.fuchsia"
+    ]
+}

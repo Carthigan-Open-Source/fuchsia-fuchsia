@@ -1,0 +1,70 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:rust.bzl", "final_rust_build_flags")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load(":common.bzl", "DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Shared fast-path executable link_deps target combining toolchain default
+# executable link dependencies with //build/config/fuchsia:maybe_scudo_default_options
+# and //build/config:default_variant_executable_deps so fast-path binaries and
+# unit tests share one target instead of generating per-target
+# `.final_build_flags` helpers.
+final_rust_build_flags(
+    name = "default_rust_executable_link_deps",
+    default_build_flags = DEFAULT_RUST_EXECUTABLE_BUILD_FLAGS,
+    target_type = "rust_executable",
+    visibility = ["//:__subpackages__"],
+)
+
+# Shared fast-path shared-library link_deps target providing toolchain default
+# shared-library link dependencies so fast-path cdylib and dylib targets share
+# one target instead of generating per-target `.final_build_flags` helpers.
+final_rust_build_flags(
+    name = "default_rust_shared_library_link_deps",
+    target_type = "rust_shared_library",
+    visibility = ["//:__subpackages__"],
+)
+
+# The Fuchsia Rust toolchain links the Rust standard library dynamically
+# (-Cprefer-dynamic), and libstd has an implicit link attribute on libfdio.so.
+# The rustc_*() macros add this to `link_deps` of every Fuchsia Rust
+# executable, test and dylib, like GN does with
+# //src/lib/fdio/rust:fdio_for_rust_stdlib in BUILDCONFIG.gn.
+#
+# This is a separate label from //sdk/lib/fdio on purpose. Some Rust targets
+# call fdio functions directly and therefore list //sdk/lib/fdio in their own
+# `link_deps`. If the macros appended //sdk/lib/fdio itself, those targets would
+# end up with the same label twice in `link_deps`, which Bazel rejects with an
+# error like:
+#
+#   Label '//sdk/lib/fdio:fdio' is duplicated in the 'link_deps' attribute of
+#   rule 'foo'
+#
+# The macros cannot simply deduplicate the list, because the label is added
+# through a select() whose resolved value is unknown at loading time.
+#
+# With a distinct alias label, both entries are accepted, and they resolve to
+# the same cc_library. Its CcInfo is merged through depsets, so libfdio.so is
+# still linked only once.
+alias(
+    name = "fdio_for_rust_stdlib",
+    actual = "//sdk/lib/fdio",
+    visibility = ["//visibility:public"],
+)
+
+# The prebuilt shared Rust standard library, linked by C/C++ consumers of
+# `rustc_staticlib()` targets with `dynamic_libstd = True`, which leave libstd
+# out of their archive (-Zstaticlib-prefer-dynamic). This is the equivalent of
+# GN's //build/config/rust:rust-libstd-so-ldflags, and makes
+# `fx_packaged_binary()` package lib/libstd-<hash>.so from runfiles like GN's
+# //build/toolchain/runtime:shared-rust-libstd-deps.
+cc_import(
+    name = "libstd_for_rust_staticlib",
+    shared_library = "//build/bazel/toolchains/rust:libstd_dist",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+)

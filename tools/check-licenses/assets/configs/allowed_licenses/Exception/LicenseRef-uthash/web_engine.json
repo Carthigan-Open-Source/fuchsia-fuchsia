@@ -1,0 +1,16 @@
+{
+    "allowed_licenses": {
+        "LicenseRef-uthash": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved LicenseRef-uthash license usage for web_engine projects",
+                "paths": [
+                    "prebuilt/third_party/web_engine_latest/arch/arm64",
+                    "prebuilt/third_party/web_engine_latest/arch/x64",
+                    "prebuilt/third_party/web_engine_tests_latest/arch/arm64",
+                    "prebuilt/third_party/web_engine_tests_latest/arch/x64"
+                ]
+            }
+        ]
+    }
+}

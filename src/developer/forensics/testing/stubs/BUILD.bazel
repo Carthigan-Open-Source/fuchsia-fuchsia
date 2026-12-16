@@ -1,0 +1,247 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+
+fx_cc_library(
+    name = "battery_info_provider",
+    testonly = True,
+    srcs = ["battery_info_provider.cc"],
+    hdrs = ["battery_info_provider.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_cpp"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "cobalt",
+    testonly = True,
+    srcs = [
+        "cobalt_logger.cc",
+        "cobalt_logger_factory.cc",
+    ],
+    hdrs = [
+        "cobalt_logger.h",
+        "cobalt_logger_factory.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp_testing",
+        "//src/developer/forensics/utils/cobalt",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "crash_reporter",
+    testonly = True,
+    srcs = ["crash_reporter.cc"],
+    hdrs = ["crash_reporter.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/crash_reports:crash_reporter_internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "device_id_provider",
+    testonly = True,
+    srcs = ["device_id_provider.cc"],
+    hdrs = ["device_id_provider.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp_testing",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "diagnostics",
+    testonly = True,
+    srcs = [
+        "diagnostics_archive.cc",
+        "diagnostics_batch_iterator.cc",
+    ],
+    hdrs = [
+        "diagnostics_archive.h",
+        "diagnostics_batch_iterator.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/diagnostics/fidl_log_message_parser:test_support",
+        "//src/lib/fxl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp_testing",
+        "//sdk/lib/async",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fidl_server",
+    testonly = True,
+    hdrs = ["fidl_server.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/vfs/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "intl_provider",
+    testonly = True,
+    srcs = ["intl_provider.cc"],
+    hdrs = ["intl_provider.h"],
+    implementation_deps = [
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_cpp_testing",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "loader",
+    testonly = True,
+    srcs = ["loader.cc"],
+    hdrs = ["loader.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_cpp_testing",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "previous_boot_data_provider",
+    testonly = True,
+    hdrs = ["previous_boot_data_provider.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.diagnostics.persistence:fuchsia.diagnostics.persistence_cpp_testing",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "system_activity_governor",
+    testonly = True,
+    srcs = ["system_activity_governor.cc"],
+    hdrs = ["system_activity_governor.h"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//src/lib/testing/predicates",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "system_log_recorder",
+    testonly = True,
+    srcs = ["system_log_recorder.cc"],
+    hdrs = ["system_log_recorder.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//src/developer/forensics/feedback_data/system_log_recorder/fidl:fuchsia.feedback.internal_cpp_testing",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ui_state_provider",
+    testonly = True,
+    srcs = ["ui_state_provider.cc"],
+    hdrs = ["ui_state_provider.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/fidl/fuchsia.ui.activity:fuchsia.ui.activity_cpp_testing",
+        "//src/developer/forensics/utils:fidl_event_handler",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "utc_clock_ready_watcher",
+    testonly = True,
+    srcs = ["utc_clock_ready_watcher.cc"],
+    hdrs = ["utc_clock_ready_watcher.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//src/developer/forensics/utils:utc_clock_ready_watcher"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "zxdump_collector",
+    testonly = True,
+    srcs = ["zxdump_collector.cc"],
+    hdrs = ["zxdump_collector.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":fidl_server",
+        "//sdk/lib/async",
+        "//sdk/lib/vfs/cpp",
+        "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp_testing",
+    ],
+    alwayslink = True,
+)

@@ -1,0 +1,63 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "sherlock-post-init-bind",
+    composite_name: "post_init",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/sherlock-post-init.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+    },
+    use: [
+        {
+            name: "pbus",
+            service: "fuchsia.hardware.platform.bus.Service",
+            primary: true,
+            bind: { compat: "google,sherlock-post-init" },
+        },
+        {
+            name: "hw-id-0",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-1",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-2",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-3",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "hw-id-4",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+
+        // Panel detect
+        {
+            name: "disp-soc-id1",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+
+        // DDIC detect
+        {
+            name: "disp-soc-id2",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+}

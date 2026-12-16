@@ -1,0 +1,36 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+mod barrier;
+mod debugger;
+mod futex_table;
+mod map_info_cache;
+mod mapping;
+pub mod memory;
+mod memory_accessor;
+mod memory_manager;
+mod mlock;
+mod prefetch_pool;
+mod private_anonymous_memory_manager;
+mod procfs;
+pub mod protection_flags;
+pub mod syscalls;
+mod userfault;
+mod vmex_resource;
+mod vmsplice;
+
+pub use barrier::*;
+pub use debugger::notify_debugger_of_module_list;
+pub use futex_table::*;
+pub use map_info_cache::*;
+pub use mapping::*;
+pub use memory_accessor::*;
+pub use memory_manager::*;
+pub use mlock::*;
+pub use prefetch_pool::*;
+pub use procfs::*;
+pub use protection_flags::*;
+pub use userfault::*;
+pub use vmex_resource::VMEX_RESOURCE;
+pub use vmsplice::*;

@@ -1,0 +1,49 @@
+[
+    {
+        "device": {
+            "fuchsia.BIND_PROTOCOL": "fuchsia.bluetooth.BIND_PROTOCOL.DEVICE"
+        },
+        "expected": "abort",
+        "name": "Protocol"
+    },
+    {
+        "device": {
+            "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
+            "fuchsia.usb.PROTOCOL": "0",
+            "fuchsia.usb.SUBCLASS": "0x02"
+        },
+        "expected": "match",
+        "name": "StreamingAssociation"
+    },
+    {
+        "device": {
+            "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
+            "fuchsia.usb.PROTOCOL": "0",
+            "fuchsia.usb.SUBCLASS": "0x01"
+        },
+        "expected": "match",
+        "name": "ControlAssociation"
+    },
+    {
+        "device": {
+            "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
+            "fuchsia.usb.PROTOCOL": "0",
+            "fuchsia.usb.SUBCLASS": "0x02"
+        },
+        "expected": "abort",
+        "name": "StreamingInterface"
+    },
+    {
+        "device": {
+            "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+            "fuchsia.usb.CLASS": "fuchsia.usb.CLASS.AUDIO",
+            "fuchsia.usb.PROTOCOL": "0",
+            "fuchsia.usb.SUBCLASS": "0x01"
+        },
+        "expected": "match",
+        "name": "ControlInterface"
+    }
+]

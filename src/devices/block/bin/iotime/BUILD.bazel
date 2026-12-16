@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "iotime",
+    srcs = ["iotime.cc"],
+    # Uses Fuchsia-only Zircon, fdio, ramdevice-client, and FIDL headers/dependencies.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/block/bin:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/fit",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/lib/ramdevice_client/cpp",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+)

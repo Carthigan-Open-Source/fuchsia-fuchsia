@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""A Starlark cquery file used by `bazel-tool expand` and BEADS to read exact
+generated build_flags response/env file contents via ResponseFileContentInfo.
+
+Prints one JSON object per visited target: either "{}" when the target does
+not provide non-empty ResponseFileContentInfo, or
+`{"files": {<execpath>: [arg, ...]}, "env_files": {<execpath>: [line, ...]}}`.
+"""
+
+def format(target):
+    """Formats ResponseFileContentInfo for a configured target as JSON.
+
+    Args:
+      target: A configured Bazel target.
+
+    Returns:
+      JSON-encoded string of ResponseFileContentInfo fields, or "{}".
+    """
+    p = providers(target)
+
+    # Match by provider suffix so this does not depend on canonical repo names.
+    info = None
+    for provider_name, provider in p.items():
+        if "%ResponseFileContentInfo" in str(provider_name):
+            info = provider
+            break
+
+    if not info or (not info.files and not info.env_files):
+        return "{}"
+
+    return json.encode(struct(
+        files = info.files,
+        env_files = info.env_files,
+    ))

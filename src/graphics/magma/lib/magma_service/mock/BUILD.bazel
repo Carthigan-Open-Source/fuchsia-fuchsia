@@ -1,0 +1,83 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "msd_cpp",
+    srcs = ["mock_msd.cc"],
+    hdrs = ["mock_msd.h"],
+    implementation_deps = ["//src/graphics/magma/lib/magma/util:short_macros"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = ["//src/graphics/magma/lib/magma_service/sys_driver/tests:__pkg__"],
+    deps = [
+        "//src/graphics/magma:msd",
+        "//src/graphics/magma/lib/magma/platform:buffer",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma_service/test_util:platform_msd_device_helper",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "mmio",
+    srcs = ["mock_mmio.cc"],
+    hdrs = ["mock_mmio.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/tests/hardware:__pkg__",
+        "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-intel-gen/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip/tests/unit_tests:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:mmio_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "bus_mapper",
+    hdrs = ["mock_bus_mapper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-intel-gen/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip/tests/unit_tests:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:bus_mapper_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "address_space",
+    hdrs = ["fake_address_space.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-intel-gen/tests/unit_tests:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:buffer",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma_service/util:address_space",
+    ],
+    alwayslink = True,
+)

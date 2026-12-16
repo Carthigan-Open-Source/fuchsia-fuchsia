@@ -1,0 +1,79 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@rules_fuchsia//fuchsia:defs.bzl",
+    "fuchsia_cc_library",
+    "fuchsia_fidl_library",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.wlan.broadcom",
+    srcs = [
+        "wifi_config.fidl",
+    ],
+    # Keep C++ bindings split across SDK/in-tree until all OOT-style consumers
+    # (e.g. out-of-tree/vendor drivers) move to platform C++ bindings.
+    # @bazel2gn:skip
+    enable_cpp = False,
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:__subpackages__",
+        "//src/devices/board/drivers/astro:__pkg__",
+        "//src/devices/board/drivers/nelson:__pkg__",
+        "//src/devices/board/drivers/sherlock:__pkg__",
+        "//src/devices/board/drivers/vim3-dml:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+# @bazel2gn:skip
+fidl_library(
+    name = "fuchsia.wlan.broadcom_in_tree",
+    srcs = [
+        "wifi_config.fidl",
+    ],
+    enable_cpp = True,
+    enable_hlcpp = False,
+    enable_rust = False,
+    enable_rust_next = False,
+    library_name = "fuchsia.wlan.broadcom",
+)
+
+# @bazel2gn:skip
+fuchsia_fidl_library(
+    name = "fuchsia.wlan.broadcom_sdk",
+    srcs = [
+        "wifi_config.fidl",
+    ],
+    cc_bindings = [
+        "cpp",
+        "cpp_wire",
+    ],
+    library = "fuchsia.wlan.broadcom",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//os:fuchsia",
+        "//build/bazel/platforms:fuchsia_artifacts_build_with_sdk_rules",
+    ],
+)
+
+# @bazel2gn:skip
+fuchsia_cc_library(
+    name = "fuchsia.wlan.broadcom_cpp",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:__subpackages__",
+        "//src/devices/board/drivers/astro:__pkg__",
+        "//src/devices/board/drivers/nelson:__pkg__",
+        "//src/devices/board/drivers/sherlock:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [":fuchsia.wlan.broadcom_sdk_cpp"],
+        "//conditions:default": [":fuchsia.wlan.broadcom_in_tree_cpp"],
+    }),
+)

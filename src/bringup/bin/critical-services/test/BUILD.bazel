@@ -1,0 +1,149 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "mock_services",
+    testonly = True,
+    srcs = ["src/mock_services.rs"],
+    binary_name = "critical_services_mock_services",
+    crate_name = "critical_services_mock_services",
+    crate_root = "src/mock_services.rs",
+    edition = "2024",
+    tags = ["manual"],
+    # Uses Zircon and Fuchsia FIDL crates.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.hidbus:fuchsia.hardware.hidbus_rust",
+        "//sdk/fidl/fuchsia.hardware.input:fuchsia.hardware.input_rust",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/rust/zx",
+        "//src/bringup/bin/critical-services/test/fidl:fuchsia.test.pwrbtn_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "test_driver",
+    srcs = ["src/test.rs"],
+    crate_root = "src/test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/bringup/bin/critical-services/test/fidl:fuchsia.test.pwrbtn_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    testonly = True,
+    component_name = "critical-services",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "//src/bringup/bin/critical-services:meta/critical-services.cml",
+)
+
+fx_packaged_binary(
+    name = "critical-services-packaged-bin",
+    testonly = True,
+    binary = "//src/bringup/bin/critical-services",
+    binary_name = "critical-services",
+)
+
+fx_component(
+    name = "critical-services-component",
+    testonly = True,
+    compiled_manifest = ":manifest",
+    deps = [":critical-services-packaged-bin"],
+)
+
+fx_component_manifest(
+    name = "test_driver_manifest",
+    testonly = True,
+    component_name = "test-driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test-driver.cml",
+)
+
+fx_packaged_binary(
+    name = "test_driver_packaged_bin",
+    testonly = True,
+    binary = ":test_driver",
+    binary_name = "critical_services_integration_test",
+)
+
+fx_component(
+    name = "test_driver_component",
+    testonly = True,
+    compiled_manifest = ":test_driver_manifest",
+    deps = [":test_driver_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "mock_services_manifest",
+    testonly = True,
+    component_name = "mock_services",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/critical_services_integration_test.cml",
+)
+
+fx_packaged_binary(
+    name = "mock_services_packaged_bin",
+    testonly = True,
+    binary = ":mock_services",
+    binary_name = "critical_services_mock_services",
+)
+
+fx_test_component(
+    name = "mock_services_component",
+    compiled_manifest = ":mock_services_manifest",
+    deps = [":mock_services_packaged_bin"],
+)
+
+fx_package(
+    name = "critical-services-integration-test",
+    components = [
+        ":critical-services-component",
+        ":test_driver_component",
+    ],
+    test_components = [":mock_services_component"],
+)
+
+fx_test(
+    name = "critical-services-integration-test_test",
+    package = ":critical-services-integration-test",
+)

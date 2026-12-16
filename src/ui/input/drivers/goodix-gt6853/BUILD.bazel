@@ -1,0 +1,227 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "common",
+    hdrs = ["cpp/goodix-gt6853.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/graphics/display/lib/device-protocol-display",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/ui/input/lib/hid",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+dml_outputs(
+    name = "goodix-gt6853-cpp-dml",
+    component_name = "goodix-gt6853",
+    dml = "meta/goodix-gt6853-cpp.dml",
+    driver_name = "goodix-gt6853-cpp",
+)
+
+dml_outputs(
+    name = "goodix-gt6853-rust-dml",
+    component_name = "goodix-gt6853",
+    dml = "meta/goodix-gt6853-rust.dml",
+    driver_name = "goodix-gt6853-rust",
+)
+
+driver_bind_bytecode(
+    name = "goodix-gt6853-bind",
+    dml = ":goodix-gt6853-cpp-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Keep GN string-literal defines in :gt6853_defines; Bazel requires \" while
+# bazel2gn double-escapes them in GN.
+# @bazel2gn:raw_attribute:configs += [ ":gt6853_defines" ]
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver-cpp",
+    srcs = [
+        "cpp/goodix-gt6853.cc",
+        "cpp/goodix-gt6853-nelson.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    # Provided to GN via :gt6853_defines.
+    # @bazel2gn:skip
+    defines = [
+        "GT6853_CONFIG_9364_PATH=\\\"gt6853/goodix_cfg_group_fiti9364.bin\\\"",
+        "GT6853_CONFIG_9365_PATH=\\\"gt6853/goodix_cfg_group_fiti9365.bin\\\"",
+        "GT6853_FIRMWARE_PATH=\\\"gt6853/goodix_firmware.bin\\\"",
+    ],
+    output_name = "goodix-gt6853-cpp",
+    deps = [":common"],
+)
+
+rust_driver(
+    name = "driver-rust",
+    srcs = [
+        "rust/src/data_types.rs",
+        "rust/src/data_types/hardware_limits.rs",
+        "rust/src/data_types/report_stamp.rs",
+        "rust/src/data_types/reports.rs",
+        "rust/src/data_types/traits.rs",
+        "rust/src/hardware_integration.rs",
+        "rust/src/hardware_integration/descriptors.rs",
+        "rust/src/hardware_integration/fidl_input_device.rs",
+        "rust/src/hardware_integration/fidl_input_report_reader.rs",
+        "rust/src/hardware_integration/input_reports.rs",
+        "rust/src/hardware_units.rs",
+        "rust/src/hardware_units/controller.rs",
+        "rust/src/hardware_units/i2c.rs",
+        "rust/src/lib.rs",
+        "rust/src/registers.rs",
+        "rust/src/registers/commands.rs",
+        "rust/src/registers/control.rs",
+        "rust/src/registers/product_info.rs",
+        "rust/src/registers/status.rs",
+        "rust/src/testing.rs",
+        "rust/src/testing/mock_i2c.rs",
+    ],
+    crate_root = "rust/src/lib.rs",
+    edition = "2024",
+    output_name = "goodix-gt6853-rust",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_rust_next",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_rust_next",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:scopeguard",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component-cpp",
+    dml = ":goodix-gt6853-cpp-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":driver-cpp",
+        ":goodix-gt6853-bind",
+    ],
+)
+
+driver_component(
+    name = "component-rust",
+    dml = ":goodix-gt6853-rust-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":driver-rust",
+        ":goodix-gt6853-bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "goodix-gt6853",
+    archive = "@gn_targets//src/ui/input/drivers/goodix-gt6853:goodix-gt6853",
+    drivers = [
+        "meta/goodix-gt6853.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Keep GN string-literal defines in :gt6853_defines; Bazel requires \" while
+# bazel2gn double-escapes them in GN.
+# @bazel2gn:raw_attribute:configs += [ ":gt6853_defines" ]
+fx_cc_test_binary(
+    name = "goodix-gt6853-test",
+    srcs = [
+        "cpp/goodix-gt6853.cc",
+        "cpp/goodix-gt6853-nelson.cc",
+        "cpp/goodix-gt6853-test.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    defines = ["GT6853_TEST"],
+    # Provided to GN via :gt6853_defines.
+    # @bazel2gn:skip
+    local_defines = [
+        "GT6853_CONFIG_9364_PATH=\\\"gt6853/goodix_cfg_group_fiti9364.bin\\\"",
+        "GT6853_CONFIG_9365_PATH=\\\"gt6853/goodix_cfg_group_fiti9365.bin\\\"",
+        "GT6853_FIRMWARE_PATH=\\\"gt6853/goodix_firmware.bin\\\"",
+    ],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/i2c/testing/fake-i2c",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/mock-function",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "goodix-gt6853-test-package",
+    package_name = "goodix-gt6853-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":goodix-gt6853-test"],
+)
+
+rustc_test(
+    name = "driver-rust_test",
+    crate = ":driver-rust_cdylib",
+    # Avoid colliding with other `driver_rust_test` binaries in GN's `${root_out_dir}`.
+    crate_name = "goodix_gt6853_rust_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+# The Rust unit test package: compiled and run in CI/CQ regardless of flavor.
+fx_unittest_package(
+    name = "goodix-gt6853-rust-test-package",
+    package_name = "goodix-gt6853-rust-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":driver-rust_test"],
+)

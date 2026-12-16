@@ -1,0 +1,70 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library_zx(
+    name = "async-testing",
+    srcs = [
+        "dispatcher_stub.cc",
+        "test_loop.cc",
+        "test_loop_dispatcher.cc",
+    ],
+    hdrs = [
+        "include/lib/async-testing/dispatcher_stub.h",
+        "include/lib/async-testing/test_loop.h",
+        "include/lib/async-testing/test_loop_dispatcher.h",
+        "include/lib/async-testing/test_subloop.h",
+    ],
+    api_area = "Kernel",
+    category = "partner",
+    idk_name = "async-testing",
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
+    ],
+    stable = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # Widely used in GN, so GN visibility stays open via raw_overwrite; Bazel
+    # visibility is limited to actual Bazel dependents.
+    visibility = [
+        "//sdk/lib/async-testing/test:__pkg__",
+        "//sdk/lib/async/test:__pkg__",
+        "//sdk/lib/async_patterns/cpp/tests:__pkg__",
+        "//sdk/lib/component/tests:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/dispatcher:__pkg__",
+        "//sdk/lib/sys/service/cpp:__pkg__",
+        "//src/connectivity/location/gnss:__pkg__",
+        "//src/connectivity/openthread/tests/ot-rcp-fuchsia:__pkg__",
+        "//src/devices/misc/drivers/compat:__pkg__",
+        "//src/devices/usb/lib/usb-endpoint/tests:__pkg__",
+        "//src/lib/callback:__pkg__",
+        "//src/lib/testing/loop_fixture:__pkg__",
+        "//src/lib/timekeeper:__pkg__",
+        "//src/media/audio/audio_core/testing:__pkg__",
+        "//src/media/audio/lib/simple-codec/tests:__pkg__",
+        "//src/media/audio/services/common/testing:__pkg__",
+        "//src/media/audio/services/mixer/fidl:__subpackages__",
+        "//src/memory/thrasher:__pkg__",
+        "//src/storage/lib/vfs/cpp:__pkg__",
+        "//src/ui/scenic/lib/display/tests:__pkg__",
+        "//src/ui/scenic/lib/focus/tests:__pkg__",
+        "//src/ui/scenic/lib/view_tree/tests:__pkg__",
+        "//src/ui/scenic/tests:__pkg__",
+        "//src/zircon/bin/role_manager/tests/profile:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],  # @bazel2gn:raw_overwrite:[ "//*" ]
+    deps = [
+        # <lib/async-testing/dispatcher_stub.h> has
+        # #include <lib/async/dispatcher.h>.
+        "//sdk/lib/async",
+        # <lib/async-testing/dispatcher_stub.h> has #include <lib/zx/time.h>.
+        "//zircon/system/ulib/zx",
+        "//sdk/lib/fit",
+    ],
+)

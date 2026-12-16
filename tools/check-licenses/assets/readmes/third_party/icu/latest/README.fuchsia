@@ -1,0 +1,9 @@
+Name: icu (latest)
+URL: https://chromium.googlesource.com/chromium/deps/icu
+Revision: b09986242cfb165b9111ade98be6b042ef973b86
+Security Critical: yes
+
+License: BSD-2-Clause, BSD-3-Clause, HPND, ICU, MIT, MIT-0, Unicode-DFS-2016
+License File: LICENSE
+License File: scripts/LICENSE
+Non-License File: license.html

@@ -1,0 +1,15 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    glob(["*.api_summary.json"]),
+    visibility = ["//sdk/history:fidl_api_summary_verifiers"],
+)
+
+exports_files(
+    glob(["*.ifs"]),
+    visibility = ["//sdk/history:shared_library_ifs_file_verifiers"],
+)

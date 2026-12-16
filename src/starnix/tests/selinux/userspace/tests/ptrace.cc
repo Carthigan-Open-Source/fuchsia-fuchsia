@@ -1,0 +1,603 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <fcntl.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+
+#include <fbl/unique_fd.h>
+#include <gtest/gtest.h>
+#include <linux/capability.h>
+
+#include "src/starnix/tests/selinux/userspace/util.h"
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
+
+extern std::string GetTestPolicyName() { return "ptrace_policy"; }
+
+namespace {
+
+constexpr char kChildSecurityContext[] = "test_u:test_r:test_ptrace_child_t:s0";
+
+void RunPtraceTraceMeTest(std::string_view parent_context, bool expect_success) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(parent_context, [&] {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      SAFE_SYSCALL(ExecTestBinary("ptrace_traceme_bin", kChildSecurityContext,
+                                  {std::to_string(expect_success)}));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }));
+}
+
+// When the `ptrace` permission is denied to the parent for the child task, a
+// `ptrace(PTRACE_TRACEME,...)` call by the child should fail with EACCES and
+// the child program should exit normally in the absence of other errors.
+TEST(PtraceTest, PtraceTraceMeDenied) {
+  RunPtraceTraceMeTest("test_u:test_r:test_ptrace_parent_deny_t:s0", /*expect_success=*/false);
+}
+
+// When the `ptrace` permission is granted to the parent for the child task, a
+// `ptrace(PTRACE_TRACEME,...)` call by the child should succeed.
+TEST(PtraceTest, PtraceTraceMeAllowed) {
+  RunPtraceTraceMeTest("test_u:test_r:test_ptrace_parent_allow_t:s0", /*expect_success=*/true);
+}
+
+// When the `ptrace` permission is denied to the parent for the child task, a
+// `ptrace(PTRACE_ATTACH,...)` call by the parent should fail with EACCES and the
+// child program should exit normally in the absence of other errors.
+TEST(PtraceTest, PtraceAttachDenied) {
+  constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_deny_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      // Exec into the child domain.
+      SAFE_SYSCALL(ExecTestBinary("stop_bin", kChildSecurityContext));
+    } else {
+      // Wait for the child program to stop, then attempt to attach (expecting failure).
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      EXPECT_THAT(ptrace(PTRACE_ATTACH, pid, nullptr, nullptr), SyscallFailsWithErrno(EACCES));
+
+      // Continue the child program and check that it exits normally.
+      int continue_result = kill(pid, SIGCONT);
+      ASSERT_EQ(continue_result, 0);
+      if (continue_result != 0) {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+      bool exited = false;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      exited = WIFEXITED(wstatus);
+      EXPECT_TRUE(exited);
+      if (exited) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+}
+
+// When the `ptrace` permission is granted to the parent for the child task, a
+// `ptrace(PTRACE_ATTACH,...)` call by the parent should succeed.
+TEST(PtraceTest, PtraceAttachAllowed) {
+  constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      // Exec into the child domain.
+      SAFE_SYSCALL(ExecTestBinary("stop_bin", kChildSecurityContext));
+    } else {
+      // Wait for the child program to stop, then attempt to attach (expecting success).
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      EXPECT_THAT(ptrace(PTRACE_ATTACH, pid, nullptr, nullptr), SyscallSucceeds());
+
+      // Continue the child program and check that it exits normally.
+      // This requires 2 `PTRACE_CONT` commands, one to resume from the `PTRACE_ATTACH`
+      // command and one to resume from the child's self-signaled `SIGSTOP`.
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      bool exited = false;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      exited = WIFEXITED(wstatus);
+      EXPECT_TRUE(exited);
+      if (exited) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+}
+
+// When a traced task execs into a new domain while a tracer task is attached, the `ptrace`
+// permission is checked for the tracer's context against the tracee's intended post-exec
+// context. If the `ptrace` permission is denied, then the tracee's call to `exec` should
+// fail with `EPERM`. The tracer should remain attached and the tracee should exit normally
+// in the absence of other errors.
+TEST(PtraceTest, PtraceAttachThenExecDenied) {
+  constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_deny_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      // Stop and wait for the parent to attach.
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+
+      // Exec into the child domain.
+      EXPECT_THAT(ExecTestBinary("stop_bin", kChildSecurityContext), SyscallFailsWithErrno(EPERM));
+
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+    } else {
+      // Wait for the child program to stop, then attach.
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_THAT(ptrace(PTRACE_ATTACH, pid, nullptr, nullptr), SyscallSucceeds());
+
+      // Continue the child program through its `exec` of `true_bin`.
+      // This requires 2 `PTRACE_CONT` commands, one to resume from the `PTRACE_ATTACH`
+      // command and one to resume from the child's self-signaled `SIGSTOP`.
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      // At this point, the child has failed to exec.
+      // Wait for the child to stop itself again.
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      EXPECT_TRUE(WIFSTOPPED(wstatus));
+      EXPECT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      // The parent process remains attached to the child.
+      // Continue the child and observe normal exit.
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      bool exited = false;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      exited = WIFEXITED(wstatus);
+      EXPECT_TRUE(exited);
+      if (exited) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+}
+
+// When a traced task execs into a new domain while a tracer task is attached, the `ptrace`
+// permission is checked for the tracer's context against the tracee's intended post-exec
+// context. If the `ptrace` permission is allowed, then the tracee's call to `exec` should
+// succeed in the absence of other errors. The tracer should remain attached and the
+// tracee should exit normally.
+TEST(PtraceTest, PtraceAttachThenExecAllowed) {
+  constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      // Stop and wait for the parent to attach.
+      raise(SIGSTOP);
+
+      // Exec into the child domain.
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
+    } else {
+      // Wait for the child program to stop, then attach.
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_THAT(ptrace(PTRACE_ATTACH, pid, nullptr, nullptr), SyscallSucceeds());
+
+      // Continue the child program and check that it exits normally.
+      // This requires 3 `PTRACE_CONT` commands, one to resume from the `PTRACE_ATTACH`
+      // command, one to resume from the child's self-signaled `SIGSTOP`, and one to
+      // resume after the child's `execve`.
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGTRAP);
+
+      // Use `ASSERT_THAT` to ensure the test does not hang on a ptrace fail.
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      bool exited = false;
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      exited = WIFEXITED(wstatus);
+      EXPECT_TRUE(exited);
+      if (exited) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+}
+
+// Reading /proc/<pid>/maps triggers a PTRACE_MODE_READ_FSCREDS check. The read
+// part implies that we should check a file { read } permission instead of
+// process { ptrace }.
+TEST(PtraceTest, ReadProcMaps) {
+  constexpr char kParentSecurityContext[] =
+      "test_u:test_r:test_ptrace_parent_deny_ptrace_allow_read_t:s0";
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    pid_t pid = RunInForkedProcessWithLabel(helper, kChildSecurityContext, [] {
+      raise(SIGSTOP);
+      // Never resumed.
+    });
+    ASSERT_GT(pid, 0);
+    int wstatus;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(pid, &wstatus, WUNTRACED)), SyscallSucceeds());
+    ASSERT_TRUE(WIFSTOPPED(wstatus));
+    fbl::unique_fd fd(open(("/proc/" + std::to_string(pid) + "/maps").c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST(PtraceTest, PtraceAttachDeniedWithoutSelinuxCapSysPtrace) {
+  constexpr char kParentSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(kParentSecurityContext, [&] {
+    test_helper::ForkHelper helper;
+
+    pid_t tracee_pid = helper.RunInForkedProcess([] { raise(SIGSTOP); });
+    ASSERT_GT(tracee_pid, 0);
+
+    pid_t tracer_pid = helper.RunInForkedProcess([&] {
+      // Drop a specific capability to make child's caps a non-superset of parent's.
+      test_helper::UnsetCapabilityEffective(CAP_SYSLOG);
+      test_helper::UnsetCapabilityPermitted(CAP_SYSLOG);
+
+      // Verify that SELinux 'capability:sys_ptrace' permission is required, even if the tracer has
+      // 'CAP_SYS_PTRACE'.
+      EXPECT_THAT(ptrace(PTRACE_ATTACH, tracee_pid, nullptr, nullptr),
+                  SyscallFailsWithErrno(EPERM));
+    });
+
+    // Wait for tracer to complete.
+    test_helper::ForkResult tracer_result = helper.WaitForChild(tracer_pid);
+    EXPECT_TRUE(tracer_result.determined_result);
+
+    // Tear down the tracee.
+    EXPECT_THAT(kill(tracee_pid, SIGKILL), SyscallSucceeds());
+    test_helper::ForkResult tracee_result =
+        helper.WaitForChild(tracee_pid, /*expected_exit_status=*/0, SIGKILL);
+    EXPECT_TRUE(tracee_result.determined_result);
+  }));
+}
+
+// Verifies that the SELinux `process { ptrace }` permission check during `execve` uses the
+// tracer's current (live) credentials at the time of `execve`, rather than credentials cached at
+// `ptrace` attachment time.
+TEST(PtraceTest, PtraceExecProcessCheckUsesCurrentCreds) {
+  constexpr char kParentAllowSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
+  constexpr char kParentDenySecurityContext[] = "test_u:test_r:test_ptrace_parent_deny_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Case 1: Tracer attaches in `allow_t` and transitions to `deny_t` before tracee calls `execv`.
+  // Because `process { ptrace }` is checked against the tracer's live credentials at `exec` time,
+  // `execv` fails with `EPERM`.
+  ASSERT_TRUE(RunSubprocessAs(kParentAllowSecurityContext, [&] {
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+
+      EXPECT_THAT(ExecTestBinary("stop_bin", kChildSecurityContext), SyscallFailsWithErrno(EPERM));
+    } else {
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      ASSERT_TRUE(WriteTaskAttr("current", kParentDenySecurityContext).is_ok());
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      EXPECT_TRUE(WIFEXITED(wstatus));
+      if (WIFEXITED(wstatus)) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+
+  // Case 2: Tracer attaches in `deny_t` and transitions to `allow_t` before tracee calls `execv`.
+  // Because `process { ptrace }` is checked against the tracer's live credentials at `exec` time,
+  // `execv` succeeds.
+  ASSERT_TRUE(RunSubprocessAs(kParentDenySecurityContext, [&] {
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
+      _exit(1);
+    } else {
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      ASSERT_TRUE(WriteTaskAttr("current", kParentAllowSecurityContext).is_ok());
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGTRAP);
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      EXPECT_TRUE(WIFEXITED(wstatus));
+      if (WIFEXITED(wstatus)) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+}
+
+// Verifies that the vanilla capability (`CAP_SYS_PTRACE`) check during `execve` (which determines
+// whether a ptraced task may gain capabilities on `exec`, while SELinux
+// `capability { sys_ptrace }` is allowed throughout) uses the tracer's credentials cached at
+// `ptrace` attachment time.
+TEST(PtraceTest, PtraceExecVanillaCapCheckUsesCachedCreds) {
+  constexpr char kParentAllowSysPtraceContext[] =
+      "test_u:test_r:test_ptrace_parent_allow_sys_ptrace_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Case 1: Tracer has vanilla `CAP_SYS_PTRACE` (and `CAP_SYSLOG`) at `ptrace` attachment time,
+  // and drops both before the tracee calls `execv`. Because the vanilla capability check uses the
+  // cached attachment-time credentials, the tracee still regains `CAP_SYSLOG`.
+  ASSERT_TRUE(RunSubprocessAs(kParentAllowSysPtraceContext, [&] {
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      test_helper::UnsetCapabilityEffective(CAP_SYSLOG);
+      test_helper::UnsetCapabilityPermitted(CAP_SYSLOG);
+      test_helper::UnsetCapabilityEffective(CAP_SYS_PTRACE);
+      test_helper::UnsetCapabilityPermitted(CAP_SYS_PTRACE);
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
+      _exit(1);
+    } else {
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      test_helper::UnsetCapabilityEffective(CAP_SYSLOG);
+      test_helper::UnsetCapabilityPermitted(CAP_SYSLOG);
+      test_helper::UnsetCapabilityEffective(CAP_SYS_PTRACE);
+      test_helper::UnsetCapabilityPermitted(CAP_SYS_PTRACE);
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGTRAP);
+
+      __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, pid};
+      __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
+      ASSERT_THAT(syscall(SYS_capget, &header, &caps), SyscallSucceeds());
+      bool child_has_cap_syslog =
+          (caps[CAP_TO_INDEX(CAP_SYSLOG)].permitted & CAP_TO_MASK(CAP_SYSLOG)) != 0;
+      EXPECT_TRUE(child_has_cap_syslog);
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      EXPECT_TRUE(WIFEXITED(wstatus));
+      if (WIFEXITED(wstatus)) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+
+  // Case 2: Tracer drops vanilla `CAP_SYS_PTRACE` (and `CAP_SYSLOG`) before `ptrace` attachment
+  // (while remaining in `kParentAllowSysPtraceContext` where SELinux `sys_ptrace` is granted).
+  // Although the tracer's live credentials at `exec` time are identical to Case 1, the cached
+  // attachment-time credentials lack vanilla `CAP_SYS_PTRACE`, so the tracee does not regain
+  // `CAP_SYSLOG`.
+  ASSERT_TRUE(RunSubprocessAs(kParentAllowSysPtraceContext, [&] {
+    test_helper::UnsetCapabilityEffective(CAP_SYSLOG);
+    test_helper::UnsetCapabilityPermitted(CAP_SYSLOG);
+    test_helper::UnsetCapabilityEffective(CAP_SYS_PTRACE);
+    test_helper::UnsetCapabilityPermitted(CAP_SYS_PTRACE);
+
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
+      _exit(1);
+    } else {
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGTRAP);
+
+      __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, pid};
+      __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
+      ASSERT_THAT(syscall(SYS_capget, &header, &caps), SyscallSucceeds());
+      bool child_has_cap_syslog =
+          (caps[CAP_TO_INDEX(CAP_SYSLOG)].permitted & CAP_TO_MASK(CAP_SYSLOG)) != 0;
+      EXPECT_FALSE(child_has_cap_syslog);
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      EXPECT_TRUE(WIFEXITED(wstatus));
+      if (WIFEXITED(wstatus)) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+}
+
+// Verifies that the SELinux `capability { sys_ptrace }` permission check during `execve` (while
+// the tracer holds vanilla `CAP_SYS_PTRACE` throughout) uses the tracer's credentials cached at
+// `ptrace` attachment time rather than the tracer's current credentials at `exec` time.
+TEST(PtraceTest, PtraceExecSelinuxCapCheckUsesCachedCreds) {
+  constexpr char kParentAllowSecurityContext[] = "test_u:test_r:test_ptrace_parent_allow_t:s0";
+  constexpr char kParentAllowSysPtraceContext[] =
+      "test_u:test_r:test_ptrace_parent_allow_sys_ptrace_t:s0";
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Case 1: Tracer attaches while in `kParentAllowSysPtraceContext` (which grants SELinux
+  // `capability { sys_ptrace }`), then transitions to `kParentAllowSecurityContext` (which denies
+  // `capability { sys_ptrace }`) before the tracee calls `execv` (keeping vanilla `CAP_SYS_PTRACE`
+  // throughout). Because SELinux's `capability { sys_ptrace }` check on `execve` uses the cached
+  // attachment-time credentials, the tracee still regains `CAP_SYSLOG`.
+  ASSERT_TRUE(RunSubprocessAs(kParentAllowSysPtraceContext, [&] {
+    test_helper::UnsetCapabilityEffective(CAP_SYSLOG);
+    test_helper::UnsetCapabilityPermitted(CAP_SYSLOG);
+
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
+      _exit(1);
+    } else {
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      ASSERT_TRUE(WriteTaskAttr("current", kParentAllowSecurityContext).is_ok());
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGTRAP);
+
+      __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, pid};
+      __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
+      ASSERT_THAT(syscall(SYS_capget, &header, &caps), SyscallSucceeds());
+      bool child_has_cap_syslog =
+          (caps[CAP_TO_INDEX(CAP_SYSLOG)].permitted & CAP_TO_MASK(CAP_SYSLOG)) != 0;
+      EXPECT_TRUE(child_has_cap_syslog);
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      EXPECT_TRUE(WIFEXITED(wstatus));
+      if (WIFEXITED(wstatus)) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+
+  // Case 2: Tracer attaches while in `kParentAllowSecurityContext` (which denies SELinux
+  // `capability { sys_ptrace }`), then transitions to `kParentAllowSysPtraceContext` (which grants
+  // `capability { sys_ptrace }`) before the tracee calls `execv` (keeping vanilla `CAP_SYS_PTRACE`
+  // throughout). Because SELinux's `capability { sys_ptrace }` check on `execve` uses the cached
+  // attachment-time credentials, the tracee does not regain `CAP_SYSLOG`.
+  ASSERT_TRUE(RunSubprocessAs(kParentAllowSecurityContext, [&] {
+    test_helper::UnsetCapabilityEffective(CAP_SYSLOG);
+    test_helper::UnsetCapabilityPermitted(CAP_SYSLOG);
+
+    pid_t pid;
+    ASSERT_TRUE((pid = fork()) >= 0);
+    if (pid == 0) {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      ASSERT_THAT(raise(SIGSTOP), SyscallSucceeds());
+
+      EXPECT_THAT(ExecTestBinary("true_bin", kChildSecurityContext), SyscallSucceeds());
+      _exit(1);
+    } else {
+      int wstatus;
+      ASSERT_THAT(waitpid(pid, &wstatus, WUNTRACED), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGSTOP);
+
+      ASSERT_TRUE(WriteTaskAttr("current", kParentAllowSysPtraceContext).is_ok());
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      ASSERT_TRUE(WIFSTOPPED(wstatus));
+      ASSERT_EQ(WSTOPSIG(wstatus), SIGTRAP);
+
+      __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, pid};
+      __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
+      ASSERT_THAT(syscall(SYS_capget, &header, &caps), SyscallSucceeds());
+      bool child_has_cap_syslog =
+          (caps[CAP_TO_INDEX(CAP_SYSLOG)].permitted & CAP_TO_MASK(CAP_SYSLOG)) != 0;
+      EXPECT_FALSE(child_has_cap_syslog);
+
+      ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      ASSERT_THAT(waitpid(pid, &wstatus, 0), SyscallSucceeds());
+      EXPECT_TRUE(WIFEXITED(wstatus));
+      if (WIFEXITED(wstatus)) {
+        EXPECT_EQ(WEXITSTATUS(wstatus), 0);
+      } else {
+        SAFE_SYSCALL(kill(pid, SIGKILL));
+      }
+    }
+  }));
+}
+
+}  // namespace

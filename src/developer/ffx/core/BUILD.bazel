@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "ffx_core",
+    edition = "2024",
+    proc_macro_deps = [
+        "//src/developer/ffx/core/macro:lib",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    version = "0.1.0",
+    visibility = [
+        "//src/connectivity/network/net-cli/ffx:__pkg__",
+        "//src/connectivity/network/testing/network-test-realm/ffx:__pkg__",
+        "//src/developer/ffx:__subpackages__",
+        "//src/virtualization/ffx:__subpackages__",
+        "//src/virtualization/lib/cli/args:__pkg__",
+    ],
+)

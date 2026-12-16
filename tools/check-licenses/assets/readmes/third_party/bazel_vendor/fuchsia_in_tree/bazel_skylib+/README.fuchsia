@@ -1,0 +1,10 @@
+Name: bazel_skylib+
+URL: https://github.com/bazelbuild/bazel-skylib
+Version: 1.9.0
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+
+Description:
+  Common useful functions and rules for Bazel.

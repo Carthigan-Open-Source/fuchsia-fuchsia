@@ -1,0 +1,237 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load(
+    "@fuchsia_build_info//:args.bzl",
+    "pgo_profile_path",
+    "profile_has_c_files",
+    "profile_has_rust_files",
+)
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files([
+    "instrumentation_data.cml",
+    "llvm_profile_counter_bias.ld",
+])
+
+filegroup(
+    name = "clang_profile_compiler_files",
+    srcs = select({
+        ":clang_coverage_source_list_needed": [
+            "@fuchsia_build_info//:profile-source-files.list",
+        ],
+        "//conditions:default": [],
+    }) + select({
+        "//build/bazel/config/variant_features:coverage-cts_true": [
+            "@fuchsia_build_info//:profile-cts.list",
+        ],
+        "//conditions:default": [],
+    }) + (select({
+        "//build/bazel/config/variant_features:profile-use_true": [
+            "@fuchsia_build_info//:pgo.profdata",
+        ],
+        "//conditions:default": [],
+    }) if pgo_profile_path else []),
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_clang//:__subpackages__",
+        "@fuchsia_rules_common//build_flags:__pkg__",
+        "@prebuilt_clang//:__subpackages__",
+    ],
+)
+
+filegroup(
+    name = "clang_profile_linker_files",
+    srcs = select({
+        ":any_coverage": [
+            ":llvm_profile_counter_bias.ld",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_clang//:__subpackages__",
+        "@fuchsia_rules_common//build_flags:__pkg__",
+        "@prebuilt_clang//:__subpackages__",
+    ],
+)
+
+filegroup(
+    name = "rust_profile_files",
+    srcs = select({
+        ":any_coverage": [
+            ":llvm_profile_counter_bias.ld",
+        ],
+        "//conditions:default": [],
+    }) + (select({
+        "//build/bazel/config/variant_features:profile-use-rust_true": [
+            "@fuchsia_build_info//:pgo.profdata",
+        ],
+        "//conditions:default": [],
+    }) if pgo_profile_path else []),
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_prebuilt_rust//:__subpackages__",
+        "@fuchsia_rust_toolchain//:__subpackages__",
+    ],
+)
+
+# Only stage `profile-source-files.list` for `coverage` when C/C++ files are
+# targeted so Rust-only selective coverage CLs do not invalidate C++ RBE caches.
+selects.config_setting_group(
+    name = "clang_coverage_source_list_needed",
+    match_any = (
+        ["//build/bazel/config/variant_features:coverage_true"] if profile_has_c_files else []
+    ) + [
+        "//build/bazel/config/variant_features:coverage-cts_true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "any_coverage",
+    match_any = [
+        "//build/bazel/config/variant_features:coverage_true",
+        "//build/bazel/config/variant_features:coverage-cts_true",
+        "//build/bazel/config/variant_features:coverage-rust_true",
+    ],
+)
+
+# Note: C/C++ profile/coverage/PGO flags, `-lzircon`, and Fuchsia
+# `-Wl,-dynamic-linker` flags are emitted by `cc_toolchain` (`toolchain_utils.bzl`),
+# which `@rules_rust` also forwards to Rust link actions. The targets below carry
+# Rust-specific compile/link flags and explicit runtime link deps.
+
+build_flags(
+    name = "coverage_rust_common",
+    # Keep in both `ldflags` (for C++ binaries linking a `rustc_staticlib`)
+    # and `rustflags` (for Rust links once `@rules_rust` suppresses
+    # `cc_toolchain` default `ldflags`).
+    ldflags = select({
+        "@platforms//os:fuchsia": [
+            "build/config/profile/llvm_profile_counter_bias.ld",
+        ],
+        "//conditions:default": [],
+    }),
+    rustflags = [
+        "-Cinstrument-coverage",
+        "-Cllvm-args=-profile-correlate=binary",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "-Clink-arg=build/config/profile/llvm_profile_counter_bias.ld",
+        ],
+        "@platforms//os:linux": [
+            "-Cllvm-args=-runtime-counter-relocation",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:private"],
+)
+
+# LINT.IfChange(coverage)
+build_flags(
+    name = "coverage",
+    # When `profile_has_c_files` is False, `no_coverage_clang` suppresses
+    # `cc_toolchain`'s `-lzircon` on Fuchsia links, so Rust-only selective
+    # coverage still supplies `-lzircon` for Rust's profiling runtime.
+    rustflags = select({
+        "@platforms//os:fuchsia": ["-Clink-arg=-lzircon"],
+        "//conditions:default": [],
+    }) if (profile_has_rust_files and not profile_has_c_files) else [],
+    subflags = [":coverage_rust_common"] if profile_has_rust_files else [],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:coverage)
+
+# LINT.IfChange(coverage_rust)
+build_flags(
+    name = "coverage-rust",
+    subflags = [":coverage_rust_common"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:rust_coverage)
+
+# LINT.IfChange(coverage_cts)
+build_flags(
+    name = "coverage-cts",
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:coverage_cts)
+
+# LINT.IfChange(profile)
+build_flags(
+    name = "profile",
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:profile)
+
+# LINT.IfChange(profile_rust)
+build_flags(
+    name = "profile-rust",
+    rustflags = [
+        "-Cprofile-generate",
+        "-Cllvm-args=-disable-vp",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:rust_profile)
+
+# LINT.IfChange(profile_use)
+build_flags(
+    name = "profile-use",
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(
+#   //build/config/profile/BUILD.gn:profile_use,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile_use,
+# )
+
+# LINT.IfChange(profile_use_rust)
+build_flags(
+    name = "profile-use-rust",
+    rustflags = [
+        "-Cprofile-use=external/fuchsia_build_info+/pgo.profdata",
+    ] if pgo_profile_path else [],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:profile_use_rust)
+
+# LINT.IfChange(heapdump)
+build_flags(
+    name = "heapdump",
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "heapdump_executable_deps",
+    executable_link_deps = select({
+        "@platforms//os:fuchsia": [
+            "//src/memory/heapdump/instrumentation:autobind",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:heapdump)
+
+# LINT.IfChange(no_coverage)
+build_flags(
+    name = "no-coverage",
+    cflags = select({
+        ":any_coverage": [
+            "-fno-profile-instr-generate",
+            "-fno-coverage-mapping",
+        ],
+        "//conditions:default": [],
+    }),
+    rustflags = select({
+        ":any_coverage": ["-Cno-instrument-coverage"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/profile/BUILD.gn:no_coverage)

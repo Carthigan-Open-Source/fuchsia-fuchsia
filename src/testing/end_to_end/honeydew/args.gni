@@ -1,0 +1,16 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# LINT.IfChange(honeydew_adb_keys_dir)
+declare_args() {
+  # Path to directory containing *.adb_key files to bundle into Honeydew.
+  # Defaults to Google's internal ADB vendor keys repository if present.
+  #
+  # To bundle custom ADB keys (e.g., in an open-source checkout or for custom
+  # devices), override this GN argument in args.gn or via `fx set`:
+  #   fx set ... --args='honeydew_adb_keys_dir="//path/to/custom/keys"'
+  honeydew_adb_keys_dir =
+      "//third_party/android/platform/vendor/google/security/adb"
+}
+# LINT.ThenChange(//build/bazel/BUILD.gn:honeydew_adb_keys_dir)

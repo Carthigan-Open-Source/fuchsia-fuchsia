@@ -1,0 +1,282 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.usb.policy;
+
+using fuchsia.hardware.usb.connector;
+using fuchsia.hardware.usb.peripheral;
+using fuchsia.hardware.usb.policy;
+using zx;
+
+const MAX_DETAILS_LENGTH uint32 = 128;
+
+/// Maximum byte length of a port or controller identifier string (such as a driver moniker).
+const MAX_ID_LENGTH uint32 = 256;
+
+/// Maximum number of physical USB ports reported in a single health snapshot.
+const MAX_PORTS uint32 = 32;
+
+/// Maximum number of USB controllers reported in a single health snapshot.
+const MAX_CONTROLLERS uint32 = 32;
+
+/// Maximum number of attached USB host devices reported per xHCI controller.
+/// Matches the xHCI architectural limit of 255 device slots (1..=255).
+const MAX_HOST_DEVICES uint32 = 255;
+
+/// Status of the physical USB cable connection.
+type CableStatus = flexible enum {
+    DISCONNECTED = 0;
+    CONNECTED = 1;
+};
+
+/// Health status of a USB function driver or connection.
+type FunctionStatus = flexible enum {
+    DISABLED = 0;
+    DISCONNECTED = 1;
+    CONNECTED = 2;
+    ERROR = 3;
+};
+
+
+/// Health information for the USB ADB function subsystem.
+type AdbHealth = table {
+    /// Describes the high-level policy and configuration state of the ADB function.
+    1: status FunctionStatus;
+    /// Provides additional diagnostic details or state description.
+    2: details string:MAX_DETAILS_LENGTH;
+    /// Indicates whether the underlying ADB daemon connection and transport are actively online and
+    /// communicating with the host. In contrast to `status == CONNECTED` (which indicates the USB
+    /// peripheral function descriptor is configured and bound), `online` indicates that end-to-end
+    /// ADB transport is active.
+    3: online bool;
+    /// Describes the runtime execution state reported by the ADB function driver
+    /// (e.g. "kAwaitingUsbConnection", "kOnline", "kStoppingForReconnect", "kStoppingForUnbind").
+    4: driver_state string:32;
+};
+
+/// Health information for the USB CDC Ethernet function subsystem.
+type CdcEthernetHealth = table {
+    /// Describes the high-level policy and configuration state of the CDC Ethernet function.
+    1: status FunctionStatus;
+    /// Provides additional diagnostic details or state description.
+    2: details string:MAX_DETAILS_LENGTH;
+    /// Indicates whether the underlying Ethernet network interface and link are actively online and ready
+    /// for network traffic. In contrast to `status == CONNECTED` (which indicates the USB CDC
+    /// interface is configured on the bus), `online` indicates that the link state is up.
+    3: online bool;
+};
+
+/// Health information for the USB VSOCK function subsystem.
+type VsockHealth = table {
+    /// Describes the high-level policy and configuration state of the VSOCK function.
+    1: status FunctionStatus;
+    /// The number of currently active or open multiplexed VSOCK socket channels. If unknown or
+    /// unsupported by the function driver, this field is absent (None).
+    2: active_channels uint32;
+    /// Provides additional diagnostic details or state description.
+    3: details string:MAX_DETAILS_LENGTH;
+    /// Indicates whether the underlying VSOCK transport driver is actively online and ready for traffic.
+    /// In contrast to `status == CONNECTED` (which indicates the USB function is configured on the bus),
+    /// `online` indicates that the VSOCK service is bound and ready to accept connections.
+    4: online bool;
+    /// Describes the runtime execution state reported by the VSOCK function driver
+    /// (e.g. "Unconfigured", "Running").
+    5: driver_state string:32;
+};
+
+/// Health and runtime state for a physical USB port (such as a Type-C connector or PHY).
+type PortHealth = table {
+    /// Stable identifier for the port (for example, a board port name or driver moniker).
+    /// Omitted when no port identifier is available.
+    1: id string:MAX_ID_LENGTH;
+    /// Indicates whether the physical USB connection is attached ([CableStatus]).
+    /// Reports `CONNECTED` when `data_role` is `HOST` on a cable-detected port or when a
+    /// peripheral controller is attached, `DISCONNECTED` when unplugged or when `data_role` is
+    /// `NONE` without an attached peripheral controller (including data-less chargers), or
+    /// omitted when attachment state is unknown (such as on fixed host-only ports without
+    /// physical cable-attach detection).
+    2: cable_status CableStatus;
+    /// Current USB data role reported by [`fuchsia.hardware.usb.policy/RoleWatcher`].
+    /// Omitted when no role provider is connected or before the first update is received.
+    3: data_role fuchsia.hardware.usb.connector.DataRole;
+    /// Identifier of the active controller currently bound to this port, matching
+    /// [`ControllerHealth.id`], when known.
+    4: active_controller_id string:MAX_ID_LENGTH;
+};
+
+/// Health and runtime state for a USB peripheral controller and its function drivers.
+type PeripheralHealth = table {
+    /// Describes the current state of the device as defined by the USB 2.0 spec.
+    /// Omitted when no peripheral policy controller is bound.
+    1: state fuchsia.hardware.usb.policy.DeviceState;
+    /// The address assigned to the USB device.
+    /// Omitted when no peripheral policy controller is bound.
+    2: address uint8;
+    /// Describes the health status of the ADB function subsystem ([AdbHealth]).
+    3: adb AdbHealth;
+    /// Describes the health status of the CDC Ethernet function subsystem ([CdcEthernetHealth]).
+    4: cdc_ethernet CdcEthernetHealth;
+    /// Describes the health status of the VSOCK function subsystem ([VsockHealth]).
+    5: vsock VsockHealth;
+};
+
+/// Summary of a USB device enumerated by an xHCI host controller.
+type HostDeviceInfo = table {
+    /// The xHCI device slot identifier assigned to the device (1-based).
+    1: slot_id uint32;
+    /// The USB vendor identifier (`idVendor`) from the device descriptor.
+    2: vendor_id uint16;
+    /// The USB product identifier (`idProduct`) from the device descriptor.
+    3: product_id uint16;
+};
+
+/// Health and runtime statistics for an active xHCI host controller.
+type XhciHealth = table {
+    /// High-level availability status of the xHCI host controller. `CONNECTED` indicates the xHCI
+    /// driver is bound and initialized, regardless of whether any USB devices are attached.
+    1: status FunctionStatus;
+    /// Binary-coded decimal xHCI interface version (for example, `0x0110` for xHCI 1.10).
+    2: hci_version uint16;
+    /// Maximum number of root hub ports reported by `HCSPARAMS1`.
+    3: max_ports uint32;
+    /// Maximum number of device slots reported by `HCSPARAMS1`.
+    4: max_device_slots uint32;
+    /// Maximum number of interrupters reported by `HCSPARAMS1`.
+    5: max_interrupters uint32;
+    /// Whether the controller supports 64-bit addressing (`HCCPARAMS1.AC64`).
+    6: has_64_bit_addressing bool;
+    /// Device context size in bytes (32 or 64, from `HCCPARAMS1.CSZ`).
+    7: context_size_bytes uint32;
+    /// Sum of interrupt requests serviced across all active interrupters.
+    8: total_irqs uint64;
+    /// Sum of event TRBs processed across all active interrupters.
+    9: total_event_trbs uint64;
+    /// Sum of port status change events observed across all active interrupters.
+    10: port_status_change_events uint64;
+    /// Sum of host controller error or status events observed across all active interrupters.
+    11: host_controller_events uint64;
+    /// USB devices currently enumerated by the xHCI controller, ordered by `slot_id`.
+    12: devices vector<HostDeviceInfo>:MAX_HOST_DEVICES;
+};
+
+/// Controller-specific health details for a single USB controller.
+type ControllerDetails = flexible union {
+    /// Health and runtime state for a USB peripheral controller and its function drivers.
+    1: peripheral PeripheralHealth;
+    /// Health and runtime statistics for an xHCI host controller.
+    2: xhci XhciHealth;
+};
+
+/// Health and runtime state for a single USB controller (peripheral or host).
+type ControllerHealth = table {
+    /// Stable identifier for the controller (for example, a driver moniker).
+    /// Omitted when no controller identifier is available.
+    1: id string:MAX_ID_LENGTH;
+    /// Controller-specific health details ([ControllerDetails]).
+    2: details ControllerDetails;
+};
+
+/// A snapshot of the USB subsystem's current ports and controllers.
+type HealthReport = table {
+    /// Physical USB ports with cable attachment and/or data-role telemetry.
+    /// Omitted or empty on systems without port or cable telemetry (such as host-only boards
+    /// without a role provider).
+    1: ports vector<PortHealth>:MAX_PORTS;
+    /// Active USB controllers (zero, one, or multiple peripheral and/or host controllers).
+    /// Omitted or empty when no controller is active (for example, when disconnected in `NONE`
+    /// data role).
+    2: controllers vector<ControllerHealth>:MAX_CONTROLLERS;
+};
+
+/// Protocol for retrieving diagnostic and health information from the USB system.
+@discoverable
+open protocol Health {
+    /// Returns a snapshot of the current USB health and device state.
+    flexible GetReport() -> (HealthReport) error zx.Status;
+};
+
+/// An interface to monitor dynamic changes to the USB device state.
+@discoverable
+open protocol PolicyProvider {
+    compose fuchsia.hardware.usb.policy.DeviceStateWatcher;
+};
+
+/// Protocol for querying and dynamically reconfiguring USB peripheral functions.
+///
+/// Enables policy managers and system command-line tools to inspect active USB peripheral
+/// configurations and reconfigure the peripheral device function stack at runtime.
+@discoverable
+open protocol Configuration {
+    /// Retrieves the current USB device descriptor and active configuration descriptors.
+    ///
+    /// When no peripheral functions are currently configured (for example, after
+    /// clearing all functions via an empty `SetConfiguration` call), returns an
+    /// empty `config_descriptors` vector with `b_num_configurations == 0`,
+    /// `id_product == 0`, and an empty product string. The vendor ID and the
+    /// manufacturer and serial strings are kept.
+    ///
+    /// # Errors
+    ///
+    /// * `ZX_ERR_NOT_SUPPORTED`: Peripheral function querying is not supported on the target
+    ///   hardware.
+    flexible GetConfiguration() -> (struct {
+        device_desc fuchsia.hardware.usb.peripheral.DeviceDescriptor;
+        config_descriptors
+                vector<fuchsia.hardware.usb.peripheral.ConfigurationDescriptor>:fuchsia.hardware.usb.peripheral.MAX_CONFIG_DESCRIPTORS;
+    }) error zx.Status;
+
+    /// Sets and activates a new USB peripheral function configuration.
+    ///
+    /// Teardown of the previous peripheral function stack occurs before initializing
+    /// and binding the newly specified functions. Passing an empty `config_descriptors`
+    /// vector tears down all active peripheral functions and leaves the peripheral
+    /// controller stopped with no functions bound; `device_desc` is ignored in that case.
+    /// Otherwise, `b_num_configurations` is set to the length of `config_descriptors`, and
+    /// the call completes once the peripheral controller and underlying function drivers
+    /// are registered and ready.
+    ///
+    /// # Errors
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: Configuration parameters are invalid.
+    /// * `ZX_ERR_ALREADY_BOUND`: An existing peripheral configuration is locked or undergoing
+    ///   transition.
+    /// * `ZX_ERR_NOT_SUPPORTED`: The requested combination of functions cannot be supported
+    ///   simultaneously.
+    flexible SetConfiguration(struct {
+        device_desc fuchsia.hardware.usb.peripheral.DeviceDescriptor;
+        config_descriptors
+                vector<fuchsia.hardware.usb.peripheral.ConfigurationDescriptor>:fuchsia.hardware.usb.peripheral.MAX_CONFIG_DESCRIPTORS;
+    }) -> () error zx.Status;
+
+    /// Disconnects the Type-C port CC lines via the USB power debug service
+    /// to simulate a physical cable unplug.
+    ///
+    /// If `duration` is positive, schedules an automatic Type-C cable reconnect
+    /// after `duration` using a hardware wake alarm in the persistent usb-policy
+    /// service so reconnect still completes even if the calling CLI session is
+    /// terminated when the USB link drops.
+    ///
+    /// If `wait` is true, the reply is sent once the scheduled reconnect has
+    /// restored the CC lines instead of right after the disconnect. Closing the
+    /// channel while waiting doesn't cancel the reconnect.
+    ///
+    /// # Errors
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: `duration < 0`, or `wait` is true with
+    ///   `duration == 0`.
+    /// * `ZX_ERR_UNAVAILABLE`: USB power debug or wake alarm service is
+    ///   unavailable.
+    /// * `ZX_ERR_CANCELED`: The pending reconnect was cancelled by a concurrent
+    ///   `ConnectCable` or `DisconnectCable` while waiting.
+    /// * `ZX_ERR_INTERNAL`: Failed to arm the wake alarm or update the Type-C
+    ///   cable connection state.
+    flexible DisconnectCable(struct {
+        duration zx.Duration;
+        wait bool;
+    }) -> () error zx.Status;
+
+    /// Reconnects the Type-C port CC lines via the USB power debug service after
+    /// a previous `DisconnectCable` call, cancelling any pending automatic
+    /// reconnect alarm.
+    flexible ConnectCable() -> () error zx.Status;
+};

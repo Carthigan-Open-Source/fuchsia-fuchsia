@@ -1,0 +1,19 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Bridged from Bazel because `//src/sys/test_manager/tests` still lists
+# `diagnostics_tests:test-manager-diagnostics-tests` in its GN `subpackages`.
+# Its tests run in Bazel via `//src/sys:bazel_tests`.
+bazel_fuchsia_package("test-manager-diagnostics-tests") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+  bazel_target = ":test-manager-diagnostics-tests_package"
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":test-manager-diagnostics-tests" ]
+}

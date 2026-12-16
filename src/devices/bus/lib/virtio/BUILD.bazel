@@ -1,0 +1,152 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "virtio-headers",
+    hdrs = [
+        "include/lib/virtio/backends/backend.h",
+        "include/lib/virtio/backends/fake.h",
+        "include/lib/virtio/backends/pci.h",
+        "include/lib/virtio/device.h",
+        "include/lib/virtio/driver_utils.h",
+        "include/lib/virtio/driver_utils_dfv1.h",
+        "include/lib/virtio/ring.h",
+        "trace.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/pci/lib/cpp:headers",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/virtio",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_library(
+    name = "virtio-common",
+    srcs = [
+        "backends/pci.cc",
+        "backends/pci_legacy.cc",
+        "backends/pci_modern.cc",
+        "device.cc",
+        "driver_utils.cc",
+        "ring.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/memory_barriers",
+        "//sdk/lib/stdcompat",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/pci/lib/cpp:headers",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/mmio-ptr",
+        "//zircon/system/ulib/virtio",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":virtio-headers",
+        "//src/graphics/display/lib/driver-framework-migration-utils/logging:zxlogf",
+    ],
+    alwayslink = True,
+)
+
+# Legacy target for DFv1 drivers.
+fx_cc_library(
+    name = "virtio-dfv1",
+    srcs = ["driver_utils_dfv1.cc"],
+    implementation_deps = [
+        "//src/lib/ddktl",
+        "//zircon/system/public",
+    ],
+    # To trim this list:
+    # $ build/bazel/scripts/trim_visibility.py --target="//src/devices/bus/lib/virtio:virtio-dfv1"
+    visibility = [
+        "//src/devices/misc/drivers/virtio-socket:__pkg__",
+        "//src/devices/serial/drivers/virtio-console:__pkg__",
+        "//src/ui/input/drivers/virtio:__pkg__",
+    ],
+    deps = [
+        ":virtio-common",
+        "//src/devices/lib/driver",
+        "//src/graphics/display/lib/driver-framework-migration-utils/logging:logging-dfv1",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "virtio",
+    visibility = [
+        "//src/connectivity/ethernet/drivers/virtio:__pkg__",
+        "//src/devices/block/drivers/virtio:__pkg__",
+        "//src/devices/misc/drivers:__subpackages__",
+        "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
+    ],
+    deps = [
+        ":virtio-common",
+        "//src/graphics/display/lib/driver-framework-migration-utils/logging:logging-dfv2",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "virtio-backend-test",
+    srcs = ["backend_tests.cc"],
+    deps = [
+        ":virtio-dfv1",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/pci/testing:pci-protocol-fake",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/virtio",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "virtio-backend-test-component",
+    binary = ":virtio-backend-test",
+    component_name = "virtio-backend-test",
+)
+
+fx_package(
+    name = "virtio-backend-test-package",
+    testonly = True,
+    test_components = [":virtio-backend-test-component"],
+)
+
+fx_test(
+    name = "virtio-backend-test-package_test",
+    max_log_severity = "ERROR",
+    package = ":virtio-backend-test-package",
+)

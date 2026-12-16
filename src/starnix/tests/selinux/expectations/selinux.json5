@@ -1,0 +1,275 @@
+// Copyright 2024 The Fuchsia Authors.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    actions: [
+        {
+            type: "expect_pass",
+            matchers: [
+                "*",
+            ],
+        },
+        {
+            type: "expect_failure",
+            matchers: [
+                // TODO: https://fxbug.dev/398662840 - Support SELinux context= and rootcontext=
+                // mount options on cgroupfs v2.
+                "cgroupfs_label/001",
+                "cgroupfs_label/002",
+
+                // See https://fxbug.dev/398699131: Starnix doesn't support AF_ALG sockets. Must
+                // pass if/when implemented.
+                "extended_socket_class/005",
+
+                // See https://fxbug.dev/398696731: Starnix doesn't support F_SETSIG, O_ASYNC/SIGIO
+                // delivery, or TIOCSTI. Must pass if/when implemented.
+                "file/008",
+
+                // See https://fxbug.dev/398699133: Starnix doesn't support filesystem quotas
+                // (quotactl), fanotify, or shared superblocks across loop mounts of the same image.
+                // Must pass if/when implemented.
+                "filesystem/005",
+                "filesystem/006",
+                "filesystem/007",
+                "filesystem/013",
+                "filesystem/014",
+                "filesystem/030",
+                "filesystem/033",
+                "filesystem/034",
+                "filesystem/037",
+                "filesystem/038",
+                "filesystem/054",
+                "filesystem/057",
+                "filesystem/060",
+                "filesystem/063",
+                "filesystem/064",
+                "filesystem/065",
+                "filesystem/068",
+                "filesystem/069",
+                "filesystem/079",
+
+                // See https://fxbug.dev/398696732: Starnix doesn't support the new mount API. Must
+                // pass if/when implemented.
+                "fs_filesystem/003",
+                "fs_filesystem/004",
+                "fs_filesystem/005",
+                "fs_filesystem/006",
+                "fs_filesystem/012",
+                "fs_filesystem/013",
+                "fs_filesystem/014",
+                "fs_filesystem/015",
+                "fs_filesystem/016",
+                "fs_filesystem/017",
+                "fs_filesystem/018",
+                "fs_filesystem/019",
+                "fs_filesystem/020",
+                "fs_filesystem/021",
+                "fs_filesystem/022",
+                "fs_filesystem/023",
+                "fs_filesystem/024",
+                "fs_filesystem/025",
+                "fs_filesystem/026",
+                "fs_filesystem/027",
+                "fs_filesystem/029",
+                "fs_filesystem/030",
+                "fs_filesystem/031",
+                "fs_filesystem/032",
+                "fs_filesystem/033",
+                "fs_filesystem/034",
+                "fs_filesystem/035",
+                "fs_filesystem/036",
+                "fs_filesystem/037",
+                "fs_filesystem/038",
+                "fs_filesystem/039",
+                "fs_filesystem/040",
+                "fs_filesystem/041",
+                "fs_filesystem/042",
+                "fs_filesystem/044",
+                "fs_filesystem/045",
+                "fs_filesystem/046",
+                "fs_filesystem/047",
+                "fs_filesystem/048",
+                "fs_filesystem/049",
+                "fs_filesystem/051",
+                "fs_filesystem/052",
+                "fs_filesystem/053",
+                "fs_filesystem/054",
+                "fs_filesystem/055",
+                "fs_filesystem/056",
+                "fs_filesystem/057",
+                "fs_filesystem/058",
+                "fs_filesystem/059",
+                "fs_filesystem/060",
+                "fs_filesystem/061",
+                "fs_filesystem/062",
+                "fs_filesystem/063",
+                "fs_filesystem/064",
+                "fs_filesystem/065",
+                "fs_filesystem/066",
+                "fs_filesystem/067",
+                "fs_filesystem/068",
+                "fs_filesystem/069",
+                "fs_filesystem/071",
+                "fs_filesystem/072",
+                "fs_filesystem/073",
+                "fs_filesystem/074",
+                "fs_filesystem/075",
+                "fs_filesystem/076",
+                "fs_filesystem/077",
+                "fs_filesystem/078",
+                "fs_filesystem/079",
+                "fs_filesystem/080",
+                "fs_filesystem/081",
+                "fs_filesystem/082",
+
+                // TODO: https://fxbug.dev/398663317
+                "inet_socket/tcp/001",
+                "inet_socket/tcp/003",
+                "inet_socket/tcp/006",
+                "inet_socket/tcp/007",
+                "inet_socket/tcp/010",
+                "inet_socket/tcp/011",
+                "inet_socket/tcp/013",
+                "inet_socket/tcp/016",
+                "inet_socket/tcp/017",
+                "inet_socket/tcp/019",
+                "inet_socket/tcp/020",
+                "inet_socket/tcp/021",
+
+                // TODO: https://fxbug.dev/398663317
+                "inet_socket/udp/001",
+                "inet_socket/udp/002",
+                "inet_socket/udp/003",
+                "inet_socket/udp/004",
+                "inet_socket/udp/005",
+                "inet_socket/udp/006",
+                "inet_socket/udp/007",
+                "inet_socket/udp/008",
+                "inet_socket/udp/010",
+                "inet_socket/udp/011",
+                "inet_socket/udp/013",
+
+                // See https://fxbug.dev/582388854: `SIOCGIFNAME` with `ifr_ifindex == 0` fails with
+                // `EINVAL` instead of `ENODEV`.
+                "ioctl/008",
+                "ioctl/011",
+                "ioctl/018",
+
+                // See https://fxbug.dev/398696734: Starnix doesn't support AF_KEY socket
+                // operations. Must pass if/when implemented.
+                "key_socket/001",
+                "key_socket/005",
+
+                // See https://fxbug.dev/398699136: Starnix doesn't support the relevant syscalls.
+                // Must pass if/when implemented.
+                "keys/001",
+                "keys/005",
+                "keys/006",
+                "keys/007",
+                "keys/008",
+                "keys/009",
+                "keys/010",
+                "keys/011",
+                "keys/012",
+                "keys/014",
+                "keys/016",
+                "keys/017",
+
+                // See https://fxbug.dev/398698176: Starnix can't set the mac_admin attribute on the label.
+                "mac_admin/001",
+                "mac_admin/002",
+                "mac_admin/003",
+                "mac_admin/004",
+                "mac_admin/005",
+                "mac_admin/006",
+
+                // See https://fxbug.dev/448793897: The Debian test image policy does not define
+                // memfd_file. Must pass once the test image is updated.
+                "memfd/001",
+                "memfd/003",
+
+                // See https://fxbug.dev/398707795: Zircon prohibits mapping at 0x0 (001) and
+                // Starnix does not support SysV shm (038, which must pass if/when implemented).
+                "mmap/001",
+                "mmap/038",
+
+                // See https://fxbug.dev/319480589: Starnix does not support dynamic kernel module
+                // loading. Must pass if/when implemented.
+                "module_load/*",
+
+                // See https://fxbug.dev/398663319: Starnix doesn't support SysV message queues.
+                // Must pass if/when implemented.
+                "msg/001",
+                "msg/002",
+                "msg/003",
+                "msg/004",
+                "msg/006",
+                "msg/008",
+                "msg/009",
+                "msg/011",
+                "msg/012",
+                "msg/013",
+
+                // See https://fxbug.dev/398696738: Starnix doesn't support the fanotify syscall.
+                // Must pass if/when implemented.
+                "notify/002",
+                "notify/006",
+                "notify/010",
+                "notify/014",
+                "notify/016",
+                "notify/018",
+
+                // See https://fxbug.dev/501038871: Starnix does not check perf_event { tracepoint }
+                // to match GKI 6.12 behavior.
+                "perf_event/006",
+
+                // See https://fxbug.dev/398696740: Starnix doesn't support SysV semaphores. Must
+                // pass if/when implemented.
+                "sem/001",
+                "sem/002",
+                "sem/004",
+                "sem/005",
+                "sem/006",
+                "sem/008",
+                "sem/010",
+
+                // See https://fxbug.dev/398696741: Starnix doesn't support SysV shared memory. Must
+                // pass if/when implemented.
+                "shm/001",
+                "shm/002",
+                "shm/003",
+                "shm/004",
+                "shm/007",
+
+                // See https://fxbug.dev/398663323: Starnix doesn't support persistent TUN/TAP
+                // devices (`TUNSETPERSIST`, `TUNSETQUEUE`). Must pass if/when implemented.
+                "tun_tap/001",
+                "tun_tap/002",
+                "tun_tap/003",
+                "tun_tap/004",
+                "tun_tap/005",
+                "tun_tap/006",
+                "tun_tap/007",
+                "tun_tap/008",
+                "tun_tap/009",
+                "tun_tap/010",
+                "tun_tap/011",
+                "tun_tap/012",
+                "tun_tap/013",
+                "tun_tap/014",
+
+                // See https://fxbug.dev/398707804: Starnix doesn't support event-based
+                // `userfaultfd` without `UFFD_FEATURE_SIGBUS`. Must pass if/when implemented.
+                "userfaultfd/001",
+                "userfaultfd/002",
+                "userfaultfd/007",
+                "userfaultfd/008",
+                "userfaultfd/009",
+            ],
+        },
+        {
+            type: "skip",
+            matchers: [],
+        },
+    ],
+}

@@ -1,0 +1,67 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "backlight-test-bin",
+    srcs = ["backlight-test.cc"],
+    gn_output_name = "backlight-test",
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.backlight:fuchsia.hardware.backlight_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "backlight-test-packaged-bin",
+    testonly = True,
+    binary = ":backlight-test-bin",
+    binary_name = "backlight-test",
+)
+
+# This test overrides main to implement new command line flags
+# unknown to gtest, so it needs to use the ELF test runner.
+fx_component_manifest(
+    name = "backlight-test-manifest",
+    testonly = True,
+    component_name = "backlight-test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:use.shard",
+    ],
+    manifest = ":meta/backlight-test.cml",
+)
+
+fx_test_component(
+    name = "backlight-test-component",
+    compiled_manifest = ":backlight-test-manifest",
+    deps = [":backlight-test-packaged-bin"],
+)
+
+fx_package(
+    name = "backlight-test-pkg",
+    package_name = "backlight-test",
+    test_components = [":backlight-test-component"],
+)
+
+fx_test(
+    name = "backlight-test",
+    package = ":backlight-test-pkg",
+)

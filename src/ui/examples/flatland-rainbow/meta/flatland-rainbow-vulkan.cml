@@ -1,0 +1,22 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/ui/examples/flatland-rainbow/meta/flatland-rainbow.cml",
+        "vulkan/client.shard.cml",
+    ],
+    program: {
+        args: [
+            // Render using Vulkan instead of CPU.
+            "--use-vulkan",
+
+            // Connect to GraphicalPresenter instead of serving ViewProvider protocol.
+            "--use-graphical-presenter",
+
+            // Use present fences to be notified when the frame has presented,
+            // not the Flatland ->OnFramePresented event.
+            "--use-present-fences",
+        ],
+    },
+}

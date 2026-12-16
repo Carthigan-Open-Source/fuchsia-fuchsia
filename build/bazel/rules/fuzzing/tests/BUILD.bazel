@@ -1,0 +1,358 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for the Fuchsia fuzzing rules in //build/bazel/rules/fuzzing."""
+
+load("@rules_cc//cc:defs.bzl", "cc_import")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/fuzzing:cc_fuzzer.bzl", "cc_fuzzer")
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load(
+    "//build/bazel/rules/testing:defs.bzl",
+    "analysis_failure_test",
+)
+load(
+    ":fuzzer_rules_test.bzl",
+    "build_fuzzer_package",
+    "fuzzer_assert_no_deps_failure_test",
+    "fuzzer_binary_info_test",
+    "fuzzer_component_info_test",
+    "fuzzer_package_info_test",
+    "fuzzer_sdk_platform_failure_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Although this will output errors when built with `bazel build`, it will not
+# fail the build unless run with `bazel test` (or via `_end_or_fail_build`).
+# See https://fxbug.dev/580033745.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":cc_fuzzer_binary_info_test",
+        ":cc_fuzzer_component_info_test",
+        ":fuzzer_component_sdk_platform_failure_test",
+        ":fuzzer_component_two_fuzzers_failure_test",
+        ":fuzzer_component_zero_fuzzers_failure_test",
+        ":fuzzer_package_assert_no_deps_failure_test",
+        ":fuzzer_package_cpp_in_rust_failure_test",
+        ":fuzzer_package_info_test",
+        ":fuzzer_package_non_fuzzer_component_failure_test",
+        ":fuzzer_package_rust_in_cpp_failure_test",
+        ":fuzzer_package_sdk_platform_failure_test",
+        ":rust_fuzzer_binary_info_test",
+        ":rust_fuzzer_component_info_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_cc_binary(
+    name = "libtest_fuzzer_shlib.so",
+    testonly = True,
+    srcs = [
+        "test_fuzzer_shlib.cc",
+        "test_fuzzer_shlib.h",
+    ],
+    linkshared = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_import(
+    name = "test_fuzzer_shlib",
+    testonly = True,
+    hdrs = ["test_fuzzer_shlib.h"],
+    shared_library = ":libtest_fuzzer_shlib.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_fuzzer(
+    name = "test_cc_fuzzer",
+    srcs = ["test_cc_fuzzer.cc"],
+    output_name = "custom_cc_fuzzer",
+    deps = select({
+        "@platforms//os:fuchsia": [":test_fuzzer_shlib"],
+        "//conditions:default": [],
+    }),
+)
+
+# Exercises hyphenated target name + explicit `rustfunction` + multiple `#[fuzz]`
+# functions in the same `.rs` file.
+rustc_fuzzer(
+    name = "test-rust-fuzzer",
+    srcs = ["test_rust_fuzzers.rs"],
+    crate_root = "test_rust_fuzzers.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    rustfunction = "test_rust_fuzzer",
+    deps = ["//third_party/rust_crates/vendor:arbitrary"],
+)
+
+rustc_fuzzer(
+    name = "test_arbitrary_fuzzer",
+    srcs = ["test_rust_fuzzers.rs"],
+    crate_root = "test_rust_fuzzers.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    rustfunction = "custom_arbitrary_target",
+    deps = ["//third_party/rust_crates/vendor:arbitrary"],
+)
+
+fuzzer_component(
+    name = "test_cc_fuzzer_component",
+    component_name = "test-cc-fuzzer",
+    manifest = "meta/test_cc_fuzzer.cml",
+    deps = [":test_cc_fuzzer"],
+)
+
+fuzzer_component(
+    name = "test-rust-fuzzer-component",
+    manifest = "meta/test_rust_fuzzer.cml",
+    deps = [":test-rust-fuzzer"],
+)
+
+fuzzer_component(
+    name = "test-arbitrary-fuzzer-component",
+    manifest = "meta/test_arbitrary_fuzzer.cml",
+    deps = [":test_arbitrary_fuzzer"],
+)
+
+fuzzer_package(
+    name = "test_fuzzers_package",
+    package_name = "test-fuzzers",
+    cpp_fuzzer_components = [":test_cc_fuzzer_component"],
+    rust_fuzzer_components = [
+        ":test-rust-fuzzer-component",
+        ":test-arbitrary-fuzzer-component",
+    ],
+    tags = ["manual"],
+)
+
+build_fuzzer_package(
+    name = "build_test_fuzzers_package",
+    testonly = True,
+    test = ":test_fuzzers_package",
+)
+
+# Host GoogleTest smoke tests running the compiled C++ and Rust fuzzers.
+
+host_test(
+    name = "cc_fuzzer_host_smoke_test",
+    binary = ":test_cc_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+host_test(
+    name = "rust_fuzzer_host_smoke_test",
+    binary = ":test-rust-fuzzer_bin",
+    test_args = ["-q"],
+)
+
+host_test(
+    name = "rust_arbitrary_fuzzer_host_smoke_test",
+    binary = ":test_arbitrary_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+filegroup(
+    name = "targets_to_build_in_host_configuration",
+    testonly = True,
+    srcs = [
+        ":test-rust-fuzzer",
+        ":test_arbitrary_fuzzer",
+        ":test_cc_fuzzer",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Starlark provider and invariant analysis tests (Fuchsia configuration).
+
+fuzzer_binary_info_test(
+    name = "cc_fuzzer_binary_info_test",
+    expected_binary_name = "custom_cc_fuzzer",
+    expected_is_rust = False,
+    target_under_test = ":test_cc_fuzzer",
+)
+
+fuzzer_binary_info_test(
+    name = "rust_fuzzer_binary_info_test",
+    expected_binary_name = "test-rust-fuzzer",
+    expected_is_rust = True,
+    target_under_test = ":test-rust-fuzzer",
+)
+
+fuzzer_component_info_test(
+    name = "cc_fuzzer_component_info_test",
+    expected_component_name = "test-cc-fuzzer",
+    target_under_test = ":test_cc_fuzzer_component",
+)
+
+fuzzer_component_info_test(
+    name = "rust_fuzzer_component_info_test",
+    expected_component_name = "test-rust-fuzzer-component",
+    target_under_test = ":test-rust-fuzzer-component",
+)
+
+fuzzer_package_info_test(
+    name = "fuzzer_package_info_test",
+    expected_binary_dests = [
+        "bin/libfuzzer_engine",
+        "lib/libtest_fuzzer_shlib.so",
+        "test/custom_cc_fuzzer",
+        "test/test-rust-fuzzer",
+        "test/test_arbitrary_fuzzer",
+    ],
+    expected_max_log_severity = "ERROR",
+    expected_package_name = "test-fuzzers",
+    expected_package_urls = [
+        "fuchsia-pkg://fuchsia.com/test-fuzzers#meta/test-arbitrary-fuzzer-component.cm",
+        "fuchsia-pkg://fuchsia.com/test-fuzzers#meta/test-cc-fuzzer.cm",
+        "fuchsia-pkg://fuchsia.com/test-fuzzers#meta/test-rust-fuzzer-component.cm",
+    ],
+    target_under_test = ":test_fuzzers_package",
+)
+
+# Negative (`expect_failure = True`) analysis tests for fuzzing rule invariants.
+
+fuzzer_component(
+    name = "bad_fuzzer_component_zero_fuzzers",
+    manifest = "meta/test_cc_fuzzer.cml",
+    tags = ["manual"],
+    deps = [],
+)
+
+analysis_failure_test(
+    name = "fuzzer_component_zero_fuzzers_failure_test",
+    expected_message = "must have exactly one fuzzer binary",
+    target_under_test = ":bad_fuzzer_component_zero_fuzzers",
+)
+
+fuzzer_component(
+    name = "bad_fuzzer_component_two_fuzzers",
+    manifest = "meta/test_cc_fuzzer.cml",
+    tags = ["manual"],
+    deps = [
+        ":test-rust-fuzzer",
+        ":test_cc_fuzzer",
+    ],
+)
+
+analysis_failure_test(
+    name = "fuzzer_component_two_fuzzers_failure_test",
+    expected_message = "must have exactly one fuzzer binary",
+    target_under_test = ":bad_fuzzer_component_two_fuzzers",
+)
+
+fuzzer_package(
+    name = "bad_fuzzer_package_rust_in_cpp",
+    cpp_fuzzer_components = [":test-rust-fuzzer-component"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "fuzzer_package_rust_in_cpp_failure_test",
+    expected_message = "wraps a Rust fuzzer; list it in `rust_fuzzer_components` instead",
+    target_under_test = ":bad_fuzzer_package_rust_in_cpp",
+)
+
+fuzzer_package(
+    name = "bad_fuzzer_package_cpp_in_rust",
+    rust_fuzzer_components = [":test_cc_fuzzer_component"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "fuzzer_package_cpp_in_rust_failure_test",
+    expected_message = "wraps a C++ fuzzer; list it in `cpp_fuzzer_components` instead",
+    target_under_test = ":bad_fuzzer_package_cpp_in_rust",
+)
+
+fuzzer_sdk_platform_failure_test(
+    name = "fuzzer_component_sdk_platform_failure_test",
+    expected_message = "`fuzzer_component` can only be evaluated in the non-SDK `fuchsia_platform` Bazel configuration.",
+    target_under_test = ":test_cc_fuzzer_component",
+)
+
+fuzzer_sdk_platform_failure_test(
+    name = "fuzzer_package_sdk_platform_failure_test",
+    expected_message = "`fuzzer_package` can only be evaluated in the non-SDK `fuchsia_platform` Bazel configuration.",
+    target_under_test = ":bad_fuzzer_package_non_fuzzer_component",
+)
+
+fx_component_manifest(
+    name = "plain_test_component_manifest",
+    testonly = True,
+    component_name = "plain-test-component",
+    includes = ["//src/sys/fuzzing/libfuzzer:default.shard"],
+    manifest = "meta/test_cc_fuzzer.cml",
+    tags = ["manual"],
+)
+
+fx_test_component(
+    name = "plain_test_component",
+    compiled_manifest = ":plain_test_component_manifest",
+    tags = ["manual"],
+    deps = [],
+)
+
+fuzzer_package(
+    name = "bad_fuzzer_package_non_fuzzer_component",
+    cpp_fuzzer_components = [":plain_test_component"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "fuzzer_package_non_fuzzer_component_failure_test",
+    expected_message = "does not wrap a `cc_fuzzer()` or `rustc_fuzzer()`; use `fuzzer_component()`",
+    target_under_test = ":bad_fuzzer_package_non_fuzzer_component",
+)
+
+rustc_fuzzer(
+    name = "bad_rust_fuzzer_assert_no_deps",
+    srcs = ["test_rust_fuzzers.rs"],
+    crate_root = "test_rust_fuzzers.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    rustfunction = "test_rust_fuzzer",
+    tags = [
+        "assert_no_deps=//third_party/rust_crates/vendor:arbitrary",
+        "manual",
+    ],
+    deps = ["//third_party/rust_crates/vendor:arbitrary"],
+)
+
+fuzzer_component(
+    name = "bad_rust_fuzzer_assert_no_deps_component",
+    manifest = "meta/test_rust_fuzzer.cml",
+    tags = ["manual"],
+    deps = [":bad_rust_fuzzer_assert_no_deps"],
+)
+
+fuzzer_package(
+    name = "bad_fuzzer_package_assert_no_deps",
+    rust_fuzzer_components = [":bad_rust_fuzzer_assert_no_deps_component"],
+    tags = ["manual"],
+)
+
+fuzzer_assert_no_deps_failure_test(
+    name = "fuzzer_package_assert_no_deps_failure_test",
+    expected_message = "violates assert_no_deps: found forbidden dependencies: //third_party/rust_crates/vendor:arbitrary",
+    target_under_test = ":bad_fuzzer_package_assert_no_deps",
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [":build_test_fuzzers_package"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

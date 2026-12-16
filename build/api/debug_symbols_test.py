@@ -1,0 +1,2054 @@
+#!/usr/bin/env fuchsia-vendored-python
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import typing as T
+import unittest
+from pathlib import Path
+
+from build.api import debug_symbols
+from build.api.debug_symbols import (
+    CommandPool,
+    DebugSymbolExporter,
+    DebugSymbolsManifestParser,
+    extract_gnu_build_id,
+)
+
+
+def write_json(path: Path, content: T.Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wt") as f:
+        json.dump(content, f)
+
+
+def generate_elf_with_build_id(build_id: bytes) -> bytes:
+    """Generate a tiny ELF64 file that only contains a GNU .build-id note
+
+    Args:
+        build_id: The .build-id value as a bytes array.
+    Returns:
+        Content of the ELF file as a bytes array.
+    """
+    # This works in two passes. In the first pass, no data is generated, but write
+    # positions are computed based on formatted ELF structures being appended,
+    # the non-format values passed to add_struct() being ignored. This allows
+    # computing all important offsets.
+    #
+    # On the second pass, the struct bytes are actually written to the output
+    # and include the proper offset values computed in the first pass.
+
+    def roundup8(value: int) -> int:
+        return (value + 7) & -8
+
+    class Writer(object):
+        def __init__(self, enable_output: bool) -> None:
+            self.offset = 0
+            self.output = b""
+            self.enable_output = enable_output
+
+        def add_bytes(self, b: bytes) -> int:
+            """Append a slice of bytes, then pad with zeroes for 8 alignment."""
+            write_size = len(b)
+            if self.enable_output:
+                self.output += b
+                padding = -write_size & 7
+                self.output += b"\0" * padding
+            self.offset = roundup8(self.offset + write_size)
+            return write_size
+
+        def add_struct(self, fmt: str, *args: T.Any) -> int:
+            """Append a formatted struct, then pad with zeroes for 8 alignment."""
+            if not self.enable_output:
+                write_size = struct.calcsize(fmt)
+                self.offset = roundup8(self.offset + write_size)
+                return write_size
+
+            return self.add_bytes(struct.pack(fmt, *args))
+
+    program_header_offset = 0
+    program_header_size = 0
+    program_header_count = 0
+
+    section_header_offset = 0
+    section_header_size = 0
+    section_header_count = 0
+
+    string_table_offset = 0
+    note_section_offset = 0
+
+    for enable_output in (False, True):
+        writer = Writer(enable_output)
+
+        # ELF header - https://en.wikipedia.org/wiki/Executable_and_Linkable_Format#ELF_header
+        writer.add_struct(
+            "<16sHHIQQQIHHHHHH",
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            2,  # Type: ET_EXEC
+            0x3E,  # Machine: AMD x86-64
+            1,  # Version
+            0,  # Entry point
+            program_header_offset,  # Program header offset
+            section_header_offset,  # Section header offset
+            0,  # Flags
+            0x40,  # ELF header size
+            program_header_size,  # Program header entry size
+            program_header_count,  # Program header entry count
+            section_header_size,  # Section header entry size
+            section_header_count,  # Section header entry count
+            1,
+        )  # Section header string table index
+
+        # Program header (LOAD segment) - https://en.wikipedia.org/wiki/Executable_and_Linkable_Format#Program_header
+        program_header_offset = writer.offset
+        program_header_count = 1
+        program_header_size = writer.add_struct(
+            "<IIQQQQQQ",
+            1,  # p_type: PT_LOAD
+            5,  # p_flags: PF_R | PF_X
+            0,  # p_offset
+            0,  # p_vaddr
+            0,  # p_paddr
+            0x1000,  # p_filesz
+            0x1000,  # p_memsz
+            0x1000,
+        )  # p_align
+        assert program_header_size == 0x38
+
+        # Note section data - https://docs.oracle.com/cd/E23824_01/html/819-0690/chapter6-18048.html
+        # Surprisingly, there is no official spec for the content of this note. From various sources:
+        # There must be a single section named .note.gnu.build-id, with a single note with vendor
+        # name "GNU\x00", and type NT_GNU_BUILD_ID.
+        note_section_offset = writer.offset
+        note_name = b"GNU\x00"
+        note_desc = build_id
+        note_header = struct.pack(
+            "<III", len(note_name), len(note_desc), 3
+        )  # NT_GNU_BUILD_ID
+        note_section_data = note_header + note_name + note_desc
+        writer.add_bytes(note_section_data)
+
+        # String table data - https://refspecs.linuxbase.org/elf/gabi4+/ch4.strtab.html
+        str1_index = 1  # First symbol starts after initial 0 byte.
+        string_table = b"\x00.shstrtab\x00"
+        str2_index = len(string_table)
+        string_table += b".note.gnu.build-id\x00"
+
+        string_table_offset = writer.offset
+        writer.add_bytes(string_table)
+
+        # Section headers - https://en.wikipedia.org/wiki/Executable_and_Linkable_Format#Section_header
+        section_header_offset = writer.offset
+        section_header_count = 2
+        section_header_size = writer.add_struct(
+            "<IIQQQQIIQQ",
+            str2_index,  # sh_name
+            7,  # sh_type: SHT_NOTE
+            0,  # sh_flags
+            0,  # sh_addr
+            note_section_offset,  # sh_offset
+            len(note_section_data),  # sh_size
+            0,  # sh_link
+            0,  # sh_info
+            8,  # sh_addralign
+            0,
+        )  # sh_entsize
+        assert section_header_size == 0x40
+
+        writer.add_struct(
+            "<IIQQQQIIQQ",
+            str1_index,  # sh_name
+            7,  # sh_type: SHT_NOTE
+            0,  # sh_flags
+            0,  # sh_addr
+            string_table_offset,  # sh_offset
+            len(string_table),  # sh_size
+            0,  # sh_link
+            0,  # sh_info
+            8,  # sh_addralign
+            0,
+        )  # sh_entsize
+
+    return writer.output
+
+
+def generate_stripped_elf_with_build_id(
+    build_id: bytes, is_64: bool = True
+) -> bytes:
+    """Generate a stripped ELF file (no section headers) with a PT_NOTE program header."""
+    note_name = b"GNU\x00"
+    note_header = struct.pack("<III", len(note_name), len(build_id), 3)
+    note_data = note_header + note_name + build_id
+
+    if is_64:
+        elf_header_size = 64
+        ph_size = 56
+        ph_offset = elf_header_size
+        note_offset = elf_header_size + ph_size
+        elf_header = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            2,
+            0x3E,
+            1,
+            0,
+            ph_offset,
+            0,
+            0,
+            elf_header_size,
+            ph_size,
+            1,
+            0,
+            0,
+            0,
+        )
+        ph = struct.pack(
+            "<IIQQQQQQ",
+            4,
+            4,
+            note_offset,
+            0,
+            0,
+            len(note_data),
+            len(note_data),
+            4,
+        )
+        return elf_header + ph + note_data
+    else:
+        elf_header_size = 52
+        ph_size = 32
+        ph_offset = elf_header_size
+        note_offset = elf_header_size + ph_size
+        elf_header = struct.pack(
+            "<16sHHIIIIIHHHHHH",
+            b"\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            2,
+            0x28,
+            1,
+            0,
+            ph_offset,
+            0,
+            0,
+            elf_header_size,
+            ph_size,
+            1,
+            0,
+            0,
+            0,
+        )
+        ph = struct.pack(
+            "<IIIIIIII",
+            4,
+            note_offset,
+            0,
+            0,
+            len(note_data),
+            len(note_data),
+            4,
+            4,
+        )
+        return elf_header + ph + note_data
+
+
+# A constant .build-id value used by several tests.
+TINY_ELF_BUILD_ID_VALUE = bytes.fromhex(
+    "0123456789012345678901234567890123456789"
+)
+
+
+class ExtractGnuBuildIdTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._root = Path(self._td.name)
+        self._elf = self._root / "elf_file"
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _write_elf_with_build_id(self, build_id: bytes) -> None:
+        self._elf.write_bytes(generate_elf_with_build_id(build_id))
+
+    def test_1(self) -> None:
+        self._write_elf_with_build_id(TINY_ELF_BUILD_ID_VALUE)
+        self.assertEqual(
+            extract_gnu_build_id(self._elf), TINY_ELF_BUILD_ID_VALUE.hex()
+        )
+
+        self._write_elf_with_build_id(b"\0")
+        self.assertEqual(extract_gnu_build_id(self._elf), "00")
+
+        self._write_elf_with_build_id(b"\xde\xad\xbe\xef")
+        self.assertEqual(extract_gnu_build_id(self._elf), "deadbeef")
+
+    def test_stripped_elf64(self) -> None:
+        self._elf.write_bytes(
+            generate_stripped_elf_with_build_id(
+                TINY_ELF_BUILD_ID_VALUE, is_64=True
+            )
+        )
+        self.assertEqual(
+            extract_gnu_build_id(self._elf), TINY_ELF_BUILD_ID_VALUE.hex()
+        )
+
+    def test_stripped_elf32(self) -> None:
+        self._elf.write_bytes(
+            generate_stripped_elf_with_build_id(
+                b"\xde\xad\xbe\xef", is_64=False
+            )
+        )
+        self.assertEqual(extract_gnu_build_id(self._elf), "deadbeef")
+
+
+class DebugSymbolsManifestParserTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _write_manifest(self, relpath: str, content: T.Any) -> Path:
+        path = self._root / relpath
+        write_json(path, content)
+        return path
+
+    def test_single_manifest(self) -> None:
+        manifest = [
+            {
+                "label": "//src/lib/foo:lib",
+                "debug": "obj/lib/foo/libfoo.so.unstripped",
+                "elf_build_id_file": "obj/lib/foo/libfoo.so.elf_build_id",
+                "dest_path": "lib/libfoo.so",
+                "os": "fuchsia",
+                "cpu": "arm64",
+                "breakpad": "obj/lib/foo/libfoo.so.sym",
+            }
+        ]
+        manifest_path = self._write_manifest("debug_symbols.json", manifest)
+
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_file(manifest_path)
+
+        self.assertListEqual(parser.entries, manifest)
+        self.assertSetEqual(parser.extra_input_files, set())
+
+    def test_included_manifest(self) -> None:
+        sub_manifest = [
+            {
+                "debug": "obj/prebuilt/packages/extracted/foo/.build-id/01/23456789.debug",
+                "elf_build_id": "0123456789",
+            }
+        ]
+        sub_relpath = "obj/prebuilt/packages/debug_symbols/foo/manifest.json"
+
+        sub_path = self._write_manifest(sub_relpath, sub_manifest)
+
+        manifest_path = self._write_manifest(
+            "debug_symbols.json",
+            [
+                {
+                    "label": "//prebuilt/packages/foo",
+                    "manifest": sub_relpath,
+                }
+            ],
+        )
+
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_file(manifest_path)
+
+        self.assertListEqual(parser.entries, sub_manifest)
+        self.assertSetEqual(parser.extra_input_files, {sub_path})
+
+    def test_recursive_includes(self) -> None:
+        top_path = self._write_manifest(
+            "debug_symbols.json",
+            [
+                {
+                    "debug": "top/a/debug_file",
+                },
+                {
+                    "manifest": "middle/debug_symbols.json",
+                },
+                {
+                    "debug": "top/b/debug_file",
+                },
+            ],
+        )
+
+        middle_path = self._write_manifest(
+            "middle/debug_symbols.json",
+            [
+                {
+                    "debug": "middle/c/debug_file",
+                },
+                {
+                    "manifest": "bottom/debug_symbols.json",
+                },
+                {
+                    "debug": "middle/d/debug_file",
+                },
+            ],
+        )
+
+        bottom_path = self._write_manifest(
+            "bottom/debug_symbols.json", [{"debug": "bottom/e/debug_file"}]
+        )
+
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_file(top_path)
+
+        self.assertListEqual(
+            parser.entries,
+            [
+                {
+                    "debug": "top/a/debug_file",
+                },
+                {
+                    "debug": "middle/c/debug_file",
+                },
+                {
+                    "debug": "bottom/e/debug_file",
+                },
+                {
+                    "debug": "middle/d/debug_file",
+                },
+                {
+                    "debug": "top/b/debug_file",
+                },
+            ],
+        )
+
+        self.assertSetEqual(
+            parser.extra_input_files, {middle_path, bottom_path}
+        )
+
+    def test_cycle_detection(self) -> None:
+        # Write manifests such that:
+        #
+        #   a --> b --> c --> d
+        #         ^           |
+        #         |___________|
+        #
+        a_path = self._write_manifest(
+            "a.manifest", [{"manifest": "b.manifest"}]
+        )
+        b_path = self._write_manifest(
+            "b.manifest", [{"manifest": "c.manifest"}]
+        )
+        c_path = self._write_manifest(
+            "c.manifest", [{"manifest": "d.manifest"}]
+        )
+        d_path = self._write_manifest(
+            "d.manifest", [{"manifest": "b.manifest"}]
+        )
+
+        parser = DebugSymbolsManifestParser(self._root)
+
+        with self.assertRaises(ValueError) as cm:
+            parser.parse_manifest_file(a_path)
+
+        self.assertEqual(
+            str(cm.exception),
+            f"""Recursive manifest includes:
+  {b_path} -->
+  {c_path} -->
+  {d_path} -->
+  {b_path}""",
+        )
+
+    def test_build_id_resolution(self) -> None:
+        a_build_id_file = self._root / "a.build_id"
+        a_build_id_file.write_text("build_id_for_a")
+
+        manifest_path = self._write_manifest(
+            "debug_symbols.json",
+            [
+                {
+                    "debug": "a/libfoo.so.unstripped",
+                    "elf_build_id_file": "a.build_id",
+                },
+                {
+                    "debug": "b/libbar.so.unstripped",
+                },
+                {
+                    "debug": "c/.build-id/bu/ild_id_for_c.debug",
+                },
+                {
+                    "debug": "d/libzoo.so.unstripped",
+                    "elf_build_id": "build_id_for_d",
+                },
+            ],
+        )
+
+        b_file = self._root / "b/libbar.so.unstripped"
+        b_file.parent.mkdir(parents=True)
+        b_file.write_bytes(generate_elf_with_build_id(TINY_ELF_BUILD_ID_VALUE))
+
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.enable_build_id_resolution()
+        parser.parse_manifest_file(manifest_path)
+
+        self.maxDiff = None
+
+        self.assertListEqual(
+            parser.entries,
+            [
+                {
+                    "debug": "a/libfoo.so.unstripped",
+                    "elf_build_id": "build_id_for_a",
+                    "elf_build_id_file": "a.build_id",
+                },
+                {
+                    "debug": "b/libbar.so.unstripped",
+                    "elf_build_id": TINY_ELF_BUILD_ID_VALUE.hex(),
+                },
+                {
+                    "debug": "c/.build-id/bu/ild_id_for_c.debug",
+                    "elf_build_id": "build_id_for_c",
+                },
+                {
+                    "debug": "d/libzoo.so.unstripped",
+                    "elf_build_id": "build_id_for_d",
+                },
+            ],
+        )
+
+        self.assertSetEqual(
+            parser.extra_input_files,
+            {a_build_id_file, self._root / "b/libbar.so.unstripped"},
+        )
+
+    def test_deduplicate_entries(self) -> None:
+        # Check that duplicates are merged, but other items are kept.
+        manifest = [
+            {
+                "label": "//src:label_1",
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "123456789",
+            },
+            {
+                "label": "//src:label_2",
+                "debug": "../../prebuilt/.build-id/55/67676767.debug",
+                "elf_build_id": "5567676767",
+            },
+            {
+                "label": "//src:label_1",
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "123456789",
+            },
+            {
+                "label": "//src:label_3",
+                "debug": "../../prebuilt/.build-id/00/11223344.debug",
+                "elf_build_id": "0011223344",
+            },
+        ]
+
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        parser.deduplicate_entries()
+        self.assertListEqual(
+            parser.entries,
+            [
+                {
+                    "label": "//src:label_1",
+                    "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                    "elf_build_id": "123456789",
+                },
+                {
+                    "label": "//src:label_2",
+                    "debug": "../../prebuilt/.build-id/55/67676767.debug",
+                    "elf_build_id": "5567676767",
+                },
+                {
+                    "label": "//src:label_3",
+                    "debug": "../../prebuilt/.build-id/00/11223344.debug",
+                    "elf_build_id": "0011223344",
+                },
+            ],
+        )
+
+        # Check that merging duplicates propagates label and dest_path
+        manifest = [
+            {
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "123456789",
+            },
+            {
+                "label": "//src:label_1",
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "dest_path": "bin/prog",
+            },
+        ]
+
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        parser.deduplicate_entries()
+        self.assertListEqual(
+            parser.entries,
+            [
+                {
+                    "label": "//src:label_1",
+                    "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                    "elf_build_id": "123456789",
+                    "dest_path": "bin/prog",
+                },
+            ],
+        )
+
+        # Check that merging duplicates with different labels or dest_paths keeps
+        # the first non-empty values without raising an error (e.g. when a prebuilt
+        # package is referenced by both GN and Bazel or shared across packages).
+        manifest = [
+            {
+                "label": "//src:label_1",
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "123456789",
+                "dest_path": "bin/prog",
+            },
+            {
+                "label": "@//src:label_1_bazel",
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "123456789",
+                "dest_path": "bin/prog_copy",
+            },
+        ]
+
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        parser.deduplicate_entries()
+        self.assertListEqual(
+            parser.entries,
+            [
+                {
+                    "label": "//src:label_1",
+                    "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                    "elf_build_id": "123456789",
+                    "dest_path": "bin/prog",
+                },
+            ],
+        )
+
+        # Check that duplicates with conflicting elf_build_id values are detected.
+        manifest = [
+            {
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "123456789",
+            },
+            {
+                "label": "//src:label_1",
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "abcdef012",
+            },
+        ]
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        with self.assertRaises(ValueError) as cm:
+            parser.deduplicate_entries()
+        self.assertTrue(
+            str(cm.exception).startswith(
+                "Incompatible 'elf_build_id' value between "
+            )
+        )
+
+        # Check that the same binary referenced by multiple targets is not a
+        # conflict, and that the first label wins.
+        manifest = [
+            {
+                "label": "//src:test_1",
+                "debug": "obj/src/test_bin",
+                "elf_build_id": "123456789",
+            },
+            {
+                "label": "//src:test_2",
+                "debug": "obj/src/test_bin",
+                "elf_build_id": "123456789",
+            },
+        ]
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        parser.deduplicate_entries()
+        self.assertListEqual(
+            parser.entries,
+            [
+                {
+                    "label": "//src:test_1",
+                    "debug": "obj/src/test_bin",
+                    "elf_build_id": "123456789",
+                },
+            ],
+        )
+
+        # Check that other keys still conflict when labels also differ.
+        manifest = [
+            {
+                "label": "//src:test_1",
+                "debug": "obj/src/test_bin",
+                "cpu": "x64",
+            },
+            {
+                "label": "//src:test_2",
+                "debug": "obj/src/test_bin",
+                "cpu": "arm64",
+            },
+        ]
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        with self.assertRaises(ValueError) as cm:
+            parser.deduplicate_entries()
+        self.assertTrue(
+            str(cm.exception).startswith("Incompatible 'cpu' value between ")
+        )
+        self.assertNotIn("'label' value", str(cm.exception))
+
+        # Check that elf_build_id_file is dropped once the merge resolves the
+        # elf_build_id value.
+        manifest = [
+            {
+                "debug": "obj/src/prog",
+                "elf_build_id_file": "obj/src/prog.build-id.stamp",
+            },
+            {
+                "label": "//src:prog",
+                "debug": "obj/src/prog",
+                "elf_build_id": "123456789",
+            },
+        ]
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        parser.deduplicate_entries()
+        self.assertListEqual(
+            parser.entries,
+            [
+                {
+                    "label": "//src:prog",
+                    "debug": "obj/src/prog",
+                    "elf_build_id": "123456789",
+                },
+            ],
+        )
+
+        # Check that the input manifest is unchanged when there are no duplicates.
+        manifest = [
+            {
+                "label": "//src:label_1",
+                "debug": "../../prebuilt/.build-id/12/3456789.debug",
+                "elf_build_id": "123456789",
+            },
+            {
+                "label": "//src:label_2",
+                "debug": "../../prebuilt/.build-id/55/67676767.debug",
+                "elf_build_id": "5567676767",
+            },
+            {
+                "label": "//src:label_3",
+                "debug": "../../prebuilt/.build-id/00/11223344.debug",
+                "elf_build_id": "0011223344",
+            },
+        ]
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        parser.deduplicate_entries()
+        self.assertListEqual(parser.entries, manifest)
+
+    def test_entries_with_same_build_id_and_differing_debug_paths_kept(
+        self,
+    ) -> None:
+        # Check that two distinct binaries with differing debug paths but matching
+        # elf_build_id (e.g. identical binaries compiled for different targets)
+        # are not merged, do not conflict on elf_build_id_file, and both are kept.
+        manifest = [
+            {
+                "cpu": "arm64",
+                "debug": "exe.unstripped/trace-static-engine",
+                "elf_build_id": "0d0aab3b7779751bcb53f913727f4d8a4e3b777f",
+                "elf_build_id_file": "gen/trace-static-engine.elf_build_id",
+                "label": "//zircon/system/utest/trace:trace-static-engine",
+                "os": "fuchsia",
+            },
+            {
+                "cpu": "arm64",
+                "debug": "zircon-migrated/exe.unstripped/trace",
+                "elf_build_id": "0d0aab3b7779751bcb53f913727f4d8a4e3b777f",
+                "elf_build_id_file": "gen/trace.elf_build_id",
+                "label": "//zircon/system/utest/trace:trace",
+                "os": "fuchsia",
+            },
+        ]
+        parser = DebugSymbolsManifestParser(self._root)
+        parser.parse_manifest_json(manifest, "manifest.json")
+        parser.deduplicate_entries()
+        self.assertListEqual(parser.entries, manifest)
+
+
+class CommandPoolTest(unittest.TestCase):
+    def test_run(self) -> None:
+        max_running = 0
+        running_commands: set[int] = set()
+        events_log: list[tuple[int, str, int]] = []
+
+        # A CommandRunnerType value to launch a command that sleeps for a specific
+        # number of seconds.
+        def command_runner(
+            cmd_id: int, sleep_time: float
+        ) -> subprocess.Popen[str]:
+            cmd_args = [
+                sys.executable,
+                "-c",
+                "import time; time.sleep({sleep_time})",
+            ]
+            running_commands.add(cmd_id)
+            nonlocal max_running
+            if len(running_commands) > max_running:
+                max_running = len(running_commands)
+            events_log.append((cmd_id, "start", len(running_commands)))
+            return subprocess.Popen(
+                cmd_args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+
+        def process_result(
+            cmd_id: int, sleep_time: float, proc: subprocess.Popen[str]
+        ) -> int:
+            events_log.append((cmd_id, "stop", len(running_commands)))
+            running_commands.discard(cmd_id)
+            return cmd_id
+
+        depth = 4
+        count = 16
+        command_pool = CommandPool(depth)
+        for n in range(count):
+            command_pool.add_command(0.3, command_runner)
+
+        self.assertSetEqual(running_commands, set())
+        self.assertListEqual(events_log, [])
+
+        result_ids = []
+        for result_id in command_pool.run(process_result):
+            self.assertTrue(len(running_commands) <= depth)
+            result_ids.append(result_id)
+
+        # Verify that each command run exactly once.
+        self.assertListEqual(sorted(result_ids), list(range(count)))
+
+        # Verify that no more than |depth| commands ran concurrently.
+        self.assertLessEqual(max_running, depth)
+
+        # Verify there are no running commands left.
+        self.assertEqual(len(running_commands), 0)
+
+        # Verify that each command was started and stopped once.
+        self.assertEqual(len(events_log), count * 2)
+
+        started_cmds = [
+            cmd_id for cmd_id, what, _ in events_log if what == "start"
+        ]
+        stopped_cmds = [
+            cmd_id for cmd_id, what, _ in events_log if what == "stop"
+        ]
+
+        self.assertListEqual(sorted(started_cmds), list(range(count)))
+        self.assertListEqual(sorted(stopped_cmds), list(range(count)))
+
+
+class DebugSymbolExporterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self._root = Path(self._td.name)
+
+        # Generate several empty ELF files with a .build-id value.
+        # and a debug_symbols.json manifest to list them.
+        self._debug_symbol_files = {}
+        self._debug_manifest = self._root / "debug_symbols.json"
+
+        self._manifest_entries = []
+
+        for n in range(16):
+            debug_symbol_filename = f"debug_{n + 1}.so"
+            build_id = bytes.fromhex("4200000000%02x" % n)
+            # entries 1 and 4 have a stripped value.
+            entry = {
+                "debug": debug_symbol_filename,
+                "elf_build_id": build_id.hex(),
+                "label": f"//some:label_{n + 1}",
+                "os": "fuchsia",
+            }
+            # As a special case, entries 1 and 5 have a "stripped" file path/
+            if n in (1, 5):
+                entry["stripped"] = f"stripped_{n + 1}.so"
+            # As a special case, entries 3 and 4 are Linux binaries, not Fuchsia ones.
+            if n in (3, 4):
+                entry["os"] = "linux"
+            # As a special case, entry 2 has a breakpad file path.
+            if n in (2,):
+                entry["breakpad"] = f"breakpad_{n + 1}.sym"
+                (self._root / entry["breakpad"]).write_text(f"BK{n + 1}")
+            # As a special case, entry 6 has a GSYM file path.
+            if n in (6,):
+                entry["gsym"] = f"gsym_{n + 1}.gsym"
+                (self._root / entry["gsym"]).write_text(f"G{n + 1}")
+            self._manifest_entries.append(entry)
+            (self._root / debug_symbol_filename).write_bytes(
+                generate_elf_with_build_id(build_id)
+            )
+            self._debug_symbol_files[build_id.hex()] = debug_symbol_filename
+
+        # Create a fake dump_syms tool that simply prints the path of
+        # the input debug symbol file.
+        self._dump_syms = self._root / "dump_syms"
+        self._dump_syms.write_text(
+            f"""#!{sys.executable}
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("-r", action="store_true")
+parser.add_argument("-n")
+parser.add_argument("-o")
+parser.add_argument("debug_symbol_file")
+
+args = parser.parse_args()
+
+print(args.debug_symbol_file)
+"""
+        )
+        self._dump_syms.chmod(0o755)
+
+        # Create a fake llvm-gsymutil tool that writes the path of
+        # the input debug symbol file to the output.
+        self._gsymutil = self._root / "gsymutil"
+        self._gsymutil.write_text(
+            f"""#!{sys.executable}
+import argparse
+import os
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--convert", required=True, help="Input debug binary")
+parser.add_argument("--out-file", required=True, help="Output file path")
+args = parser.parse_args()
+
+os.makedirs(os.path.dirname(args.out_file), exist_ok=True)
+with open(args.out_file, "wt") as f:
+    f.write(args.convert)
+    f.write("\\n")
+"""
+        )
+        self._gsymutil.chmod(0o755)
+
+        # Custom logging hooks to capture logs and errors.
+        self._log_lines: list[str] = []
+        self._err_lines: list[str] = []
+
+        def log(msg: str) -> None:
+            self._log_lines.append(msg)
+
+        def log_error(msg: str) -> None:
+            self._err_lines.append(msg)
+
+        self._log = log
+        self._log_error = log_error
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_export_debug_symbols_no_breakpad(self) -> None:
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            dump_syms_tool=None,
+            log=self._log,
+            log_error=self._log_error,
+        )
+
+        exporter.parse_debug_symbols(self._manifest_entries)
+
+        output_dir = self._root / "out"
+
+        self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+        self.assertTrue((output_dir / ".build-id").is_dir())
+
+        for build_id, symbol_filename in self._debug_symbol_files.items():
+            debug_file = (
+                output_dir
+                / ".build-id"
+                / build_id[0:2]
+                / f"{build_id[2:]}.debug"
+            )
+            self.assertTrue(debug_file.exists(), msg=f"For {debug_file}")
+            self.assertTrue(debug_file.is_symlink(), msg=f"For {debug_file}")
+            self.assertEqual(
+                debug_file.readlink(), self._root / symbol_filename
+            )
+
+        self.assertListEqual(self._err_lines, [])
+
+        self.assertListEqual(
+            self._log_lines,
+            [
+                f"Creating {output_dir}/build-ids.json",
+                f"Creating {output_dir}/build-ids.txt",
+                f"Creating 20 symlinks in {output_dir}",
+                "Done!",
+            ],
+        )
+
+        exported_debug_symbols_path = output_dir / "debug_symbols.json"
+        self.assertTrue(exported_debug_symbols_path.is_file())
+        with exported_debug_symbols_path.open("rt") as f:
+            exported_debug_symbols = json.load(f)
+
+        self.assertEqual(len(exported_debug_symbols), 16)
+
+        self.assertDictEqual(
+            exported_debug_symbols[0],
+            {
+                "debug": ".build-id/42/0000000000.debug",
+                "elf_build_id": "420000000000",
+                "label": "//some:label_1",
+                "os": "fuchsia",
+            },
+        )
+
+        self.assertDictEqual(
+            exported_debug_symbols[1],
+            {
+                "debug": ".build-id/42/0000000001.debug",
+                "elf_build_id": "420000000001",
+                "label": "//some:label_2",
+                "os": "fuchsia",
+                "stripped": ".build-id/42/0000000001",
+            },
+        )
+
+        self.assertDictEqual(
+            exported_debug_symbols[2],
+            {
+                "breakpad": ".build-id/42/0000000002.sym",
+                "debug": ".build-id/42/0000000002.debug",
+                "elf_build_id": "420000000002",
+                "label": "//some:label_3",
+                "os": "fuchsia",
+            },
+        )
+
+        self.assertDictEqual(
+            exported_debug_symbols[3],
+            {
+                "debug": ".build-id/42/0000000003.debug",
+                "elf_build_id": "420000000003",
+                "label": "//some:label_4",
+                "os": "linux",
+            },
+        )
+
+        self.assertDictEqual(
+            exported_debug_symbols[4],
+            {
+                "debug": ".build-id/42/0000000004.debug",
+                "elf_build_id": "420000000004",
+                "label": "//some:label_5",
+                "os": "linux",
+            },
+        )
+
+        self.assertDictEqual(
+            exported_debug_symbols[5],
+            {
+                "debug": ".build-id/42/0000000005.debug",
+                "elf_build_id": "420000000005",
+                "label": "//some:label_6",
+                "os": "fuchsia",
+                "stripped": ".build-id/42/0000000005",
+            },
+        )
+
+        build_ids_txt = output_dir / "build-ids.txt"
+        self.assertTrue(build_ids_txt.is_file())
+        self.assertEqual(
+            build_ids_txt.read_text(),
+            """\
+420000000000
+420000000001
+420000000002
+420000000005
+420000000006
+420000000007
+420000000008
+420000000009
+42000000000a
+42000000000b
+42000000000c
+42000000000d
+42000000000e
+42000000000f
+""",
+        )
+
+        build_ids_json = output_dir / "build-ids.json"
+        self.assertTrue(build_ids_json.is_file())
+        self.assertDictEqual(
+            json.loads(build_ids_json.read_text()),
+            {
+                "420000000000": "//some:label_1",
+                "420000000001": "//some:label_2",
+                "420000000002": "//some:label_3",
+                "420000000003": "//some:label_4",
+                "420000000004": "//some:label_5",
+                "420000000005": "//some:label_6",
+                "420000000006": "//some:label_7",
+                "420000000007": "//some:label_8",
+                "420000000008": "//some:label_9",
+                "420000000009": "//some:label_10",
+                "42000000000a": "//some:label_11",
+                "42000000000b": "//some:label_12",
+                "42000000000c": "//some:label_13",
+                "42000000000d": "//some:label_14",
+                "42000000000e": "//some:label_15",
+                "42000000000f": "//some:label_16",
+            },
+        )
+
+    def test_export_debug_symbols_with_breakpad(self) -> None:
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            dump_syms_tool=self._dump_syms,
+            log=self._log,
+            log_error=self._log_error,
+        )
+
+        exporter.parse_debug_symbols(self._manifest_entries)
+
+        output_dir = self._root / "out"
+        self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+        self.assertTrue((output_dir / ".build-id").is_dir())
+
+        for build_id, symbol_filename in self._debug_symbol_files.items():
+            debug_file = (
+                output_dir
+                / ".build-id"
+                / build_id[0:2]
+                / f"{build_id[2:]}.debug"
+            )
+            self.assertTrue(debug_file.exists(), msg=f"For {debug_file}")
+            self.assertTrue(debug_file.is_symlink(), msg=f"For {debug_file}")
+            self.assertEqual(
+                debug_file.readlink(), self._root / symbol_filename
+            )
+
+        self.assertListEqual(self._err_lines, [])
+
+        rel_root = os.path.relpath(self._root)
+
+        self.maxDiff = None
+        self.assertListEqual(
+            self._log_lines,
+            [
+                f"Creating {output_dir}/build-ids.json",
+                f"Creating {output_dir}/build-ids.txt",
+                f"Creating 20 symlinks in {output_dir}",
+                f"Generating 13 breakpad symbols in {output_dir}",
+                f"  - Creating .build-id/42/0000000000.sym FROM {rel_root}/debug_1.so",
+                f"  - Creating .build-id/42/0000000001.sym FROM {rel_root}/debug_2.so",
+                f"  - Creating .build-id/42/0000000005.sym FROM {rel_root}/debug_6.so",
+                f"  - Creating .build-id/42/0000000006.sym FROM {rel_root}/debug_7.so",
+                f"  - Creating .build-id/42/0000000007.sym FROM {rel_root}/debug_8.so",
+                f"  - Creating .build-id/42/0000000008.sym FROM {rel_root}/debug_9.so",
+                f"  - Creating .build-id/42/0000000009.sym FROM {rel_root}/debug_10.so",
+                f"  - Creating .build-id/42/000000000a.sym FROM {rel_root}/debug_11.so",
+                f"  - Creating .build-id/42/000000000b.sym FROM {rel_root}/debug_12.so",
+                f"  - Creating .build-id/42/000000000c.sym FROM {rel_root}/debug_13.so",
+                f"  - Creating .build-id/42/000000000d.sym FROM {rel_root}/debug_14.so",
+                f"  - Creating .build-id/42/000000000e.sym FROM {rel_root}/debug_15.so",
+                f"  - Creating .build-id/42/000000000f.sym FROM {rel_root}/debug_16.so",
+                "Done!",
+            ],
+        )
+
+        exported_debug_symbols_path = output_dir / "debug_symbols.json"
+        self.assertTrue(exported_debug_symbols_path.is_file())
+        with exported_debug_symbols_path.open("rt") as f:
+            exported_debug_symbols = json.load(f)
+
+        self.assertEqual(len(exported_debug_symbols), 16)
+
+        for bin_index in range(16):
+            rel_sym_path = ".build-id/42/00000000%02x.sym" % bin_index
+            dst_file = output_dir / rel_sym_path
+            src_file = self._root / f"debug_{bin_index + 1}.so"
+            if bin_index in (3, 4):
+                # No breakpad file for non-Fuchsia binaries and for pre-existing one.
+                self.assertFalse(
+                    dst_file.exists(), msg=f"breakpad_file={dst_file}"
+                )
+                self.assertNotIn(
+                    "breakpad",
+                    exported_debug_symbols[bin_index],
+                    msg=f"bin_index={bin_index}",
+                )
+            else:
+                self.assertTrue(
+                    dst_file.exists(), msg=f"breakpad_file={dst_file}"
+                )
+                self.assertEqual(
+                    exported_debug_symbols[bin_index].get("breakpad"),
+                    rel_sym_path,
+                    msg=f"bin_index={bin_index}",
+                )
+                if bin_index in (2,):
+                    self.assertEqual(
+                        dst_file.read_text().strip(),
+                        "BK3",
+                        msg=f"bin_index={bin_index} src_file={src_file} dst_file={dst_file}",
+                    )
+                else:
+                    self.assertEqual(
+                        dst_file.read_text().strip(),
+                        str(src_file),
+                        msg=f"bin_index={bin_index} src_file={src_file} dst_file={dst_file}",
+                    )
+
+        build_ids_txt = output_dir / "build-ids.txt"
+        self.assertTrue(build_ids_txt.is_file())
+        self.assertEqual(
+            build_ids_txt.read_text(),
+            """\
+420000000000
+420000000001
+420000000002
+420000000005
+420000000006
+420000000007
+420000000008
+420000000009
+42000000000a
+42000000000b
+42000000000c
+42000000000d
+42000000000e
+42000000000f
+""",
+        )
+
+        build_ids_json = output_dir / "build-ids.json"
+        self.assertTrue(build_ids_json.is_file())
+        self.assertDictEqual(
+            json.loads(build_ids_json.read_text()),
+            {
+                "420000000000": "//some:label_1",
+                "420000000001": "//some:label_2",
+                "420000000002": "//some:label_3",
+                "420000000003": "//some:label_4",
+                "420000000004": "//some:label_5",
+                "420000000005": "//some:label_6",
+                "420000000006": "//some:label_7",
+                "420000000007": "//some:label_8",
+                "420000000008": "//some:label_9",
+                "420000000009": "//some:label_10",
+                "42000000000a": "//some:label_11",
+                "42000000000b": "//some:label_12",
+                "42000000000c": "//some:label_13",
+                "42000000000d": "//some:label_14",
+                "42000000000e": "//some:label_15",
+                "42000000000f": "//some:label_16",
+            },
+        )
+
+    def test_export_debug_symbols_with_gsymutil(self) -> None:
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            gsymutil_tool=self._gsymutil,
+            log=self._log,
+            log_error=self._log_error,
+        )
+
+        exporter.parse_debug_symbols(self._manifest_entries)
+
+        output_dir = self._root / "out"
+        self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+        self.assertTrue((output_dir / ".build-id").is_dir())
+
+        for build_id, symbol_filename in self._debug_symbol_files.items():
+            debug_file = (
+                output_dir
+                / ".build-id"
+                / build_id[0:2]
+                / f"{build_id[2:]}.debug"
+            )
+            self.assertTrue(debug_file.exists(), msg=f"For {debug_file}")
+            self.assertTrue(debug_file.is_symlink(), msg=f"For {debug_file}")
+            self.assertEqual(
+                debug_file.readlink(), self._root / symbol_filename
+            )
+
+        self.assertListEqual(self._err_lines, [])
+
+        rel_root = os.path.relpath(self._root)
+
+        self.maxDiff = None
+        self.assertListEqual(
+            self._log_lines,
+            [
+                f"Creating {output_dir}/build-ids.json",
+                f"Creating {output_dir}/build-ids.txt",
+                f"Creating 20 symlinks in {output_dir}",
+                f"Generating 13 GSYM symbols in {output_dir}",
+                f"  - Creating .build-id/42/0000000000.gsym FROM {rel_root}/debug_1.so",
+                f"  - Creating .build-id/42/0000000001.gsym FROM {rel_root}/debug_2.so",
+                f"  - Creating .build-id/42/0000000002.gsym FROM {rel_root}/debug_3.so",
+                f"  - Creating .build-id/42/0000000005.gsym FROM {rel_root}/debug_6.so",
+                f"  - Creating .build-id/42/0000000007.gsym FROM {rel_root}/debug_8.so",
+                f"  - Creating .build-id/42/0000000008.gsym FROM {rel_root}/debug_9.so",
+                f"  - Creating .build-id/42/0000000009.gsym FROM {rel_root}/debug_10.so",
+                f"  - Creating .build-id/42/000000000a.gsym FROM {rel_root}/debug_11.so",
+                f"  - Creating .build-id/42/000000000b.gsym FROM {rel_root}/debug_12.so",
+                f"  - Creating .build-id/42/000000000c.gsym FROM {rel_root}/debug_13.so",
+                f"  - Creating .build-id/42/000000000d.gsym FROM {rel_root}/debug_14.so",
+                f"  - Creating .build-id/42/000000000e.gsym FROM {rel_root}/debug_15.so",
+                f"  - Creating .build-id/42/000000000f.gsym FROM {rel_root}/debug_16.so",
+                "Done!",
+            ],
+        )
+        for bin_index in range(16):
+            dst_file = output_dir / (
+                ".build-id/42/00000000%02x.gsym" % bin_index
+            )
+            src_file = self._root / f"debug_{bin_index + 1}.so"
+            if bin_index in (3, 4):
+                # No GSYM symbols for non-Fuchsia binaries.
+                self.assertFalse(dst_file.exists(), msg=f"gsym_file={dst_file}")
+            else:
+                self.assertTrue(dst_file.exists(), msg=f"gsym_file={dst_file}")
+                if bin_index in (6,):
+                    self.assertEqual(
+                        dst_file.read_text().strip(),
+                        "G7",
+                        msg=f"bin_index={bin_index} src_file={src_file} dst_file={dst_file}",
+                    )
+                else:
+                    self.assertEqual(
+                        dst_file.read_text().strip(),
+                        str(src_file),
+                        msg=f"bin_index={bin_index} src_file={src_file} dst_file={dst_file}",
+                    )
+
+    def test_get_debug_symbols_to_build_id_copies(self) -> None:
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            dump_syms_tool=None,
+            log=self._log,
+            log_error=self._log_error,
+        )
+
+        exporter.parse_debug_symbols(self._manifest_entries)
+
+        output_dir = self._root / "out"
+        with self.assertRaises(AssertionError) as cm:
+            exporter.copy_debug_symbols_to_build_id(output_dir)
+        self.assertEqual(
+            str(cm.exception),
+            f"Invalid output directory name (.../.build-id expected): {output_dir}",
+        )
+
+        build_id_dir = output_dir / ".build-id"
+        copies = exporter.get_debug_symbols_to_build_id_copies(build_id_dir)
+
+        self.assertListEqual(
+            copies,
+            [
+                (
+                    f"{self._root}/debug_1.so",
+                    f"{build_id_dir}/42/0000000000.debug",
+                ),
+                (
+                    f"{self._root}/debug_2.so",
+                    f"{build_id_dir}/42/0000000001.debug",
+                ),
+                (
+                    f"{self._root}/debug_3.so",
+                    f"{build_id_dir}/42/0000000002.debug",
+                ),
+                (
+                    f"{self._root}/debug_4.so",
+                    f"{build_id_dir}/42/0000000003.debug",
+                ),
+                (
+                    f"{self._root}/debug_5.so",
+                    f"{build_id_dir}/42/0000000004.debug",
+                ),
+                (
+                    f"{self._root}/debug_6.so",
+                    f"{build_id_dir}/42/0000000005.debug",
+                ),
+                (
+                    f"{self._root}/debug_7.so",
+                    f"{build_id_dir}/42/0000000006.debug",
+                ),
+                (
+                    f"{self._root}/debug_8.so",
+                    f"{build_id_dir}/42/0000000007.debug",
+                ),
+                (
+                    f"{self._root}/debug_9.so",
+                    f"{build_id_dir}/42/0000000008.debug",
+                ),
+                (
+                    f"{self._root}/debug_10.so",
+                    f"{build_id_dir}/42/0000000009.debug",
+                ),
+                (
+                    f"{self._root}/debug_11.so",
+                    f"{build_id_dir}/42/000000000a.debug",
+                ),
+                (
+                    f"{self._root}/debug_12.so",
+                    f"{build_id_dir}/42/000000000b.debug",
+                ),
+                (
+                    f"{self._root}/debug_13.so",
+                    f"{build_id_dir}/42/000000000c.debug",
+                ),
+                (
+                    f"{self._root}/debug_14.so",
+                    f"{build_id_dir}/42/000000000d.debug",
+                ),
+                (
+                    f"{self._root}/debug_15.so",
+                    f"{build_id_dir}/42/000000000e.debug",
+                ),
+                (
+                    f"{self._root}/debug_16.so",
+                    f"{build_id_dir}/42/000000000f.debug",
+                ),
+            ],
+        )
+
+    def test_copy_debug_symbols_to_build_id(self) -> None:
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            dump_syms_tool=None,
+            log=self._log,
+            log_error=self._log_error,
+        )
+
+        exporter.parse_debug_symbols(self._manifest_entries)
+
+        output_dir = self._root / "out"
+        with self.assertRaises(AssertionError) as cm:
+            exporter.copy_debug_symbols_to_build_id(output_dir)
+        self.assertEqual(
+            str(cm.exception),
+            f"Invalid output directory name (.../.build-id expected): {output_dir}",
+        )
+
+        mtimes_before = {
+            symbol_filename: (self._root / symbol_filename).stat().st_mtime_ns
+            for symbol_filename in self._debug_symbol_files.values()
+        }
+
+        build_id_dir = output_dir / ".build-id"
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+
+        self.assertTrue(build_id_dir.is_dir())
+        for build_id, symbol_filename in self._debug_symbol_files.items():
+            src_file = self._root / symbol_filename
+            debug_file = build_id_dir / build_id[0:2] / f"{build_id[2:]}.debug"
+            self.assertTrue(debug_file.is_file())
+            self.assertTrue(os.path.samefile(debug_file, src_file))
+            self.assertEqual(debug_file.stat().st_nlink, 2)
+            self.assertEqual(
+                src_file.stat().st_mtime_ns, mtimes_before[symbol_filename]
+            )
+
+        # Running a second time replaces hardlinks idempotently and leaves no
+        # temporary files behind.
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+        for build_id, symbol_filename in self._debug_symbol_files.items():
+            src_file = self._root / symbol_filename
+            debug_file = build_id_dir / build_id[0:2] / f"{build_id[2:]}.debug"
+            self.assertTrue(os.path.samefile(debug_file, src_file))
+            self.assertEqual(debug_file.stat().st_nlink, 2)
+        self.assertEqual(
+            len(tuple((build_id_dir / "42").iterdir())),
+            len(self._debug_symbol_files),
+        )
+
+    def test_copy_debug_symbols_to_build_id_replaces_existing_file(
+        self,
+    ) -> None:
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            dump_syms_tool=None,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(self._manifest_entries[:2])
+
+        build_id_dir = self._root / "out" / ".build-id"
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+
+        # Replace the first source file with a new inode carrying the same
+        # build-id so the existing .build-id entry drops to nlink == 1.
+        src_0 = self._root / "debug_1.so"
+        old_bytes = src_0.read_bytes()
+        src_0.unlink()
+        src_0.write_bytes(old_bytes)
+
+        dst_0 = build_id_dir / "42" / "0000000000.debug"
+        self.assertEqual(dst_0.stat().st_nlink, 1)
+        self.assertFalse(os.path.samefile(dst_0, src_0))
+
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+        self.assertTrue(os.path.samefile(dst_0, src_0))
+        self.assertEqual(dst_0.stat().st_nlink, 2)
+        self.assertSequenceEqual(
+            sorted(p.name for p in dst_0.parent.iterdir()),
+            ("0000000000.debug", "0000000001.debug"),
+        )
+
+    def test_copy_debug_symbols_to_build_id_dereferences_symlink_source(
+        self,
+    ) -> None:
+        target_file = self._root / "debug_1.so"
+        link_file = self._root / "symlink_debug_1.so"
+        link_file.symlink_to(target_file)
+
+        entry = self._manifest_entries[0] | {"debug": link_file.name}
+        exporter = DebugSymbolExporter(build_dir=self._root)
+        exporter.parse_debug_symbols([entry])
+
+        build_id_dir = self._root / "out" / ".build-id"
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+
+        dst_file = build_id_dir / "42" / "0000000000.debug"
+        self.assertFalse(dst_file.is_symlink())
+        self.assertTrue(os.path.samefile(dst_file, target_file))
+        self.assertEqual(dst_file.stat().st_nlink, 2)
+
+    def test_hardlink_same_inode_leaves_no_tmp_file(self) -> None:
+        src_file = self._root / "debug_1.so"
+        dst_file = self._root / "out" / ".build-id" / "42" / "0000000000.debug"
+
+        debug_symbols._hardlink_file_atomic(src_file, dst_file)
+        # Linking again when dst_file already shares src_file's inode exercises
+        # POSIX rename(2)'s same-inode no-op path.
+        debug_symbols._hardlink_file_atomic(src_file, dst_file)
+
+        self.assertTrue(os.path.samefile(dst_file, src_file))
+        self.assertEqual(dst_file.stat().st_nlink, 2)
+        self.assertSequenceEqual(
+            tuple(p.name for p in dst_file.parent.iterdir()),
+            ("0000000000.debug",),
+        )
+
+    def test_get_debug_symbols_to_build_id_copies_skips_outside_and_dest_dirs(
+        self,
+    ) -> None:
+        build_dir = self._root / "out" / "default"
+        build_dir.mkdir(parents=True)
+        build_id_dir = build_dir / ".build-id"
+
+        # 1. Direct prebuilt file outside build_dir.
+        prebuilt_debug = (
+            self._root / "prebuilt" / ".build-id" / "aa" / "bbccdd.debug"
+        )
+        prebuilt_debug.parent.mkdir(parents=True)
+        prebuilt_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("aabbccdd"))
+        )
+
+        # 2. CIPD-style symlink under //prebuilt/.build-id whose resolved path
+        # lives under .jiri_root/packages/.cipd/ (no ".build-id" component).
+        cipd_pkg_debug = (
+            self._root
+            / ".jiri_root"
+            / "packages"
+            / ".cipd"
+            / "pkgs"
+            / "419"
+            / "hash"
+            / "40"
+            / "5b4dbf7b.debug"
+        )
+        cipd_pkg_debug.parent.mkdir(parents=True)
+        cipd_pkg_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("405b4dbf7b"))
+        )
+        cipd_prebuilt_link = (
+            self._root / "prebuilt" / ".build-id" / "40" / "5b4dbf7b.debug"
+        )
+        cipd_prebuilt_link.parent.mkdir(parents=True)
+        cipd_prebuilt_link.symlink_to(cipd_pkg_debug)
+
+        # 3. Symlink inside build_dir pointing to a prebuilt outside build_dir.
+        prebuilt_symlink_target = (
+            self._root
+            / "prebuilt"
+            / "third_party"
+            / "clang"
+            / "lib"
+            / "debug"
+            / ".build-id"
+            / "cc"
+            / "ddeeff.debug"
+        )
+        prebuilt_symlink_target.parent.mkdir(parents=True)
+        prebuilt_symlink_target.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("ccddeeff"))
+        )
+        symlink_to_prebuilt = build_dir / "obj" / "linked_prebuilt.debug"
+        symlink_to_prebuilt.parent.mkdir(parents=True)
+        symlink_to_prebuilt.symlink_to(prebuilt_symlink_target)
+
+        # 4. File already inside the destination .build-id directory.
+        dest_existing_debug = build_id_dir / "ee" / "ff0011.debug"
+        dest_existing_debug.parent.mkdir(parents=True)
+        dest_existing_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("eeff0011"))
+        )
+
+        # 5. Built output inside build_dir (should be included).
+        local_debug = build_dir / "obj" / "foo.unstripped"
+        local_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("11223344"))
+        )
+
+        # 6. Symlink inside build_dir pointing to another file inside build_dir
+        # (e.g. a Bazel .build-id symlink to a built binary; should be included).
+        local_symlink_target = build_dir / "obj" / "bar.unstripped"
+        local_symlink_target.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("55667788"))
+        )
+        local_build_id_symlink = (
+            build_dir / "gen" / ".build-id" / "55" / "667788.debug"
+        )
+        local_build_id_symlink.parent.mkdir(parents=True)
+        local_build_id_symlink.symlink_to(local_symlink_target)
+
+        exporter = DebugSymbolExporter(build_dir=build_dir)
+        exporter.parse_debug_symbols(
+            [
+                {
+                    "debug": "../../prebuilt/.build-id/aa/bbccdd.debug",
+                    "elf_build_id": "aabbccdd",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "../../prebuilt/.build-id/40/5b4dbf7b.debug",
+                    "elf_build_id": "405b4dbf7b",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "obj/linked_prebuilt.debug",
+                    "elf_build_id": "ccddeeff",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": ".build-id/ee/ff0011.debug",
+                    "elf_build_id": "eeff0011",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "obj/foo.unstripped",
+                    "elf_build_id": "11223344",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "gen/.build-id/55/667788.debug",
+                    "elf_build_id": "55667788",
+                    "os": "fuchsia",
+                },
+            ]
+        )
+
+        self.assertSequenceEqual(
+            exporter.get_debug_symbols_to_build_id_copies(build_id_dir),
+            (
+                (str(local_debug), str(build_id_dir / "11" / "223344.debug")),
+                (
+                    str(local_build_id_symlink),
+                    str(build_id_dir / "55" / "667788.debug"),
+                ),
+            ),
+        )
+
+    def test_prune_unreferenced_build_id_files(self) -> None:
+        build_id_dir = self._root / "out" / ".build-id"
+        # Missing directory is a clean no-op.
+        self.assertEqual(
+            debug_symbols.prune_unreferenced_build_id_files(build_id_dir), 0
+        )
+
+        # Populate a mix of hardlinked (live), unreferenced (nlink == 1),
+        # symlinked, and top-level entries.
+        live_src = self._root / "debug_1.so"
+        live_dst = build_id_dir / "42" / "0000000000.debug"
+        debug_symbols._hardlink_file_atomic(live_src, live_dst)
+
+        stale_debug = build_id_dir / "42" / "stale_entry.debug"
+        stale_debug.write_bytes(b"stale-debug")
+        stale_stripped = build_id_dir / "ab" / "stale_stripped"
+        stale_stripped.parent.mkdir(parents=True, exist_ok=True)
+        stale_stripped.write_bytes(b"stale-stripped")
+
+        symlink_entry = build_id_dir / "42" / "symlink.debug"
+        symlink_entry.symlink_to(live_src)
+
+        top_level_marker = build_id_dir / ".empty-on-purpose"
+        top_level_marker.write_text("")
+
+        self.assertEqual(
+            debug_symbols.prune_unreferenced_build_id_files(build_id_dir), 2
+        )
+        self.assertTrue(live_dst.is_file())
+        self.assertEqual(live_dst.stat().st_nlink, 2)
+        self.assertFalse(stale_debug.exists())
+        self.assertFalse(stale_stripped.exists())
+        self.assertTrue(symlink_entry.is_symlink())
+        self.assertTrue(top_level_marker.is_file())
+
+        # Once the live source is unlinked, its .build-id entry drops to
+        # nlink == 1 and is pruned on the next sweep.
+        live_src.unlink()
+        self.assertEqual(live_dst.stat().st_nlink, 1)
+        self.assertEqual(
+            debug_symbols.prune_unreferenced_build_id_files(build_id_dir), 1
+        )
+        self.assertFalse(live_dst.exists())
+
+    def test_verify_elf_sizes_clean_pass_and_exemptions(self) -> None:
+        fuchsia_dir = self._root / "fuchsia"
+        build_dir = fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True)
+
+        elf_sizes_path = build_dir / "obj/products/core/elf_sizes.json"
+        write_json(
+            elf_sizes_path,
+            {
+                "files": [
+                    # Present source-built Fuchsia ELF (entry 0).
+                    {
+                        "build_id": "420000000000",
+                        "path": "bazel-out/fuchsia/blobs/merkle_source_fuchsia",
+                    },
+                    # Present Linux / Starnix ELF (entry 3, os="linux").
+                    {
+                        "build_id": "420000000003",
+                        "path": "bazel-out/fuchsia/blobs/merkle_source_linux",
+                    },
+                    # Exempted Bucket-2 prebuilt shared library (no .debug in prebuilt/.build-id).
+                    {
+                        "build_id": "bb2222222222",
+                        "path": "bazel-out/fuchsia/blobs/merkle_bucket2_libffmpeg",
+                    },
+                    # Exempted prebuilt toolchain runtime .so (in exempt_build_ids).
+                    {
+                        "build_id": "aa1111111111",
+                        "path": "bazel-out/fuchsia/blobs/merkle_toolchain_libcxx",
+                    },
+                ]
+            },
+        )
+
+        exporter = DebugSymbolExporter(
+            build_dir=build_dir,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(self._manifest_entries[:4])
+        for entry in self._manifest_entries[:4]:
+            (build_dir / entry["debug"]).write_bytes(b"")
+
+        output_dir = build_dir / "exported_debug_symbols"
+        self.assertTrue(
+            exporter.export_debug_symbols(
+                output_dir,
+                elf_sizes_paths=[elf_sizes_path],
+                prebuilt_merkles={"merkle_bucket2_libffmpeg"},
+                exempt_build_ids={"aa1111111111"},
+                prebuilt_build_id_dir=fuchsia_dir / "prebuilt" / ".build-id",
+            )
+        )
+        self.assertListEqual(self._err_lines, [])
+
+    def test_verify_elf_sizes_fails_on_missing_source_built_elf(self) -> None:
+        build_dir = self._root / "out" / "default"
+        build_dir.mkdir(parents=True)
+
+        elf_sizes_path = build_dir / "obj/products/core/elf_sizes.json"
+        write_json(
+            elf_sizes_path,
+            {
+                "files": [
+                    {
+                        "build_id": "420000000000",
+                        "path": "bazel-out/fuchsia/blobs/merkle_present",
+                    },
+                    {
+                        "build_id": "deadbeef12345678",
+                        "path": "bazel-out/fuchsia/blobs/merkle_missing_source_elf",
+                    },
+                ]
+            },
+        )
+
+        exporter = DebugSymbolExporter(
+            build_dir=build_dir,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(self._manifest_entries[:1])
+
+        output_dir = build_dir / "exported_debug_symbols"
+        self.assertFalse(
+            exporter.export_debug_symbols(
+                output_dir,
+                elf_sizes_paths=[elf_sizes_path],
+            )
+        )
+        self.assertEqual(len(self._err_lines), 1)
+        self.assertIn("deadbeef12345678", self._err_lines[0])
+        self.assertIn(
+            "bazel-out/fuchsia/blobs/merkle_missing_source_elf",
+            self._err_lines[0],
+        )
+        self.assertIn("source-built ELF", self._err_lines[0])
+
+    def test_verify_elf_sizes_fails_on_missing_bucket1_prebuilt_elf(
+        self,
+    ) -> None:
+        fuchsia_dir = self._root / "fuchsia"
+        build_dir = fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True)
+
+        # Create prebuilt .debug file in //prebuilt/.build-id ("Bucket 1").
+        prebuilt_build_id_dir = fuchsia_dir / "prebuilt" / ".build-id"
+        prebuilt_debug = prebuilt_build_id_dir / "ab/cdef0123456789.debug"
+        prebuilt_debug.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_debug.write_bytes(b"")
+
+        elf_sizes_path = build_dir / "obj/products/core/elf_sizes.json"
+        write_json(
+            elf_sizes_path,
+            {
+                "files": [
+                    {
+                        "build_id": "abcdef0123456789",
+                        "path": "bazel-out/fuchsia/blobs/merkle_bucket1_prebuilt",
+                    }
+                ]
+            },
+        )
+
+        exporter = DebugSymbolExporter(
+            build_dir=build_dir,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols([])
+
+        output_dir = build_dir / "exported_debug_symbols"
+        self.assertFalse(
+            exporter.export_debug_symbols(
+                output_dir,
+                elf_sizes_paths=[elf_sizes_path],
+                prebuilt_merkles={"merkle_bucket1_prebuilt"},
+                prebuilt_build_id_dir=prebuilt_build_id_dir,
+            )
+        )
+        self.assertEqual(len(self._err_lines), 1)
+        self.assertIn("abcdef0123456789", self._err_lines[0])
+        self.assertIn(
+            "bazel-out/fuchsia/blobs/merkle_bucket1_prebuilt",
+            self._err_lines[0],
+        )
+        self.assertIn(
+            "prebuilt/.build-id/ab/cdef0123456789.debug", self._err_lines[0]
+        )
+
+    def test_export_debug_symbols_prebuilt_breakpad_symlink_safety(
+        self,
+    ) -> None:
+        build_id = "aabbccddeeff00112233"
+        debug_so = self._root / "libfoo.so"
+        debug_so.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex(build_id))
+        )
+        prebuilt_sym = self._root / "libfoo.sym"
+        prebuilt_sym.write_text("MODULE Linux x86_64 aabbcc libfoo.so")
+        prebuilt_sym.chmod(0o444)
+
+        entry_with_sym = {
+            "debug": "libfoo.so",
+            "elf_build_id": build_id,
+            "breakpad": "libfoo.sym",
+            "label": "//prebuilt:libfoo",
+            "os": "fuchsia",
+        }
+        entry_without_sym = {
+            "debug": "libfoo.so",
+            "elf_build_id": build_id,
+            "label": "//vendor/pkg:libfoo",
+            "os": "fuchsia",
+        }
+
+        for entries in (
+            [entry_with_sym, entry_without_sym],
+            [entry_without_sym, entry_with_sym],
+        ):
+            exporter = DebugSymbolExporter(
+                build_dir=self._root,
+                dump_syms_tool=self._dump_syms,
+                log=self._log,
+                log_error=self._log_error,
+            )
+            exporter.parse_debug_symbols(entries)
+            output_dir = self._root / "out_symlink_test"
+            self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+            sym_file = (
+                output_dir / ".build-id" / build_id[:2] / f"{build_id[2:]}.sym"
+            )
+            self.assertTrue(sym_file.is_symlink())
+            self.assertEqual(sym_file.resolve(), prebuilt_sym.resolve())
+            self.assertEqual(
+                sym_file.read_text(), "MODULE Linux x86_64 aabbcc libfoo.so"
+            )
+
+    def test_export_debug_symbols_deduplicates_by_build_id(self) -> None:
+        build_id = "11223344556677889900"
+        host_bin = self._root / "x86_64-opt" / "tool"
+        exec_bin = self._root / "linux_x64-opt-exec" / "tool"
+        exec_stripped = self._root / "linux_x64-opt-exec" / "tool.stripped"
+        for p in (host_bin, exec_bin, exec_stripped):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(generate_elf_with_build_id(bytes.fromhex(build_id)))
+
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(
+            [
+                {
+                    "cpu": "",
+                    "debug": "x86_64-opt/tool",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                },
+                {
+                    "cpu": "x64",
+                    "debug": "linux_x64-opt-exec/tool",
+                    "stripped": "linux_x64-opt-exec/tool.stripped",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:exec_tool",
+                    "os": "linux",
+                },
+            ]
+        )
+
+        output_dir = self._root / "out_dedup_build_id"
+        self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+        exported_debug_symbols = json.loads(
+            (output_dir / "debug_symbols.json").read_text()
+        )
+        self.assertEqual(
+            exported_debug_symbols,
+            [
+                {
+                    "cpu": "x64",
+                    "debug": ".build-id/11/223344556677889900.debug",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                    "stripped": ".build-id/11/223344556677889900",
+                }
+            ],
+        )
+        self.assertEqual(
+            json.loads((output_dir / "build-ids.json").read_text()),
+            {build_id: "@@//tools:my_tool"},
+        )
+        debug_symlink = (
+            output_dir / ".build-id" / build_id[:2] / f"{build_id[2:]}.debug"
+        )
+        self.assertTrue(debug_symlink.is_symlink())
+        self.assertEqual(debug_symlink.resolve(), host_bin.resolve())
+        stripped_symlink = (
+            output_dir / ".build-id" / build_id[:2] / build_id[2:]
+        )
+        self.assertTrue(stripped_symlink.is_symlink())
+        self.assertEqual(stripped_symlink.resolve(), exec_stripped.resolve())
+
+    def test_export_debug_symbols_deduplicates_by_build_id_backfills_label(
+        self,
+    ) -> None:
+        build_id = "aabbccddeeff99887766"
+        unlabeled_bin = self._root / "unlabeled" / "tool"
+        labeled_bin = self._root / "x86_64-opt" / "tool"
+        for p in (unlabeled_bin, labeled_bin):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(generate_elf_with_build_id(bytes.fromhex(build_id)))
+
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(
+            [
+                {
+                    "cpu": "x64",
+                    "debug": "unlabeled/tool",
+                    "elf_build_id": build_id,
+                    "label": "",
+                    "os": "linux",
+                },
+                {
+                    "cpu": "x64",
+                    "debug": "x86_64-opt/tool",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                },
+            ]
+        )
+
+        output_dir = self._root / "out_dedup_backfill_label"
+        self.assertTrue(exporter.export_debug_symbols(output_dir))
+
+        self.assertEqual(
+            json.loads((output_dir / "debug_symbols.json").read_text()),
+            [
+                {
+                    "cpu": "x64",
+                    "debug": ".build-id/aa/bbccddeeff99887766.debug",
+                    "elf_build_id": build_id,
+                    "label": "@@//tools:my_tool",
+                    "os": "linux",
+                }
+            ],
+        )
+        self.assertEqual(
+            json.loads((output_dir / "build-ids.json").read_text()),
+            {build_id: "@@//tools:my_tool"},
+        )
+        debug_symlink = (
+            output_dir / ".build-id" / build_id[:2] / f"{build_id[2:]}.debug"
+        )
+        self.assertTrue(debug_symlink.is_symlink())
+        self.assertEqual(debug_symlink.resolve(), unlabeled_bin.resolve())
+
+
+if __name__ == "__main__":
+    unittest.main()

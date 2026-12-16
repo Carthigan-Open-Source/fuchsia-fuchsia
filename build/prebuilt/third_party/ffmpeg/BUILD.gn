@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+import("ffmpeg_args.gni")
+
+if (use_prebuilt_ffmpeg) {
+  cipd_prebuilt_license("license") {
+    public_package_name = "FFmpeg"
+    paths = [
+      "//prebuilt/third_party/ffmpeg/pkg/ffmpeg/docs/CREDITS.fuchsia",
+      "//prebuilt/third_party/ffmpeg/pkg/ffmpeg/docs/LICENSE.md",
+    ]
+    extra_license_files = [ "//tools/check-licenses/assets/readmes/prebuilt/third_party/ffmpeg/NOTICE.fuchsia" ]
+  }
+
+  cipd_prebuilt("include") {
+    applicable_licenses = [ ":license" ]
+    paths = [ "//prebuilt/third_party/ffmpeg/pkg/ffmpeg/include" ]
+  }
+
+  cipd_prebuilt("prebuilt_variants") {
+    applicable_licenses = [ ":license" ]
+    paths = [ "//prebuilt/third_party/ffmpeg/prebuilt_variants.json" ]
+  }
+
+  cipd_prebuilt("libffmpeg") {
+    applicable_licenses = [ ":license" ]
+    paths = [ "//prebuilt/third_party/ffmpeg/${ffmpeg_profile}/${target_cpu}/lib/libffmpeg.so" ]
+  }
+
+  foreach(_variant, ffmpeg_prebuilt_variants) {
+    cipd_prebuilt("libffmpeg_${_variant}") {
+      applicable_licenses = [ ":license" ]
+      paths = [ "//prebuilt/third_party/ffmpeg/${ffmpeg_profile}/${target_cpu}/lib/${_variant}/libffmpeg.so" ]
+    }
+  }
+}

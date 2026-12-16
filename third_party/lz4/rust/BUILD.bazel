@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lz4",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = [
+        "//src/devices/bin/driver-index:__pkg__",
+        "//src/diagnostics/archivist:__pkg__",
+        "//src/storage/erofs:__subpackages__",
+        "//src/storage/lib/delivery_blob:__pkg__",
+    ],
+    # TODO(https://b/566963647): Use `with_unit_tests = "both"`.
+    with_host_unit_tests = True,
+    deps = [
+        "//third_party/lz4/rust/sys:lz4-sys",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)

@@ -1,0 +1,158 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ftdi-dml",
+    dml = "meta/ftdi.dml",
+    driver_name = "ftdi",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "ftdi_bind",
+    bind_output = "ftdi.bindbc",
+    dml = ":ftdi-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "ftdi.cc",
+        "ftdi-i2c.cc",
+        "ftdi-mpsse.cc",
+    ],
+    hdrs = [
+        "ftdi.h",
+        "ftdi-i2c.h",
+        "ftdi-mpsse.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/logging/cpp",
+    ],
+    visibility = ["//src/devices/serial/drivers/ftdi/test:__pkg__"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        # Required in Bazel because usb-fidl-dfv2-compat-logging headers
+        # include <lib/driver/compat/cpp/logging.h> without depending on :logging.
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ftdi-driver",
+    output_name = "ftdi",
+    deps = [
+        ":common",
+    ],
+)
+
+driver_component(
+    name = "ftdi",
+    dml = ":ftdi-dml",
+    visibility = ["//src/devices/serial:__subpackages__"],
+    deps = [
+        ":ftdi-driver",
+        ":ftdi_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "ftdi",
+    components = [":ftdi"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+dml_outputs(
+    name = "ftdi-fake-usb-dml",
+    dml = "meta/ftdi-fake-usb.dml",
+    driver_name = "ftdi-fake-usb",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "ftdi_function_bind",
+    dml = ":ftdi-fake-usb-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.usb",
+    ],
+)
+
+cc_driver(
+    name = "ftdi-fake-usb-driver",
+    srcs = ["ftdi-function.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "ftdi-fake-usb",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.ftdi:fuchsia.hardware.ftdi_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        # Required in Bazel because usb-fidl-dfv2-compat-logging headers
+        # include <lib/driver/compat/cpp/logging.h> without depending on :logging.
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/usb/lib/usb",
+        "//src/devices/usb/lib/usb:hid",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+driver_component(
+    name = "ftdi-fake-usb",
+    dml = ":ftdi-fake-usb-dml",
+    visibility = ["//src/devices/serial:__subpackages__"],
+    deps = [
+        ":ftdi-fake-usb-driver",
+        ":ftdi_function_bind",
+    ],
+)

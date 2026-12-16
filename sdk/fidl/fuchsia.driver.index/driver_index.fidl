@@ -1,0 +1,142 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+@available(added=HEAD)
+library fuchsia.driver.index;
+
+using fuchsia.driver.framework;
+
+using zx;
+
+/// Driver matched by the driver index.
+type MatchDriverResult = flexible union {
+    /// Information for a normal driver.
+    1: driver fuchsia.driver.framework.DriverInfo;
+
+    /// Information for a parent spec.
+    2: composite_parents vector<fuchsia.driver.framework.CompositeParent>:MAX;
+};
+
+type MatchDriverArgs = table {
+    /// Properties of the node to be matched.
+    1: properties fuchsia.driver.framework.NodeProperties;
+
+    /// The name of the node to be matched. Used for debugging purposes.
+    2: name fuchsia.driver.framework.NodeName;
+
+    // If this is present, only drivers with URLs that end with this suffix will be checked for
+    // binding.
+    3: driver_url_suffix string:MAX;
+};
+
+/// Maximum number of composite node specs accepted in a single
+/// [`DriverIndex.MatchCompositeNodeSpecs`] request. Callers with more specs
+/// must chunk requests client-side.
+const MAX_MATCH_COMPOSITE_NODE_SPECS uint32 = 16;
+
+type MatchCompositeNodeSpecArgs = table {
+    /// Name of the composite node spec. Used for debugging purposes.
+    1: name string:MAX;
+
+    /// Parent properties to match against registered composite drivers.
+    2: parent_properties vector<fuchsia.driver.framework.NodeProperties>:MAX;
+
+    /// If this is present, only drivers with URLs that end with this suffix will be checked for
+    /// matching.
+    3: driver_url_suffix string:MAX;
+};
+
+type MatchCompositeNodeSpecResult = table {
+    /// Information for the matched composite driver.
+    1: driver fuchsia.driver.framework.CompositeDriverMatch;
+};
+
+/// Result for a single composite node spec inside [`DriverIndex.MatchCompositeNodeSpecs`].
+type MatchCompositeNodeSpecBatchResult = flexible union {
+    /// Information for the matched composite driver.
+    1: driver fuchsia.driver.framework.CompositeDriverMatch;
+
+    /// Error status when matching this individual spec fails (for example, `ZX_ERR_NOT_FOUND`
+    /// when no composite driver matches, `ZX_ERR_INVALID_ARGS`, or `ZX_ERR_NOT_SUPPORTED` when
+    /// multiple composite drivers match).
+    2: status zx.Result;
+};
+
+type MatchPendingNodeResult = table {
+    /// Information for the matched composite driver.
+    1: driver fuchsia.driver.framework.CompositeDriverMatch;
+};
+
+/// This is served by the driver manager for the driver index to use to notify it of new
+/// drivers that are available on the driver index.
+///
+/// We are making this a separate protocol so that the DriverIndex protocol can be marked as
+/// delivery: on_readable. This way no matter what protocol caused the index to wake up, we can
+/// send notifications to the driver manager.
+closed protocol DriverNotifier {
+    /// One-way method called from the driver index to the driver manager to notify it of
+    /// new drivers.
+    strict NewDriverAvailable();
+};
+
+/// Protocol through which the driver index can be queried.
+@discoverable
+closed protocol DriverIndex {
+    /// Match a set of device arguments to a driver package URL.
+    strict MatchDriver(struct {
+        args MatchDriverArgs;
+    }) -> (MatchDriverResult) error zx.Status;
+
+    /// Adds a composite node spec to the driver index. The driver index stores the
+    /// composite node spec and maps it by the name. The stored composite node specs are
+    /// included in the driver matching process.
+    strict AddCompositeNodeSpec(fuchsia.driver.framework.CompositeNodeSpec) -> () error zx.Status;
+
+    /// Rematch the composite node spec to a composite driver. If a driver url suffix is
+    /// provided, the composite node spec will only be matched against drivers with URLS that
+    /// end with the suffix.
+    strict RebindCompositeNodeSpec(struct {
+        spec string:MAX;
+        driver_url_suffix string:<MAX, optional>;
+    }) -> () error zx.Status;
+
+    /// Matches a composite node spec to a composite driver. If a driver url suffix is
+    /// provided, the composite node spec will only be matched against drivers with URLs that
+    /// end with the suffix.
+    ///
+    /// Unlike legacy [`DriverIndex.AddCompositeNodeSpec`] and
+    /// [`DriverIndex.RebindCompositeNodeSpec`], ambiguous matches (multiple matching non-fallback
+    /// drivers, or zero non-fallback and multiple matching fallback drivers) fail with
+    /// `ZX_ERR_NOT_SUPPORTED` instead of picking the first match, consistent with
+    /// [`DriverIndex.MatchDriver`] and [`DriverIndex.MatchPendingNode`]. Returns
+    /// `ZX_ERR_NOT_FOUND` if no composite driver matches and `ZX_ERR_INVALID_ARGS` if
+    /// `parent_properties` is empty or invalid.
+    strict MatchCompositeNodeSpec(MatchCompositeNodeSpecArgs) -> (MatchCompositeNodeSpecResult) error zx.Status;
+
+    /// Matches up to [`MAX_MATCH_COMPOSITE_NODE_SPECS`] composite node specs to composite
+    /// drivers in a single request, returning one [`MatchCompositeNodeSpecBatchResult`] per entry
+    /// in `specs`, in order. Individual entry errors (such as `ZX_ERR_NOT_FOUND`,
+    /// `ZX_ERR_INVALID_ARGS`, or `ZX_ERR_NOT_SUPPORTED` on ambiguous matches) are reported via
+    /// [`MatchCompositeNodeSpecBatchResult.status`].
+    ///
+    /// Returns `ZX_ERR_INVALID_ARGS` if `specs` exceeds [`MAX_MATCH_COMPOSITE_NODE_SPECS`] or
+    /// `ZX_ERR_OUT_OF_RANGE` if the encoded response exceeds the channel message size limit;
+    /// callers should split larger batches client-side.
+    strict MatchCompositeNodeSpecs(struct {
+        specs vector<MatchCompositeNodeSpecArgs>:MAX_MATCH_COMPOSITE_NODE_SPECS;
+    }) -> (struct {
+        results vector<MatchCompositeNodeSpecBatchResult>:MAX_MATCH_COMPOSITE_NODE_SPECS;
+    }) error zx.Status;
+
+    /// Match a pending node to a composite driver.
+    /// Since the driver-index doesn't store pending nodes, this only attempts
+    /// to match the pending node details against the registered composite drivers.
+    strict MatchPendingNode(struct {
+        dependencies vector<fuchsia.driver.framework.ParentSpec2>:MAX;
+    }) -> (MatchPendingNodeResult) error zx.Status;
+
+    /// Sets the DriverNotifier which is used for reverse communication.
+    strict SetNotifier(resource struct {
+        notifier client_end:DriverNotifier;
+    });
+};

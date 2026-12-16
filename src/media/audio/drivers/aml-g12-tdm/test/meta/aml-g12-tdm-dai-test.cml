@@ -1,0 +1,13 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//sdk/lib/inspect/client.shard.cml",
+        "//sdk/lib/sys/testing/elf_test_runner.shard.cml",
+        "//sdk/lib/syslog/use.shard.cml",
+    ],
+    program: {
+        binary: "bin/aml-g12-tdm-dai-test-bin",
+    },
+}

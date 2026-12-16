@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "zircon-assert-unittests",
+    srcs = ["zircon-assert-tests.cc"],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    deps = [
+        "//sdk/lib/zircon-assert",
+        "//src/lib/fxl/test:gtest_main",
+        # @com_google_googletest//:gtest bundles gmock; preserve the GN :gmock label.
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+    ],
+)
+
+fx_unittest_package(
+    name = "zircon-assert-tests",
+    unit_tests = [":zircon-assert-unittests"],
+)
+
+host_test(
+    name = "zircon-assert-unittests_host_test",
+    binary = ":zircon-assert-unittests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_bootfs_test(
+    name = "zircon-assert-bootfs-test",
+    binary = ":zircon-assert-unittests",
+    test_name = "zircon-assert-unittests",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

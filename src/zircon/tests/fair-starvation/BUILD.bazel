@@ -1,0 +1,139 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Manual tests of the kernel lockup detector's fair starvation check. They need
+# the kernel to be booted with
+#   kernel.lockup-detector.fair-starvation-threshold-ms=<nonzero>
+# and at least one of
+#   kernel.lockup-detector.fair-starvation-exception=true
+#   kernel.lockup-detector.fair-starvation-relief-ms=<nonzero>
+# so they are marked build_only and not run by default. To run them:
+#   fx test //src/zircon/tests/fair-starvation:kernel_fair_starvation_tests --output
+#
+# kernel_fair_starvation_test: FairThreadRuns passes with either option;
+# ExceptionIsRaisedAndResumed needs the exception and fails with relief alone.
+# It tells a new report from relief left by an earlier one by how soon the fair
+# thread runs (kTooSoon in the test, 100 ms), so use a threshold well above
+# that, such as 1000, and relief of no more than a few seconds.
+#
+# With the exception enabled, `fx test` also prints "fatal exception, thread N"
+# and a backtrace of the reported thread for each report. That comes from the
+# test framework, which watches the test's exceptions; the thread is resumed
+# and the tests carry on.
+fx_cc_test_binary(
+    name = "kernel_fair_starvation_test",
+    srcs = ["kernel_fair_starvation_test.cc"],
+    # Uses Fuchsia-only Zircon and FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fit",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "kernel_fair_starvation_test_packaged",
+    testonly = True,
+    binary = ":kernel_fair_starvation_test",
+    binary_name = "kernel_fair_starvation_test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "kernel_fair_starvation_test_manifest",
+    testonly = True,
+    component_name = "kernel_fair_starvation_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/kernel_fair_starvation_test.cml",
+)
+
+fx_test_component(
+    name = "kernel_fair_starvation_test_component",
+    compiled_manifest = ":kernel_fair_starvation_test_manifest",
+    test_type = "system",
+    deps = [":kernel_fair_starvation_test_packaged"],
+)
+
+# A manual reproduction of a deadline executor thread spinning on the
+# fuchsia-async run queue. See src/executor_run_queue_spin.rs.
+rustc_test(
+    name = "executor_run_queue_spin_test",
+    srcs = ["src/executor_run_queue_spin.rs"],
+    crate_root = "src/executor_run_queue_spin.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "executor_run_queue_spin_test_packaged",
+    testonly = True,
+    binary = ":executor_run_queue_spin_test",
+    binary_name = "executor_run_queue_spin_test",
+)
+
+fx_component_manifest(
+    name = "executor_run_queue_spin_test_manifest",
+    testonly = True,
+    component_name = "executor_run_queue_spin_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/executor_run_queue_spin_test.cml",
+)
+
+fx_test_component(
+    name = "executor_run_queue_spin_test_component",
+    compiled_manifest = ":executor_run_queue_spin_test_manifest",
+    test_type = "system",
+    deps = [":executor_run_queue_spin_test_packaged"],
+)
+
+fx_package(
+    name = "kernel_fair_starvation_tests_package",
+    package_name = "kernel_fair_starvation_tests",
+    test_components = [
+        ":executor_run_queue_spin_test_component",
+        ":kernel_fair_starvation_test_component",
+    ],
+)
+
+fx_test(
+    name = "kernel_fair_starvation_tests",
+    build_only = True,
+    package = ":kernel_fair_starvation_tests_package",
+)

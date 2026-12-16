@@ -1,0 +1,185 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/memory_monitor.core_shard.cml",
+        "meta/memory_monitor_with_memory_sampler.core_shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+cml_shard(
+    name = "meta/memory_monitor_base.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    shard = "meta/memory_monitor_base.shard.cml",
+)
+
+# Fuchsia-only target matching unguarded Zircon/FIDL headers and Fuchsia-only deps.
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "high_water.cc",
+        "imminent_oom_observer.cc",
+        "logger.cc",
+        "metrics.cc",
+        "monitor.cc",
+    ],
+    hdrs = [
+        "high_water.h",
+        "imminent_oom_observer.h",
+        "logger.h",
+        "metrics.h",
+        "monitor.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/trace-vthread",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/memory/legacy/monitor/tests:__pkg__"],
+    deps = [
+        ":memory_metrics_registry",
+        ":memory_monitor_config",
+        "//sdk/fidl/fuchsia.hardware.ram.metrics:fuchsia.hardware.ram.metrics_cpp",
+        "//sdk/fidl/fuchsia.memory.inspection:fuchsia.memory.inspection_cpp",
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_cpp",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/memory/legacy/metrics",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+metrics_registry(
+    name = "memory_metrics_registry",
+    generate_binarypb = False,
+    generate_cc = True,
+    namespace = "cobalt_registry",
+    # This must match the ID of our Cobalt project as specified in:
+    # third_party/cobalt_config/projects.yaml
+    project_id = 3509424520,
+)
+
+# Fuchsia-only target matching unguarded Zircon/FIDL headers and Fuchsia-only deps.
+fx_cc_binary(
+    name = "bin",
+    srcs = ["main.cc"],
+    gn_output_name = "memory_monitor",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":lib",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/scheduler/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl:fxl_cli",
+        "//src/memory/legacy/metrics",
+        "//zircon/system/ulib/trace-provider",
+    ],
+)
+
+# Fuchsia-only target matching unguarded Zircon/FIDL headers and Fuchsia-only deps.
+# Do not automatically instrument this program with Heapdump for now, because
+# Sampler needs to intercept the same hooks as Heapdump, and there is no way
+# to share them.
+# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "heapdump" ]
+fx_cc_binary(
+    name = "bin_with_memory_sampler",
+    srcs = ["main.cc"],
+    gn_output_name = "memory_monitor_with_memory_sampler",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":lib",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/scheduler/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl:fxl_cli",
+        "//src/memory/legacy/metrics",
+        "//src/memory/sampler/instrumentation",
+        "//zircon/system/ulib/trace-provider",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "memory_monitor",
+)
+
+fx_packaged_binary(
+    name = "bin_with_memory_sampler_packaged",
+    binary = ":bin_with_memory_sampler",
+    binary_name = "memory_monitor_with_memory_sampler",
+)
+
+fx_component_manifest(
+    name = "memory_monitor_manifest",
+    component_name = "memory_monitor",
+    includes = [":meta/memory_monitor_base.shard"],
+    manifest = "meta/memory_monitor.cml",
+)
+
+fx_component_manifest(
+    name = "memory_monitor_with_memory_sampler_manifest",
+    component_name = "memory_monitor",
+    includes = [":meta/memory_monitor_base.shard"],
+    manifest = "meta/memory_monitor_with_memory_sampler.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "memory_monitor_config",
+    cm_label = ":memory_monitor_manifest",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":memory_monitor_manifest",
+    visibility = [
+        "//src/ui/tests/integration_input_tests/starnix-input:__pkg__",
+        "//src/ui/tests/integration_input_tests/touch:__pkg__",
+    ],
+    deps = [":bin_packaged"],
+)
+
+fx_component(
+    name = "component_with_memory_sampler",
+    compiled_manifest = ":memory_monitor_with_memory_sampler_manifest",
+    deps = [":bin_with_memory_sampler_packaged"],
+)

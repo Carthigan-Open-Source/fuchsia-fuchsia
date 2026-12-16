@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_packaged_binary(
+    name = "bin_with_fake_time_packaged",
+    testonly = True,
+    binary = "//src/diagnostics/launcher:bin_with_fake_time",
+    binary_name = "launcher_with_fake_time",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "target",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/diagnostics/detect:meta/detect.common_shard.cml",
+        "//src/lib/fake-clock/lib:client.shard",
+    ],
+    manifest = "meta/target.cml",
+)
+
+fx_component(
+    name = "component",
+    testonly = True,
+    compiled_manifest = ":component_manifest",
+    deps = [":bin_with_fake_time_packaged"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "diagnostics_detect_integration_target",
+    testonly = True,
+    components = [":component"],
+)

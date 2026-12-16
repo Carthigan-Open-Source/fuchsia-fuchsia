@@ -1,0 +1,30 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "vim3-mcu",
+    program: {
+        compat: "driver/vim3-mcu.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.fan.Service" },
+    ],
+    use: [
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "mcu",
+            bind: { compat: "khadas,vim3-mcu" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.fan.Service",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,42 @@
+// Copyright 2018 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+@available(added=HEAD)
+library fuchsia.net.stack;
+
+using fuchsia.net;
+
+/// A path to a device node.
+alias DevicePath = string:255;
+
+type Error = strict enum {
+    INTERNAL = 1;
+    NOT_SUPPORTED = 2;
+    INVALID_ARGS = 3;
+    BAD_STATE = 4;
+    TIME_OUT = 5;
+    NOT_FOUND = 6;
+    ALREADY_EXISTS = 7;
+    IO = 8;
+};
+
+@discoverable
+closed protocol Stack {
+    /// Enables or disables the DHCP client on an interface.
+    /// TODO(https://fxbug.dev/42162065): Remove this once the DHCP client is moved
+    /// out of the netstack.
+    strict SetDhcpClientEnabled(resource struct {
+        id fuchsia.net.InterfaceId;
+        enable bool;
+    }) -> () error Error;
+};
+
+@discoverable
+closed protocol Log {
+    /// Dynamically set packet logging.
+    // TODO(https://fxbug.dev/42118625): replace with optional packet captures in Inspect
+    // output.
+    strict SetLogPackets(struct {
+        enabled bool;
+    }) -> ();
+};

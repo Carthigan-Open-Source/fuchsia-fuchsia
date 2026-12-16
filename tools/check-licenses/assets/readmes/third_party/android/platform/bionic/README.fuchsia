@@ -1,0 +1,25 @@
+Name: bionic
+URL: https://android.googlesource.com/platform/bionic
+Revision: ef05112f99bcdeb56941f3493cceb0abed0f9385
+Security Critical: yes
+
+License: Apache-2.0, BSD-2-Clause, BSD-2-Clause-NetBSD, BSD-3-Clause, BSD-4-Clause, BSD-4-Clause-UC, ISC, MIT
+License File: apex/NOTICE
+License File: benchmarks/NOTICE
+License File: build/NOTICE
+License File: docs/NOTICE
+License File: libc/NOTICE
+License File: libdl/NOTICE
+License File: libfdtrack/NOTICE
+License File: libm/NOTICE
+License File: libstdc++/NOTICE
+License File: linker/NOTICE
+License File: tests/NOTICE
+Non-License File: libc/MODULE_LICENSE_BSD
+Non-License File: libc/tools/generate_notice.py
+Non-License File: libdl/MODULE_LICENSE_APACHE2
+Non-License File: libm/MODULE_LICENSE_BSD_LIKE
+Non-License File: libstdc++/MODULE_LICENSE_BSD
+Non-License File: linker/MODULE_LICENSE_BSD
+Non-License File: tools/NOTICE
+Non-License File: tools/update_notice.sh

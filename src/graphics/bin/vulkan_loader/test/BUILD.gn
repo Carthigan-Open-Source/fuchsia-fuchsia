@@ -1,0 +1,14 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# //src/graphics/tests/vkext:vkext-unprotected-lavapipe-package still
+# includes this package as a GN subpackage.
+# LINT.IfChange
+bazel_fuchsia_package("vulkan_loader_test_lib_provider") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}
+# LINT.ThenChange(BUILD.bazel)

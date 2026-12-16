@@ -1,0 +1,201 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! FFX plugin for the info of repository inside product bundle.
+
+use anyhow::Result;
+use camino::Utf8PathBuf;
+use ffx_writer::{MachineWriter, ToolIO as _};
+use fho::{FfxMain, FfxTool, bug, user_error};
+use product_bundle::ProductBundle;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use utf8_path as _;
+
+mod args;
+pub use args::GetRepositoryCommand;
+
+/// `ffx product show` sub-command.
+#[derive(FfxTool)]
+pub struct ProductGetRepoTool {
+    #[command]
+    pub cmd: GetRepositoryCommand,
+}
+
+/// This plugin will get the info of repository inside product bundle.
+impl FfxMain for ProductGetRepoTool {
+    type Writer = MachineWriter<Vec<RepositoryInfo>>;
+
+    type Error = ::fho::Error;
+
+    async fn main(self, mut writer: Self::Writer) -> fho::Result<()> {
+        let product_bundle = ProductBundle::try_load_from(&self.cmd.product_bundle)
+            .map_err(|e| user_error!("Failed to load product bundle: {e}"))?;
+        let info = extract_repository_info(product_bundle, self.cmd).map_err(|e| bug!(e))?;
+        if writer.is_machine() {
+            writer.machine(&info)?;
+        } else {
+            writeln!(writer, "{:#?}", info).map_err(|e| bug!(e))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RepositoryInfo {
+    name: String,
+    target_json: Utf8PathBuf,
+    blobs_dir: Utf8PathBuf,
+    #[serde(with = "delivery_blob::serde_u32")]
+    delivery_blob_type: delivery_blob::DeliveryBlobType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery_blobs_size: Option<u64>,
+}
+
+fn extract_repository_info(
+    product_bundle: ProductBundle,
+    cmd: GetRepositoryCommand,
+) -> Result<Vec<RepositoryInfo>> {
+    let product_bundle = match product_bundle {
+        ProductBundle::V2(pb) => pb,
+    };
+    let mut repository_infos = Vec::new();
+    for repository in &product_bundle.repositories {
+        let target_json = repository.metadata_path.join("targets.json");
+        let blobs_dir = repository.blobs_path.clone();
+        repository_infos.push(RepositoryInfo {
+            name: repository.name.clone(),
+            target_json: product_bundle::relativize_bundle_path(&cmd.product_bundle, &target_json)?,
+            blobs_dir: product_bundle::relativize_bundle_path(&cmd.product_bundle, &blobs_dir)?,
+            delivery_blob_type: repository.delivery_blob_type,
+            delivery_blobs_size: repository.delivery_blobs_size,
+        })
+    }
+    Ok(repository_infos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use assembly_partitions_config::PartitionsConfig;
+    use camino::Utf8Path;
+    use delivery_blob::DeliveryBlobType;
+    use product_bundle::{ProductBundleV2, Repository};
+    use test_case::test_case;
+
+    #[test_case(DeliveryBlobType::Type1, 1, None)]
+    #[test_case(DeliveryBlobType::Type1, 1, Some(0))]
+    #[test_case(DeliveryBlobType::Type2, 2, Some(12345))]
+    fn test_get_repository(
+        delivery_blob_type: DeliveryBlobType,
+        expected_json_type: u32,
+        delivery_blobs_size: Option<u64>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let product_bundle_dir = dir.join("product_bundle");
+        let blobs_dir = product_bundle_dir.join("blobs");
+
+        let fuchsia_metadata_dir = product_bundle_dir.join("repository");
+
+        let pb = ProductBundle::V2(ProductBundleV2 {
+            product_name: "test".into(),
+            product_version: "test-product-version".into(),
+            partitions: PartitionsConfig::default(),
+            sdk_version: "test-sdk-version".into(),
+            system_a: None,
+            system_b: None,
+            system_r: None,
+            platform_tools_a: vec![],
+            platform_tools_b: vec![],
+            platform_tools_r: vec![],
+            repositories: vec![Repository {
+                name: "fuchsia.com".into(),
+                metadata_path: fuchsia_metadata_dir.clone(),
+                blobs_path: blobs_dir.clone(),
+                delivery_blob_type,
+                root_private_key_path: None,
+                targets_private_key_path: None,
+                snapshot_private_key_path: None,
+                timestamp_private_key_path: None,
+                ota_manifest_signature_path: None,
+                ota_manifest_path: None,
+                delivery_blobs_size,
+            }],
+            update_package_hash: None,
+            virtual_devices_path: None,
+            release_info: None,
+        });
+
+        let cmd = GetRepositoryCommand { product_bundle: product_bundle_dir };
+        let info = extract_repository_info(pb.clone(), cmd).unwrap();
+        let expected_info = vec![RepositoryInfo {
+            name: String::from("fuchsia.com"),
+            target_json: Utf8PathBuf::from("repository/targets.json"),
+            blobs_dir: Utf8PathBuf::from("blobs"),
+            delivery_blob_type,
+            delivery_blobs_size,
+        }];
+        assert_eq!(expected_info, info);
+
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json[0]["delivery_blob_type"], serde_json::json!(expected_json_type));
+        assert_eq!(
+            json[0].get("delivery_blobs_size"),
+            delivery_blobs_size.map(|size| serde_json::json!(size)).as_ref()
+        );
+        let roundtrip: Vec<RepositoryInfo> = serde_json::from_value(json).unwrap();
+        assert_eq!(expected_info, roundtrip);
+    }
+
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
+    fn test_get_repository_gcs_dir_and_zip(delivery_blob_type: DeliveryBlobType) {
+        let make_pb = |meta: &str, blobs: &str| {
+            ProductBundle::V2(ProductBundleV2 {
+                product_name: "test".into(),
+                product_version: "1".into(),
+                partitions: PartitionsConfig::default(),
+                sdk_version: "1".into(),
+                system_a: None,
+                system_b: None,
+                system_r: None,
+                platform_tools_a: vec![],
+                platform_tools_b: vec![],
+                platform_tools_r: vec![],
+                repositories: vec![Repository {
+                    name: "fuchsia.com".into(),
+                    metadata_path: Utf8PathBuf::from(meta),
+                    blobs_path: Utf8PathBuf::from(blobs),
+                    delivery_blob_type,
+                    root_private_key_path: None,
+                    targets_private_key_path: None,
+                    snapshot_private_key_path: None,
+                    timestamp_private_key_path: None,
+                    ota_manifest_signature_path: None,
+                    ota_manifest_path: None,
+                    delivery_blobs_size: Some(4096),
+                }],
+                update_package_hash: None,
+                virtual_devices_path: None,
+                release_info: None,
+            })
+        };
+        let expected = vec![RepositoryInfo {
+            name: "fuchsia.com".into(),
+            target_json: Utf8PathBuf::from("repository/targets.json"),
+            blobs_dir: Utf8PathBuf::from("blobs"),
+            delivery_blob_type,
+            delivery_blobs_size: Some(4096),
+        }];
+        let gcs_pb = make_pb("gs://my-bucket/pb/repository", "gs://my-bucket/pb/blobs");
+        for pb_arg in ["gs://my-bucket/pb", "gs://my-bucket/pb/product_bundle.json"] {
+            let cmd = GetRepositoryCommand { product_bundle: Utf8PathBuf::from(pb_arg) };
+            assert_eq!(expected, extract_repository_info(gcs_pb.clone(), cmd).unwrap());
+        }
+        let cmd = GetRepositoryCommand { product_bundle: Utf8PathBuf::from("gs://b/pb.zip") };
+        assert_eq!(expected, extract_repository_info(make_pb("repository", "blobs"), cmd).unwrap());
+    }
+}

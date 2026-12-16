@@ -1,0 +1,129 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:expect_includes.bzl",
+    "expect_includes",
+)
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+expect_includes(
+    name = "client_includes",
+    includes = ["meta/client.shard.cml"],
+)
+
+# TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+# rather than builders.
+fx_cc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["platform.cc"],
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    gn_output_name = "platform_driver_test_realm",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "platform_driver_test_realm_packaged_bin",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "platform_driver_test_realm",
+)
+
+fx_component_manifest(
+    name = "platform_component_manifest",
+    testonly = True,
+    component_name = "platform_driver_test_realm",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/platform_driver_test_realm.cml",
+)
+
+fx_component(
+    name = "platform_component",
+    testonly = True,
+    compiled_manifest = ":platform_component_manifest",
+    deps = [":platform_driver_test_realm_packaged_bin"],
+)
+
+# GN defines group("platform") above the bazel2gn sentinel bundling
+# `:client_includes` with `:platform_component`, `//sdk/lib/driver_test_realm:static`,
+# and `//src/devices/bus/drivers/platform`. In Bazel, packages embed those
+# components explicitly via `driver_test_realm_deps.bzl`, so this alias forwards
+# `:client_includes`.
+# @bazel2gn:skip
+alias(
+    name = "platform",
+    testonly = True,
+    actual = ":client_includes",
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether test should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    aspect_hints = [
+        ":platform",
+        "//sdk/lib/driver_test_realm:client_includes",
+    ],
+    gn_output_name = "platform_driver_test_realm_test",
+    # Uses Fuchsia-only device-watcher and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/device-watcher/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_unittest_component(
+    name = "platform_driver_test_realm_test_component",
+    binary = ":test",
+    component_name = "platform_driver_test_realm_test",
+)
+
+# Needs reviewer attention (bazel2gn skip): uses DriverTestRealm component/resource lists.
+# @bazel2gn:skip
+fx_package(
+    name = "platform_driver_test_realm_test.package",
+    package_name = "platform_driver_test_realm_test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        ":platform_component",
+        "//src/devices/bus/drivers/platform",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":platform_driver_test_realm_test_component"],
+)
+
+fx_test(
+    name = "platform_driver_test_realm_test",
+    package = ":platform_driver_test_realm_test.package",
+)

@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "vkpriority_bin",
+    testonly = True,
+    srcs = [
+        "main.cc",
+        "priority.comp.h",
+        "vkglobalpriority.cc",
+        "vkpriority.cc",
+    ],
+    gn_output_name = "vkpriority",
+    deps = [
+        "//src/lib/fxl/test:test_settings",
+        "//src/lib/vulkan",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "vkpriority_bin_packaged",
+    testonly = True,
+    binary = ":vkpriority_bin",
+    binary_name = "vkpriority",
+)
+
+fx_component_manifest(
+    name = "vkpriority_manifest",
+    testonly = True,
+    component_name = "vkpriority_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/vkpriority.cml",
+)
+
+fx_test_component(
+    name = "vkpriority_cmp",
+    compiled_manifest = ":vkpriority_manifest",
+    test_type = "vulkan",
+    deps = [
+        ":vkpriority_bin_packaged",
+        "//src/lib/vulkan/validation_layers",
+    ],
+)
+
+fx_package(
+    name = "vkpriority_test",
+    test_components = [":vkpriority_cmp"],
+)
+
+# Test could flake due to bad luck, so only enable for manual runs.
+fx_test(
+    name = "vkpriority-pkg",
+    build_only = True,
+    package = ":vkpriority_test",
+)

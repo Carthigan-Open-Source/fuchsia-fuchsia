@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "libbase",
+    srcs = [
+        "override/properties.cc",
+        # TODO(https://fxbug.dev/560343570): third_party/android/platform/system/libbase
+        # has no BUILD.bazel, so Bazel uses filegroups in
+        # //third_party/android/platform/system while GN uses file paths.
+        "//third_party/android/platform/system:android_libbase_abi_compatibility_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/abi_compatibility.cpp
+        "//third_party/android/platform/system:android_libbase_file_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/file.cpp
+        "//third_party/android/platform/system:android_libbase_hex_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/hex.cpp
+        "//third_party/android/platform/system:android_libbase_logging_srcs",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/logging.cpp
+        "//third_party/android/platform/system:android_libbase_stringprintf_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/stringprintf.cpp
+        "//third_party/android/platform/system:android_libbase_strings_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/strings.cpp
+    ] + select({
+        "@platforms//os:fuchsia": ["override/threads.cc"],
+        "//conditions:default": [
+            "//third_party/android/platform/system:android_libbase_threads_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/threads.cpp
+        ],
+    }),
+    build_flags = ["//src/lib/android:android_config"],
+    # logging_splitters.h declares a C++ VLA; GN receives
+    # //build/config:Wno-vla-cxx-extension via libbase_config in public_configs.
+    # @bazel2gn:skip
+    copts = ["-Wno-vla-cxx-extension"],
+    implementation_deps = [
+        "//src/lib/android/logging",
+    ] + select({
+        "@platforms//os:fuchsia": ["//zircon/system/ulib/zx"],
+        "//conditions:default": [],
+    }),
+    public_configs = [":libbase_config"],
+    visibility = [
+        "//src/lib/android:__subpackages__",
+        "//src/microfuchsia:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        # Android libbase headers are provided to GN consumers via
+        # `libbase_config` in `public_configs`.
+        # @bazel2gn:skip
+        "//third_party/android/platform/system:android_libbase_headers",
+        "//third_party/fmtlib",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/lib/android/bionic_compat"],
+        "//conditions:default": [],
+    }),
+    # Link all objects, like a GN source_set. bazel2gn also generates a
+    # GN source_set (instead of a static_library) for this attribute.
+    alwayslink = True,
+)

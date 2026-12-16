@@ -1,0 +1,34 @@
+coverage==7.15.4 # github.com/coveragepy/coveragepy
+mypy==2.4.0 # github.com/python/mypy
+pylint==4.0.6 # github.com/pylint-dev/pylint
+autoflake==2.3.3 # github.com/PyCQA/autoflake
+pyusb==1.3.1 # github.com/pyusb/pyusb
+pyserial==3.5 # github.com/pyserial/pyserial
+pydantic==2.13.5 # github.com/pydantic/pydantic
+isort==8.0.1 # github.com/PyCQA/isort
+
+# Transitive dependencies
+astroid # github.com/pylint-dev/astroid
+dill # github.com/uqfoundation/dill
+mccabe # github.com/PyCQA/mccabe
+mypy_extensions # github.com/python/mypy_extensions
+platformdirs==4.1.0 # github.com/platformdirs/platformdirs
+pyflakes # github.com/PyCQA/pyflakes
+tomlkit # github.com/sdispater/tomlkit
+typing_extensions # github.com/python/typing_extensions
+annotated_types==0.8.0 # github.com/annotated-types/annotated-types
+typing_inspection # github.com/pydantic/typing-inspection
+# pydantic_core is vendored in as a prebuilt wheel due to its binary module extension. See
+# //build/prebuilt/third_party/pydantic-core/BUILD.gn for how this is extracted and integrated into
+# the build and see //manifests/prebuilts for downloading the CIPD package.
+pydantic_core # Ignore
+# pathspec is vendored in as a prebuilt wheel via CIPD because its upstream git repository is not
+# mirrored on fuchsia.googlesource.com. See //build/prebuilt/third_party/pathspec-py3/BUILD.gn and
+# //manifests/prebuilts.
+pathspec==1.0.4 # Ignore
+# librt C extensions are compiled from //third_party/pylibs/mypy/src/mypyc/lib-rt via
+# //third_party/pylibs/mypy:librt.
+librt # Ignore
+# ast_serialize is only imported when Mypy's native parser is enabled; //pyproject.toml sets
+# `native_parser = false` to use the stdlib `ast` parser instead.
+ast_serialize # Ignore

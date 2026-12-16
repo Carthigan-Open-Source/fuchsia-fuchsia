@@ -1,0 +1,96 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/lowpan_ot_driver",
+    },
+    capabilities: [
+        { protocol: "fuchsia.lowpan.bootstrap.Thread" },
+    ],
+    use: [
+        {
+            protocol: [
+                "fuchsia.buildinfo.Provider",
+                "fuchsia.factory.lowpan.FactoryRegister",
+                "fuchsia.feedback.CrashReporter",
+                "fuchsia.hwinfo.Product",
+                "fuchsia.location.namedplace.RegulatoryRegionWatcher",
+                "fuchsia.lowpan.driver.Register",
+                "fuchsia.lowpan.experimental.DeviceRouteConnector",
+                "fuchsia.lowpan.experimental.DeviceRouteExtraConnector",
+                "fuchsia.net.dhcpv6.PrefixProvider",
+                "fuchsia.net.interfaces.admin.Installer",
+                "fuchsia.net.interfaces.State",
+                "fuchsia.net.masquerade.Factory",
+                "fuchsia.net.mdns.HostNameResolver",
+                "fuchsia.net.mdns.HostNameSubscriber",
+                "fuchsia.net.mdns.ProxyHostPublisher",
+                "fuchsia.net.mdns.Publisher",
+                "fuchsia.net.mdns.Resolver",
+                "fuchsia.net.mdns.ServiceInstancePublisher",
+                "fuchsia.net.mdns.ServiceSubscriber2",
+                "fuchsia.net.multicast.admin.Ipv6RoutingTableController",
+                "fuchsia.net.name.DnsServerWatcher",
+                "fuchsia.net.name.Lookup",
+                "fuchsia.net.routes.admin.RouteTableV4",
+                "fuchsia.net.routes.admin.RouteTableV6",
+                "fuchsia.net.tun.Control",
+                "fuchsia.posix.socket.Provider",
+                "fuchsia.posix.socket.raw.Provider",
+            ],
+        },
+        {
+            directory: "config-data",
+            rights: [ "r*" ],
+            path: "/config/data",
+        },
+        {
+            storage: "data",
+            path: "/data",
+        },
+        { service: "fuchsia.lowpan.spinel.Service" },
+
+        // Controls whether OpenThread's periodic channel monitor runs. Defaults
+        // to enabled in production; tests can route `false` to prevent
+        // off-channel energy scans.
+        {
+            config: "fuchsia.lowpan.driver.ChannelMonitor",
+            key: "channel_monitor",
+            type: "bool",
+            availability: "optional",
+            default: true,
+        },
+
+        // MLE link mode, in `ot-ctl mode` notation: any of `r`
+        // (rx-on-when-idle), `d` (Full Thread Device) and `n` (full Network
+        // Data), or `-` for none. Applied each time OpenThread starts,
+        // including after `ot-ctl reset` and `ot-ctl factoryreset`, overriding
+        // any mode OpenThread persisted. Defaults to a router-capable FTD in
+        // production; tests can route `rn` for end devices. The driver fails
+        // to start on an invalid value.
+        {
+            config: "fuchsia.lowpan.driver.LinkMode",
+            key: "link_mode",
+            type: "string",
+            max_size: 3,
+            availability: "optional",
+            default: "rdn",
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.component.Binder",
+            from: "framework",
+        },
+        {
+            protocol: "fuchsia.lowpan.bootstrap.Thread",
+            from: "self",
+        },
+    ],
+}

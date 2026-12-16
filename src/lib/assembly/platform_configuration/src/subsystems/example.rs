@@ -1,0 +1,36 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// [START example_patches]
+use crate::subsystems::prelude::*;
+use assembly_config_capabilities::{Config, ConfigValueType};
+use assembly_config_schema::platform_settings::example_config::ExampleConfig;
+
+pub(crate) struct ExampleSubsystemConfig;
+impl DefineSubsystemConfiguration<ExampleConfig> for ExampleSubsystemConfig {
+    fn define_configuration(
+        context: &ConfigurationContext<'_>,
+        example_config: &ExampleConfig,
+        builder: &mut dyn ConfigurationBuilder,
+    ) -> anyhow::Result<()> {
+        // If the build-type is eng, enabled "foo" for the example component.
+        builder.set_config_capability(
+            "fuchsia.example.EnableFoo",
+            Config::new(ConfigValueType::Bool, matches!(context.build_type, BuildType::Eng).into()),
+        )?;
+
+        if example_config.include_example_aib {
+            builder.platform_bundle("example_assembly_bundle")?;
+
+            // Set structured config capability for a component in the example AIB
+            builder.set_config_capability(
+                "fuchsia.example.AssertedByScrutinyTest",
+                Config::new(ConfigValueType::String { max_size: 30 }, "check this string!".into()),
+            )?;
+        }
+
+        Ok(())
+    }
+}
+// [END example_patches]

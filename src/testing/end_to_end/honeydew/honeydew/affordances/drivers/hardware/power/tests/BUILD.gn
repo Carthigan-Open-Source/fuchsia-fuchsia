@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/python/python_host_test.gni")
+
+assert(is_host, "Python only supported in host toolchains.")
+
+# TODO(https://fxbug.dev/570694755): Remove this hand-written GN copy once
+# bazel2gn supports host_py_test() or
+# //src/testing/end_to_end/honeydew:unit_tests stops depending on it.
+# LINT.IfChange(unit_tests)
+python_host_test("unit_tests") {
+  main_source = "unit_tests.py"
+  libraries = [
+    "//src/testing/end_to_end/honeydew",
+    "//third_party/mobly",
+  ]
+  main_callable = "unittest.main"
+  extra_args = [ "-v" ]
+}
+# LINT.ThenChange(BUILD.bazel:unit_tests)

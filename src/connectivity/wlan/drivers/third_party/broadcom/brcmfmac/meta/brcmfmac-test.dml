@@ -1,0 +1,41 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "brcmfmac",
+    composite_name: "brcmfmac_sdio",
+    program: {
+        colocate: "true",
+        compat: "driver/brcmfmac-test.so",
+    },
+    use: [
+        {
+            name: "sdio-function-1",
+            service: "fuchsia.hardware.sdio.Service",
+            primary: true,
+        },
+        { service: "fuchsia.hardware.pci.Service" },
+        {
+            name: "sdio-function-2",
+            service: "fuchsia.hardware.sdio.Service",
+        },
+        {
+            name: "gpio-oob",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "pdev",
+            bind: { compat: "broadcom,bcm4359" },
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+}

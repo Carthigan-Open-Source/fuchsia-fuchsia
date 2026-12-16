@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_file(
+    name = "license_text",
+    applicable_licenses = [],
+    path = "//prebuilt/connectivity/wlan/firmware/intel/iwlwifi/LICENCE.iwlwifi_firmware",
+)
+
+license(
+    name = "license",
+    package_name = "iwlwifi firmware",
+    license_text = ":license_text",
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/firmwares:__pkg__",
+        # Needed by the symbolic macro behind fuchsia_package_resource.
+        "@fuchsia_rules_common//packages:__pkg__",
+    ],
+)
+
+cipd_prebuilt_file(
+    name = "iwlwifi-7265D-29",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/connectivity/wlan/firmware/intel/iwlwifi/iwlwifi-7265D-29.ucode",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/firmwares:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "iwlwifi-8265-31",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/connectivity/wlan/firmware/intel/iwlwifi/iwlwifi-8265-31.ucode",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/firmwares:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "iwlwifi-9260-th-b0-jf-b0-43",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/connectivity/wlan/firmware/intel/iwlwifi/iwlwifi-9260-th-b0-jf-b0-43.ucode",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/firmwares:__pkg__"],
+)
+
+cipd_prebuilt_file(
+    name = "iwlwifi-QuZ-a0-hr-b0-71",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/connectivity/wlan/firmware/intel/iwlwifi/iwlwifi-QuZ-a0-hr-b0-71.ucode",
+    visibility = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/firmwares:__pkg__"],
+)

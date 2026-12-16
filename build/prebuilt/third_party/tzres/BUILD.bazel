@@ -1,0 +1,30 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+_VISIBILITY = [
+    "//build/bazel/rules/icu:__pkg__",
+    "//bundles/assembly:__pkg__",
+]
+
+cipd_prebuilt_file(
+    name = "meta_zones",
+    path = "//prebuilt/third_party/tzres/metaZones.res",
+    visibility = _VISIBILITY,
+)
+
+cipd_prebuilt_file(
+    name = "timezone_types",
+    path = "//prebuilt/third_party/tzres/timezoneTypes.res",
+    visibility = _VISIBILITY,
+)
+
+cipd_prebuilt_file(
+    name = "zoneinfo64",
+    path = "//prebuilt/third_party/tzres/zoneinfo64.res",
+    visibility = _VISIBILITY,
+)

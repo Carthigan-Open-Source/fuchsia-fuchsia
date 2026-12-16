@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "blobfs_creator",
+    srcs = ["blobfs_creator.cc"],
+    hdrs = ["blobfs_creator.h"],
+    implementation_deps = [
+        "//zircon/system/ulib/bitmap",
+    ],
+    visibility = ["//src/storage/blobfs/tools:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/lib/chunked-compression",
+        "//src/lib/digest",
+        "//src/storage/blobfs",
+        "//src/storage/lib/host",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "blobfs",
+    srcs = ["main.cc"],
+    # https://fxbug.dev/42056285: Optimizing for speed saves a considerable amount of
+    # time when constructing blobfs images with a large number of blobs.
+    build_flags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": [
+            "//build/config:optimize_speed",
+            "//build/config/lto:lto-if-compatible",
+        ],
+    }),
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["//build/config:default_optimize"],
+    }),
+    exclude_toolchain_tags = [
+        # TODO(https://fxbug.dev/42130760): blobfs performs poorly when built with asan
+        "asan",
+        # TODO(https://fxbug.dev/42137263): blobfs performs poorly when built with profile
+        "profile",
+        # TODO(https://fxbug.dev/42137263): blobfs performs poorly when built with coverage
+        "coverage",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":blobfs_creator",
+        "//src/storage/blobfs",
+        "//zircon/system/ulib/fbl",
+    ],
+)

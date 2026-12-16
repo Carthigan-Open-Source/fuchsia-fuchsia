@@ -1,0 +1,38 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# dma-buffer library that should eventually go into SDK
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "dma-buffer",
+    srcs = [
+        "dma-buffer.cc",
+    ],
+    hdrs = [
+        "include/lib/dma-buffer/buffer.h",
+        "include/lib/dma-buffer/phys-iter.h",
+    ],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    includes = [
+        "include",
+    ],
+    public_configs = [":include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/fbl_deprecated",
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)

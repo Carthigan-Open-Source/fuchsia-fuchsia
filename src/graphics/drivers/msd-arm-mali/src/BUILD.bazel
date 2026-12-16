@@ -1,0 +1,127 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "driver_entry_dfv2.cc",
+        "driver_test_gtest.cc",
+    ],
+    visibility = ["//src/graphics/drivers/msd-arm-mali:__pkg__"],
+)
+
+fx_cc_library(
+    name = "src",
+    srcs = [
+        "address_manager.cc",
+        "address_space.cc",
+        "fuchsia_power_manager.cc",
+        "gpu_mapping.cc",
+        "job_scheduler.cc",
+        "msd_arm_atom.cc",
+        "msd_arm_buffer.cc",
+        "msd_arm_connection.cc",
+        "msd_arm_device.cc",
+        "msd_arm_driver.cc",
+        "msd_arm_perf_count_pool.cc",
+        "performance_counters.cc",
+        "power_manager.cc",
+        "region.cc",
+        "string_printf.cc",
+    ],
+    hdrs = [
+        "address_manager.h",
+        "address_space.h",
+        "config.h",
+        "device_request.h",
+        "fuchsia_power_manager.h",
+        "gpu_features.h",
+        "gpu_mapping.h",
+        "job_scheduler.h",
+        "mali_register_io.h",
+        "msd_arm_atom.h",
+        "msd_arm_buffer.h",
+        "msd_arm_connection.h",
+        "msd_arm_context.h",
+        "msd_arm_device.h",
+        "msd_arm_driver.h",
+        "msd_arm_perf_count_pool.h",
+        "msd_arm_semaphore.h",
+        "parent_device.h",
+        "performance_counters.h",
+        "performance_counters_manager.h",
+        "power_manager.h",
+        "region.h",
+        "registers.h",
+        "string_printf.h",
+        "timeout_source.h",
+        "types.h",
+    ],
+    # Don't depend on shared libraries besides libzircon.so, libc.c, and
+    # libdriver.so.
+    implementation_deps = [
+        "//sdk/lib/driver/power/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/graphics/magma/lib/magma/platform:logger",
+        "//src/graphics/magma/lib/magma/platform:port",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/platform/zircon:interrupt",
+        "//src/graphics/magma/lib/magma/platform/zircon:mmio",
+        "//src/lib/debug:backtrace-request",
+    ],
+    visibility = ["//src/graphics/drivers/msd-arm-mali:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpu.mali:fuchsia.hardware.gpu.mali_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/fit",
+        "//src/graphics/drivers/msd-arm-mali/include",
+        "//src/graphics/magma:msd",
+        "//src/graphics/magma/lib/magma/platform:bus_mapper",
+        "//src/graphics/magma/lib/magma/platform:device_header",
+        "//src/graphics/magma/lib/magma/platform:event",
+        "//src/graphics/magma/lib/magma/platform:interrupt_header",
+        "//src/graphics/magma/lib/magma/platform:mmio_header",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma/util:thread",
+        "//src/graphics/magma/lib/magma_service/util:allocator",
+        "//src/graphics/magma/lib/magma_service/util:registers",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "parent_device_dfv2",
+    srcs = ["parent_device_dfv2.cc"],
+    hdrs = ["parent_device_dfv2.h"],
+    implementation_deps = [
+        "//sdk/lib/driver/power/cpp",
+        "//src/graphics/magma/lib/magma/platform:thread",
+        "//src/graphics/magma/lib/magma/platform/zircon:interrupt",
+        "//src/graphics/magma/lib/magma/platform/zircon:mmio",
+    ],
+    visibility = ["//src/graphics/drivers/msd-arm-mali:__subpackages__"],
+    deps = [
+        ":src",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/scheduler/cpp",
+        "//src/graphics/magma/lib/magma/platform:interrupt_header",
+        "//src/graphics/magma/lib/magma/platform:mmio_header",
+        "//src/graphics/magma/lib/magma/platform/zircon:device_dfv2",
+    ],
+    alwayslink = True,
+)

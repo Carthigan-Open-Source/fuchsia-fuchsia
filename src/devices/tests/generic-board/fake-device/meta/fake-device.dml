@@ -1,0 +1,30 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake-device",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        colocate: "true",
+    },
+    capabilities: [
+        { devfs_class: "test" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "fake,device" },
+        },
+        {
+            name: "my-clock",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "interrupt-controller-0",
+            service: "fuchsia.interrupt.Init",
+            availability: "optional",
+        },
+    ],
+}

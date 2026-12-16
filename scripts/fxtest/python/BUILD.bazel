@@ -1,0 +1,132 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files", "host_test_data_map")
+load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+_BINARY_SOURCES = [
+    "args.py",
+    "bazel_tests.py",
+    "config.py",
+    "console.py",
+    "debugger.py",
+    "environment.py",
+    "event.py",
+    "execution.py",
+    "find_affected.py",
+    "gce.py",
+    "host_runner.py",
+    "log.py",
+    "package_repository.py",
+    "selection.py",
+    "selection_action.py",
+    "selection_types.py",
+    "summary.py",
+    "test_list_file.py",
+    "tests_json_file.py",
+]
+
+_BINARY_DEPS = [
+    "//build/python/modules/bazel_labels",
+    "//scripts/debug/zxdb_cli/daemon_manager",
+    "//scripts/fxtest/python/dataparse",
+    "//scripts/lib/agents",
+    "//scripts/lib/async_utils",
+    "//scripts/lib/fx_cmd",
+    "//scripts/lib/package_server",
+    "//scripts/lib/statusinfo",
+    "//scripts/lib/termout",
+    "//third_party/colorama",
+    "//third_party/jellyfish",
+    "//third_party/python_portpicker:portpicker",
+]
+
+# Main executable target.
+py_zipapp_binary(
+    name = "fxtest-rewrite",
+    srcs = _BINARY_SOURCES,
+    main = "main.py",
+    output_name = "fxtest_rewrite.pyz",
+    # Unbuffer so output can be piped to other programs nicely.
+    unbuffered_output = True,
+    deps = _BINARY_DEPS,
+)
+
+host_test_data_files(
+    name = "test_data",
+    testonly = True,
+    srcs = [
+        "tests/test_data/build_output/all_package_manifests.list",
+        "tests/test_data/build_output/bazel_test_packages.list",
+        "tests/test_data/build_output/disabled_tests.json",
+        "tests/test_data/build_output/package-repositories.json",
+        "tests/test_data/build_output/package-targets.json",
+        "tests/test_data/build_output/test-list.json",
+        "tests/test_data/build_output/tests.json",
+    ],
+    dest_dir = "main_test_bin.runfiles/_main/scripts/fxtest/python/tests/test_data/build_output",
+)
+
+# Stage dldist at the runfiles paths expected relative to __file__ by main_test
+# (tests/bin/dldist) and selection.py (../bin/dldist), and selection_test.
+host_test_data_map(
+    name = "main_test_dldist",
+    testonly = True,
+    files_map = {
+        "main_test_bin.runfiles/_main/scripts/fxtest/bin/dldist": "//scripts/fxtest/scripts:dldist",
+        "main_test_bin.runfiles/_main/scripts/fxtest/python/tests/bin/dldist": "//scripts/fxtest/scripts:dldist",
+    },
+)
+
+host_test_data_map(
+    name = "selection_test_dldist",
+    testonly = True,
+    files_map = {
+        "selection_test_bin.runfiles/_main/scripts/fxtest/python/bin/dldist": "//scripts/fxtest/scripts:dldist",
+    },
+)
+
+[
+    host_py_test(
+        name = "{}_test".format(test_name),
+        srcs = _BINARY_SOURCES + [
+            "main.py",
+            "tests/{}_test.py".format(test_name),
+        ],
+        imports = ["."],
+        main = "tests/{}_test.py".format(test_name),
+        test_args = ["-v"],
+        test_data = (
+            [
+                ":main_test_dldist",
+                ":test_data",
+            ] if test_name == "main" else ([":selection_test_dldist"] if test_name == "selection" else [])
+        ),
+        deps = _BINARY_DEPS + ["//third_party/parameterized"],
+    )
+    for test_name in [
+        "args",
+        "bazel_tests",
+        "config",
+        "console",
+        "debugger",
+        "environment",
+        "event",
+        "execution",
+        "find_affected",
+        "gce",
+        "host_runner",
+        "log",
+        "main",
+        "package_repository",
+        "selection",
+        "selection_action",
+        "summary",
+        "test_list_file",
+        "tests_json_file",
+    ]
+]

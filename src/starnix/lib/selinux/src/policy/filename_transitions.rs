@@ -1,0 +1,488 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use std::hash::BuildHasher;
+
+use hashbrown::HashTable;
+use rapidhash::fast::GlobalState;
+use selinux_policy_derive::{Parse, Serialize, Validate};
+
+use super::bitmap::IdSet;
+use super::error::{ParseError, SerializeError, ValidateError};
+use super::metadata::PolicyVersion;
+use super::parser::{Array, ByteArray, PolicyCursor, PolicyWriter};
+use super::traits::{Parse, Serialize, Validate};
+use super::{ClassId, Policy, TypeId, U24Index};
+
+/// Output type mapping for a set of source types in a filename transition (policy version >= 33).
+#[derive(Clone, Debug, PartialEq, Eq, Parse, Serialize)]
+struct FilenameTransitionItem {
+    source_types: IdSet<TypeId>,
+    out_type: TypeId,
+}
+
+impl Validate for FilenameTransitionItem {
+    fn validate(&self, policy: &Policy) -> Result<(), ValidateError> {
+        self.source_types.validate(policy)?;
+        policy.types().validate_concrete_type(self.out_type)
+    }
+}
+
+/// Filename transition rule grouping items by target type, target class, and filename (policy version >= 33).
+#[derive(Clone, Debug, PartialEq, Eq, Parse, Serialize, Validate)]
+struct FilenameTransition {
+    filename: ByteArray,
+    transition_type: TypeId,
+    transition_class: ClassId,
+    items: Array<FilenameTransitionItem>,
+}
+
+/// Deprecated filename transition rule with one output type per entry (policy version <= 32).
+#[derive(Debug, PartialEq, Eq, Parse, Serialize)]
+struct DeprecatedFilenameTransition {
+    filename: ByteArray,
+    source_type: TypeId,
+    transition_type: TypeId,
+    transition_class: ClassId,
+    out_type: TypeId,
+}
+
+fn hash_key(
+    hasher: &GlobalState,
+    target_type: TypeId,
+    target_class: ClassId,
+    filename: &[u8],
+) -> u64 {
+    hasher.hash_one((target_type, target_class, filename))
+}
+
+fn matches_key(
+    t: &FilenameTransition,
+    target_type: TypeId,
+    target_class: ClassId,
+    filename: &[u8],
+) -> bool {
+    t.transition_type == target_type
+        && t.transition_class == target_class
+        && t.filename.as_ref() == filename
+}
+
+/// Table of filename transitions parsed from policy, indexed by (target_type, target_class, filename).
+#[derive(Clone, Debug)]
+pub struct FilenameTransitions {
+    transitions: Array<FilenameTransition>,
+    index: HashTable<U24Index>,
+    target_types: IdSet<TypeId>,
+    hasher: GlobalState,
+}
+
+impl FilenameTransitions {
+    /// Constructs a [`FilenameTransitions`] table and builds its lookup index and target type bitmap over `transitions`.
+    fn new(transitions: Array<FilenameTransition>) -> Result<Self, ParseError> {
+        let hasher = GlobalState::default();
+        let mut index = HashTable::with_capacity(transitions.len());
+        let mut target_types = Vec::with_capacity(transitions.len());
+
+        for (i, transition) in transitions.iter().enumerate() {
+            target_types.push(transition.transition_type);
+            let u24_idx: U24Index = i.try_into()?;
+            let hash = hash_key(
+                &hasher,
+                transition.transition_type,
+                transition.transition_class,
+                &transition.filename,
+            );
+            match index.entry(
+                hash,
+                |&idx| {
+                    matches_key(
+                        &transitions[usize::from(idx)],
+                        transition.transition_type,
+                        transition.transition_class,
+                        &transition.filename,
+                    )
+                },
+                |&idx| {
+                    let t = &transitions[usize::from(idx)];
+                    hash_key(&hasher, t.transition_type, t.transition_class, &t.filename)
+                },
+            ) {
+                hashbrown::hash_table::Entry::Occupied(_) => {
+                    return Err(ParseError::DuplicateFilenameTransition {
+                        target_type: transition.transition_type,
+                        target_class: transition.transition_class,
+                        filename: transition.filename.as_ref().into(),
+                    });
+                }
+                hashbrown::hash_table::Entry::Vacant(vacant) => {
+                    vacant.insert(u24_idx);
+                }
+            }
+        }
+
+        Ok(Self { transitions, index, target_types: IdSet::from_ids(target_types), hasher })
+    }
+
+    /// Looks up the resulting output type for a file created by `source` in `target`
+    /// directory with object `class` and `name`.
+    pub fn compute_filename_transition(
+        &self,
+        source: TypeId,
+        target: TypeId,
+        class: ClassId,
+        name: &[u8],
+    ) -> Option<TypeId> {
+        if !self.target_types.contains(target) {
+            return None;
+        }
+        let hash = hash_key(&self.hasher, target, class, name);
+        let idx = self
+            .index
+            .find(hash, |&i| matches_key(&self.transitions[usize::from(i)], target, class, name))?;
+        let transition = &self.transitions[usize::from(*idx)];
+        let item = transition.items.iter().find(|item| item.source_types.contains(source))?;
+        Some(item.out_type)
+    }
+
+    /// Parses legacy [`DeprecatedFilenameTransition`] records (policy version <= 32)
+    /// and groups them into canonical [`FilenameTransition`] structures.
+    ///
+    /// Assumes that in binary policies generated by `checkpolicy` (policy version <= 32),
+    /// filename transitions sharing the same `(transition_type, transition_class, filename)`
+    /// and `out_type` are stored consecutively.
+    fn parse_deprecated(cursor: &mut PolicyCursor<'_>) -> Result<Self, ParseError> {
+        struct GroupedItem {
+            source_types: Vec<TypeId>,
+            out_type: TypeId,
+        }
+
+        struct GroupedTransition {
+            filename: ByteArray,
+            transition_type: TypeId,
+            transition_class: ClassId,
+            items: Vec<GroupedItem>,
+        }
+
+        let deprecated_list = Array::<DeprecatedFilenameTransition>::parse(cursor)?;
+        let mut grouped: Vec<GroupedTransition> = Vec::new();
+        let mut current: Option<GroupedTransition> = None;
+
+        for dep in deprecated_list.iter() {
+            if let Some(ref mut curr) = current {
+                if curr.transition_type == dep.transition_type
+                    && curr.transition_class == dep.transition_class
+                    && curr.filename == dep.filename
+                {
+                    if let Some(item) = curr.items.last_mut().filter(|i| i.out_type == dep.out_type)
+                    {
+                        item.source_types.push(dep.source_type);
+                    } else {
+                        curr.items.push(GroupedItem {
+                            source_types: vec![dep.source_type],
+                            out_type: dep.out_type,
+                        });
+                    }
+                    continue;
+                }
+            }
+            if let Some(prev) = current.take() {
+                grouped.push(prev);
+            }
+            current = Some(GroupedTransition {
+                filename: dep.filename.clone(),
+                transition_type: dep.transition_type,
+                transition_class: dep.transition_class,
+                items: vec![GroupedItem {
+                    source_types: vec![dep.source_type],
+                    out_type: dep.out_type,
+                }],
+            });
+        }
+        if let Some(prev) = current {
+            grouped.push(prev);
+        }
+
+        let transitions = grouped
+            .into_iter()
+            .map(|g| FilenameTransition {
+                filename: g.filename,
+                transition_type: g.transition_type,
+                transition_class: g.transition_class,
+                items: Array::from(
+                    g.items
+                        .into_iter()
+                        .map(|item| FilenameTransitionItem {
+                            source_types: IdSet::from_ids(item.source_types),
+                            out_type: item.out_type,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            })
+            .collect::<Vec<_>>();
+        Self::new(Array::from(transitions))
+    }
+
+    /// Serializes filename transitions to legacy [`DeprecatedFilenameTransition`] records (policy version <= 32).
+    fn serialize_deprecated(&self, writer: &mut PolicyWriter<'_>) -> Result<(), SerializeError> {
+        let items = self.transitions.iter().flat_map(|t| t.items.iter());
+        let count: usize = items.map(|item| item.source_types.count()).sum();
+        let count_u32: u32 = count as u32;
+        count_u32.serialize(writer)?;
+        for transition in self.transitions.iter() {
+            for item in transition.items.iter() {
+                for source_type in item.source_types.iter() {
+                    let dep = DeprecatedFilenameTransition {
+                        filename: transition.filename.clone(),
+                        source_type,
+                        transition_type: transition.transition_type,
+                        transition_class: transition.transition_class,
+                        out_type: item.out_type,
+                    };
+                    dep.serialize(writer)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Parse for FilenameTransitions {
+    fn parse(cursor: &mut PolicyCursor<'_>) -> Result<Self, ParseError> {
+        if cursor.policy_version() >= PolicyVersion::MIN_COMPRESSED_FILENAME_TRANSITIONS {
+            let list = Array::<FilenameTransition>::parse(cursor)?;
+            return Self::new(list);
+        }
+        Self::parse_deprecated(cursor)
+    }
+}
+
+impl Serialize for FilenameTransitions {
+    fn serialize(&self, writer: &mut PolicyWriter<'_>) -> Result<(), SerializeError> {
+        if writer.version() >= PolicyVersion::MIN_COMPRESSED_FILENAME_TRANSITIONS {
+            return self.transitions.serialize(writer);
+        }
+        self.serialize_deprecated(writer)
+    }
+}
+
+impl Validate for FilenameTransitions {
+    fn validate(&self, policy: &Policy) -> Result<(), ValidateError> {
+        self.transitions.validate(policy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::traits::{HasPolicyId, PolicyId};
+    use super::*;
+    use std::num::NonZeroU16;
+
+    #[test]
+    fn test_filename_transition_geq33_parse_and_serialize() {
+        // Build serialized FilenameTransition array with 1 entry:
+        // count = 1
+        // entry 0:
+        //   filename: len = 4, data = "test"
+        //   transition_type = 2
+        //   transition_class = 3
+        //   items count = 1:
+        //     item 0:
+        //       source_types IdSet: len = 1, bit u64 = 1 << 1 (type 1)
+        //       out_type = 4
+        let mut bytes = Vec::new();
+        let mut policy_writer = PolicyWriter::new(PolicyVersion::V33, &mut bytes);
+        1u32.serialize(&mut policy_writer).unwrap(); // array count
+        4u32.serialize(&mut policy_writer).unwrap(); // filename len
+        policy_writer.write_bytes(b"test");
+        2u32.serialize(&mut policy_writer).unwrap(); // transition_type
+        3u32.serialize(&mut policy_writer).unwrap(); // transition_class
+        1u32.serialize(&mut policy_writer).unwrap(); // items count
+        64u32.serialize(&mut policy_writer).unwrap(); // IdSet map_item_size_bits = 64
+        64u32.serialize(&mut policy_writer).unwrap(); // IdSet high_bit = 64
+        1u32.serialize(&mut policy_writer).unwrap(); // IdSet items_count = 1
+        0u32.serialize(&mut policy_writer).unwrap(); // IdSet node start_bit = 0
+        1u64.serialize(&mut policy_writer).unwrap(); // IdSet bit 0 (type 1)
+        4u32.serialize(&mut policy_writer).unwrap(); // out_type
+
+        let mut cursor = PolicyCursor::new(&bytes);
+        cursor.set_policy_version(PolicyVersion::V33);
+        let transitions = cursor.parse::<FilenameTransitions>().expect("parse geq33");
+
+        let s_id = TypeId::new(NonZeroU16::new(1).unwrap());
+        let t_id = TypeId::new(NonZeroU16::new(2).unwrap());
+        let c_id = ClassId::new(NonZeroU16::new(3).unwrap());
+        let out_id = TypeId::new(NonZeroU16::new(4).unwrap());
+
+        assert_eq!(
+            transitions.compute_filename_transition(s_id, t_id, c_id, b"test"),
+            Some(out_id)
+        );
+        assert_eq!(transitions.compute_filename_transition(s_id, t_id, c_id, b"other"), None);
+
+        let mut out = Vec::new();
+        let mut policy_writer = PolicyWriter::new(PolicyVersion::V33, &mut out);
+        transitions.serialize(&mut policy_writer).expect("serialize geq33");
+        assert_eq!(out, bytes);
+    }
+
+    #[test]
+    fn test_filename_transition_leq32_parse_and_convert() {
+        // Build serialized DeprecatedFilenameTransition array with 2 entries:
+        // entry 0: filename = "test", source = 1, target = 2, class = 3, out = 4
+        // entry 1: filename = "test", source = 5, target = 2, class = 3, out = 4
+        let mut bytes = Vec::new();
+        let mut policy_writer = PolicyWriter::new(PolicyVersion::V30, &mut bytes);
+        2u32.serialize(&mut policy_writer).unwrap(); // array count
+        4u32.serialize(&mut policy_writer).unwrap(); // filename len
+        policy_writer.write_bytes(b"test");
+        1u32.serialize(&mut policy_writer).unwrap(); // source_type
+        2u32.serialize(&mut policy_writer).unwrap(); // transition_type
+        3u32.serialize(&mut policy_writer).unwrap(); // transition_class
+        4u32.serialize(&mut policy_writer).unwrap(); // out_type
+
+        4u32.serialize(&mut policy_writer).unwrap(); // filename len
+        policy_writer.write_bytes(b"test");
+        5u32.serialize(&mut policy_writer).unwrap(); // source_type
+        2u32.serialize(&mut policy_writer).unwrap(); // transition_type
+        3u32.serialize(&mut policy_writer).unwrap(); // transition_class
+        4u32.serialize(&mut policy_writer).unwrap(); // out_type
+
+        let mut cursor = PolicyCursor::new(&bytes);
+        cursor.set_policy_version(PolicyVersion::V30);
+        let transitions = cursor.parse::<FilenameTransitions>().expect("parse leq32");
+
+        let s1_id = TypeId::new(NonZeroU16::new(1).unwrap());
+        let s5_id = TypeId::new(NonZeroU16::new(5).unwrap());
+        let s9_id = TypeId::new(NonZeroU16::new(9).unwrap());
+        let t_id = TypeId::new(NonZeroU16::new(2).unwrap());
+        let c_id = ClassId::new(NonZeroU16::new(3).unwrap());
+        let out_id = TypeId::new(NonZeroU16::new(4).unwrap());
+
+        assert_eq!(
+            transitions.compute_filename_transition(s1_id, t_id, c_id, b"test"),
+            Some(out_id)
+        );
+        assert_eq!(
+            transitions.compute_filename_transition(s5_id, t_id, c_id, b"test"),
+            Some(out_id)
+        );
+        assert_eq!(transitions.compute_filename_transition(s9_id, t_id, c_id, b"test"), None);
+
+        let mut out = Vec::new();
+        let mut policy_writer = PolicyWriter::new(PolicyVersion::V30, &mut out);
+        transitions.serialize(&mut policy_writer).expect("serialize v30");
+        assert_eq!(out, bytes);
+    }
+
+    #[test]
+    fn test_filename_transition_policy_elements() {
+        let policy_bytes =
+            include_bytes!("../../testdata/policies/prebuilt/type_transition_policy");
+        let policy = Policy::parse_and_validate(policy_bytes);
+
+        let transitions = &policy.filename_transitions;
+        assert_eq!(transitions.transitions.len(), 1);
+
+        let source_type = policy.types().get_by_name(b"source_t").expect("look up source_t").id();
+        let target_type = policy.types().get_by_name(b"target_t").expect("look up target_t").id();
+        let class = policy.classes().get_by_name(b"file").expect("look up file").id();
+        let special_transition = policy
+            .types()
+            .get_by_name(b"special_transition_t")
+            .expect("look up special_transition_t")
+            .id();
+
+        assert_eq!(
+            crate::assert_no_alloc(|| {
+                transitions.compute_filename_transition(
+                    source_type,
+                    target_type,
+                    class,
+                    b"special_file",
+                )
+            }),
+            Some(special_transition),
+        );
+        assert_eq!(
+            crate::assert_no_alloc(|| {
+                transitions.compute_filename_transition(
+                    source_type,
+                    target_type,
+                    class,
+                    b"other_file",
+                )
+            }),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_filename_transition_duplicate_key_error() {
+        let mut bytes = Vec::new();
+        let mut policy_writer = PolicyWriter::new(PolicyVersion::V33, &mut bytes);
+        2u32.serialize(&mut policy_writer).unwrap(); // array count = 2
+
+        // entry 0
+        4u32.serialize(&mut policy_writer).unwrap(); // filename len
+        policy_writer.write_bytes(b"test");
+        2u32.serialize(&mut policy_writer).unwrap(); // transition_type
+        3u32.serialize(&mut policy_writer).unwrap(); // transition_class
+        1u32.serialize(&mut policy_writer).unwrap(); // items count
+        64u32.serialize(&mut policy_writer).unwrap(); // IdSet map_item_size_bits = 64
+        64u32.serialize(&mut policy_writer).unwrap(); // IdSet high_bit = 64
+        1u32.serialize(&mut policy_writer).unwrap(); // IdSet items_count = 1
+        0u32.serialize(&mut policy_writer).unwrap(); // IdSet node start_bit = 0
+        1u64.serialize(&mut policy_writer).unwrap(); // IdSet bit 0 (type 1)
+        4u32.serialize(&mut policy_writer).unwrap(); // out_type
+
+        // entry 1 (duplicate target_type=2, target_class=3, filename="test")
+        4u32.serialize(&mut policy_writer).unwrap(); // filename len
+        policy_writer.write_bytes(b"test");
+        2u32.serialize(&mut policy_writer).unwrap(); // transition_type
+        3u32.serialize(&mut policy_writer).unwrap(); // transition_class
+        1u32.serialize(&mut policy_writer).unwrap(); // items count
+        64u32.serialize(&mut policy_writer).unwrap(); // IdSet map_item_size_bits = 64
+        64u32.serialize(&mut policy_writer).unwrap(); // IdSet high_bit = 64
+        1u32.serialize(&mut policy_writer).unwrap(); // IdSet items_count = 1
+        0u32.serialize(&mut policy_writer).unwrap(); // IdSet node start_bit = 0
+        1u64.serialize(&mut policy_writer).unwrap(); // IdSet bit 0 (type 1)
+        5u32.serialize(&mut policy_writer).unwrap(); // out_type
+
+        let mut cursor = PolicyCursor::new(&bytes);
+        cursor.set_policy_version(PolicyVersion::V33);
+        let result = cursor.parse::<FilenameTransitions>();
+        assert!(matches!(result, Err(ParseError::DuplicateFilenameTransition { .. })));
+    }
+
+    #[test]
+    fn test_filename_transition_validate_rejects_attribute_out_type() {
+        let policy_bytes =
+            include_bytes!("../../testdata/micro_policies/allow_a_t_b_attr_class0_perm0_policy");
+        let policy = Policy::parse_and_validate(policy_bytes);
+
+        let a_t = policy.types().get_by_name(b"a_t").expect("look up a_t").id();
+        let b_t = policy.types().get_by_name(b"b_t").expect("look up b_t").id();
+        let b_attr = policy.types().get_attribute_by_name(b"b_attr").expect("look up b_attr").id();
+        let class0 = policy.classes().get_by_name(b"class0").expect("look up class0").id();
+
+        let filename =
+            ByteArray::parse(&mut PolicyCursor::new(&[4, 0, 0, 0, b't', b'e', b's', b't']))
+                .expect("parse filename");
+        let make_transition = |out_type| FilenameTransition {
+            filename: filename.clone(),
+            transition_type: b_t,
+            transition_class: class0,
+            items: Array::from(vec![FilenameTransitionItem {
+                source_types: IdSet::from_ids([a_t]),
+                out_type,
+            }]),
+        };
+
+        assert_eq!(make_transition(a_t).validate(&policy), Ok(()));
+        assert_eq!(
+            make_transition(b_attr).validate(&policy),
+            Err(ValidateError::UnexpectedTypeAttribute { id: b_attr.as_u32() })
+        );
+    }
+}

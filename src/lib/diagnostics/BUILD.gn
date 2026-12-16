@@ -1,0 +1,52 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be found
+# in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("diagnostics") {
+  deps = [
+    "data",
+    "fidl_log_message_parser",
+    "hierarchy",
+    "inspect",
+    "inspect/rust/bench:build-only",
+    "log",
+    "log/bench:build-only",
+    "reader",
+    "selectors",
+    "selectors-ext",
+    "selectors/bench:build-only",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bazel_tests",
+    "data:tests",
+    "fake-log-sink:tests",
+    "fuchsia-async-inspect:tests",
+    "hierarchy:tests",
+    "inspect:tests",
+    "log:tests",
+    "reader:tests",
+    "selectors:tests",
+    "selectors-ext:tests",
+    "testing:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/lib/diagnostics/..." ]
+}
+
+group("benchmarks") {
+  testonly = true
+  deps = [
+    "hierarchy:benchmarks",
+    "inspect:benchmarks",
+    "log:benchmarks",
+    "selectors:benchmarks",
+  ]
+}

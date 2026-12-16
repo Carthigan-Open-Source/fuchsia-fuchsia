@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "probe_gpio_driver-dml",
+    dml = "meta/probe_gpio_driver.dml",
+    driver_name = "probe_gpio_driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "probe_gpio_driver.bindbc",
+    dml = ":probe_gpio_driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "driver",
+    srcs = [
+        "probe_gpio_driver.cc",
+        "probe_gpio_driver.h",
+    ],
+    output_name = "probe_gpio",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component",
+    component_name = "probe_gpio_driver",
+    dml = ":probe_gpio_driver-dml",
+    visibility = ["//src/devices/tests/eval:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_package(
+    name = "probe_gpio_driver",
+    components = [":component"],
+)

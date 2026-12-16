@@ -1,0 +1,71 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "registers",
+    include: [ "driver_component/driver.shard.cml" ],
+    capabilities: [
+        {
+            service: "fuchsia.hardware.registers.Service",
+            defs: {
+                MaskEntry: {
+                    type: "object",
+                    properties: {
+                        offset: { type: "uint64" },
+                        size: { type: "uint32" },
+                        mask: { type: "uint64" },
+                        count: { type: "uint32" },
+                        overlap_check: { type: "bool" },
+                    },
+                    required: [
+                        "mask",
+                        "offset",
+                        "size",
+                    ],
+                },
+            },
+            constraints: {
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                id: { type: "uint32" },
+                mmio_id: { type: "uint32" },
+                masks: {
+                    type: "vector",
+                    element: { ref: "#/defs/MaskEntry" },
+                    max_count: "MAX",
+                },
+            },
+            required: [
+                "masks",
+                "mmio_id",
+            ],
+        },
+        {
+            driver_config: "fuchsia.hardware.registers.Metadata",
+            properties: {
+                registers: {
+                    type: "vector",
+                    element: { ref: "fuchsia.hardware.registers.Service/constraints" },
+                    max_count: "MAX",
+                },
+            },
+            required: [ "registers" ],
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "fuchsia,registers" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.registers.Service",
+            from: "self",
+        },
+    ],
+}

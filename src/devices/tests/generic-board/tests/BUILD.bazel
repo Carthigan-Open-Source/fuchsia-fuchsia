@@ -1,0 +1,103 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["fake-board.dml"],
+    visibility = ["//src/devices/tests/generic-board:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "generic-board-test-bin",
+    srcs = ["generic-board-test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+fx_packaged_binary(
+    name = "generic-board-test-bin_packaged",
+    testonly = True,
+    binary = ":generic-board-test-bin",
+    binary_name = "generic-board-test-bin",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "generic-board-test-component_manifest",
+    testonly = True,
+    component_name = "generic-board-test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/generic-board-test.cml",
+)
+
+fx_test_component(
+    name = "generic-board-test-component",
+    compiled_manifest = ":generic-board-test-component_manifest",
+    deps = [":generic-board-test-bin_packaged"],
+)
+
+fx_package(
+    name = "generic-board-test-package",
+    package_name = "generic-board-test",
+    components = [
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/bus/drivers/platform:platform-bus",
+        "//src/devices/tests/generic-board:generic-board-component",
+        "//src/devices/tests/generic-board/fake-clock:fake-clock-component",
+        "//src/devices/tests/generic-board/fake-device:fake-device-component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+        "//src/devices/tests/generic-board:board-config",
+    ],
+    test_components = [":generic-board-test-component"],
+)
+
+fx_test(
+    name = "generic-board-test",
+    environments = [
+        "//build/testing/environments:emu_env",
+        "//build/testing/environments:vim3_env",
+    ],
+    package = ":generic-board-test-package",
+)

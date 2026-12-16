@@ -1,0 +1,8 @@
+Name: pylibs mccabe
+URL: https://fuchsia.googlesource.com/third_party/github.com/PyCQA/mccabe
+Version: 0.7.0
+Revision: 1b15a1bb1c17b4926515290540d5eeb688f4d967
+Security Critical: no
+
+License: MIT
+License File: src/LICENSE

@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "ffl",
+    srcs = [
+        "src/exponential_average.rs",
+        "src/expression.rs",
+        "src/fast.rs",
+        "src/fixed.rs",
+        "src/fixed_format.rs",
+        "src/lib.rs",
+        "src/num_traits.rs",
+        "src/saturating_arithmetic.rs",
+        "src/string.rs",
+        "src/tests.rs",
+        "src/utility.rs",
+    ],
+    edition = "2024",
+    visibility = ["//zircon/kernel:__subpackages__"],
+)
+
+# TODO(https://fxbug.dev/492249787): The new libc
+# (//sdk/lib/c:new-libc-bundle) is only available in GN, so only the GN copy
+# links against it when `experimental_libc_opt_in` is set. The GN copy is
+# packaged by the hand-written GN :ffl-rust-test-pkg, which
+# //sdk/lib/c:experimental-libc-opt-in-tests runs.
+# @bazel2gn:raw_attribute:non_rust_deps = experimental_libc_deps
+rustc_test(
+    name = "ffl_test",
+    crate = ":ffl",
+    crate_name = "ffl_lib_test",  # Keeps the GN test binary name.
+)
+
+wrap_host_rust_test(
+    name = "ffl_host_test",
+    binary_name = "ffl_test",
+)
+
+# The GN package is hand-written above the sentinel, because it forwards
+# `experimental_libc_package_args`. When `experimental_libc_opt_in` is set,
+# only the GN package runs (with the new libc): //src/lib:bazel_tests excludes
+# this one.
+# @bazel2gn:skip
+fx_unittest_package(
+    name = "ffl-rust-test-pkg",
+    package_name = "ffl-rust-test",
+    unit_tests = [":ffl_test"],
+)

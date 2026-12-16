@@ -1,0 +1,7 @@
+Name: intel-linux-processor-microcode-data-files
+URL: https://fuchsia.googlesource.com/third_party/github.com/intel/intel-linux-processor-microcode-data-files
+Revision: 262f0c97f2fbc3839a59523cc6c6bcf500e2850b
+Security Critical: yes
+
+License: LicenseRef-BSD-Binary-Only
+License File: license

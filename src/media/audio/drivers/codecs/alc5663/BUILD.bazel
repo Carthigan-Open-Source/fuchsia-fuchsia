@@ -1,0 +1,80 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "alc5663-dml",
+    dml = "meta/alc5663.dml",
+    driver_name = "alc5663",
+)
+
+driver_bind_bytecode(
+    name = "alc5663_bind",
+    dml = ":alc5663-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+# Also used by test/.
+fx_cc_library(
+    name = "shared",
+    srcs = ["alc5663.cc"],
+    hdrs = [
+        "alc5663.h",
+        "alc5663_registers.h",
+        "i2c_client.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    visibility = ["//src/media/audio/drivers/codecs/alc5663:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "alc5663-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "alc5663",
+    deps = [
+        ":shared",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "alc5663",
+    component_name = "alc5663",
+    dml = ":alc5663-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/media/audio/drivers:__subpackages__",
+    ],
+    deps = [
+        ":alc5663-driver",
+        ":alc5663_bind",
+    ],
+)

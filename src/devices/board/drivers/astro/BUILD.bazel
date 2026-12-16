@@ -1,0 +1,222 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["astro-btis.h"],
+    visibility = ["//src/devices/board/drivers/astro/post-init:__pkg__"],
+)
+
+dml_outputs(
+    name = "astro-dml",
+    dml = "meta/astro.dml",
+    driver_name = "astro",
+)
+
+driver_bind_bytecode(
+    name = "astro-bind",
+    bind_output = "astro.bindbc",
+    dml = ":astro-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# GN keeps the internal_access config-tas2770-copy/$root_out_dir setup
+# (which bazel2gn cannot translate; Bazel uses //build/prebuilt/audio/config:tas2770_config).
+# @bazel2gn:raw_attribute:if (internal_access) {
+# @bazel2gn:raw_attribute:  deps += [ ":config-tas2770-copy($shlib_toolchain)" ]
+# @bazel2gn:raw_attribute:  include_dirs = [ "$root_out_dir" ]
+# @bazel2gn:raw_attribute:  defines = [ "TAS2770_CONFIG_PATH=\"$config_tas2770\"" ]
+# @bazel2gn:raw_attribute:}
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "astro-driver",
+    srcs = [
+        "astro.cc",
+        "astro.h",
+        "astro-adc.cc",
+        "astro-adc.h",
+        "astro-audio.cc",
+        "astro-bluetooth.cc",
+        "astro-btis.h",
+        "astro-buttons.cc",
+        "astro-canvas.cc",
+        "astro-clk.cc",
+        "astro-cpu.cc",
+        "astro-gpio.cc",
+        "astro-gpios.h",
+        "astro-i2c.cc",
+        "astro-light.cc",
+        "astro-mali.cc",
+        "astro-power.cc",
+        "astro-pwm.cc",
+        "astro-ram.cc",
+        "astro-rawnand.cc",
+        "astro-registers.cc",
+        "astro-sdio.cc",
+        "astro-securemem.cc",
+        "astro-tee.cc",
+        "astro-thermal.cc",
+        "astro-thermistor.cc",
+        "astro-usb.cc",
+        "astro-video.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    output_name = "astro",
+    deps = [
+        # Bazel uses //build/prebuilt/audio/config:tas2770_config (handles internal_access
+        # internally); GN uses :tas2770_config injected via raw_attribute above.
+        # @bazel2gn:skip
+        "//build/prebuilt/audio/config:tas2770_config",
+        "//sdk/fidl/fuchsia.buttons:fuchsia.buttons_cpp",
+        "//sdk/fidl/fuchsia.hardware.adcimpl:fuchsia.hardware.adcimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpu.amlogic:fuchsia.hardware.gpu.amlogic_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.light:fuchsia.hardware.light_cpp",
+        "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+        "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_cpp",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
+        "//sdk/fidl/fuchsia.hardware.ti.metadata:fuchsia.hardware.ti.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.phy:fuchsia.hardware.usb.phy_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/dml:sdio_constants_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/broadcom",
+        "//src/devices/lib/broadcom/fuchsia.wlan.broadcom:fuchsia.wlan.broadcom_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/lib/fidl-metadata",
+        "//src/devices/lib/thermal/cpp",
+        "//src/devices/usb/lib/fuchsia.hardware.usb.dwc2:fuchsia.hardware.usb.dwc2_cpp",
+        "//src/devices/usb/lib/usb",
+        "//src/devices/usb/lib/usb:cdc",
+        "//src/lib/ddk",
+        # TODO(https://fxbug.dev/42113849): Migrate to the new bind rules and delete the below
+        "//src/lib/ddk:ddk-deprecated-binding-headers",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "astro-component",
+    dml = ":astro-dml",
+    deps = [
+        ":astro-bind",
+        ":astro-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in boards/* and vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "astro",
+    archive = "@gn_targets//src/devices/board/drivers/astro:package",
+    drivers = [
+        "meta/astro.cm",
+        "meta/astro-post-init.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+rustc_binary(
+    name = "driver-host-enumeration-test-astro-bin",
+    testonly = True,
+    srcs = ["driver_host_enumeration_test.rs"],
+    compile_data = ["astro_host_golden.json"],
+    crate_root = "driver_host_enumeration_test.rs",
+    edition = "2024",
+    deps = [
+        "//src/devices/lib/enumeration:driver-host-enumeration-lib",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_packaged_binary(
+    name = "driver-host-enumeration-test-astro-bin_packaged",
+    testonly = True,
+    binary = ":driver-host-enumeration-test-astro-bin",
+    binary_name = "driver-host-enumeration-test-astro-bin",
+)
+
+fx_component_manifest(
+    name = "driver-host-enumeration-test-astro_manifest",
+    testonly = True,
+    component_name = "driver-host-enumeration-test-astro",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/driver-host-enumeration-test-astro.cml",
+)
+
+fx_test_component(
+    name = "driver-host-enumeration-test-astro_component",
+    compiled_manifest = ":driver-host-enumeration-test-astro_manifest",
+    test_type = "device",
+    deps = [":driver-host-enumeration-test-astro-bin_packaged"],
+)
+
+fx_package(
+    name = "driver-host-enumeration-test-astro",
+    testonly = True,
+    test_components = [":driver-host-enumeration-test-astro_component"],
+    visibility = [
+        "//bundles:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_test(
+    name = "driver-host-enumeration-test-astro-test",
+    environments = ["//build/testing/environments:astro_env"],
+    package = ":driver-host-enumeration-test-astro",
+)

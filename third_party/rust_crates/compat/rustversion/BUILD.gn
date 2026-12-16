@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/licenses/license.gni")
+import("//build/rust/rustc_macro.gni")
+
+_vendor_dir = "//third_party/rust_crates/vendor/rustversion-1.0.23"
+
+license("license") {
+  public_package_name = "rustversion"
+  license_files = [
+    "${_vendor_dir}/LICENSE-APACHE",
+    "${_vendor_dir}/LICENSE-MIT",
+  ]
+}
+
+if (current_toolchain == host_toolchain &&
+    current_toolchain == toolchain_variant.base) {
+  import("//build/config/rust/rust_toolchain_info.gni")
+  assert(rust_toolchain_info != {
+             },
+         "rust_toolchain_info must be populated in this toolchain")
+
+  generated_file("version_expr") {
+    outputs = [ "$target_gen_dir/version.expr" ]
+    output_conversion = "list lines"
+    contents = rust_toolchain_info.version_expr_lines
+    visibility = [ ":*" ]
+  }
+
+  # Stage the unmodified vendored sources alongside the generated `version.expr`
+  # in `$target_gen_dir` so `OUT_DIR=..` resolves without referencing the build
+  # output directory name.
+  copy("copy_sources") {
+    sources = [
+      "${_vendor_dir}/src/attr.rs",
+      "${_vendor_dir}/src/bound.rs",
+      "${_vendor_dir}/src/constfn.rs",
+      "${_vendor_dir}/src/date.rs",
+      "${_vendor_dir}/src/error.rs",
+      "${_vendor_dir}/src/expand.rs",
+      "${_vendor_dir}/src/expr.rs",
+      "${_vendor_dir}/src/iter.rs",
+      "${_vendor_dir}/src/lib.rs",
+      "${_vendor_dir}/src/release.rs",
+      "${_vendor_dir}/src/time.rs",
+      "${_vendor_dir}/src/token.rs",
+      "${_vendor_dir}/src/version.rs",
+    ]
+    outputs = [ "$target_gen_dir/src/{{source_file_part}}" ]
+    visibility = [ ":*" ]
+  }
+
+  rustc_macro("rustversion") {
+    edition = "2018"
+    disable_clippy = true
+    configs -= [ "//build/config/rust:2018_idioms" ]
+    rustflags = [ "--cap-lints=allow" ]
+
+    source_root = "$target_gen_dir/src/lib.rs"
+    sources = get_target_outputs(":copy_sources")
+    inputs = get_target_outputs(":version_expr")
+    deps = [
+      ":copy_sources",
+      ":version_expr",
+    ]
+    rustenv = [ "OUT_DIR=.." ]
+
+    visibility = [
+      ":*",
+      "//third_party/rust_crates:*",
+    ]
+    applicable_licenses = [ ":license" ]
+  }
+} else {
+  group("rustversion") {
+    if (current_toolchain == host_toolchain) {
+      # Redirect host toolchain variants (e.g. host_x64-asan) to the base host
+      # toolchain, matching `rust_proc_macro` in BUILDCONFIG.gn.
+      public_deps = [ ":rustversion(${toolchain_variant.base})" ]
+    } else {
+      public_deps = [ ":rustversion($host_toolchain)" ]
+    }
+    visibility = [ "//third_party/rust_crates:*" ]
+  }
+}

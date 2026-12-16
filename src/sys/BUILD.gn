@@ -1,0 +1,47 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("sys") {
+  testonly = true
+  deps = [
+    "cache_manager",
+    "pkg",
+    "time/timekeeper",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    ":bazel_tests",
+    "component_manager:tests",
+    "early_boot_instrumentation:tests",
+    "fuzzing:tests",
+    "lib:tests",
+    "pkg:tests",
+    "run_test_suite:tests",
+    "runners:tests",
+    "service-broker:tests",
+    "stash:tests",
+    "test_manager:tests",
+    "test_runners:tests",
+    "time:tests",
+    "tools:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/sys/..." ]
+  exclude_tests = [
+    # Stress test run by //src/sys/component_manager:bazel_stress_tests (via
+    # //bundles:stress-tests).
+    "//src/sys/component_manager/stress_tests_alt:component-manager-stress-tests-alt_test",
+
+    # //src/sys/pkg's own suites decide which of its tests run. :tests
+    # reaches pkg:bazel_tests through pkg:tests.
+    "//src/sys/pkg/...",
+  ]
+}

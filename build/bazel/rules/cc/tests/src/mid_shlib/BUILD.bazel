@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Middle shared library in the private `implementation_deps` test chain."""
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
+    "built_cc_shared_library_import",
+)
+load(
+    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
+    "fx_cc_shared_library_only",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mid_shlib.inner_impl",
+    srcs = ["mid_shlib.cc"],
+    hdrs = ["include/mid_shlib/mid_shlib.h"],
+    implementation_deps = ["//build/bazel/rules/cc/tests/src/leaf_shlib"],
+    includes = ["include"],
+)
+
+fx_cc_shared_library_only(
+    name = "mid_shlib_export",
+    shared_lib_name = "libmid_shlib.so",
+    deps = [":mid_shlib.inner_impl"],
+)
+
+built_cc_shared_library_import(
+    name = "mid_shlib",
+    cc_library = ":mid_shlib.inner_impl",
+    shared_library = ":mid_shlib_export",
+    visibility = ["//build/bazel/rules/cc/tests:__subpackages__"],
+)

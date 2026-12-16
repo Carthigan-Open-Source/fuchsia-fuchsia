@@ -1,0 +1,405 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_inputs.gni")
+import("//build/board.gni")
+import("//build/config/zircon/standard.gni")
+import("//build/toolchain/variant.gni")
+import("//build/toolchain/zircon/zircon_toolchain_suite.gni")
+import("//src/firmware/gigaboot/cpp/backends.gni")
+import("//src/firmware/gigaboot/cpp/efi_executable.gni")
+import("//src/firmware/gigaboot/cpp/esp.gni")
+
+if (current_toolchain == default_toolchain) {
+  # The default toolchain just defines the EFI environment.
+  foreach(cpu, standard_fuchsia_cpus) {
+    zircon_toolchain_suite("kernel.efi_$cpu") {
+      cpu = cpu
+
+      # Clang has no UEFI target for riscv64, so keep the Windows triple there.
+      if (cpu == "riscv64") {
+        os = "win"
+      } else {
+        os = "uefi"
+      }
+      environment = "kernel.efi"
+      with_shared = false
+
+      toolchain_tags = [
+        "efi",
+        "kernel",
+        "no-floating-point",
+        "standalone",
+      ]
+
+      configs = [ "//src/firmware/gigaboot/cpp:efi_config" ]
+
+      # Always enable frame pointers.  This works because frame_pointers
+      # is added as part of :efi_config below.
+      remove_common_configs = [ "//build/config:default_frame_pointers" ]
+
+      exclude_variant_tags = [
+        # There is no GCC toolchain for EFI, only Clang.
+        "gcc",
+
+        # There is no possibility of fancy runtimes like ASan for EFI.
+        "instrumentation-runtime",
+      ]
+    }
+  }
+} else if (is_efi_toolchain) {
+  variant("efi_config") {
+    configs = [
+      "//zircon/kernel/switch:standalone",
+      "//zircon/kernel/switch:warnings",
+      "//zircon/kernel/phys:defines",
+
+      # Don't emit extra code making static initializers thread-safe (we don't
+      # have threads or any of the corresponding library support.)
+      "//build/config/zircon:no_threadsafe_statics",
+
+      # All EFI code is inherently sensitive and in a position for any bug to
+      # be unusually dangerous.  So compile with minimal undefined behavior
+      # checking in all builds, regardless of variant.
+      # TODO(https://fxbug.dev/42063975): Re enable this config EFI programs work again.
+      # "//build/config/zircon/instrumentation:ubsan-trap",
+    ]
+
+    # Always enable frame pointers.
+    configs += [ "//build/config:frame_pointers" ]
+
+    if (is_win) {
+      # Don't set MSVC predefines which are set by the compiler when Windows
+      # target triples are used.
+      cflags = [
+        "-Wno-builtin-macro-redefined",
+        "-U_MSC_VER",
+        "-U_MSC_FULL_VER",
+      ]
+    }
+
+    # TODO(https://fxbug.dev/435771251): Support __PE_COFF__ predefine upstream
+    defines = [ "__PE_COFF__" ]
+
+    ldflags = [
+      # Generate an EFI executable with EfiMain as its entry point.
+      "-Wl,/subsystem:efi_application",
+      "-Wl,/entry:EfiMain",
+
+      # There are no toolchain-provided libraries that can be used with EFI.
+      "-Wl,/nodefaultlib",
+    ]
+
+    # We need -noprofilelib in coverage builds to prevent the toolchain from
+    # linking profile runtimes that don't exist for EFI.
+    if (is_coverage) {
+      ldflags += [ "-noprofilelib" ]
+    }
+
+    deps = [
+      ":ubsan_runtime",
+
+      # In instrumented builds, every TU has a reference that needs to be
+      # satisfied by the runtime even if the data isn't being used.  The
+      # library is tiny to build and doesn't bring anything into the link for
+      # uninstrumented builds.  It's simplest to just always include it.
+      "//src/lib/llvm-profdata",
+    ]
+  }
+
+  # This is always in efi_config_deps, but it only does anything in a
+  # toolchain that enables ubsan, which will be via ubsan-custom since the EFI
+  # environment is standalone.
+  source_set("ubsan_runtime") {
+    visibility = [ ":efi_config_deps" ]
+    if (is_ubsan) {
+      sources = [ "ubsan_runtime.cc" ]
+      deps = [
+        "//src/lib/ubsan-custom:handlers",
+        "//zircon/kernel/lib/ktl",
+        "//zircon/kernel/lib/libc",
+      ]
+    }
+  }
+}
+
+config("board_name") {
+  cflags = [ "-DBOARD_NAME=\"${board_name}\"" ]
+}
+
+config("includes") {
+  include_dirs = [
+    ".",
+    "../include",
+    "../third_party/include",
+    "../third_party/include/gbl",
+  ]
+}
+
+source_set("lib") {
+  sources = [
+    "acpi.cc",
+    "acpi.h",
+    "boot_zbi_items.cc",
+    "boot_zbi_items.h",
+    "cmdline.cc",
+    "cmdline.h",
+    "device_path.cc",
+    "device_path.h",
+    "efi_variables.cc",
+    "efi_variables.h",
+    "fastboot.cc",
+    "fastboot.h",
+    "gbl_protocols/gbl_efi_avb_protocol.cc",
+    "gbl_protocols/gbl_efi_boot_control_protocol.cc",
+    "gbl_protocols/gbl_efi_fastboot_protocol.cc",
+    "gpt.cc",
+    "gpt.h",
+    "input.cc",
+    "input.h",
+    "main.h",
+    "mdns.cc",
+    "mdns.h",
+    "network.cc",
+    "network.h",
+    "partition.cc",
+    "partition.h",
+    "protocol.cc",
+    "protocol.h",
+    "tss2_uefi.cc",
+    "tss2_uefi.h",
+    "utils.cc",
+    "utils.h",
+    "zircon_boot_ops.h",
+  ]
+
+  public_deps = [
+    "//sdk/lib/fit",
+    "//sdk/lib/zbi-format",
+    "//src/firmware/gigaboot/lib:bootbyte",
+    "//src/firmware/gigaboot/lib:inet",
+    "//src/firmware/lib/efi/variable",
+    "//src/firmware/lib/fastboot:fastboot-base",
+    "//src/firmware/lib/storage",
+    "//src/firmware/lib/zbi:in_tree",
+    "//src/firmware/lib/zircon_boot:in_tree",
+    "//src/lib/utf_conversion",
+    "//third_party/tpm2-tss:tss2-rc",
+    "//third_party/tpm2-tss:tss2-sys",
+    "//zircon/kernel/lib/efi",
+    "//zircon/system/ulib/ddk-platform-defs",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/pretty",
+    "//zircon/third_party/ulib/cksum",
+  ]
+
+  if (is_kernel) {
+    public_deps += [
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+    ]
+  }
+
+  # UEFI does not require aligned access
+  defines = [ "FUCHSIA_FIRMWARE_STORAGE_BUFFER_ALIGNMENT=1" ]
+  public_configs = [
+    ":board_name",
+    ":includes",
+  ]
+}
+
+# Some dependency does not exist in non efi toolchain, which will cause gn
+# preprocessing error.
+if (is_efi_toolchain) {
+  # Backend implementation for the NUC platform
+  source_set("backends_nuc") {
+    sources = [ "backends_nuc.cc" ]
+    deps = [
+      "legacy_c_gigaboot",
+      "//zircon/system/public",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+
+# A template that assembles a gigaboot esp binary and hardcodes a given
+# permanent attributes file to into it.
+#
+# Parameters
+#
+#   permanent_attributes_file (required)
+#     [path] Path to the permanent attributes file (`//...` or `/...`).
+#   gbl (optional)
+#     [path] Path to the GBL EFI app file (`//...` or `/...`). If non-empty,
+#     the generated image embeds and chainloads GBL.
+#     TODO(b/368647237): Remove once fully switched to GBL.
+#   stop_in_fastboot (optional)
+#     [bool] Whether the image is for installer use. If set to true, the GBL
+#     EFI app always stops in fastboot mode on boot. Ignored if `gbl` is empty.
+template("gigaboot_esp") {
+  assert(defined(invoker.permanent_attributes_file))
+
+  gbl = ""
+  if (defined(invoker.gbl)) {
+    gbl = invoker.gbl
+  }
+  if (gbl != "") {
+    assert(
+        string_replace("##$gbl", "##/", "") != "##$gbl",
+        "gigaboot_esp `gbl` must be a '//' source-relative or '/' system-absolute path: $gbl")
+  }
+
+  # Action to generate source file containing various blobs.
+  _action_name = target_name + "_convert_to_cc_action"
+
+  action(_action_name) {
+    script = "//src/firmware/gigaboot/cpp/blob.py"
+    _out_path = "$target_gen_dir/$target_name/blob.cc"
+    args = [
+      rebase_path(invoker.permanent_attributes_file, root_build_dir),
+      rebase_path(_out_path, root_build_dir),
+    ]
+    inputs = [ invoker.permanent_attributes_file ]
+
+    if (gbl != "") {
+      args += [
+        "--gbl",
+        rebase_path(gbl, root_build_dir),
+      ]
+      inputs += [ gbl ]
+    }
+
+    outputs = [ _out_path ]
+  }
+
+  # A target that provides API to get the embedded data blob.
+  _blob_target = target_name + "_blob"
+
+  source_set(_blob_target) {
+    # Use the source generated by the above action target.
+    sources = get_target_outputs(":$_action_name")
+    deps = [ ":$_action_name" ]
+    if (is_kernel) {
+      public_deps = [ "//zircon/kernel/lib/libc" ]
+    }
+  }
+
+  _main_target = target_name + "_main"
+
+  source_set(_main_target) {
+    sources = [
+      "allocation.cc",
+      "fastboot_tcp.cc",
+      "fastboot_tcp.h",
+      "gbl_dt.cc",
+      "gbl_loader.cc",
+      "gbl_loader.h",
+      "main.cc",
+      "malloc.cc",
+      "stdout.cc",
+      "sysdeps.cc",
+      "zircon_boot_ops.cc",
+    ]
+
+    deps = [
+      ":lib",
+      "legacy_c_gigaboot",
+      "//src/firmware/lib/zircon_boot:in_tree",
+      "//src/lib/zbitl",
+      "//zircon/kernel/lib/ktl",
+      "//zircon/kernel/lib/libc",
+      "//zircon/kernel/phys/boot-zbi",
+      "//zircon/system/ulib/uart",
+      "//zircon/third_party/ulib/cksum",
+      gigaboot_backends,
+    ]
+
+    cflags = [ "-DAVB_COMPILATION" ]
+
+    assert(gigaboot_fastboot_timeout_seconds >= 0,
+           "gigaboot_fastboot_timeout_seconds must be non-negative")
+
+    _stop_in_fastboot =
+        defined(invoker.stop_in_fastboot) && invoker.stop_in_fastboot
+
+    defines = [
+      "GIGABOOT_FASTBOOT_TIMEOUT_SECONDS=$gigaboot_fastboot_timeout_seconds",
+    ]
+
+    # TODO(b/368647237): This is a temporary switch for enabling GBL boot in
+    # Gigaboot for test and development. It will be removed once we fully
+    # migrate to GBL.
+    if (gbl != "") {
+      defines += [ "GIGABOOT_BOOT_GBL" ]
+      if (_stop_in_fastboot) {
+        defines += [ "GBL_STOP_IN_FASTBOOT" ]
+      }
+    }
+  }
+
+  _efi_target = target_name + "-efi"
+
+  efi_executable(_efi_target) {
+    deps = [
+      ":$_blob_target",
+      ":$_main_target",
+    ]
+
+    # The LTO toolchain currently fails due to undefined "__chkstk", even though
+    # the function is defined in src/firmware/gigaboot/lib/stdlib.c. For now we
+    # simply disable the variant.
+    exclude_toolchain_tags = [ "lto" ]
+  }
+
+  esp(target_name) {
+    output_name = target_name
+
+    gigaboot_target = ":$_efi_target($efi_toolchain)"
+    gigaboot_bin = get_label_info("$gigaboot_target", "root_out_dir") + "/" +
+                   get_label_info(gigaboot_target, "name") + ".efi"
+    metadata = {
+      images = [
+        {
+          label = get_label_info(":$target_name", "label_with_toolchain")
+          archive = true
+          fastboot_flash = [ "fuchsia-esp" ]
+          name = "${target_name}.esp"
+          path = "${target_name}.esp.blk"
+          type = "blk"
+        },
+      ]
+    }
+  }
+}
+
+gigaboot_esp("fuchsia") {
+  permanent_attributes_file = gigaboot_eng_permanent_attributes
+  gbl = gigaboot_gbl_efi_app
+}
+
+bazel_input_file("esp.bazel_input") {
+  generator = ":fuchsia"
+  outputs = [ "${root_build_dir}/fuchsia.esp.blk" ]
+  gn_targets_name = "fuchsia_esp"
+}
+
+if (gigaboot_userdebug_permanent_attributes != "") {
+  gigaboot_esp("userdebug-esp") {
+    permanent_attributes_file = gigaboot_userdebug_permanent_attributes
+  }
+}
+
+if (gigaboot_user_permanent_attributes != "") {
+  gigaboot_esp("user-esp") {
+    permanent_attributes_file = gigaboot_user_permanent_attributes
+  }
+}
+
+if (gigaboot_gbl_efi_app != "") {
+  gigaboot_esp("gbl-installer") {
+    permanent_attributes_file = gigaboot_eng_permanent_attributes
+    gbl = gigaboot_gbl_efi_app
+    stop_in_fastboot = true
+  }
+}

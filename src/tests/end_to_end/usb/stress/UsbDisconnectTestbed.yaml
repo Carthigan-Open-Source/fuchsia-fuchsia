@@ -1,0 +1,30 @@
+TestBeds:
+  - Name: Testbed-One-Fuchsia-Device-One-Usb-Power-Hub
+    Controllers:
+      FuchsiaDevice:
+        - name: "fuchsia-emulator"
+          # If running this test locally then specify the additional details
+          # in auxiliary_devices.usb_power_hub (hardware and implementation).
+          auxiliary_devices:
+            usb_power_hub:
+              # Usb Power Hub hardware related information.
+              # Whatever information is provided here, will be just passed to
+              # implementation.
+              hardware:
+                # usb power hub serial number
+                serial_num: "DK0F9KSE"
+                # The physical usb port number that the fuchsia device is connected to.
+                # This can be omitted if the implementation doesn't accept a port in
+                # __init__().
+                port: 3
+
+              # Where to find the UsbPowerHub ABC implementation information.
+              implementation:
+                # module inside honeydew package pointing to UsbPowerHub implementation.
+                module: "honeydew.auxiliary_devices.usb_power_hub.cambrionix_usb_hub"
+                # Class name that implements UsbPowerHub.
+                class: "CambrionixUsbPowerHub"
+                # Based on this example,
+                #   CambrionixUsbPowerHub is the class located in
+                #   honeydew.auxiliary_devices.usb_power_hub.cambrionix_usb_hub module
+

@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "test-driver_dml",
+    dml = "meta/test-driver.dml",
+    driver_name = "power-system-integration-example-test-driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "power-system-integration-example-test-driver.bindbc",
+    dml = ":test-driver_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "driver",
+    srcs = ["driver.cc"],
+    output_name = "power-system-integration-example-test-driver",
+    deps = [
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component",
+    cm_label = ":test-driver_dml_manifest",
+    visibility = [
+        "//src/power:__pkg__",
+        "//src/power/testing/system-integration/example:__pkg__",
+    ],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)

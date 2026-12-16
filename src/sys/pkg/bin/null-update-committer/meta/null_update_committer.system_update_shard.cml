@@ -1,0 +1,24 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    children: [
+        {
+            name: "system-update-committer",
+            url: "fuchsia-pkg://fuchsia.com/null-update-committer#meta/null-update-committer.cm",
+        },
+    ],
+    offer: [
+        {
+            dictionary: "diagnostics",
+            from: "parent",
+            to: "#system-update-committer",
+        },
+    ],
+    expose: [
+        {
+            protocol: [ "fuchsia.update.CommitStatusProvider" ],
+            from: "#system-update-committer",
+        },
+    ],
+}

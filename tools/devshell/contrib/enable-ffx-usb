@@ -1,0 +1,10 @@
+#!/bin/bash
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+#### DEPRECATED
+### Enable support for ffx's USB protocol
+## See go/enable-usb-ffx for more information.
+
+echo "This tool is deprecated. USB is now enabled by default. If you may have disabled it manually in the past run 'ffx config remove connectivity.enable_usb'"

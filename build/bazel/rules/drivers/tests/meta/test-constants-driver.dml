@@ -1,0 +1,13 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "test_constants_driver",
+    include: [
+        "driver_component/power_managed_dispatchers.shard.cml",
+        "test-constants.dml",
+    ],
+    program: {
+        bind: { service: "test.SERVICE" },
+    },
+}

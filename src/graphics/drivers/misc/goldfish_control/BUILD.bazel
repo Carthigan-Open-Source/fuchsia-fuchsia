@@ -1,0 +1,169 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "goldfish_control-dml",
+    dml = "meta/goldfish_control.dml",
+    driver_name = "goldfish_control",
+)
+
+driver_bind_bytecode(
+    name = "goldfish_control_composite-bind",
+    dml = ":goldfish_control-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "control_driver-driver",
+    srcs = [
+        "control_device.cc",
+        "control_device.h",
+        "device_local_heap.cc",
+        "device_local_heap.h",
+        "heap.cc",
+        "heap.h",
+        "host_visible_heap.cc",
+        "host_visible_heap.h",
+        "render_control_commands.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    output_name = "goldfish_control",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
+        "//sdk/fidl/fuchsia.hardware.goldfish.pipe:fuchsia.hardware.goldfish.pipe_cpp",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/lib/goldfish/pipe_headers",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sysmem-version",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "control_driver",
+    component_name = "goldfish_control",
+    dml = ":goldfish_control-dml",
+    visibility = [
+        "//src/graphics/bundles:__pkg__",
+        "//src/graphics/drivers/misc:__pkg__",
+    ],
+    deps = [
+        ":control_driver-driver",
+        ":goldfish_control_composite-bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "goldfish_control",
+    archive = "@gn_targets//src/graphics/drivers/misc/goldfish_control:goldfish_control",
+    drivers = [
+        "meta/goldfish_control.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "goldfish-control-device-test",
+    srcs = [
+        "control_device.cc",
+        "control_device.h",
+        "device_local_heap.cc",
+        "device_local_heap.h",
+        "heap.cc",
+        "heap.h",
+        "host_visible_heap.cc",
+        "host_visible_heap.h",
+        "render_control_commands.h",
+        "tests/control_device_test.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.goldfish.pipe:fuchsia.hardware.goldfish.pipe_cpp",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp_testing",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async-loop-testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/lib/goldfish/pipe_headers",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/fake-object",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/mmio-ptr",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/sysmem-version",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "goldfish-control-device-test-package",
+    package_name = "goldfish-control-device-test",
+    max_log_severity = "ERROR",
+    # GN only includes this test package in `group("tests")` on x64.
+    # @bazel2gn:skip
+    target_compatible_with = select({
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    unit_tests = [":goldfish-control-device-test"],
+)

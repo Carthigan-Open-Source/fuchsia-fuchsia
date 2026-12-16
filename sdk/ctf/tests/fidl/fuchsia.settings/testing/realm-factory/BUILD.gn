@@ -1,0 +1,14 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# TODO(https://fxbug.dev/570694755): Kept in GN while
+# //sdk/ctf/tests/fidl/fuchsia.settings and
+# //sdk/ctf/build/generate_ctf_tests.gni subpackage it in GN.
+bazel_fuchsia_package("realm-factory") {
+  bazel_config = "fuchsia_platform"
+  package_name = "fuchsia-settings-test-realm-factory"
+  testonly = true
+}

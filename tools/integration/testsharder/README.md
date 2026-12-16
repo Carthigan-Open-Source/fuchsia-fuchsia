@@ -1,0 +1,147 @@
+# testsharder
+
+**testsharder** is a tool that takes a single list of tests and splits that
+list into one or more new lists ("shards") so that each shard only contains
+tests that run on a single device type.
+
+Specifically, testsharder takes as input (via the `-build-dir` flag) a
+fuchsia build out directory containing a tests.json produced by the fuchsia
+build. tests.json contains a list of JSON objects conforming to the schema of
+the `TestSpec` struct from `//tools/build/tests.go`.
+
+testsharder's output is another JSON file, whose location is specified by the
+`-output-file` flag. This file contains a list of JSON objects conforming to
+the schema of the `Shard` struct from
+`//tools/integration/testsharder/shard.go`. Each shard has a name that will
+end in a number if there are multiple shards with the same device type, e.g.
+"QEMU-(1)".
+
+testsharder's primary consumer is the
+[infra recipes](https://fuchsia.googlesource.com/infra/recipes), specifically
+the
+[`fuchsia/build` recipe](https://fuchsia.googlesource.com/infra/recipes/+/fbb7310f9df6c98428010fd0b36110fdfe4b9bfa/recipes/fuchsia/build.py#294).
+That recipe uses testsharder's output to schedule a set of Swarming tasks,
+each of which runs the tests from one shard.
+
+## Sharding algorithm
+
+testsharder has two flags to control the size of shards:
+
+*   `-max-shard-size` specifies a target number of tests for each shard. If set,
+    testsharder will divide the input tests.json into shards of approximately
+    this size.
+    <!-- TODO(https://fxbug.dev/42126237): Rename this to `-target-test-count` -->
+
+*   `-target-duration-secs` specifies a target duration for each shard. If set,
+    testsharder will divide the input tests.json into shards whose tests are
+    expected to complete in approximately this amount of time. See the
+    "Sharding by time" section below for details on how testsharder uses this
+    flag.
+
+It's invalid to specify both of these flags at the same time.
+
+testsharder also has a `-max-shards-per-environment` flag that sets a hard
+maximum on the number of shards for each device type. If it's impossible to
+divide the input `tests.json` into fewer than the maximum number of shards
+while satisfying `-target-duration-secs` or `-max-shard-size`, some or all of
+the shards will exceed `-target-duration-secs` or `-max-shard-size`.
+
+### Sharding by time
+
+Along with `tests.json`, testsharder also reads a `test_durations.json` file
+from the build output directory. This file is copied into the output
+directory from the `//integration/infra/test_durations` directory, which
+contains a file for every infra builder that runs tests using the
+[`fuchsia/fuchsia` recipe](https://fuchsia.googlesource.com/infra/recipes/+/fbb7310f9df6c98428010fd0b36110fdfe4b9bfa/recipes/fuchsia/fuchsia.py).
+These files are updated periodically with recent duration data for each test.
+
+Each builder takes the path to its corresponding test duration file as an
+argument and passes that path into the build via the `test_durations_file` GN
+argument. The file is then renamed to `test_durations.json` and copied into
+the output directory by the `test_durations` target from the root
+`//BUILD.gn`.
+
+testsharder then reads `test_durations.json` from the build output directory
+and uses the duration data to divide tests into shards of approximately equal
+expected duration, using a greedy approximation algorithm for
+[static multiprocessor scheduling](https://en.wikipedia.org/wiki/Multiprocessor_scheduling).
+
+If any test does not appear in `test_durations.json` (for example, because
+the duration files have not been updated since it was added) then testsharder
+will use the duration file entry with name `*` for that test. That entry's
+data is an average of all existing tests' data.
+
+### Randomizing shard partitioning
+
+Normally, testsharder's shard partitioning stays largely fixed between
+`test_durations.json` rolls. Because a test's flakiness and performance
+results can depend on which tests ran earlier in the same shard, periodic
+duration rolls can cause abrupt shifts in flake rates or performance metrics
+instead of sampling shard groupings evenly (see https://fxbug.dev/42148044).
+
+When `-random-shard-partitioning-seed` is specified, test durations are
+perturbed with random jitter (controlled by
+`-random-shard-partitioning-jitter-percent`) before running the greedy
+scheduling algorithm described above. Adding bounded jitter varies which tests
+share a shard across builds rather than dividing tests purely at random, which
+could produce unbalanced shards and delay builds.
+
+### Test ordering
+
+In the current implementation, tests can get ordered within shards in
+the following ways:
+
+*   When `-random-order-in-shards-seed` is specified, the order of tests
+    within each shard is randomized based on the given PRNG seed.
+
+*   Otherwise, when `target_duration` is specified via `-params-file`,
+    tests are sorted based on a hash of their names. This gives an
+    arbitrary but stable ordering.
+
+*   Otherwise, when `target_duration` is not specified, tests are sorted
+    by their names within each shard.
+
+*   Additionally, `-preserve-order` is used by `fx test-remote` and is
+    used for running tests in the order that they were passed to `fx
+    test-remote` on the command line.
+
+*   Tests may set `order_sensitive` to `true` to opt out from
+    randomization. Whether randomization is enabled or not, these
+    tests are always placed at the start of their shard, and are
+    sorted based on their name (either sorted by name or sorted by a
+    hash of their name, as above).
+
+### Determinism
+
+Given the inputs (`tests.json`, `test_durations.json`, `-modifiers` file,
+params file, seed arguments, etc.), testsharder's output is completely
+deterministic.
+
+However, adding, deleting, or renaming a test can completely change the
+output. For example, adding a new test that takes an average amount of time
+will add that test to the middle of one of the shards. This will generally
+push some faster tests into new shards, leading to a complete reshuffling of
+all faster tests between shards.
+
+Updates to the duration files may also affect testsharder's output, so
+duration file updates go through CQ before landing in an attempt to ensure
+that they don't cause any ordering-related test breakages.
+
+However, CI and CQ no longer use the same sharding settings, so this check
+is not necessarily effective any more. For this reason, among others, we
+are working on switching to randomizing the order of tests, so that at
+least the order is consistently randomized (b/42148044).
+
+### Test modifiers
+
+Testsharder has an optional `-modifiers` flag that allows customization of
+test retry strategies and sharding, such as the
+[`MULTIPLY` feature](https://fuchsia.dev/fuchsia-src/concepts/testing/testability_rubric#recommended_test_for_flakiness_if_supported)
+and separate sharding of affected tests in CQ.
+
+`-modifiers` should point to a JSON file containing a list of objects
+conforming to the `TestModifier` schema (see `test_modifer.go`). Each
+`TestModifier` applies to a single test or a subset of tests (in order to
+support fuzzy matching for `MULTIPLY`) and determines how many times the test
+should run, and whether the test must pass on *every* run to be considered
+successful, or whether it need only pass once.

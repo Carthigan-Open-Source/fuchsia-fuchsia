@@ -1,0 +1,69 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//bundles/buildbot/target_tests.gni")
+
+assert(is_fuchsia, "These can only be defined in the default toolchain")
+
+# For use with the 'hermetic_test_package_labels' GN build argument.
+# WARNING: Known to infrastructure
+group("hermetic_tests") {
+  testonly = true
+  deps = minimal_hermetic_target_tests
+}
+
+# For use with the 'test_package_labels' GN build argument.
+# WARNING: Known to infrastructure
+group("non-hermetic_tests") {
+  testonly = true
+  deps = []
+  public_deps = []
+  data_deps = []
+
+  # Ensure that no tests are added to the non-hermetic_tests group
+  assert(
+      deps + public_deps + data_deps == [],
+      "The minimal product does not support running the `non-hermetic_tests` group in infra.")
+}
+
+# For use with the 'e2e_test_labels' GN build argument.
+# WARNING: Known to infrastructure
+group("e2e_tests") {
+  testonly = true
+  deps = []
+  public_deps = []
+  data_deps = []
+
+  # Ensure that no tests are added to the e2e_tests group
+  assert(
+      deps + public_deps + data_deps == [],
+      "The minimal product does not support running the `e2e_tests` group in infra.")
+}
+
+# WARNING: Known to infrastructure
+group("minimal") {
+  testonly = true
+
+  deps = minimal_target_tests + [
+           # Additional non-test things to build:
+           ":additional_build_targets",
+         ]
+
+  if (current_cpu != "x64") {
+    # The integration tests that require WebEngine fail when run. See
+    # https://fxbug.dev/42083237. Since they are only run on x64 (the test spec
+    # requires AEMU), disable them only for that architecture
+    # TODO(https://fxbug.dev/42081259): Remove once the corresponding entry above is
+    # replaced with a `hermetic_tests`.target.
+    deps += minimal_ui_target_tests
+  }
+}
+
+# Contains additional targets to be built that are not needed for tests.
+# This allows bots to ensure buildable targets do not regress even if they are
+# not being run by another bot (i.e., during bringup of a new CPU architecture).
+group("additional_build_targets") {
+  testonly = true
+  deps = [ "//examples" ]
+}

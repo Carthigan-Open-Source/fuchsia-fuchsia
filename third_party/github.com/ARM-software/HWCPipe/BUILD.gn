@@ -1,0 +1,41 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# LINT.IfChange
+config("hwcpipe_config") {
+  include_dirs = [ "src" ]
+  defines = [ "HWCPIPE_NO_JSON" ]
+}
+
+config("hwcpipe_warnings") {
+  cflags = [
+    "-Wno-extra-semi",
+    "-Wno-conversion",
+    "-Wno-deprecated-anon-enum-enum-conversion",
+  ]
+}
+
+source_set("mali_profiler") {
+  sources = [
+    "src/cpu_profiler.h",
+    "src/gpu_profiler.h",
+    "src/hwcpipe.cpp",
+    "src/hwcpipe.h",
+    "src/vendor/arm/mali/hwc.hpp",
+    "src/vendor/arm/mali/hwc_names.hpp",
+    "src/vendor/arm/mali/mali_profiler_magma.cpp",
+    "src/vendor/arm/mali/mali_profiler_magma.h",
+  ]
+  public_configs = [ ":hwcpipe_config" ]
+  configs += [ ":hwcpipe_warnings" ]
+  configs -= [ "//build/config:no_exceptions" ]
+
+  deps = [
+    "//sdk/lib/fdio",
+    "//src/graphics/drivers/msd-arm-mali/include",
+    "//src/graphics/lib/magma/src/libmagma",
+    "//zircon/system/ulib/zx",
+  ]
+}
+# LINT.ThenChange(BUILD.bazel)

@@ -1,0 +1,107 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "shtv3-dml",
+    dml = "meta/shtv3.dml",
+    driver_name = "shtv3",
+)
+
+driver_bind_bytecode(
+    name = "shtv3-bind",
+    bind_output = "shtv3.bindbc",
+    dml = ":shtv3-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    hdrs = ["shtv3.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "shtv3-driver",
+    srcs = ["shtv3.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "shtv3",
+    deps = [
+        ":common",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/ddk-platform-defs",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "shtv3-component",
+    component_name = "shtv3",
+    dml = ":shtv3-dml",
+    deps = [
+        ":shtv3-bind",
+        ":shtv3-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "shtv3",
+    archive = "@gn_targets//src/devices/temperature/drivers/shtv3:package",
+    drivers = [
+        "meta/shtv3.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "shtv3-test-bin",
+    srcs = [
+        "shtv3.cc",
+        "shtv3-test.cc",
+    ],
+    gn_output_name = "shtv3-test",
+    deps = [
+        ":common",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/i2c/testing/fake-i2c",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "shtv3-test",
+    unit_tests = [":shtv3-test-bin"],
+)

@@ -1,0 +1,5 @@
+Name: infra test_durations fuchsia
+URL: https://fuchsia.googlesource.com/integration
+Revision: version:20261112105305
+Security Critical: no
+First Party: yes

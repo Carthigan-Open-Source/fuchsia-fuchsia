@@ -1,0 +1,40 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "unittests",
+    srcs = [
+        "default_frame_scheduler_unittest.cc",
+        "frame_predictor_unittest.cc",
+        "frame_stats_unittest.cc",
+        "median_duration_predictor_unittest.cc",
+        "pessimistic_duration_predictor_unittest.cc",
+        "present2_helper_unittest.cc",
+        "vsync_timing_unittest.cc",
+    ],
+    # TODO(https://fxbug.dev/379153784): In GN, -Wno-unused-variable is
+    # inherited from //src/ui/lib/escher:vk_mem_alloc public_configs.
+    # @bazel2gn:skip
+    copts = ["-Wno-unused-variable"],
+    gn_output_name = "scheduling_unittests",
+    visibility = ["//src/ui/scenic:__pkg__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/scheduling:duration_predictors",
+        "//src/ui/scenic/lib/scheduling:frame_scheduler",
+        "//src/ui/scenic/lib/scheduling:id",
+        "//src/ui/scenic/lib/scheduling:present_helpers",
+        "//src/ui/scenic/lib/scheduling:vsync_timing",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/inspect",
+        "@com_google_googletest//:gtest",
+    ],
+)

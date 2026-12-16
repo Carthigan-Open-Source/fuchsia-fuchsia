@@ -1,0 +1,11 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ddk-fidl-bind",
+    program: {
+        compat: "driver/fidl-wire-driver.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { compat: "fuchsia,ddk-fidl-platform-device" },
+    },
+}

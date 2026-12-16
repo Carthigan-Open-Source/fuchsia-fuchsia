@@ -1,0 +1,21 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "node-group",
+    use: [
+        { protocol: "fuchsia.compat.nodegroup.test.Waiter" },
+        {
+            name: "a",
+            primary: true,
+            bind: {
+                protocol: "100",
+                usb: { vid: 20 },
+            },
+        },
+        {
+            name: "b",
+            bind: { protocol: "20" },
+        },
+    ],
+}

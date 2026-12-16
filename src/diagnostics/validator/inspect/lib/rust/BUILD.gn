@@ -1,0 +1,15 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# //src/diagnostics/validator/inspect:inspect_validator_test_rust still
+# includes this package as a GN renameable subpackage.
+# LINT.IfChange
+bazel_fuchsia_package("rust") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+  package_name = "rust-puppet"
+}
+# LINT.ThenChange(BUILD.bazel)

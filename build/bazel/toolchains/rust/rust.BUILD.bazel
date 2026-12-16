@@ -1,0 +1,426 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Top level BUILD.bazel in the @fuchsia_rust_toolchain repository."""
+
+load("@//build/bazel/versioning:rustc_api_level.bzl", "get_rustc_api_level_flags")
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("@fuchsia_rules_common//build_flags:toolchain.bzl", "rust_toolchain_with_build_flags")
+load("@rules_rust//rust:toolchain.bzl", "rust_stdlib_filegroup", "rust_toolchain")
+load("@rules_rust//rust/private:lto.bzl", "rust_lto_flag")
+load("//:generated_constants.bzl", rust_constants = "constants")
+
+# LTO flags for Rust are managed via build_flags() in //build/config/lto.
+# Setting @rules_rust's LTO mode to "manual" prevents it from passing
+# `-Cembed-bitcode=no` by default, which conflicts with `-Clto=*`.
+rust_lto_flag(
+    name = "lto_manual",
+    build_setting_default = "manual",
+)
+
+host_os = build_config.host_os
+
+host_arch = build_config.host_arch
+
+host_triple = build_config.host_target_triple
+
+# Fuchsia binaries are linked with -Cprefer-dynamic, so they need the prebuilt
+# libstd shared library at runtime. Expose it per CPU so that packaging rules
+# can select the right one. The file name embeds a hash that changes on every
+# toolchain roll, hence the generated constants.
+filegroup(
+    name = "libstd_dist_arm64",
+    srcs = [rust_constants.libstd_dist["arm64"]],
+    visibility = ["@//build/bazel/toolchains/rust:__pkg__"],
+)
+
+filegroup(
+    name = "libstd_dist_riscv64",
+    srcs = [rust_constants.libstd_dist["riscv64"]],
+    visibility = ["@//build/bazel/toolchains/rust:__pkg__"],
+)
+
+filegroup(
+    name = "libstd_dist_x64",
+    srcs = [rust_constants.libstd_dist["x64"]],
+    visibility = ["@//build/bazel/toolchains/rust:__pkg__"],
+)
+
+# Debug symbols for the prebuilt runtime libraries above, laid out as a
+# .build-id directory in the same way as the prebuilt Clang toolchain.
+#
+# The directory itself is exported, rather than a glob of its content, because
+# FuchsiaDebugSymbolInfo consumers expect .build-id directories (e.g.
+# `ffx debug symbol-index add` rejects individual files). Bazel tracks the
+# content of source directories used as action inputs.
+#
+# BUILD.bazel is used as the source search root for these debug symbols.
+exports_files([
+    "BUILD.bazel",
+    "lib/debug/.build-id",
+])
+
+exports_files(
+    [
+        "bin/cargo",
+        "bin/clippy-driver",
+        "bin/rustc",
+        "bin/rustfmt",
+    ],
+    visibility = [
+        "@//tools/cargo-gnaw/tests:__pkg__",
+        "@//tools/fidl:__subpackages__",
+        "@//tools/shush:__pkg__",
+    ],
+)
+
+# The debug info level follows //build/config:default_debuginfo (added through
+# rust_toolchain_with_build_flags(), see below), not --compilation_mode: its
+# -Cdebuginfo flag overrides the --codegen=debuginfo flag that rules_rust
+# derives from the compilation mode. The strip levels below ensure that
+# rules_rust does not strip these symbols when linking. For Fuchsia binaries,
+# fx_package later extracts them into a .build-id directory and strips the copy
+# that goes into the package, mirroring how GN handles Fuchsia binaries.
+#
+# LINT.IfChange
+_HOST_STRIP_LEVEL = {
+    "dbg": "none",
+    "fastbuild": "none",
+    "opt": "none",
+}
+
+_TARGET_STRIP_LEVEL = {
+    "dbg": "none",
+    "fastbuild": "none",
+    "opt": "none",
+}
+# LINT.ThenChange(//build/bazel/debug_symbols/README.md)
+
+# Default GN configs that have a build_flags() port (e.g.
+# //build/config:compiler, //build/config:werror, //build/config:frame_pointers,
+# //build/config/riscv64, //build/config/rust:default_debug_assertions,
+# or :panic_abort) are NOT listed below. rust_toolchain_with_build_flags()
+# adds their flags from the generated @fuchsia_build_info//default_build_flags
+# toolchains, which follow GN build args. The list below is appended after
+# those flags, so a hardcoded flag with a different value here would silently
+# override the GN-derived one or bypass `disable_build_flags`. Only list flags
+# that have no GN equivalent.
+#
+# In-tree, `-Dwarnings` comes from `//build/config:werror` in
+# `default_build_flags` for both target and `exec` Rust compiles
+# (`@rules_rust` internal crates compile with `--cap-lints=allow` via
+# patch `0007-rules_rust-cap-lints-for-internal-crates.patch`).
+#
+# Unlike the Clang toolchain (see the oot_only_* flags in cc_features.bzl),
+# this list does not provide fallback values for when
+# @fuchsia_rules_common//build_flags:use_default_build_flags is False, because
+# the Rust toolchain is not supported in out-of-tree SDK workspaces. If Rust is
+# ever officially supported out of tree, flags that only come from default
+# build_flags() today will need such a fallback.
+_EXTRA_TARGET_RUST_FLAGS = [
+    # No GN equivalent, as GN links Rust with lld directly.
+    #
+    # rustc passes -pie to the linker for Fuchsia executables, but clang's
+    # Fuchsia driver always adds -pie itself and never claims the one it is
+    # given, so every link prints "argument unused during compilation: '-pie'"
+    # through rustc's linker_messages lint. The output is PIE either way.
+    #
+    # TODO(https://fxbug.dev/567308599): Remove once the clang Fuchsia driver
+    # claims -pie, or GN and Bazel converge on how Rust is linked.
+    "-Clink-arg=-Wno-unused-command-line-argument",
+
+    # No GN equivalent on Fuchsia, as GN links Fuchsia Rust targets with lld
+    # directly (adding //build/config/fuchsia:dynamic_cpp_standard_library per
+    # target where needed), whereas Bazel links via clang++ from cc_toolchain
+    # (like GN does on Linux host via //build/config/linux:compiler). Without
+    # this flag, rustc passes -nodefaultlibs to clang++, stripping libc++ and
+    # compiler-rt needed when linking C++ dependencies.
+    "-Cdefault-linker-libraries",
+
+    # Because `-Cdefault-linker-libraries` makes Clang's Fuchsia driver
+    # implicitly link `--push-state --as-needed -lc++ -lm --pop-state`, pass
+    # `-fno-exceptions` so Clang selects the `noexcept/` multilib directory
+    # (noexcept libc++abi.so) instead of exceptions-enabled libc++abi.so, whose
+    # undefined `_Unwind_GetLanguageSpecificData` would otherwise extract static
+    # `libunwind.a` from rustlib into every Fuchsia Rust binary/cdylib. Placed
+    # here rather than in `cc_toolchain` default `ldflags` (now suppressed for
+    # Rust links) so both fast-path and `disable_build_flags` opt-out targets
+    # get it while remaining overridable by explicit `-Clink-arg=-fexceptions`.
+    "-Clink-arg=-fno-exceptions",
+]
+
+filegroup(
+    name = "rustc_lib",
+    srcs = glob(
+        ["lib/*.so"],
+        allow_empty = True,  # This is empty on Mac builders.
+    ),
+    visibility = [
+        "@//tools/cargo-gnaw/tests:__pkg__",
+        "@//tools/fidl:__subpackages__",
+        "@//tools/shush:__pkg__",
+    ],
+)
+
+# Define the linux_x64 Rust toolchain.
+
+rust_stdlib_filegroup(
+    name = "rust_std_linux_x64",
+    srcs = glob(["lib/rustlib/x86_64-unknown-linux-gnu/lib/*"]) + [
+        "@//build/config/profile:rust_profile_files",
+    ],
+)
+
+rust_toolchain(
+    name = "rust_linux_x64_toolchain_base",
+    binary_ext = "",
+    clippy_driver = "//:bin/clippy-driver",
+    dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
+    exec_triple = "x86_64-unknown-linux-gnu",
+    llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
+    llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
+    lto = "//:lto_manual",
+    rust_doc = "//:bin/rustdoc",
+    rust_std = "//:rust_std_linux_x64",
+    rustc = "//:bin/rustc",
+    rustc_lib = "//:rustc_lib",
+    rustfmt = "//:bin/rustfmt",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [
+        "-lpthread",
+        "-ldl",
+    ],
+    strip_level = _HOST_STRIP_LEVEL,
+    target_triple = "x86_64-unknown-linux-gnu",
+)
+
+rust_toolchain_with_build_flags(
+    name = "rust_linux_x64_toolchain",
+    extra_rustc_flags = get_rustc_api_level_flags(),
+    toolchain = ":rust_linux_x64_toolchain_base",
+)
+
+toolchain(
+    name = "rust_linux_x64",
+    exec_compatible_with = [
+        build_config.host_platform_cpu_constraint,
+        build_config.host_platform_os_constraint,
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+    toolchain = ":rust_linux_x64_toolchain",
+    toolchain_type = "@rules_rust//rust:toolchain",
+)
+
+# Define the linux_arm64 Rust toolchain.
+
+rust_stdlib_filegroup(
+    name = "rust_std_linux_arm64",
+    srcs = glob(["lib/rustlib/aarch64-unknown-linux-gnu/lib/*"]) + [
+        "@//build/config/profile:rust_profile_files",
+    ],
+)
+
+rust_toolchain(
+    name = "rust_linux_arm64_toolchain_base",
+    binary_ext = "",
+    clippy_driver = "//:bin/clippy-driver",
+    dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
+    exec_triple = "aarch64-unknown-linux-gnu",
+    llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
+    llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
+    lto = "//:lto_manual",
+    rust_doc = "//:bin/rustdoc",
+    rust_std = "//:rust_std_linux_arm64",
+    rustc = "//:bin/rustc",
+    rustc_lib = "//:rustc_lib",
+    rustfmt = "//:bin/rustfmt",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [
+        "-lpthread",
+        "-ldl",
+    ],
+    strip_level = _HOST_STRIP_LEVEL,
+    target_triple = "aarch64-unknown-linux-gnu",
+)
+
+rust_toolchain_with_build_flags(
+    name = "rust_linux_arm64_toolchain",
+    extra_rustc_flags = get_rustc_api_level_flags(),
+    toolchain = ":rust_linux_arm64_toolchain_base",
+)
+
+toolchain(
+    name = "rust_linux_arm64",
+    exec_compatible_with = [
+        build_config.host_platform_cpu_constraint,
+        build_config.host_platform_os_constraint,
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:linux",
+    ],
+    toolchain = ":rust_linux_arm64_toolchain",
+    toolchain_type = "@rules_rust//rust:toolchain",
+)
+
+# Define the Fuchsia/x64 Rust toolchain
+
+rust_stdlib_filegroup(
+    name = "rust_std_fuchsia_x64",
+    srcs = glob(["lib/rustlib/x86_64-unknown-fuchsia/lib/*"]) + [
+        "@//build/config/profile:rust_profile_files",
+    ],
+)
+
+rust_toolchain(
+    name = "rust_fuchsia_x64_toolchain_base",
+    binary_ext = "",
+    clippy_driver = "//:bin/clippy-driver",
+    dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
+    exec_triple = "x86_64-unknown-fuchsia",
+    extra_rustc_flags = _EXTRA_TARGET_RUST_FLAGS,
+    llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
+    llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
+    lto = "//:lto_manual",
+    rust_doc = "//:bin/rustdoc",
+    rust_std = "//:rust_std_fuchsia_x64",
+    rustc = "//:bin/rustc",
+    rustc_lib = "//:rustc_lib",
+    rustfmt = "//:bin/rustfmt",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [],
+    strip_level = _TARGET_STRIP_LEVEL,
+    target_triple = "x86_64-unknown-fuchsia",
+)
+
+rust_toolchain_with_build_flags(
+    name = "rust_fuchsia_x64_toolchain",
+    extra_rustc_flags = get_rustc_api_level_flags(),
+    toolchain = ":rust_fuchsia_x64_toolchain_base",
+)
+
+toolchain(
+    name = "rust_fuchsia_x64",
+    exec_compatible_with = [
+        build_config.host_platform_cpu_constraint,
+        build_config.host_platform_os_constraint,
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:fuchsia",
+    ],
+    toolchain = ":rust_fuchsia_x64_toolchain",
+    toolchain_type = "@rules_rust//rust:toolchain",
+)
+
+# Define the Fuchsia/arm64 Rust toolchain
+
+rust_stdlib_filegroup(
+    name = "rust_std_fuchsia_arm64",
+    srcs = glob(["lib/rustlib/aarch64-unknown-fuchsia/lib/*"]) + [
+        "@//build/config/profile:rust_profile_files",
+    ],
+)
+
+rust_toolchain(
+    name = "rust_fuchsia_arm64_toolchain_base",
+    binary_ext = "",
+    clippy_driver = "//:bin/clippy-driver",
+    dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
+    exec_triple = "aarch64-unknown-fuchsia",
+    extra_rustc_flags = _EXTRA_TARGET_RUST_FLAGS,
+    llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
+    llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
+    lto = "//:lto_manual",
+    rust_doc = "//:bin/rustdoc",
+    rust_std = "//:rust_std_fuchsia_arm64",
+    rustc = "//:bin/rustc",
+    rustc_lib = "//:rustc_lib",
+    rustfmt = "//:bin/rustfmt",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [],
+    strip_level = _TARGET_STRIP_LEVEL,
+    target_triple = "aarch64-unknown-fuchsia",
+)
+
+rust_toolchain_with_build_flags(
+    name = "rust_fuchsia_arm64_toolchain",
+    extra_rustc_flags = get_rustc_api_level_flags(),
+    toolchain = ":rust_fuchsia_arm64_toolchain_base",
+)
+
+toolchain(
+    name = "rust_fuchsia_arm64",
+    exec_compatible_with = [
+        build_config.host_platform_cpu_constraint,
+        build_config.host_platform_os_constraint,
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:fuchsia",
+    ],
+    toolchain = ":rust_fuchsia_arm64_toolchain",
+    toolchain_type = "@rules_rust//rust:toolchain",
+)
+
+# Define the Fuchsia/riscv64 Rust toolchain
+
+rust_stdlib_filegroup(
+    name = "rust_std_fuchsia_riscv64",
+    # See https://doc.rust-lang.org/rustc/platform-support/riscv64gc-unknown-linux-gnu.html
+    # which this uses a "riscv64gc" prefix, while C++ uses only "riscv64" for the same
+    # ABI.
+    srcs = glob(["lib/rustlib/riscv64gc-unknown-fuchsia/lib/*"]) + [
+        "@//build/config/profile:rust_profile_files",
+    ],
+)
+
+rust_toolchain(
+    name = "rust_fuchsia_riscv64_toolchain_base",
+    binary_ext = "",
+    clippy_driver = "//:bin/clippy-driver",
+    dylib_ext = ".so",
+    env = {"RUST_BACKTRACE": "1"},
+    exec_triple = "riscv64gc-unknown-fuchsia",
+    extra_rustc_flags = _EXTRA_TARGET_RUST_FLAGS,
+    llvm_cov = "@fuchsia_clang//:bin/llvm-cov",
+    llvm_profdata = "@fuchsia_clang//:bin/llvm-profdata",
+    lto = "//:lto_manual",
+    rust_doc = "//:bin/rustdoc",
+    rust_std = "//:rust_std_fuchsia_riscv64",
+    rustc = "//:bin/rustc",
+    rustc_lib = "//:rustc_lib",
+    rustfmt = "//:bin/rustfmt",
+    staticlib_ext = ".a",
+    stdlib_linkflags = [],
+    strip_level = _TARGET_STRIP_LEVEL,
+    target_triple = "riscv64gc-unknown-fuchsia",
+)
+
+rust_toolchain_with_build_flags(
+    name = "rust_fuchsia_riscv64_toolchain",
+    extra_rustc_flags = get_rustc_api_level_flags(),
+    toolchain = ":rust_fuchsia_riscv64_toolchain_base",
+)
+
+toolchain(
+    name = "rust_fuchsia_riscv64",
+    exec_compatible_with = [
+        build_config.host_platform_cpu_constraint,
+        build_config.host_platform_os_constraint,
+    ],
+    target_compatible_with = [
+        "@platforms//cpu:riscv64",
+        "@platforms//os:fuchsia",
+    ],
+    toolchain = ":rust_fuchsia_riscv64_toolchain",
+    toolchain_type = "@rules_rust//rust:toolchain",
+)

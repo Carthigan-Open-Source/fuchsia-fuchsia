@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "usb-diagnostics",
+    srcs = [
+        "src/health.rs",
+        "src/inspect.rs",
+        "src/lib.rs",
+    ],
+    edition = "2024",
+    visibility = [
+        "//src/developer/ffx/tools/usb:__subpackages__",
+        "//src/devices/usb:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust_common",
+        "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust_common",
+        "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust_common",
+        "//sdk/rust/zx-status",
+        "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
+        "//third_party/rust_crates/vendor:chrono",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+rustc_test(
+    name = "usb-diagnostics_test",
+    crate = ":usb-diagnostics",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "usb-diagnostics-tests",
+    unit_tests = [":usb-diagnostics_test"],
+)
+
+host_rustc_test(
+    name = "usb-diagnostics_host_test",
+    crate = ":usb-diagnostics",
+    # Give the generated GN `rustc_test` a unique `output_name`.
+    crate_name = "usb_diagnostics_host_test",
+)

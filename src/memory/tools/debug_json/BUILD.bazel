@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Note: Host-only target matching platform-only deps via target_compatible_with.
+py_library(
+    name = "debug_json",
+    srcs = [
+        "__init__.py",
+        "debug_json.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/memory/tools/snapshots:__pkg__"],
+    deps = [
+        "//src/memory/tools/dataclasses_json_lite",
+        "//src/memory/tools/multidict",
+    ],
+)
+
+host_py_test(
+    name = "debug_json_test",
+    srcs = ["debug_json_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":debug_json"],
+)

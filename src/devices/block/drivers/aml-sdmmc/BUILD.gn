@@ -1,0 +1,156 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/drivers/bazel_driver_package.gni")
+import("//build/bind/bind.gni")
+import("//build/components.gni")
+import("//build/drivers.gni")
+import("//build/test.gni")
+
+bazel_driver_package("aml-sdmmc-no-banjo-bazel-package") {
+  bazel_target = "//src/devices/block/drivers/aml-sdmmc:aml-sdmmc-no-banjo"
+  package_name = "aml-sdmmc"
+}
+
+fuchsia_driver_dml("aml-sdmmc-dml") {
+  dml = "meta/aml-sdmmc.dml"
+  driver_name = "aml-sdmmc"
+}
+
+driver_bind_rules("aml-sdmmc-bind") {
+  dml_label = ":aml-sdmmc-dml"
+  bind_output = "aml-sdmmc.bindbc"
+  deps = [ "//src/devices/bind/fuchsia" ]
+}
+
+source_set("aml-sdmmc-driver-source") {
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
+  ]
+  sources = [
+    "aml-sdmmc-regs.h",
+    "aml-sdmmc-with-banjo.cc",
+    "aml-sdmmc-with-banjo.h",
+    "aml-sdmmc.cc",
+    "aml-sdmmc.h",
+  ]
+  deps = [
+    "//sdk/lib/driver/logging/cpp",
+    "//src/devices/block/lib/sdmmc",
+    "//src/lib/ddk:ddk_metadata",
+    "//zircon/system/ulib/ddk-platform-defs",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/sync",
+  ]
+  public_deps = [
+    ":aml-sdmmc-config",
+    "//sdk/banjo/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+    "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+    "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+    "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp",
+    "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_cpp",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/metadata/cpp",
+    "//sdk/lib/driver/mmio/cpp",
+    "//sdk/lib/driver/platform-device/cpp",
+    "//sdk/lib/driver/power/cpp",
+    "//sdk/lib/inspect/component/cpp",
+    "//sdk/lib/memory_barriers",
+    "//src/devices/lib/amlogic",
+    "//src/devices/lib/dma-buffer",
+    "//src/lib/vmo_store",
+    "//zircon/system/public",
+    "//zircon/system/ulib/hwreg",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/trace",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
+  ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
+}
+
+fuchsia_cc_driver("aml-sdmmc-driver") {
+  output_name = "aml-sdmmc"
+  sources = [ "aml-sdmmc-with-banjo-export.cc" ]
+  deps = [
+    ":aml-sdmmc-driver-source",
+    "//sdk/lib/driver/component/cpp",
+  ]
+}
+
+fuchsia_driver_component("aml-sdmmc") {
+  dml_label = ":aml-sdmmc-dml"
+  deps = [
+    ":aml-sdmmc-bind",
+    ":aml-sdmmc-driver",
+  ]
+}
+
+fuchsia_structured_config_cpp_elf_lib("aml-sdmmc-config") {
+  cm_label = ":aml-sdmmc-dml_manifest"
+}
+
+fuchsia_driver_package("package") {
+  package_name = "aml-sdmmc"
+  export_to_bazel = true
+  driver_components = [ ":aml-sdmmc" ]
+}
+
+test("aml-sdmmc-test-bin") {
+  output_name = "aml-sdmmc-test"
+  sources = [ "aml-sdmmc-with-banjo-test.cc" ]
+  deps = [
+    ":aml-sdmmc-driver-source",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+    "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+    "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/fake-bti/cpp",
+    "//sdk/lib/driver/fake-clock/cpp",
+    "//sdk/lib/driver/fake-platform-device/cpp",
+    "//sdk/lib/driver/mmio/cpp",
+    "//sdk/lib/driver/mmio/testing/cpp",
+    "//sdk/lib/driver/power/cpp/testing",
+    "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/inspect/testing/cpp:zxtest",
+    "//src/devices/block/lib/sdio",
+    "//src/devices/block/lib/sdmmc:sdmmc_headers",
+    "//src/devices/lib/amlogic",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/mmio-ptr",
+    "//zircon/system/ulib/zxtest",
+  ]
+}
+
+fuchsia_unittest_package("aml-sdmmc-test") {
+  deps = [ ":aml-sdmmc-test-bin" ]
+  test_specs = {
+    environments = basic_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":aml-sdmmc-test" ]
+}

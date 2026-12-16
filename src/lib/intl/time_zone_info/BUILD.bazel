@@ -1,0 +1,90 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load("//build/bazel/rules/icu:third_party_icu_headers.bzl", "third_party_icu_headers")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+third_party_icu_headers(
+    name = "icu_headers",
+    headers = [
+        "third_party/icu/source/common/unicode/errorcode.h",
+        "third_party/icu/source/common/unicode/locid.h",
+        "third_party/icu/source/common/unicode/unistr.h",
+        "third_party/icu/source/common/unicode/utypes.h",
+        "third_party/icu/source/i18n/unicode/calendar.h",
+        "third_party/icu/source/i18n/unicode/timezone.h",
+    ],
+    icu_assembly = True,
+)
+
+icu_source_set(
+    name = "time-zone-info-service-lib",
+    srcs = [
+        "time_zone_info_service.cc",
+        "time_zone_info_service.h",
+    ],
+    icu_public_deps = [
+        ":icu_headers",
+        "//src/lib/icu_data/cpp",
+    ],
+    implementation_deps = [
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/service/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fostr/fidl/fuchsia.intl",
+        "//src/lib/fxl",
+    ],
+    visibility = [
+        "//src/intl/intl_services:__pkg__",
+        "//src/intl/time_zone_info_service:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "time-zone-info-service-lib-test-bin",
+    srcs = ["time_zone_info_service_test.cc"],
+    gn_output_name = "time-zone-info-service-lib-test",
+    deps = [
+        ":time-zone-info-service-lib",
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/sys/service/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fostr/fidl/fuchsia.intl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/icu:lib",
+        "//src/lib/testing/loop_fixture",
+        "//src/performance/trace/tests:component_context",
+    ],
+)
+
+fx_unittest_component(
+    name = "time-zone-info-service-lib-test",
+    binary = ":time-zone-info-service-lib-test-bin",
+)
+
+fx_package(
+    name = "time-zone-info-service-lib-tests",
+    resources = ["//src/intl:icudtl"],
+    test_components = [":time-zone-info-service-lib-test"],
+)
+
+fx_test(
+    name = "time-zone-info-service-lib-tests_test",
+    max_log_severity = "WARN",
+    package = ":time-zone-info-service-lib-tests",
+)

@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "integration",
+    srcs = [
+        "src/drop.rs",
+        "src/echo.rs",
+        "src/lib.rs",
+        "src/triangle.rs",
+    ],
+    crate_name = "overnet_integration_tests",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":echo_rust",
+        ":triangle_rust",
+        "//sdk/rust/zx-status",
+        "//src/connectivity/overnet/lib/circuit",
+        "//src/connectivity/overnet/lib/core",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fidl_library(
+    name = "echo",
+    testonly = True,
+    srcs = ["src/echo.test.fidl"],
+    library_name = "test.echo",
+)
+
+fidl_library(
+    name = "triangle",
+    testonly = True,
+    srcs = ["src/triangle.test.fidl"],
+    # TODO(https://fxbug.dev/381096879): Fix lint warnings and remove.
+    excluded_checks = ["string-bounds-not-specified"],
+    library_name = "test.triangle",
+    deps = [":echo"],
+)
+
+fx_unittest_package(
+    name = "overnet-integration-tests",
+    unit_tests = [":integration"],
+)

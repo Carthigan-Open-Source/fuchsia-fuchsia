@@ -1,0 +1,69 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("connectivity") {
+  testonly = true
+  deps = [ ":connectivity_no_e2e" ]
+}
+
+group("connectivity_no_e2e") {
+  testonly = true
+  assert_no_deps = e2e_test_libs
+
+  deps = [
+    ":tests_no_e2e",
+    "bluetooth",
+    "location",
+    "lowpan",
+    "overnet",
+    "weave",
+    "wlan",
+  ]
+}
+
+group("tests_no_e2e") {
+  testonly = true
+  assert_no_deps = e2e_test_libs
+
+  deps = [
+    ":bazel_tests",
+    "bluetooth:tests",
+    "ethernet:tests",
+    "lib:tests",
+    "location:tests",
+    "lowpan:tests",
+    "network:tests",
+    "nfc/drivers:tests",
+    "openthread:tests",
+    "overnet:tests_no_e2e",
+    "policy:tests",
+    "weave:tests",
+    "wlan:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/connectivity/..." ]
+  exclude_tests = [
+    # TODO(https://fxbug.dev/42055239): Requires real audio hardware and system
+    # audio services unavailable on core products (such as core_with_minfs).
+    # Included via product-specific e2e targets instead.
+    "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-loopback:bt-a2dp-loopback-test_test",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":tests_no_e2e" ]
+}
+
+group("benchmarks") {
+  testonly = true
+  deps = [
+    "lib:benchmarks",
+    "network:benchmarks",
+  ]
+}

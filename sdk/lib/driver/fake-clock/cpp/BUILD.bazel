@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library(
+    name = "cpp",
+    srcs = ["fake-clock.cc"],
+    hdrs = ["fake-clock.h"],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_fake_clock_cpp",
+    implementation_deps = ["//sdk/lib/async-default"],
+    include_base = "//sdk",
+    stable = False,
+    # fake-clock.h includes unguarded Fuchsia-only FIDL wire_test_base.h and driver headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp_testing",
+        "//sdk/lib/driver/resource-vote/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "fake-clock-cpp-test",
+    srcs = ["fake-clock-test.cc"],
+    deps = [
+        ":cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "fake-clock-cpp-test-pkg",
+    package_name = "fake-clock-cpp-test",
+    unit_tests = [":fake-clock-cpp-test"],
+)

@@ -1,0 +1,5 @@
+Name: third_party adb
+URL: https://android.googlesource.com/platform/packages/modules/adb
+Version: 37.0.2-16797903
+Revision: 16797903
+Security Critical: no

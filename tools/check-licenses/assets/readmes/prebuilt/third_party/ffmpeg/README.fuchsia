@@ -1,0 +1,9 @@
+Name: FFmpeg
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/lib/ffmpeg/fuchsia
+Revision: git_revision:630708a169f42afd42bdc493651d2d03b55083b7
+Security Critical: yes
+
+License: BSD-2-Clause, BSD-3-Clause, IJG, ISC, LGPL-2.1, MIT
+License File: pkg/ffmpeg/docs/CREDITS.fuchsia
+License File: pkg/ffmpeg/docs/LICENSE.md
+Generated Notice File: NOTICE.fuchsia

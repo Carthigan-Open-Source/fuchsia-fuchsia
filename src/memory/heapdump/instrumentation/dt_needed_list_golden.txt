@@ -1,0 +1,3 @@
+libc.so
+libfdio.so
+libzircon.so

@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_binary_host_tool(
+    name = "paper_shader_compiler",
+    srcs = ["main.cc"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//:glm",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/lib/escher:hack_filesystem",
+        "//src/ui/lib/escher:static_config",
+        "//src/ui/lib/escher/shaders/util:shader_utils",
+        "//third_party/shaderc:libshaderc",
+    ],
+)

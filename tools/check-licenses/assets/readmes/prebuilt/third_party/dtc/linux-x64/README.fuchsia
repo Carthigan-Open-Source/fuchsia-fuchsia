@@ -1,0 +1,4 @@
+Name: third_party dtc linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/dtc/linux-amd64
+Revision: version:2@1.7.0
+Security Critical: no

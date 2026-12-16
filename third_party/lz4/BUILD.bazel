@@ -1,0 +1,103 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = [":license"])
+
+# Bazel license metadata has no GN equivalent target.
+# @bazel2gn:skip
+license(
+    name = "license",
+    license_kinds = [
+        "@rules_license//licenses/spdx:BSD-2-Clause",
+    ],
+    license_text = "src/lib/LICENSE",
+)
+
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = [
+        "include/lz4/lz4.h",
+        "include/lz4/lz4frame.h",
+
+        # The include/lz4 headers above include these by relative path.
+        "src/lib/lz4.h",
+        "src/lib/lz4frame.h",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+_LZ4_DEFINES = [
+    "XXH_NAMESPACE=LZ4_",
+
+    # Preempt the default that will break symbols out of hidden visibility.
+    "LZ4LIB_VISIBILITY=",
+    "LZ4FLIB_VISIBILITY=",
+
+    # Upstream lz4.c disables LZ4_FAST_DEC_LOOP for non-Apple aarch64 Clang
+    # builds (see https://github.com/lz4/lz4/pull/707). Enabling it
+    # significantly improves decompression performance on the ARM64 CPUs that
+    # Fuchsia targets.
+    "LZ4_FAST_DEC_LOOP=1",
+]
+
+# GN config() targets for warning suppressions have no Bazel build_flags()
+# equivalents yet, and bazel2gn does not translate local_defines to GN defines.
+# TODO(https://fxbug.dev/570694755): Replace raw_attribute directives once
+# build_flags() equivalents exist and bazel2gn supports local_defines.
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:configs += [ "//build/config:Wno-implicit-fallthrough", "//build/config:Wno-missing-declarations", "//build/config:Wno-missing-prototypes" ]
+# @bazel2gn:raw_attribute:defines = _LZ4_DEFINES
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library(
+    name = "lz4",
+    srcs = [
+        "src/lib/lz4.c",
+        "src/lib/lz4frame.c",
+        "src/lib/lz4hc.c",
+        "src/lib/lz4hc.h",
+        "src/lib/xxhash.c",
+        "src/lib/xxhash.h",
+    ],
+    build_flags = ["//build/config:optimize_speed"],
+    # Flags of the GN configs "//build/config:Wno-implicit-fallthrough",
+    # "//build/config:Wno-missing-declarations" and
+    # "//build/config:Wno-missing-prototypes".
+    # Preserved in GN via raw_attribute above because bazel2gn does not map
+    # these warning copts to GN configs.
+    # @bazel2gn:skip
+    copts = [
+        "-Wno-implicit-fallthrough",
+        "-Wno-missing-prototypes",
+        "-Wno-missing-variable-declarations",
+    ],
+    disable_build_flags = ["//build/config:default_optimize"],
+    # Like GN removing "//build/config:default_optimize", also drop the
+    # size-tuned ML inliner of optimized builds, which optimize_speed does not undo.
+    # @bazel2gn:skip
+    features = ["-ml_inliner"],
+    # Preserved in GN as defines via raw_attribute above because bazel2gn does
+    # not translate local_defines yet.
+    # @bazel2gn:skip
+    local_defines = _LZ4_DEFINES,
+    # lz4hc.c does `#include "lz4.c"`, so lz4.c must also be a declared input
+    # of the (sandboxed) compile actions.
+    # @bazel2gn:skip
+    textual_hdrs = ["src/lib/lz4.c"],
+    visibility = [
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:__pkg__",
+        "//src/storage/fvm:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+        "//src/storage/volume_image/utils:__pkg__",
+        "//third_party/lz4/rust/sys:__pkg__",
+        "//third_party/lz4/test:__pkg__",
+        "//zircon/tools/zbi:__pkg__",
+    ],
+    deps = [":headers"],
+)

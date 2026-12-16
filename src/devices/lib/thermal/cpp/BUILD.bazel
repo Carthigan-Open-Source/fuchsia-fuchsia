@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Backward-compatible alias for the pre-existing `:thermal` Bazel target; GN only uses `:cpp`.
+# @bazel2gn:skip
+alias(
+    name = "thermal",
+    actual = ":cpp",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/board/drivers/astro:__pkg__",
+        "//src/devices/board/drivers/nelson:__pkg__",
+        "//src/devices/board/drivers/sherlock:__pkg__",
+        "//src/devices/thermal/drivers/aml-thermistor:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+# TODO(https://fxbug.dev/570694755): fx_cc_source_library_zx does not support output_name; preserve the GN zx_library output_name.
+# @bazel2gn:raw_attribute:output_name = "thermal"
+fx_cc_source_library_zx(
+    name = "cpp",
+    hdrs = [
+        "include/lib/thermal/linear_lookup_table.h",
+        "include/lib/thermal/metadata.h",
+        "include/lib/thermal/ntc.h",
+    ],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/board/drivers/astro:__pkg__",
+        "//src/devices/board/drivers/nelson:__pkg__",
+        "//src/devices/board/drivers/sherlock:__pkg__",
+        "//src/devices/thermal/drivers/aml-thermistor:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "lib-thermal-test-bin",
+    srcs = ["test/ntc-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "lib-lookup-table-test-bin",
+    srcs = ["test/linear_lookup_table-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "lib-thermal-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":lib-thermal-test-bin"],
+)
+
+fx_unittest_package(
+    name = "lib-lookup-table-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":lib-lookup-table-test-bin"],
+)

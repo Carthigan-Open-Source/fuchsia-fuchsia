@@ -1,0 +1,13 @@
+{
+    "policy_exceptions": {
+        "AllFuchsiaAuthorSourceFilesMustHaveCopyrightHeaders": [
+            {
+                "bug": "b/585200385",
+                "description": "Files authored by Google Inc. or Google LLC",
+                "paths": [
+                    "scripts/gn_to_cmake.py"
+                ]
+            }
+        ]
+    }
+}

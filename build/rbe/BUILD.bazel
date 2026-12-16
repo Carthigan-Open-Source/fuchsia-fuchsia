@@ -1,0 +1,626 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_library(
+    name = "fuchsia",
+    srcs = ["fuchsia.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "fuchsia_test",
+    srcs = ["fuchsia_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":fuchsia"],
+)
+
+py_library(
+    name = "cl_utils",
+    srcs = ["cl_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "cl_utils_test",
+    srcs = ["cl_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":cl_utils"],
+)
+
+py_library(
+    name = "depfile",
+    srcs = ["depfile.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "depfile_test",
+    srcs = ["depfile_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":depfile"],
+)
+
+py_library(
+    name = "output_leak_scanner",
+    srcs = ["output_leak_scanner.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cl_utils",
+        ":fuchsia",
+    ],
+)
+
+host_py_test(
+    name = "output_leak_scanner_test",
+    srcs = ["output_leak_scanner_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":output_leak_scanner"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "linker",
+    srcs = ["linker.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cl_utils",
+        ":depfile",
+    ],
+)
+
+host_py_test(
+    name = "linker_test",
+    srcs = ["linker_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":linker"],
+)
+
+py_library(
+    name = "tablefmt",
+    srcs = ["tablefmt.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "tablefmt_test",
+    srcs = ["tablefmt_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":tablefmt"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "textpb",
+    srcs = ["textpb.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/auth:__pkg__"],
+)
+
+host_py_test(
+    name = "textpb_test",
+    srcs = ["textpb_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":textpb"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "rbe_diagnose",
+    srcs = ["rbe_diagnose.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+host_py_test(
+    name = "rbe_diagnose_test",
+    srcs = ["rbe_diagnose_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":rbe_diagnose",
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "reclient_e2e",
+    srcs = ["reclient_e2e.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/scripts:python_subprocess",
+    ],
+)
+
+host_py_test(
+    name = "reclient_e2e_test",
+    srcs = ["reclient_e2e_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":rbe_profile",
+        ":reclient_e2e",
+        "//build/auth:auth_env",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "bazel_rbe_e2e",
+    srcs = ["bazel_rbe_e2e.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+        "//build/scripts:python_subprocess",
+    ],
+)
+
+host_py_test(
+    name = "bazel_rbe_e2e_test",
+    srcs = ["bazel_rbe_e2e_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_rbe_e2e",
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "rbe_cli",
+    srcs = ["rbe_cli.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/devshell:__pkg__"],
+    deps = [
+        ":bazel_rbe_e2e",
+        ":fuchsia",
+        ":rbe_diagnose",
+        ":rbe_profile",
+        ":rbe_settings",
+        ":reclient_e2e",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+host_py_test(
+    name = "rbe_cli_test",
+    srcs = ["rbe_cli_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":bazel_rbe_e2e",
+        ":rbe_cli",
+        ":rbe_diagnose",
+        ":rbe_profile",
+        ":rbe_settings",
+        ":reclient_e2e",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "cas",
+    srcs = ["cas.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cl_utils",
+        ":fuchsia",
+    ],
+)
+
+host_py_test(
+    name = "cas_test",
+    srcs = ["cas_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":cas"],
+)
+
+py_library(
+    name = "casfs",
+    srcs = ["casfs.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+)
+
+host_py_test(
+    name = "casfs_test",
+    srcs = ["casfs_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":casfs"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "bbtool",
+    srcs = ["bbtool.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cas",
+        ":cl_utils",
+        ":fuchsia",
+    ],
+)
+
+host_py_test(
+    name = "bbtool_test",
+    srcs = ["bbtool_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":bbtool"],
+)
+
+py_library(
+    name = "build_summary",
+    srcs = ["build_summary.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":tablefmt",
+        ":textpb",
+    ],
+)
+
+host_py_test(
+    name = "build_summary_test",
+    srcs = ["build_summary_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":build_summary"],
+)
+
+py_library(
+    name = "reclient",
+    srcs = ["reclient.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":cl_utils"],
+)
+
+host_py_test(
+    name = "reclient_test",
+    srcs = ["reclient_test.py"],
+    data = ["fuchsia-reproxy-gcertauth.cfg"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":reclient"],
+)
+
+py_library(
+    name = "remotetool",
+    srcs = ["remotetool.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cl_utils",
+        ":fuchsia",
+        ":rbe_profile",
+        ":reclient",
+        "//build/auth:auth_env",
+    ],
+)
+
+host_py_test(
+    name = "remotetool_test",
+    srcs = ["remotetool_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":remotetool"],
+)
+
+py_library(
+    name = "rbe_profile",
+    srcs = ["rbe_profile.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+    deps = [
+        "//build/python/modules/serialization",
+        "//build/scripts:service_profile",
+    ],
+)
+
+host_py_test(
+    name = "rbe_profile_test",
+    srcs = ["rbe_profile_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rbe_profile"],
+)
+
+py_library(
+    name = "remote_action",
+    srcs = ["remote_action.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":cl_utils",
+        ":depfile",
+        ":fuchsia",
+        ":output_leak_scanner",
+        ":rbe_profile",
+        ":reclient",
+        ":remotetool",
+        ":reproxy_wrap",
+        ":textpb",
+        "//build/scripts:lock_utils",
+    ],
+)
+
+host_py_test(
+    name = "remote_action_test",
+    srcs = ["remote_action_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":remote_action"],
+)
+
+py_library(
+    name = "dlwrap",
+    srcs = ["dlwrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cl_utils",
+        ":fuchsia",
+        ":remote_action",
+        ":remotetool",
+    ],
+)
+
+host_py_test(
+    name = "dlwrap_test",
+    srcs = ["dlwrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":dlwrap"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "cxx",
+    srcs = ["cxx.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":cl_utils"],
+)
+
+host_py_test(
+    name = "cxx_test",
+    srcs = ["cxx_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":cxx"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "cxx_link_remote_wrapper",
+    srcs = ["cxx_link_remote_wrapper.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":cl_utils",
+        ":cxx",
+        ":depfile",
+        ":fuchsia",
+        ":linker",
+        ":remote_action",
+    ],
+)
+
+host_py_test(
+    name = "cxx_link_remote_wrapper_test",
+    srcs = ["cxx_link_remote_wrapper_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cxx_link_remote_wrapper",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "cxx_remote_wrapper",
+    srcs = ["cxx_remote_wrapper.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":cl_utils",
+        ":cxx",
+        ":depfile",
+        ":fuchsia",
+        ":remote_action",
+    ],
+)
+
+host_py_test(
+    name = "cxx_remote_wrapper_test",
+    srcs = ["cxx_remote_wrapper_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":cxx_remote_wrapper",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "rustc",
+    srcs = ["rustc.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":cl_utils"],
+)
+
+host_py_test(
+    name = "rustc_test",
+    srcs = ["rustc_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rustc"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "rustc_remote_wrapper",
+    srcs = ["rustc_remote_wrapper.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":cl_utils",
+        ":depfile",
+        ":fuchsia",
+        ":linker",
+        ":remote_action",
+        ":rustc",
+    ],
+)
+
+host_py_test(
+    name = "rustc_remote_wrapper_test",
+    srcs = ["rustc_remote_wrapper_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":rustc_remote_wrapper",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "prebuilt_tool_remote_wrapper",
+    srcs = ["prebuilt_tool_remote_wrapper.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":casfs",
+        ":cl_utils",
+        ":fuchsia",
+        ":remote_action",
+    ],
+)
+
+host_py_test(
+    name = "prebuilt_tool_remote_wrapper_test",
+    srcs = ["prebuilt_tool_remote_wrapper_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":prebuilt_tool_remote_wrapper",
+        "//build/resultstore:rs_profile",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "relativize_args",
+    srcs = ["relativize_args.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "relativize_args_test",
+    srcs = ["relativize_args_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":relativize_args"],
+)
+
+py_library(
+    name = "rbe_settings",
+    srcs = ["rbe_settings.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build:__pkg__",
+        "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
+    ],
+    deps = ["//build/python/modules/serialization"],
+)
+
+host_py_test(
+    name = "rbe_settings_test",
+    srcs = ["rbe_settings_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":rbe_settings"],
+)
+
+py_library(
+    name = "reproxy_wrap",
+    srcs = ["reproxy_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":build_summary",
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/scripts:python_subprocess",
+        "//build/scripts:signal_utils",
+    ],
+)
+
+host_py_test(
+    name = "reproxy_wrap_test",
+    srcs = ["reproxy_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":reproxy_wrap"],
+)
+
+# Python scripts in this directory that aren't part of any other Python target
+# (most import gitignored protos generated locally by
+# build/rbe/proto/refresh.sh). Listing them here makes them subject to Pyrefly
+# type checking; built in CQ via
+# //build/bazel/rules/tests:quick_targets_to_build_in_host_configuration.
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "type_checked_scripts",
+    testonly = True,
+    srcs = [
+        "action_diff.py",
+        "action_diff_test.py",
+        "bb_fetch_rbe_cas.py",
+        "bb_fetch_rbe_cas_test.py",
+        "pb_message_util.py",
+        "pb_message_util_test.py",
+        "reproxy_logs.py",
+        "reproxy_logs_test.py",
+        "rpl_tool.py",
+        "rpl_tool_test.py",
+        "textpb_benchmark.py",
+        "upload_reproxy_logs.py",
+        "upload_reproxy_logs_test.py",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+    deps = [
+        ":bbtool",
+        ":cl_utils",
+        ":fuchsia",
+        ":remotetool",
+        ":textpb",
+    ],
+)

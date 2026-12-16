@@ -1,0 +1,205 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//tools/fidl/measure-tape:measure_tape.bzl", "measure_tape")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    srcs = [
+        "src/accessor.rs",
+        "src/instance.rs",
+        "src/main.rs",
+        "src/store.rs",
+    ],
+    crate_name = "stash",
+    edition = "2024",
+    visibility = ["//src/connectivity/bluetooth/core/bt-gap:__pkg__"],
+    deps = [
+        ":measure_tape_for_stash",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//sdk/fidl/fuchsia.stash:fuchsia.stash_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia_nix",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:byteorder",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+measure_tape(
+    name = "measure_tape_for_stash",
+    fidls = [
+        "//sdk/fidl/fuchsia.stash",
+        "//sdk/fidl/fuchsia.mem",
+    ],
+    target_binding = "rust",
+    target_types = [
+        "fuchsia.stash/ListItem",
+        "fuchsia.stash/KeyValue",
+    ],
+)
+
+fx_packaged_binary(
+    name = "stash_packaged_bin",
+    binary = ":bin",
+    binary_name = "stash",
+)
+
+fx_component_manifest(
+    name = "stash2_v2-manifest",
+    component_name = "stash2",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/stash2.cml",
+)
+
+fx_component(
+    name = "stash2_v2",
+    compiled_manifest = ":stash2_v2-manifest",
+    visibility = [
+        "//src/sys/pkg/bin/omaha-client:__pkg__",
+        "//src/sys/pkg/lib/omaha-client-fuchsia:__pkg__",
+        "//src/sys/pkg/tests/omaha-client:__pkg__",
+    ],
+    deps = [":stash_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "stash_secure_v2-manifest",
+    component_name = "stash_secure",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/stash_secure.cml",
+)
+
+fx_component(
+    name = "stash_secure_v2",
+    compiled_manifest = ":stash_secure_v2-manifest",
+    visibility = [
+        "//src/chromium:__subpackages__",
+        "//src/connectivity:__subpackages__",
+        "//src/sys:__subpackages__",
+        "//third_party/boringssl:__pkg__",
+    ],
+    deps = [":stash_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "stash_v2-manifest",
+    component_name = "stash",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/stash.cml",
+)
+
+fx_component(
+    name = "stash_v2",
+    compiled_manifest = ":stash_v2-manifest",
+    visibility = [
+        "//sdk/ctf/tests/fidl/fuchsia.intl/testing/realm-factory:__pkg__",
+        "//sdk/ctf/tests/fidl/fuchsia.settings/testing/realm-factory:__pkg__",
+        "//src/connectivity/wlan/lib/storage:__pkg__",
+        "//src/sys/stash/tests:__subpackages__",
+    ],
+    deps = [":stash_packaged_bin"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "stash",
+    components = [
+        ":stash2_v2",
+        ":stash_secure_v2",
+        ":stash_v2",
+    ],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/settings/service/integration_tests/accessibility_tests:__pkg__",
+        "//src/settings/service/integration_tests/audio_tests:__pkg__",
+        "//src/settings/service/integration_tests/display_tests:__pkg__",
+        "//src/settings/service/integration_tests/do_not_disturb_tests:__pkg__",
+        "//src/settings/service/integration_tests/earcons_tests:__pkg__",
+        "//src/settings/service/integration_tests/factory_reset_tests:__pkg__",
+        "//src/settings/service/integration_tests/hanging_get_tests:__pkg__",
+        "//src/settings/service/integration_tests/input_tests:__pkg__",
+        "//src/settings/service/integration_tests/intl_tests:__pkg__",
+        "//src/settings/service/integration_tests/keyboard_tests:__pkg__",
+        "//src/settings/service/integration_tests/light_tests:__pkg__",
+        "//src/settings/service/integration_tests/night_mode_tests:__pkg__",
+        "//src/settings/service/integration_tests/privacy_tests:__pkg__",
+        "//src/settings/service/integration_tests/setup_tests:__pkg__",
+    ],
+)
+
+rustc_test(
+    name = "bin_test",
+    crate = ":bin",
+    # Matches `program.binary` in meta/stash_bin_test.cml.
+    crate_name = "stash_bin_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//third_party/rust_crates/vendor:tempfile"],
+)
+
+fx_packaged_binary(
+    name = "stash_bin_test_packaged_bin",
+    testonly = True,
+    binary = ":bin_test",
+    binary_name = "stash_bin_test",
+)
+
+fx_component_manifest(
+    name = "stash-tests-manifest",
+    testonly = True,
+    component_name = "stash-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/stash_bin_test.cml",
+)
+
+fx_test_component(
+    name = "stash-tests-component",
+    compiled_manifest = ":stash-tests-manifest",
+    deps = [":stash_bin_test_packaged_bin"],
+)
+
+fx_package(
+    name = "stash-tests-package",
+    package_name = "stash-tests",
+    test_components = [":stash-tests-component"],
+)
+
+fx_test(
+    name = "stash-tests",
+    package = ":stash-tests-package",
+)

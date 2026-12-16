@@ -1,0 +1,130 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "i2c-dml",
+    dml = "meta/i2c.dml",
+    driver_name = "i2c",
+)
+
+dml_parser_cc_library(
+    name = "i2c-metadata",
+    dml = ":i2c-dml",
+)
+
+driver_bind_bytecode(
+    name = "i2c_bind",
+    bind_output = "i2c.bindbc",
+    dml = ":i2c-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "i2c-config",
+    cm_label = ":i2c-dml_manifest",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "i2c.cc",
+        "i2c-child-server.cc",
+        "request.cc",
+    ],
+    hdrs = [
+        "i2c.h",
+        "i2c-child-server.h",
+        "request.h",
+    ],
+    implementation_deps = [
+        ":i2c-metadata",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        ":i2c-config",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "i2c-driver",
+    output_name = "i2c",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "i2c",
+    dml = ":i2c-dml",
+    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+    deps = [
+        ":i2c-driver",
+        ":i2c_bind",
+    ],
+)
+
+# Included in the `bootstrap` Assembly Input Bundle.
+fx_package(
+    name = "package",
+    package_name = "i2c",
+    components = [":i2c"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "i2c-test-bin",
+    srcs = [
+        "fake-i2c-impl.cc",
+        "fake-i2c-impl.h",
+        "i2c-test.cc",
+        "i2c-test-env.h",
+        "i2c-transaction-test.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp_testing",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "i2c-test",
+    # The `BadTransfer` test purposefully triggers an error log.
+    max_log_severity = "ERROR",
+    unit_tests = [":i2c-test-bin"],
+)

@@ -1,0 +1,23 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "zx-status-ext",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    visibility = [
+        "//sdk/rust/zx:__pkg__",
+        "//src/connectivity/bluetooth/lib/fuchsia-bluetooth:__pkg__",
+        "//src/connectivity/overnet/lib/core:__pkg__",
+        "//src/developer/ffx/tools/playground:__pkg__",
+        "//src/developer/remote-control/test:__pkg__",
+        "//src/lib/fuchsia-fs:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = ["//sdk/rust/zx-status"],
+)

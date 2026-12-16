@@ -1,0 +1,144 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-securemem-dml",
+    dml = "meta/aml-securemem.dml",
+    driver_name = "aml-securemem",
+)
+
+driver_bind_bytecode(
+    name = "aml-securemem-bind",
+    bind_output = "aml-securemem.bindbc",
+    dml = ":aml-securemem-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "device.cc",
+        "log.h",
+        "secmem-session.cc",
+        "sysmem-secure-mem-server.cc",
+    ],
+    hdrs = [
+        "device.h",
+        "secmem-session.h",
+        "sysmem-secure-mem-server.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//sdk/lib/async-default",
+        "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    includes = ["."],
+    public_configs = [":include"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.securemem:fuchsia.hardware.securemem_cpp",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async_patterns/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/fit-promise",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/security/lib/tee/tee-client-api:tee-client-api-headers",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-securemem-driver",
+    output_name = "aml-securemem",
+    deps = [
+        ":common",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-securemem-component",
+    component_name = "aml-securemem",
+    dml = ":aml-securemem-dml",
+    deps = [
+        ":aml-securemem-bind",
+        ":aml-securemem-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-securemem",
+    archive = "@gn_targets//src/devices/securemem/drivers/aml-securemem:package",
+    drivers = [
+        "meta/aml-securemem.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Includes headers from visibility-restricted targets or transitive deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_test_binary(
+    name = "aml-securemem-test-bin",
+    srcs = ["test/aml-securemem-test.cc"],
+    gn_output_name = "aml-securemem-test",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/devices/testing/mock-ddk",
+        "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-securemem-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-securemem-test-bin"],
+)

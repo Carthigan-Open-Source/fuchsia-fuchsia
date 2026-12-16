@@ -1,0 +1,59 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "syslog/client.shard.cml" ],
+    program: {
+        runner: "elf",
+        binary: "bin/client_bin",
+    },
+    use: [
+        { protocol: "examples.keyvaluestore.supporttrees.Store" },
+        {
+            config: "fuchsia.examples.keyvaluestore.supporttrees.WriteItems",
+            key: "write_items",
+            type: "vector",
+            max_count: 16,
+            element: {
+                type: "string",
+                max_size: 64,
+            },
+            availability: "transitional",
+            default: [],
+        },
+
+        // [START diff_1]
+        // A newline separated list nested entries. The first line should be the key
+        // for the nested store, and each subsequent entry should be a pointer to a text file
+        // containing the string value. The name of that text file (without the `.txt` suffix) will
+        // serve as the entries key.
+        {
+            config: "fuchsia.examples.keyvaluestore.supporttrees.WriteNested",
+            key: "write_nested",
+            type: "vector",
+            max_count: 16,
+            element: {
+                type: "string",
+                max_size: 64,
+            },
+            availability: "transitional",
+            default: [],
+        },
+
+        // A list of keys, all of which will be populated as null entries.
+        {
+            config: "fuchsia.examples.keyvaluestore.supporttrees.WriteNull",
+            key: "write_null",
+            type: "vector",
+            max_count: 16,
+            element: {
+                type: "string",
+                max_size: 64,
+            },
+            availability: "transitional",
+            default: [],
+        },
+
+        // [END diff_1]
+    ],
+}

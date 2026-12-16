@@ -1,0 +1,360 @@
+#!/bin/bash
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### Test bash and zsh fx completions against fx_host_tools.json and fx_builtins/
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/../lib/fuchsia-mock.sh || exit $?
+
+BT_FILE_DEPS=(
+  "scripts/fx-env.sh"
+  "scripts/zsh-completion/_fx"
+  "scripts/zsh-completion/_fx_vendor"
+  "tools/devshell/fx_cli/fx_builtins"
+  "tools/devshell/fx_host_tools.json"
+  "tools/devshell/lib/agent_session_ids.txt"
+  "tools/devshell/lib/agents.txt"
+  "tools/devshell/lib/fx-cmd-locator.sh"
+  "tools/devshell/lib/fx-optional-features.sh"
+  "tools/devshell/lib/generate-ssh-config.sh"
+  "tools/devshell/lib/is_invoked_by_agent.sh"
+  "tools/devshell/lib/platform.sh"
+  "tools/devshell/lib/vars.sh"
+)
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
+
+_assert_in_array() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "${item}" == "${needle}" ]]; then
+      return 0
+    fi
+  done
+  BT_FAIL "Expected '${needle}' to be present in completions: ($*)"
+  return 1
+}
+
+_assert_not_in_array() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "${item}" == "${needle}" ]]; then
+      BT_FAIL "Did not expect '${needle}' to be present in completions"
+      return 1
+    fi
+  done
+}
+
+TEST_fx_completion_real_registry_and_builtins() {
+  unset FUCHSIA_BUILD_DIR
+  source "${BT_TEMP_DIR}/scripts/fx-env.sh"
+
+  COMP_WORDS=(fx "")
+  COMP_CWORD=1
+  __fx
+
+  # Verify no duplicates in COMPREPLY.
+  local total_count="${#COMPREPLY[@]}"
+  local unique_count
+  unique_count="$(printf '%s\n' "${COMPREPLY[@]}" | sort -u | wc -l)"
+  BT_EXPECT_EQ "${total_count}" "${unique_count}"
+
+  # Verify every entry in real tools/devshell/fx_host_tools.json is discovered.
+  local reg_key
+  local reg_keys
+  reg_keys="$(python3 -IBS -c 'import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+for k in sorted(data):
+    print(k)
+' "${BT_TEMP_DIR}/tools/devshell/fx_host_tools.json")"
+  BT_ASSERT_NOT_EMPTY "${reg_keys}"
+  while IFS= read -r reg_key; do
+    [[ -n "${reg_key}" ]] || continue
+    _assert_in_array "${reg_key}" "${COMPREPLY[@]}"
+  done <<< "${reg_keys}"
+
+  # Verify every @builtin("...") in real tools/devshell/fx_cli/fx_builtins/*.py is discovered.
+  local builtin_name
+  local builtin_names
+  builtin_names="$(python3 -IBS -c 'import ast, pathlib, sys
+pkg = pathlib.Path(sys.argv[1]) / "fx_builtins"
+paths = [
+    p for p in sorted(pkg.glob("*.py"))
+    if p.is_file() and not p.name.endswith("_test.py")
+]
+names = set()
+for path in paths:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and (
+                        (isinstance(dec.func, ast.Name) and dec.func.id == "builtin")
+                        or (isinstance(dec.func, ast.Attribute) and dec.func.attr == "builtin")
+                    )
+                    and dec.args
+                    and isinstance(dec.args[0], ast.Constant)
+                    and isinstance(dec.args[0].value, str)
+                ):
+                    names.add(dec.args[0].value)
+for name in sorted(names):
+    print(name)
+' "${BT_TEMP_DIR}/tools/devshell/fx_cli")"
+  BT_ASSERT_NOT_EMPTY "${builtin_names}"
+  while IFS= read -r builtin_name; do
+    [[ -n "${builtin_name}" ]] || continue
+    _assert_in_array "${builtin_name}" "${COMPREPLY[@]}"
+  done <<< "${builtin_names}"
+}
+
+TEST_fx_completion_vendor_contrib_and_host_tools() {
+  unset FUCHSIA_BUILD_DIR
+  local acme_ds="${BT_TEMP_DIR}/vendor/acme/scripts/devshell"
+  mkdir -p "${acme_ds}/contrib" "${acme_ds}/lib" "${BT_TEMP_DIR}/vendor/empty" \
+    "${BT_TEMP_DIR}/scripts/devshell" "${BT_TEMP_DIR}/vendor/scripts/devshell"
+  printf '#!/bin/bash\n### decoy parent\n' > "${BT_TEMP_DIR}/scripts/devshell/decoy-parent"
+  chmod +x "${BT_TEMP_DIR}/scripts/devshell/decoy-parent"
+  printf '#!/bin/bash\n### decoy dot\n' > "${BT_TEMP_DIR}/vendor/scripts/devshell/decoy-dot"
+  chmod +x "${BT_TEMP_DIR}/vendor/scripts/devshell/decoy-dot"
+  printf '#!/bin/bash\n### vendor exec\n' > "${acme_ds}/v-exec"
+  chmod +x "${acme_ds}/v-exec"
+  printf '### vendor meta\n' > "${acme_ds}/v-meta.fx"
+  printf 'readme\n' > "${acme_ds}/README.md"
+  printf '#!/bin/bash\n### vendor contrib exec\n' > "${acme_ds}/contrib/v-contrib-exec"
+  chmod +x "${acme_ds}/contrib/v-contrib-exec"
+  printf '### vendor contrib meta\n' > "${acme_ds}/contrib/v-contrib-meta.fx"
+  cat > "${acme_ds}/fx_host_tools.json" <<'EOF'
+{
+  "v-reg-tool": {
+    "category": "Build",
+    "summary": "Vendor registered tool",
+    "target": "//vendor/acme:v_reg_tool"
+  }
+}
+EOF
+
+  mkdir -p "${BT_TEMP_DIR}/out/test_build/host-tools"
+  printf 'out/test_build\n' > "${BT_TEMP_DIR}/.fx-build-dir"
+  printf '#!/bin/bash\n' > "${BT_TEMP_DIR}/out/test_build/host-tools/my-host-tool"
+  chmod +x "${BT_TEMP_DIR}/out/test_build/host-tools/my-host-tool"
+  printf '{}\n' > "${BT_TEMP_DIR}/out/test_build/host-tools/meta.json"
+
+  source "${BT_TEMP_DIR}/scripts/fx-env.sh"
+
+  COMP_WORDS=(fx "")
+  COMP_CWORD=1
+  __fx
+  _assert_in_array "v-exec" "${COMPREPLY[@]}"
+  _assert_in_array "v-meta" "${COMPREPLY[@]}"
+  _assert_in_array "v-contrib-exec" "${COMPREPLY[@]}"
+  _assert_in_array "v-contrib-meta" "${COMPREPLY[@]}"
+  _assert_in_array "v-reg-tool" "${COMPREPLY[@]}"
+  _assert_in_array "my-host-tool" "${COMPREPLY[@]}"
+  _assert_not_in_array "meta.json" "${COMPREPLY[@]}"
+  _assert_not_in_array "README.md" "${COMPREPLY[@]}"
+  _assert_not_in_array "lib" "${COMPREPLY[@]}"
+
+  COMP_WORDS=(fx vendor "")
+  COMP_CWORD=2
+  __fx
+  _assert_in_array "acme" "${COMPREPLY[@]}"
+  _assert_not_in_array "empty" "${COMPREPLY[@]}"
+
+  COMP_WORDS=(fx vendor acme "")
+  COMP_CWORD=3
+  __fx
+  _assert_in_array "v-exec" "${COMPREPLY[@]}"
+  _assert_in_array "v-meta" "${COMPREPLY[@]}"
+  _assert_in_array "v-contrib-exec" "${COMPREPLY[@]}"
+  _assert_in_array "v-contrib-meta" "${COMPREPLY[@]}"
+  _assert_in_array "v-reg-tool" "${COMPREPLY[@]}"
+  _assert_not_in_array "contrib" "${COMPREPLY[@]}"
+  _assert_not_in_array "lib" "${COMPREPLY[@]}"
+  _assert_not_in_array "README.md" "${COMPREPLY[@]}"
+  _assert_not_in_array "v-meta.fx" "${COMPREPLY[@]}"
+
+  # Reject traversal vendor names matching locator.py.
+  local bad_vendor
+  for bad_vendor in "." ".." "../tools"; do
+    COMP_WORDS=(fx vendor "${bad_vendor}" "")
+    COMP_CWORD=3
+    __fx
+    BT_EXPECT_EQ "${#COMPREPLY[@]}" "0"
+  done
+}
+
+TEST_fx_completion_no_variable_or_function_leaks() {
+  local acme_ds="${BT_TEMP_DIR}/vendor/acme/scripts/devshell"
+  mkdir -p "${acme_ds}"
+  printf '#!/bin/bash\n### vendor exec\n' > "${acme_ds}/v-exec"
+  chmod +x "${acme_ds}/v-exec"
+  cat > "${acme_ds}/fx_host_tools.json" <<'EOF'
+{
+  "v-reg-tool": {
+    "category": "Build",
+    "summary": "Vendor registered tool",
+    "target": "//vendor/acme:v_reg_tool"
+  }
+}
+EOF
+  local leaked
+  leaked="$(bash -c '
+    unset FUCHSIA_BUILD_DIR
+    source "'"${BT_TEMP_DIR}"'/scripts/fx-env.sh"
+    _b_vars="$(compgen -v | sort)"
+    _b_funcs="$(declare -F | awk "{print \$3}" | sort)"
+    COMP_WORDS=(fx "")
+    COMP_CWORD=1
+    __fx
+    COMP_WORDS=(fx vendor "")
+    COMP_CWORD=2
+    __fx
+    COMP_WORDS=(fx vendor acme "")
+    COMP_CWORD=3
+    __fx
+    _a_vars="$(compgen -v | sort)"
+    _a_funcs="$(declare -F | awk "{print \$3}" | sort)"
+    comm -13 <(printf "%s\n" "${_b_vars}") <(printf "%s\n" "${_a_vars}") | grep -Ev "^(BASH_REMATCH|COMPREPLY|COMP_CWORD|COMP_WORDS|_b_.*|_a_.*)$" || true
+    comm -13 <(printf "%s\n" "${_b_funcs}") <(printf "%s\n" "${_a_funcs}") || true
+  ')"
+  BT_EXPECT_EQ "${leaked}" ""
+}
+
+TEST_zsh_completion_real_registry_and_builtins_parity() {
+  local jq_bin
+  jq_bin="$(
+    FUCHSIA_DIR="${BT_TEMP_DIR}" bash -c '
+      fx-error() { echo >&2 "ERROR: $*"; }
+      source "${FUCHSIA_DIR}/tools/devshell/lib/platform.sh" || exit $?
+      source "${FUCHSIA_DIR}/tools/devshell/lib/fx-cmd-locator.sh" || exit $?
+      find_exec_from_path "${FUCHSIA_DIR}/tools/devshell/jq.fx"
+    '
+  )"
+  jq_bin="${jq_bin%% *}"
+  BT_ASSERT_FILE_EXISTS "${jq_bin}"
+
+  python3 -IBS - "${BT_TEMP_DIR}" "${jq_bin}" <<'PY'
+import ast
+import json
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+root = pathlib.Path(sys.argv[1])
+jq_bin = sys.argv[2]
+zsh_fx = (root / "scripts" / "zsh-completion" / "_fx").read_text(encoding="utf-8")
+reg_path = root / "tools" / "devshell" / "fx_host_tools.json"
+pkg_dir = root / "tools" / "devshell" / "fx_cli" / "fx_builtins"
+
+builtins_paths = [
+    p for p in sorted(pkg_dir.glob("*.py"))
+    if p.is_file() and not p.name.endswith("_test.py")
+]
+assert builtins_paths, "missing fx_builtins/*.py sources"
+
+# Verify embedded python3 and jq registry extractors match real fx_host_tools.json.
+reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+expected_summaries = {
+    k: (v.get("summary", "") if isinstance(v, dict) else "")
+    for k, v in reg_data.items()
+}
+
+py_match = re.search(
+    r'"\$\{py_bin\}" ([^\n\']+) -c \'(import json, sys\n.*?)\' "\$\{reg_file\}"',
+    zsh_fx,
+    re.DOTALL,
+)
+assert py_match is not None, "missing python3 snippet in _fx"
+py_flags = shlex.split(py_match.group(1))
+py_bin = shutil.which("python3") or sys.executable
+py_out = subprocess.check_output(
+    [py_bin, *py_flags, "-c", py_match.group(2), str(reg_path)],
+    text=True,
+)
+py_parsed = {
+    k: v
+    for line in py_out.splitlines()
+    if line
+    for k, _, v in (line.partition("\t"),)
+}
+assert py_parsed == expected_summaries, f"python mismatch: {py_parsed} != {expected_summaries}"
+
+jq_match = re.search(
+    r"jq -r '([^\n]+)' \"\$\{reg_file\}\"",
+    zsh_fx,
+)
+assert jq_match is not None, "missing jq filter in _fx"
+assert jq_bin, "jq binary not found"
+jq_out = subprocess.check_output(
+    [jq_bin, "-r", jq_match.group(1), str(reg_path)],
+    text=True,
+)
+jq_parsed = {
+    k: v
+    for line in jq_out.splitlines()
+    if line
+    for k, _, v in (line.partition("\t"),)
+}
+assert jq_parsed == expected_summaries, f"jq mismatch: {jq_parsed} != {expected_summaries}"
+
+# Verify @builtin regexes in _fx discover every real @builtin in fx_builtins/*.py.
+patterns = {}
+for key in ("pat_inline", "pat_open", "pat_arg", "pat_blank_or_comment"):
+    m = re.search(rf"local {key}='((?:[^']|'\\'')*)'", zsh_fx)
+    assert m is not None, f"missing {key} in _fx"
+    patterns[key] = re.compile(
+        m.group(1).replace("'\\''", "'").replace("[[:space:]]", r"[ \t\r\n\f\v]")
+    )
+
+found_builtins = set()
+expected_builtins = set()
+for builtins_path in builtins_paths:
+    in_builtin = False
+    for line in builtins_path.read_text(encoding="utf-8").splitlines():
+        if not in_builtin and "builtin(" not in line:
+            continue
+        m_inline = patterns["pat_inline"].search(line)
+        if m_inline:
+            found_builtins.add(m_inline.group(2))
+            in_builtin = False
+        elif patterns["pat_open"].search(line):
+            in_builtin = True
+        elif in_builtin:
+            if patterns["pat_blank_or_comment"].search(line):
+                continue
+            m_arg = patterns["pat_arg"].search(line)
+            if m_arg:
+                found_builtins.add(m_arg.group(1))
+            in_builtin = False
+
+    tree = ast.parse(builtins_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and (
+                        (isinstance(dec.func, ast.Name) and dec.func.id == "builtin")
+                        or (isinstance(dec.func, ast.Attribute) and dec.func.attr == "builtin")
+                    )
+                    and dec.args
+                    and isinstance(dec.args[0], ast.Constant)
+                    and isinstance(dec.args[0].value, str)
+                ):
+                    expected_builtins.add(dec.args[0].value)
+
+assert found_builtins == expected_builtins, f"{found_builtins} != {expected_builtins}"
+PY
+  BT_EXPECT_GOOD_STATUS $?
+}
+
+BT_RUN_TESTS "$@"

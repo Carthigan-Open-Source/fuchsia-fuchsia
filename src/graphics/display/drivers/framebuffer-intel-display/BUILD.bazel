@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "framebuffer-intel-display-dml",
+    dml = "meta/framebuffer-intel-display.dml",
+    driver_name = "framebuffer-intel-display",
+    includes = [
+        "//sdk/lib/driver/dml:pci.constants.dml",
+        "//src/graphics/display/lib/framebuffer-display:meta/framebuffer-pci-boot-display-driver.shard",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "framebuffer-intel-display-bind",
+    dml = ":framebuffer-intel-display-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+cc_driver(
+    name = "driver",
+    srcs = ["framebuffer-intel-display.cc"],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    output_name = "framebuffer-intel-display",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/graphics/display/lib/framebuffer-display",
+    ],
+)
+
+driver_component(
+    name = "framebuffer-intel-display",
+    dml = ":framebuffer-intel-display-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/graphics/display:__pkg__",
+    ],
+    deps = [
+        ":driver",
+        ":framebuffer-intel-display-bind",
+        "//src/graphics/display/lib/framebuffer-display:framebuffer-pci-boot-display-driver-shard",
+    ],
+)

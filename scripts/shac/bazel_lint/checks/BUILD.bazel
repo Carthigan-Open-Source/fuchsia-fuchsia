@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Staged into the runfiles of the shac tests that execute bazel_lint for real
+# (via //scripts/shac/bazel_lint:files) so `shac test` can execute main.py
+# against the registered check modules.
+filegroup(
+    name = "files",
+    testonly = True,
+    srcs = [
+        "__init__.py",
+        "bazel2gn_comment_utils.py",
+        "test_rules_utils.py",
+        "visibility_utils.py",
+        # LINT.IfChange(all_check_files)
+        "build_settings.py",
+        "bzl_require_load_visibility.py",
+        "fuchsia_wrappers.py",
+        "fx_test_unique_package.py",
+        "host_constraints.py",
+        "load_visibility.py",
+        "migration_bazel2gn_overwrites.py",
+        "no_test_suite_rollups.py",
+        "no_undiscovered_test_targets.py",
+        "package_default_visibility.py",
+        "registered_repository_labels.py",
+        "repository_paths.py",
+        "root_package_labels.py",
+        "target_visibility.py",
+        "test_visibility.py",
+        "vendor_paths.py",
+        "visibility_for_public_by_default_types.py",
+        # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)
+    ],
+    visibility = [
+        "//scripts/shac/bazel_lint:__pkg__",
+    ],
+)
+
+host_py_test(
+    name = "test_rules_utils_test",
+    srcs = [
+        "test_rules_utils.py",
+        "test_rules_utils_test.py",
+    ],
+    imports = ["."],
+    main = "test_rules_utils_test.py",
+    deps = ["//scripts/shac/bazel_lint:framework"],
+)

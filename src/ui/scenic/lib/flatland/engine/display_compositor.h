@@ -1,0 +1,316 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef SRC_UI_SCENIC_LIB_FLATLAND_ENGINE_DISPLAY_COMPOSITOR_H_
+#define SRC_UI_SCENIC_LIB_FLATLAND_ENGINE_DISPLAY_COMPOSITOR_H_
+
+#include <fidl/fuchsia.hardware.display.types/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.display/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
+#include <lib/zx/time.h>
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "src/ui/scenic/lib/display/coordinator_proxy/coordinator_proxy.h"
+#include "src/ui/scenic/lib/display/display.h"
+#include "src/ui/scenic/lib/display/fidl_id_types.h"
+#include "src/ui/scenic/lib/flatland/engine/color_conversion_state_machine.h"
+#include "src/ui/scenic/lib/flatland/engine/engine_types.h"
+#include "src/ui/scenic/lib/flatland/engine/release_fence_manager.h"
+#include "src/ui/scenic/lib/flatland/image_import/engine_image_importer.h"
+#include "src/ui/scenic/lib/flatland/renderer/omitted_layer_tracker.h"
+#include "src/ui/scenic/lib/flatland/renderer/renderer.h"
+#include "src/ui/scenic/lib/scheduling/vsync_timing.h"
+
+namespace flatland {
+
+namespace test {
+class DisplayCompositorSmokeTest;
+class DisplayCompositorPixelTest;
+class DisplayCompositorTest;
+}  // namespace test
+
+// Provides overridable default values for constructing a `DisplayCompositor`.
+struct DisplayCompositorConfig {
+  // If true, all images will be tinted when we fall back to GPU-compositing.
+  bool tint_gpu_fallback_images = false;
+
+  // If true, the current frame number will be displayed above all other images.
+  bool enable_frame_counter_overlay = false;
+};
+
+// Composites Flatland render data onto displays either by direct hardware scanout via
+// `CoordinatorProxy` or by GPU composition via `Renderer`, coordinating client image readiness
+// with `EngineImageImporter` on the main thread (image_import/DESIGN.md#frame).
+class DisplayCompositor final : public std::enable_shared_from_this<DisplayCompositor> {
+ public:
+  // Describes the result of `RenderFrame()`. If it succeeds it is either by showing client images
+  // directly on the display, or by first using the GPU to composite them into a single image.
+  enum class RenderFrameResult { kDirectToDisplay, kGpuComposition, kFailure };
+
+  // Args which can be passed to customize `RenderFrame()` behavior in tests. The default values
+  // are the ones used in production.
+  struct RenderFrameTestArgs {
+    bool force_gpu_composition = false;
+
+    // Allows `RenderFrame()` to provide a default value while keeping aggregate initialization.
+    static RenderFrameTestArgs Default() { return {}; }
+  };
+
+  // All pointer/smart-pointer arguments (`main_dispatcher`, `coordinator_proxy`, `renderer`,
+  // `image_importer`) must be non-null and `sysmem_allocator` must be valid (`FX_CHECK`ed).
+  DisplayCompositor(async_dispatcher_t* main_dispatcher,
+                    std::shared_ptr<display::CoordinatorProxy> coordinator_proxy,
+                    const std::shared_ptr<Renderer>& renderer,
+                    fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator,
+                    std::shared_ptr<EngineImageImporter> image_importer,
+                    const DisplayCompositorConfig& config);
+
+  ~DisplayCompositor();
+
+  // Generates a frame and presents it to the display via the 5-step direct-to-display sequence or
+  // GPU composition fallback (image_import/DESIGN.md#frame). Only called from the main thread.
+  RenderFrameResult RenderFrame(uint64_t frame_number, zx::time presentation_time,
+                                std::span<const RenderData> render_data_list,
+                                std::vector<zx::event> release_fences,
+                                std::vector<zx::counter> release_counters,
+                                std::vector<zx::counter> present_fences,
+                                scheduling::FramePresentedCallback callback,
+                                RenderFrameTestArgs test_args = RenderFrameTestArgs::Default());
+
+  // Notifies the compositor and `ReleaseFenceManager` that a frame was skipped without rendering.
+  // `frame_number` must exceed every frame number previously passed to `RenderFrame()` or
+  // `SkipFrame()`. Only called from the main thread.
+  void SkipFrame(uint64_t frame_number, std::vector<zx::event> release_fences,
+                 std::vector<zx::counter> release_counters, std::vector<zx::counter> present_fences,
+                 scheduling::FramePresentedCallback callback);
+
+  // Register a new display to the `DisplayCompositor`, which also generates the render targets to
+  // be presented on the display when compositing on the GPU. If `num_render_targets` is 0, this
+  // function will not create any render targets for GPU composition for that display. The buffer
+  // collection info is also returned back to the caller via an output parameter when
+  // `out_collection_info` is provided.
+  // TODO(https://fxbug.dev/42137737): We need to figure out exactly how we want the display to
+  // anchor to the Flatland hierarchy. Only called from the main thread.
+  fpromise::promise<> AddDisplay(
+      display::Display* display, DisplayInfo info, uint32_t num_render_targets,
+      fuchsia_sysmem2::BufferCollectionInfo* out_collection_info = nullptr);
+
+  // Values needed to adjust the color of the framebuffer as a postprocessing effect.
+  // Only called from the main thread.
+  void SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
+                                const fidl::Array<float, 3>& preoffsets,
+                                const fidl::Array<float, 3>& postoffsets);
+
+  // Clamps the minimum value for all channels on all pixels on the display to this number.
+  // Only called from the main thread.
+  bool SetMinimumRgb(uint8_t minimum_rgb);
+
+  // Sets the power mode of `display_id`, synchronously. Returns `ZX_OK`, or one of the
+  // errors of `fuchsia.ui.display.singleton/DisplayPower`:
+  // - `ZX_ERR_NOT_FOUND` if this compositor or the coordinator does not have the display
+  // - `ZX_ERR_NOT_SUPPORTED` if the driver or hardware cannot do `mode`
+  // - `ZX_ERR_INTERNAL` for any other failure.
+  //
+  // On `kOff`, frames applied before this call will never be acknowledged by a vsync, so
+  // their release fences are signaled and their frame-presented callbacks invoked now;
+  // then a solid black config is committed, so that the panel shows black rather than the
+  // last frame when it is powered on again. The dropped configs and flushed fences are
+  // shared by all displays.
+  //
+  // Only called from the main thread.
+  zx_status_t SetDisplayPowerMode(display::DisplayId display_id,
+                                  fuchsia_hardware_display_types::PowerMode mode);
+
+  // False for a display this compositor does not have. Only called from the main thread.
+  bool IsDisplayDark(display::DisplayId display_id) const;
+
+  // Drops layers whose image was released by `ReleaseImageImmediately2()` and ensures remaining
+  // client images reach a terminal GPU import state (`kReady`, `kFailed`, or `kReleased`) before
+  // `Engine::PrepareRenderablesForGpuComposition()` hands `layers` to screen capture. Failed images
+  // stay in `layers` for the renderer to skip. Main thread only; every
+  // `ResolvedLayer::ImageContent::image` in `layers` must be non-null (`FX_CHECK`ed).
+  void PrepareLayersForGpuComposition(std::vector<ResolvedLayer>& layers);
+
+  // Only called from the main thread; the returned reference is accessed on the main thread only.
+  const OmittedLayerTracker& omitted_layer_tracker() const { return omitted_layer_tracker_; }
+
+  display::CoordinatorProxy* GetDisplayCoordinatorForTest() { return &display_coordinator_; }
+
+ private:
+  friend class test::DisplayCompositorSmokeTest;
+  friend class test::DisplayCompositorPixelTest;
+  friend class test::DisplayCompositorTest;
+
+  struct FrameEventData {
+    display::EventId wait_id;
+    zx::event wait_event;
+  };
+
+  struct AllocatedRenderTargets {
+    std::vector<allocation::ImageMetadata> targets;
+    uint32_t tiling_type = fuchsia_hardware_display_types::kImageTilingTypeLinear;
+  };
+
+  struct DisplayEngineData {
+    // The maximum number of hardware layers supported by this display.
+    uint32_t max_layer_count = 0;
+
+    // Vsync timing shared with `display::Display`, read when reporting `vsync_interval` to
+    // `EngineImageImporter::OnFrameCommitted()`.
+    std::shared_ptr<const scheduling::VsyncTiming> vsync_timing;
+
+    // The layer used to render an empty scene to the display through a solid black color.
+    display::LayerId empty_scene_layer;
+
+    // The display area, which `empty_scene_layer` fills.
+    display::Rectangle empty_scene_destination;
+
+    // The hardware layers created upfront for this display.
+    std::vector<display::LayerId> layers;
+
+    // Number of render targets per swapchain (`render_targets` and `protected_render_targets`).
+    uint32_t vmo_count = 0;
+
+    // Next swapchain index to render into during GPU composition.
+    uint32_t curr_vmo = 0;
+
+    // Render targets and tiling type for non-protected GPU composition.
+    std::vector<allocation::ImageMetadata> render_targets;
+    uint32_t render_target_tiling_type = fuchsia_hardware_display_types::kImageTilingTypeLinear;
+
+    // Render targets and tiling type for protected GPU composition.
+    std::vector<allocation::ImageMetadata> protected_render_targets;
+    uint32_t protected_render_target_tiling_type =
+        fuchsia_hardware_display_types::kImageTilingTypeLinear;
+
+    // Synchronizes GPU rendering completion with display scanout.
+    std::vector<FrameEventData> frame_event_datas;
+
+    // Display mode to apply on the next committed configuration.
+    std::optional<display::WireDisplayMode> updated_display_mode;
+
+    // True after `SetDisplayPowerMode(kOff)` succeeded for this display, until another mode
+    // succeeds. While true, a vsync for an unknown config stamp is expected (see `OnVsync()`).
+    bool is_dark = false;
+  };
+
+  struct DirectToDisplayResult {
+    FrameOutcome outcome;
+    display::WireConfigStamp config_stamp{fuchsia_hardware_display::wire::kInvalidConfigStampValue};
+  };
+
+  // Notifies the compositor that a vsync has occurred, in response to a display configuration
+  // applied by the compositor. It is the compositor's responsibility to signal any release fences
+  // corresponding to the frame identified by `frame_number`.
+  void OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
+               display::WireConfigStamp displayed_config_stamp);
+
+  fpromise::promise<AllocatedRenderTargets> AllocateDisplayRenderTargets(
+      bool use_protected_memory, uint32_t num_render_targets, const fuchsia_math::SizeU& size,
+      fuchsia_images2::PixelFormat pixel_format,
+      fuchsia_sysmem2::BufferCollectionInfo* out_collection_info = nullptr);
+
+  fpromise::promise<> ImportRenderTargetImage(const allocation::ImageMetadata& metadata,
+                                              uint32_t tiling_type);
+
+  FrameEventData NewFrameEventData();
+
+  std::optional<display::WireConfigStamp> PerformGpuComposition(
+      uint64_t frame_number, uint64_t trace_flow_id, zx::time presentation_time,
+      std::span<const RenderData> render_data_list, std::vector<zx::event> release_fences,
+      std::vector<zx::counter> release_counters, std::vector<zx::counter> present_fences,
+      scheduling::FramePresentedCallback callback,
+      OmittedLayerTracker::ReasonCounts* out_omitted_counts);
+
+  DirectToDisplayResult TryDirectToDisplay(std::span<const RenderData> render_data_list,
+                                           std::span<ImportedImage* const> unique_images,
+                                           uint64_t frame_number, uint64_t trace_flow_id);
+
+  void SetDisplayLayers(display::DisplayId display_id, std::span<const display::LayerId> layers);
+
+  void SetEmptySceneDisplayLayers(display::DisplayId display_id, DisplayEngineData& data);
+
+  void ApplyLayerColor(const display::LayerId& layer_id, const SrcToDest& geometry,
+                       const std::array<float, 4>& color, const types::BlendMode& blend_mode);
+
+  // Stages primary-layer layout state (`SetLayerPrimaryConfig()`, `SetLayerPrimaryPosition()`, and
+  // `SetLayerPrimaryAlpha()`) without setting an image so `ValidateDraftLayout()` can check the
+  // layout before display imports complete.
+  void StageLayerPrimaryLayout(const display::LayerId& layer_id, const ResolvedLayer& layer,
+                               uint32_t tiling_type);
+
+  // Stages primary-layer layout state and binds the layer's image and wait event.
+  void ApplyLayerImage(const display::LayerId& layer_id, const ResolvedLayer& layer,
+                       uint32_t tiling_type, const display::EventId& wait_id);
+
+  display::WireConfigStamp NextConfigStamp();
+  void RecordPendingConfig(display::WireConfigStamp config_stamp, uint64_t frame_number,
+                           uint64_t trace_flow_id);
+
+  zx::result<display::WireConfigStamp> ApplyConfig(uint64_t frame_number, uint64_t trace_flow_id);
+
+  bool ImportBufferCollectionToDisplayCoordinator(
+      allocation::GlobalBufferCollectionId identifier,
+      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+      const fuchsia_hardware_display_types::wire::ImageBufferUsage& image_buffer_usage);
+
+  // Works around inconvenient `fuchsia.hardware.display.Coordinator` APIs. We can't set the
+  // display mode immediately when notified of a new display, because the API doesn't allow a
+  // display config with no layers. So we stash it and apply it the next time we have a config
+  // to apply.
+  bool MaybeSetPendingDisplayMode(const display::DisplayId& display_id);
+  void ClearAllPendingDisplayModes(std::span<const RenderData> render_data_list);
+
+  // References the coordinator to keep it alive. Use `display_coordinator_` instead.
+  std::shared_ptr<display::CoordinatorProxy> display_coordinator_shared_ptr_;
+
+  // Main-thread proxy to `fuchsia.hardware.display/Coordinator`.
+  display::CoordinatorProxy& display_coordinator_;
+
+  const std::shared_ptr<Renderer> renderer_;
+  const std::shared_ptr<EngineImageImporter> image_importer_;
+
+  std::unordered_map<display::DisplayId, DisplayEngineData> display_engine_data_map_;
+  ReleaseFenceManager release_fence_manager_;
+  OmittedLayerTracker omitted_layer_tracker_;
+
+  // Stores information about a committed display configuration.
+  struct ApplyConfigInfo {
+    display::WireConfigStamp config_stamp;
+    uint64_t frame_number;
+    uint64_t trace_flow_id;
+  };
+
+  // The next `ConfigStamp` value used in an `ApplyConfig()` or `CommitValidatedConfig()` call.
+  display::WireConfigStamp next_config_stamp_{1};
+
+  // A queue storing all display frame configurations that are applied but not yet shown on the
+  // display device.
+  std::deque<ApplyConfigInfo> pending_apply_configs_;
+
+  // The last frame number passed to `RenderFrame()` or `SkipFrame()`, used to assert that the
+  // frame number is strictly increasing.
+  std::optional<uint64_t> last_frame_number_;
+
+  // Stores the `ConfigStamp` information of the latest frame shown on the display. If no frame
+  // has been presented, its value will be `nullopt`.
+  std::optional<display::WireConfigStamp> last_presented_config_stamp_ = std::nullopt;
+
+  fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
+  ColorConversionStateMachine cc_state_machine_;
+  async_dispatcher_t* const main_dispatcher_;
+  const DisplayCompositorConfig config_;
+};
+
+}  // namespace flatland
+
+#endif  // SRC_UI_SCENIC_LIB_FLATLAND_ENGINE_DISPLAY_COMPOSITOR_H_

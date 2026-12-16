@@ -1,0 +1,102 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+# This library is deprecated and should not be used for new tests.
+fx_cc_library_headers(
+    name = "driver-integration-test-shim-headers",
+    testonly = True,
+    hdrs = ["include/lib/driver-integration-test/fixture.h"],
+    visibility = ["//src/storage/fvm:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_hlcpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/vfs/cpp",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+# This library is deprecated and should not be used for new tests.
+#
+# Runtime component/driver dependencies propagated via GN `public_deps`
+# metadata so downstream GN test packages bundle them. In Bazel, `fx_cc_library`
+# does not propagate packaged components; Bazel test packages must include
+# `//src/devices/board/drivers/integration-test` and `test-fshost` explicitly.
+# TODO(https://fxbug.dev/570694755): Remove once downstream GN test packages are
+# migrated to Bazel.
+# @bazel2gn:raw_attribute:public_deps += [ "//src/devices/board/drivers/integration-test", "//src/storage/fshost/testing:test-fshost" ]
+fx_cc_library(
+    name = "driver-integration-test-shim",
+    testonly = True,
+    srcs = ["fixture.cc"],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        # fixture.cc includes <fidl/fuchsia.driver.test/cpp/hlcpp_conversion.h>,
+        # which GN got transitively.
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp_testing",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/fidl/cpp:hlcpp_conversion",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/vfs/cpp",
+        "//src/devices/board/drivers/integration-test:fuchsia.board.test_cpp",
+        "//src/lib/ddk",
+        "//src/storage/lib/vfs/cpp",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = [
+        "//src/devices/block/drivers/ftl/tests:__pkg__",
+        "//src/devices/tests:__subpackages__",
+        "//src/firmware/paver/test:__pkg__",
+        "//src/storage/fvm:__pkg__",
+    ],
+    deps = [
+        ":driver-integration-test-shim-headers",
+    ],
+    alwayslink = True,
+)

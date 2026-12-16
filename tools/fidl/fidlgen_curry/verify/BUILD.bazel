@@ -1,0 +1,124 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""FIPS 180-4 SHA-256 ordinal and FIDL v2 wire-layout self-verification (`role = "proof"`)."""
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+lean_library(
+    name = "sha256",
+    src = "Sha256.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+lean_library(
+    name = "layout_check_core",
+    src = "LayoutCheckCore.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":sha256",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_library(
+    name = "layout_check_soundness",
+    src = "LayoutCheckSoundness.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":layout_check_core",
+        ":sha256",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_library(
+    name = "layout_check",
+    src = "LayoutCheck.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":layout_check_core",
+        ":layout_check_soundness",
+    ],
+)
+
+py_binary(
+    name = "emit_real_ir_data",
+    srcs = ["emit_real_ir_data.py"],
+    main = "emit_real_ir_data.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+genrule(
+    name = "real_ir_data_gen",
+    testonly = True,
+    srcs = [
+        "//examples/components/routing/fidl:echo",
+        "//examples/fidl/fuchsia.examples",
+        "//sdk/fidl/fuchsia.io",
+        "//sdk/fidl/fuchsia.unknown",
+        "//src/tests/fidl/conformance_suite:conformance_fidl",
+    ],
+    outs = ["RealIrData.lean"],
+    cmd = " ".join([
+        "$(execpath :emit_real_ir_data)",
+        "$(execpath //examples/components/routing/fidl:echo)",
+        "$(execpath //examples/fidl/fuchsia.examples)",
+        "$(execpath //sdk/fidl/fuchsia.io)",
+        "$(execpath //src/tests/fidl/conformance_suite:conformance_fidl)",
+        "$(execpath //sdk/fidl/fuchsia.unknown)",
+        "$@",
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":emit_real_ir_data"],
+)
+
+lean_library(
+    name = "real_ir_data",
+    testonly = True,
+    src = ":RealIrData.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry/verify:__subpackages__"],
+    deps = [
+        ":layout_check",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+lean_library(
+    name = "lower_soundness",
+    testonly = True,
+    src = "LowerSoundness.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry/verify:__subpackages__"],
+    deps = [
+        ":layout_check",
+        ":real_ir_data",
+        ":sha256",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)

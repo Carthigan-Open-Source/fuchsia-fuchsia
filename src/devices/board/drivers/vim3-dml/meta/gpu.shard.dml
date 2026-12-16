@@ -1,0 +1,129 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
+    children: [
+        {
+            name: "gpu-ffe40000",
+            url: "fuchsia-pkg://fuchsia.com/aml-gpu#meta/aml-gpu.cm",
+            compatible: "amlogic,gpu",
+        },
+        {
+            name: "arm-mali-0",
+            url: "fuchsia-pkg://fuchsia.com/msd-arm-mali#meta/msd_arm.cm",
+            compatible: "arm,mali-gpu",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#gpu-ffe40000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "mali",
+                        address: "a311d_hw.MALI_BASE",
+                        size: "a311d_hw.MALI_LENGTH",
+                    },
+                ],
+            },
+        },
+        {
+            name: "register-reset",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-1000",
+            to: "#gpu-ffe40000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: "a311d_hw.RESET0_MASK",
+                        size: 0x4,
+                        mask: 0x100000,
+                    },
+                    {
+                        offset: "a311d_hw.RESET0_LEVEL",
+                        size: 0x4,
+                        mask: 0x100000,
+                    },
+                    {
+                        offset: "a311d_hw.RESET2_MASK",
+                        size: 0x4,
+                        mask: 0x4000,
+                    },
+                    {
+                        offset: "a311d_hw.RESET2_LEVEL",
+                        size: 0x4,
+                        mask: 0x4000,
+                    },
+                ],
+            },
+        },
+        {
+            name: "register-hiu",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff63c000",
+            to: "#gpu-ffe40000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0x1b0,
+                        size: 0x4,
+                        mask: 0x8fff0fff,
+                    },
+                ],
+            },
+        },
+        {
+            name: "mali",
+            service: "fuchsia.hardware.gpu.mali.Service",
+            from: "#gpu-ffe40000",
+            to: "#arm-mali-0",
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#arm-mali-0",
+            constraints: {
+                mmio: [
+                    {
+                        name: "mali",
+                        address: "a311d_hw.MALI_BASE",
+                        size: "a311d_hw.MALI_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "gpu",
+                        number: "a311d_hw.MALI_IRQ_PP",
+                        mode: "LevelHigh",
+                    },
+                    {
+                        name: "mmu",
+                        number: "a311d_hw.MALI_IRQ_GPMMU",
+                        mode: "LevelHigh",
+                    },
+                    {
+                        name: "job",
+                        number: "a311d_hw.MALI_IRQ_GP",
+                        mode: "LevelHigh",
+                    },
+                ],
+                btis: [
+                    {
+                        name: "mali",
+                        id: "vim3_bti.MALI",
+                    },
+                ],
+            },
+        },
+    ],
+}

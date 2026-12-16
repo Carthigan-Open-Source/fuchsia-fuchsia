@@ -1,0 +1,100 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Preserve the GN-only component/resource group dependency so downstream GN
+# test packages continue collecting driver_test_realm components and shared
+# libraries; Bazel packages list their components explicitly.
+# @bazel2gn:raw_attribute:deps += [ "//sdk/lib/driver_test_realm" ]
+rustc_library(
+    name = "rust",
+    testonly = True,
+    srcs = [
+        "src/builder.rs",
+        "src/lib.rs",
+    ],
+    aspect_hints = ["//sdk/lib/driver_test_realm/realm_builder:client_includes"],
+    crate_name = "fuchsia_driver_test",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    # In GN, `testonly = true` targets omit `clippy_warn_production` (which
+    # enables `clippy::needless_collect` and `clippy::redundant_clone`),
+    # whereas Bazel `clippy_warn_all` bakes `CLIPPY_WARN_PRODUCTION` in.
+    rustc_flags = [
+        "-Aclippy::needless_collect",
+        "-Aclippy::redundant_clone",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_rust",
+        "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_rust",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-fs",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/cm_types",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+# Preserve the GN-only component/resource group dependency so downstream GN
+# test packages continue collecting driver_test_realm components (without
+# driver_manager_test) and shared libraries; Bazel packages list their
+# components explicitly.
+# @bazel2gn:raw_attribute:deps += [ "//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager" ]
+rustc_library(
+    name = "rust_no_driver_manager",
+    testonly = True,
+    srcs = [
+        "src/builder.rs",
+        "src/lib.rs",
+    ],
+    aspect_hints = ["//sdk/lib/driver_test_realm/realm_builder:client_includes"],
+    crate_name = "fuchsia_driver_test",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    # In GN, `testonly = true` targets omit `clippy_warn_production` (which
+    # enables `clippy::needless_collect` and `clippy::redundant_clone`),
+    # whereas Bazel `clippy_warn_all` bakes `CLIPPY_WARN_PRODUCTION` in.
+    rustc_flags = [
+        "-Aclippy::needless_collect",
+        "-Aclippy::redundant_clone",
+    ],
+    visibility = ["//src/devices/tests:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_rust",
+        "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_rust",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-fs",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/cm_types",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)

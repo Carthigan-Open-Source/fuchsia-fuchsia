@@ -1,0 +1,60 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/wlandevicemonitor",
+    },
+    capabilities: [
+        {
+            protocol: [ "fuchsia.wlan.device.service.DeviceMonitor" ],
+        },
+    ],
+    use: [
+        { service: "fuchsia.wlan.phy.Service" },
+        {
+            // Whether to hash BSSIDs, MAC addresses and SSIDs in logs and Inspect.
+            // Defaults to true (fail closed) so that a product or realm that does not
+            // route this capability never logs raw identifiers; assembly routes `false`
+            // explicitly on eng builds.
+            config: "fuchsia.connectivity.RedactNetworkIdentifiers",
+            key: "redact_network_identifiers",
+            type: "bool",
+            availability: "transitional",
+            default: true,
+        },
+        {
+            // Per-boot salt used when redact_network_identifiers is true.
+            protocol: "fuchsia.diagnostics.SaltProvider",
+            from: "parent/diagnostics",
+            availability: "optional",
+        },
+        {
+            config: "fuchsia.wlan.WepSupported",
+            from: "parent",
+            key: "wep_supported",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
+            config: "fuchsia.wlan.Wpa1Supported",
+            from: "parent",
+            key: "wpa1_supported",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.wlan.device.service.DeviceMonitor",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,21 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
+
+import("//build/components.gni")
+
+group("config") {
+  deps = [
+    "cpp",
+    "rust",
+  ]
+}
+
+# Intentionally empty: //examples/components:hermetic_tests still references
+# this target in GN while integration tests run via
+# //examples:bazel_target_tests.
+group("hermetic_tests") {
+  testonly = true
+}

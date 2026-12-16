@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("tests") {
+  testonly = true
+  deps = [
+    "sapphire-emboss:tests",
+    "//third_party/rust_crates:sapphire-async.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-buffer.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-collections.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-common.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-gap.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-gatt.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-hci.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-host.test($host_toolchain)",
+    "//third_party/rust_crates:sapphire-sync.test($host_toolchain)",
+  ]
+}

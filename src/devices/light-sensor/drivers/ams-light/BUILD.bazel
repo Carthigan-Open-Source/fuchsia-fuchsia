@@ -1,0 +1,125 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ams-light-dml",
+    dml = "meta/ams-light.dml",
+    driver_name = "ams-light",
+)
+
+driver_bind_bytecode(
+    name = "tcs3400_light_bind",
+    bind_output = "ams-light.bindbc",
+    dml = ":ams-light-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["tcs3400.cc"],
+    hdrs = [
+        "tcs3400.h",
+        "tcs3400-regs.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
+        "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/sync",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/i2c/lib/i2c-channel",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ams-light-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "ams-light",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "ams-light-component",
+    component_name = "ams-light",
+    dml = ":ams-light-dml",
+    deps = [
+        ":ams-light-driver",
+        ":tcs3400_light_bind",
+    ],
+)
+
+# Kept as a prebuilt package for vendor board_input_bundles until the package
+# is migrated to Bazel.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "ams-light",
+    archive = "@gn_targets//src/devices/light-sensor/drivers/ams-light:package",
+    drivers = [
+        "meta/ams-light.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "ams-light-test-bin",
+    srcs = ["tcs3400-test.cc"],
+    build_flags = ["//build/config:all_source"],
+    gn_output_name = "ams-light-test",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        # tcs3400-test.cc includes wire_test_base.h, which Bazel places in _cpp_testing.
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.lightsensor:fuchsia.hardware.lightsensor_cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/i2c/testing/fake-i2c",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "ams-light-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ams-light-test-bin"],
+)

@@ -1,0 +1,10 @@
+Name: svgpan
+URL: https://go.googlesource.com/go
+Revision: b9ea6c23b8f3ebfc56c3525991b976b8681f6219
+Security Critical: no
+
+License: BSD-3-Clause
+License File: LICENSE
+
+Description:
+  Go standard library and toolchain vendored dependencies.

@@ -1,0 +1,12 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("tests") {
+  # These tests are disabled because they do not support ffx subtools.
+  # Once enabled, they must only run on x64, because infra does not support
+  # running host tests on arm64.
+  # TODO(b/310274753): Support subtools when Lacewing uses FFX in SDK, and
+  # re-enable `python:tests($host_toolchain)`.
+  testonly = true
+}

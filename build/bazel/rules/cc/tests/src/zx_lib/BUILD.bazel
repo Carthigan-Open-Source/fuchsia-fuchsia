@@ -1,0 +1,174 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Build-only test targets for the `fx_cc_*_library_zx()` macros."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl", "fx_cc_shared_library_zx")
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Each library uses `deps`, including a ":headers" target that the macros
+# rewrite, and `implementation_deps`.
+
+fx_cc_shared_library_zx(
+    name = "test_shared_library_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    implementation_deps = ["//sdk/lib/stdcompat"],
+    includes = ["include"],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+    deps = ["//sdk/lib/fit:headers"],
+)
+
+# A shared library that links the C++ standard library statically.
+fx_cc_shared_library_zx(
+    name = "test_shared_library_static_libcxx_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    implementation_deps = ["//sdk/lib/stdcompat"],
+    includes = ["include"],
+    deps = ["//sdk/lib/fit:headers"],
+)
+
+fx_cc_source_library_zx(
+    name = "test_source_library_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    implementation_deps = ["//sdk/lib/stdcompat"],
+    includes = ["include"],
+    deps = ["//sdk/lib/fit:headers"],
+)
+
+fx_cc_source_library_zx(
+    name = "test_source_library_platform_deps_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    fuchsia_deps = ["//sdk/lib/fit:headers"],
+    fuchsia_implementation_deps = ["//sdk/lib/stdcompat"],
+    includes = ["include"],
+    non_fuchsia_deps = [
+        "//sdk/lib/fit:headers",
+        "//sdk/lib/stdcompat",
+    ],
+)
+
+fx_cc_static_library_zx(
+    name = "test_static_library_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    implementation_deps = ["//sdk/lib/stdcompat"],
+    includes = ["include"],
+    deps = ["//sdk/lib/fit:headers"],
+)
+
+# Exercises `:headers` in `deps` overlapping with a direct target in
+# `implementation_deps`.
+fx_cc_source_library_zx(
+    name = "test_source_library_headers_overlap_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+    ],
+    includes = ["include"],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+    deps = ["//sdk/lib/fit:headers"],
+)
+
+# Exercises `:headers` in both `fuchsia_deps` and `non_fuchsia_deps` overlapping
+# with a direct target in `implementation_deps`.
+fx_cc_source_library_zx(
+    name = "test_source_library_platform_overlap_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    fuchsia_deps = ["//sdk/lib/fit:headers"],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+    ],
+    includes = ["include"],
+    non_fuchsia_deps = ["//sdk/lib/fit:headers"],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)
+
+# Exercises `:headers` in `fuchsia_deps` only overlapping with `implementation_deps`.
+fx_cc_source_library_zx(
+    name = "test_source_library_fuchsia_only_overlap_zx",
+    srcs = ["zx_lib.cc"],
+    hdrs = ["include/zx_lib/public.h"],
+    fuchsia_deps = ["//sdk/lib/fit:headers"],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+    ],
+    includes = ["include"],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)
+
+# Consumer libraries compiling against `<zx_lib/public.h>` (`<lib/fit/function.h>`)
+# without a direct `//sdk/lib/fit` dependency to verify header propagation.
+fx_cc_library(
+    name = "test_headers_overlap_consumer",
+    testonly = True,
+    srcs = ["consumer.cc"],
+    deps = [":test_source_library_headers_overlap_zx"],
+)
+
+fx_cc_library(
+    name = "test_platform_overlap_consumer",
+    testonly = True,
+    srcs = ["consumer.cc"],
+    deps = [":test_source_library_platform_overlap_zx"],
+)
+
+fx_cc_library(
+    name = "test_fuchsia_only_overlap_consumer",
+    testonly = True,
+    srcs = ["consumer.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_source_library_fuchsia_only_overlap_zx"],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":test_fuchsia_only_overlap_consumer",
+        ":test_headers_overlap_consumer",
+        ":test_platform_overlap_consumer",
+        ":test_shared_library_static_libcxx_zx",
+        ":test_shared_library_zx",
+        ":test_source_library_fuchsia_only_overlap_zx",
+        ":test_source_library_headers_overlap_zx",
+        ":test_source_library_platform_deps_zx",
+        ":test_source_library_platform_overlap_zx",
+        ":test_source_library_zx",
+        ":test_static_library_zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)
+
+filegroup(
+    name = "targets_to_build_in_host_configurations",
+    testonly = True,
+    srcs = [
+        ":test_headers_overlap_consumer",
+        ":test_platform_overlap_consumer",
+        ":test_source_library_fuchsia_only_overlap_zx",
+        ":test_source_library_headers_overlap_zx",
+        ":test_source_library_platform_deps_zx",
+        ":test_source_library_platform_overlap_zx",
+        ":test_source_library_zx",
+        ":test_static_library_zx",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)

@@ -1,0 +1,152 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/adb-sideload.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_binary(
+    name = "adb-sideload",
+    srcs = [
+        "src/http_server.rs",
+        "src/main.rs",
+        "src/sideload_file.rs",
+    ],
+    binary_name = "adb-sideload",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
+        "//sdk/fidl/fuchsia.recovery.android:fuchsia.recovery.android_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/fuchsia-hyper",
+        "//src/lib/replace-with",
+        "//src/sys/pkg/lib/far/rust:fuchsia-archive",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:http-body-util",
+        "//third_party/rust_crates/vendor:hyper",
+        "//third_party/rust_crates/vendor:hyper-util",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:memchr",
+    ],
+)
+
+fx_packaged_binary(
+    name = "adb-sideload_packaged",
+    binary = ":adb-sideload",
+    binary_name = "adb-sideload",
+)
+
+fx_component_manifest(
+    name = "adb-sideload-manifest",
+    component_name = "adb-sideload",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/adb-sideload.cml",
+)
+
+fx_component(
+    name = "adb-sideload-component",
+    compiled_manifest = ":adb-sideload-manifest",
+    visibility = ["//src/developer/adb/bin:__pkg__"],
+    deps = [":adb-sideload_packaged"],
+)
+
+rustc_test(
+    name = "adb-sideload_test",
+    crate = ":adb-sideload",
+    # Matches the binary path in meta/test-driver.cml.
+    crate_name = "adb_sideload_bin_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//third_party/rust_crates/vendor:test-case"],
+)
+
+fx_packaged_binary(
+    name = "adb-sideload_test_packaged",
+    testonly = True,
+    binary = ":adb-sideload_test",
+    binary_name = "adb_sideload_bin_test",
+)
+
+fx_component_manifest(
+    name = "adb-sideload-tests-test-driver-manifest",
+    testonly = True,
+    component_name = "test-driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test-driver.cml",
+)
+
+fx_component(
+    name = "adb-sideload-tests-test-driver",
+    testonly = True,
+    compiled_manifest = ":adb-sideload-tests-test-driver-manifest",
+    deps = [":adb-sideload_test_packaged"],
+)
+
+fx_component_manifest(
+    name = "adb-sideload-test-manifest",
+    testonly = True,
+    component_name = "adb-sideload-test",
+    includes = [
+        "//sdk/lib/syslog:offer.shard",
+        "//src/connectivity/network:meta/isolated-network.shard",
+    ],
+    manifest = "meta/adb-sideload-test.cml",
+)
+
+fx_test_component(
+    name = "adb-sideload-test-component",
+    compiled_manifest = ":adb-sideload-test-manifest",
+)
+
+# Needs reviewer attention (bazel2gn skip): meta/adb-sideload-test.cml
+# hardcodes absolute
+# fuchsia-pkg://fuchsia.com/adb-sideload-test#meta/test-driver.cm, which fails
+# hermetic package resolution when bazel2gn renames the GN test package to
+# adb-sideload-test-gn; TODO(https://fxbug.dev/570694755).
+# @bazel2gn:skip
+fx_package(
+    name = "adb-sideload-test_package",
+    package_name = "adb-sideload-test",
+    components = [":adb-sideload-tests-test-driver"],
+    subpackages = ["//src/connectivity/network/netstack3:package-for-tests"],
+    test_components = [":adb-sideload-test-component"],
+)
+
+# Needs reviewer attention (bazel2gn skip): meta/adb-sideload-test.cml
+# hardcodes absolute
+# fuchsia-pkg://fuchsia.com/adb-sideload-test#meta/test-driver.cm, which fails
+# hermetic package resolution when bazel2gn renames the GN test package to
+# adb-sideload-test-gn; TODO(https://fxbug.dev/570694755).
+# @bazel2gn:skip
+fx_test(
+    name = "adb-sideload-test",
+    package = ":adb-sideload-test_package",
+)

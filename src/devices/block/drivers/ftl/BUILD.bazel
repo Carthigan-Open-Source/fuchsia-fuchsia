@@ -1,0 +1,112 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ftl-dml",
+    dml = "meta/ftl.dml",
+    driver_name = "ftl",
+)
+
+driver_bind_bytecode(
+    name = "ftl_bind",
+    bind_output = "ftl.bindbc",
+    dml = ":ftl-dml",
+    deps = ["//src/devices/bind/fuchsia.nand"],
+)
+
+# Also used by ftl-test.
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "block_device.cc",
+        "metrics.cc",
+        "nand_driver.cc",
+        "nand_operation.cc",
+        "oob_doubler.cc",
+    ],
+    hdrs = [
+        "block_device.h",
+        "metrics.h",
+        "nand_driver.h",
+        "nand_operation.h",
+        "oob_doubler.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    visibility = ["//src/devices/block/drivers/ftl:__subpackages__"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
+        "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/zbi-format",
+        "//src/lib/ddk",
+        "//src/storage/lib/block_server:block_server_cc",
+        "//src/storage/lib/ftl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ftl-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "ftl",
+    deps = [
+        ":common",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//sdk/lib/driver/component/cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+driver_component(
+    name = "ftl-component",
+    component_name = "ftl",
+    dml = ":ftl-dml",
+    visibility = ["//src/devices/block/drivers/ftl/tests:__pkg__"],
+    deps = [
+        ":ftl-driver",
+        ":ftl_bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "ftl",
+    archive = "@gn_targets//src/devices/block/drivers/ftl:package",
+    drivers = [
+        "meta/ftl.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)

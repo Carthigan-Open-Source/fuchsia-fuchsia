@@ -1,0 +1,185 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fusb302-dml",
+    dml = "meta/fusb302.dml",
+    driver_name = "fusb302",
+)
+
+driver_bind_bytecode(
+    name = "fusb302-bind",
+    bind_output = "fusb302-bind.bindbc",
+    dml = ":fusb302-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    hdrs = [
+        "fusb302.h",
+        "fusb302-controls.h",
+        "fusb302-fifos.h",
+        "fusb302-identity.h",
+        "fusb302-protocol.h",
+        "fusb302-sensors.h",
+        "fusb302-signals.h",
+        "inspectable-types.h",
+        "pd-sink-state-machine.h",
+        "registers.h",
+        "state-machine-base.h",
+        "typec-port-state-machine.h",
+        "usb-pd-defs.h",
+        "usb-pd-message.h",
+        "usb-pd-message-objects.h",
+        "usb-pd-message-type.h",
+        "usb-pd-sink-policy.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/fidl/fuchsia.hardware.powersource:fuchsia.hardware.powersource_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/i2c/lib/hwreg-i2c",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+    ],
+)
+
+# @bazel2gn:raw_attribute:deps += [ "//zircon/system/public" ]
+cc_driver(
+    name = "fusb302-driver",
+    srcs = [
+        "fusb302.cc",
+        "fusb302-controls.cc",
+        "fusb302-fifos.cc",
+        "fusb302-identity.cc",
+        "fusb302-protocol.cc",
+        "fusb302-sensors.cc",
+        "fusb302-signals.cc",
+        "pd-sink-state-machine.cc",
+        "registers.cc",
+        "typec-port-state-machine.cc",
+        "usb-pd-defs.cc",
+        "usb-pd-message-type.cc",
+        "usb-pd-sink-policy.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        # Suppress -Wunused-but-set-variable until compiler errors are fixed.
+        "//build/config:Wno-unused-but-set-variable",
+    ],
+    output_name = "fusb302",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/stdcompat",
+        "//src/devices/lib/driver:driver_runtime",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "fusb302",
+    component_name = "fusb302",
+    dml = ":fusb302-dml",
+    visibility = ["//src/devices/power:__pkg__"],
+    deps = [
+        ":fusb302-bind",
+        ":fusb302-driver",
+    ],
+)
+
+# @bazel2gn:raw_attribute:deps += [ "//zircon/system/public" ]
+fx_cc_test_binary(
+    name = "fusb302-test-bin",
+    srcs = [
+        "fusb302.cc",
+        "fusb302-controls.cc",
+        "fusb302-controls-test.cc",
+        "fusb302-fifos.cc",
+        "fusb302-fifos-test.cc",
+        "fusb302-identity.cc",
+        "fusb302-identity-test.cc",
+        "fusb302-protocol.cc",
+        "fusb302-protocol-test.cc",
+        "fusb302-sensors.cc",
+        "fusb302-sensors-test.cc",
+        "fusb302-signals.cc",
+        "fusb302-signals-test.cc",
+        "fusb302-test.cc",
+        "pd-sink-state-machine.cc",
+        "registers.cc",
+        "registers-test.cc",
+        "state-machine-base-test.cc",
+        "typec-port-state-machine.cc",
+        "usb-pd-defs.cc",
+        "usb-pd-message-objects-test.cc",
+        "usb-pd-message-test.cc",
+        "usb-pd-message-type.cc",
+        "usb-pd-message-type-test.cc",
+        "usb-pd-sink-policy.cc",
+        "usb-pd-sink-policy-test.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        # Suppress -Wunused-but-set-variable until compiler errors are fixed.
+        "//build/config:Wno-unused-but-set-variable",
+    ],
+    gn_output_name = "fusb302-test",
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "fusb302-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":fusb302-test-bin"],
+)

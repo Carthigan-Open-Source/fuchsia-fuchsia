@@ -1,0 +1,80 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    crate_name = "soundplayer_example",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.media.sounds:fuchsia.media.sounds_rust",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+# LINT.IfChange
+# @bazel2gn:skip
+cipd_prebuilt_file(
+    name = "sfx_s16le_wav",
+    path = "//prebuilt/test_data/media/third_party/chromium_media_test_data/sfx_s16le.wav",
+)
+
+# Kept in BUILD.gn above the sentinel because GN reads the prebuilt directly,
+# while syncing `src` from `:sfx_s16le_wav` would need a `path_overwrite`.
+# @bazel2gn:skip
+resource(
+    name = "data",
+    src = ":sfx_s16le_wav",
+    dest = "data/sfx.wav",
+)
+# LINT.ThenChange(BUILD.gn)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "soundplayer_example",
+)
+
+fx_component_manifest(
+    name = "soundplayer_manifest",
+    component_name = "soundplayer_example",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/soundplayer_example.cml",
+)
+
+fx_component(
+    name = "soundplayer",
+    compiled_manifest = ":soundplayer_manifest",
+    deps = [
+        ":bin_packaged",
+        ":data",
+    ],
+)

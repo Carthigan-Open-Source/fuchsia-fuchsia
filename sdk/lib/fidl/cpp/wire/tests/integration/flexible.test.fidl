@@ -1,0 +1,88 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fidl.cpp.wire.flexible.test;
+
+using zx;
+
+type FlexibleUnion = flexible resource union {
+    1: want_more_than_30_bytes array<uint8, 30>;
+    2: want_more_than_4_handles array<zx.Handle:optional, 4>;
+};
+
+/// Only one of the fields will be set by the server. This allows
+/// the transaction to infer which field is present. See flexible_test.cc.
+type FlexibleTable = resource table {
+    1: want_more_than_30_bytes_at_ordinal_3 array<uint8, 30>;
+    2: want_more_than_4_handles_at_ordinal_4 array<zx.Handle:optional, 4>;
+};
+
+/// The server will be implemented manually to purposefully return union/tables
+/// with an unknown ordinal.
+closed protocol ReceiveFlexibleEnvelope {
+    /// Receive a union with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more bytes than the current max message size.
+    strict GetUnknownUnionMoreBytes() -> (resource struct {
+        xu FlexibleUnion;
+    });
+
+    /// Receive a union with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more handles than the current max message handle
+    /// count.
+    strict GetUnknownUnionMoreHandles() -> (resource struct {
+        xu FlexibleUnion;
+    });
+
+    /// Receive a table with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more bytes than the current max message size.
+    strict GetUnknownTableMoreBytes() -> (resource struct {
+        t FlexibleTable;
+    });
+
+    /// Receive a table with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more handles than the current max message handle
+    /// count.
+    strict GetUnknownTableMoreHandles() -> (resource struct {
+        t FlexibleTable;
+    });
+
+    /// Receive a union with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more bytes than the current max message size.
+    strict -> OnUnknownUnionMoreBytes(FlexibleUnion);
+
+    /// Receive a union with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more handles than the current max message handle
+    /// count.
+    strict -> OnUnknownUnionMoreHandles(FlexibleUnion);
+
+    /// Receive a table with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more bytes than the current max message size.
+    strict -> OnUnknownTableMoreBytes(FlexibleTable);
+
+    /// Receive a table with an unknown ordinal (suppose coming from a newer
+    /// server) which contains more handles than the current max message handle
+    /// count.
+    strict -> OnUnknownTableMoreHandles(FlexibleTable);
+};
+
+type StrictBoundedUnion = strict union {
+    1: v vector<uint8>:200;
+};
+
+type StrictUnboundedUnion = strict union {
+    1: v vector<uint8>;
+};
+
+// TODO(yifeit): Test strict tables once they are supported in fidlc.
+
+/// Test that the response to GetBoundedUnion could be allocated on the stack,
+/// while that to GetUnboundedUnion is allocated on the heap, through
+/// compile-time assertions.
+closed protocol ReceiveStrictEnvelope {
+    strict GetBoundedUnion() -> (struct {
+        xu StrictBoundedUnion;
+    });
+    strict GetUnboundedUnion() -> (struct {
+        xu StrictUnboundedUnion;
+    });
+};

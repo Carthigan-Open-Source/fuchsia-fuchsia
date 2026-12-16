@@ -1,0 +1,123 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
+    children: [
+        {
+            name: "nna-ff100000",
+            url: "fuchsia-pkg://fuchsia.com/aml-nna#meta/aml-nna.cm",
+            compatible: "amlogic,nna",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#nna-ff100000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "nna",
+                        address: "a311d_hw.NNA_BASE",
+                        size: "a311d_hw.NNA_LENGTH",
+                    },
+                    {
+                        name: "sram",
+                        address: "a311d_hw.NNA_SRAM_BASE",
+                        size: "a311d_hw.NNA_SRAM_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "nna",
+                        number: "a311d_hw.NNA_IRQ",
+                        mode: "LevelHigh",
+                    },
+                ],
+                btis: [
+                    {
+                        name: "nna",
+                        id: "vim3_bti.NNA",
+                    },
+                ],
+            },
+        },
+        {
+            name: "nna-reset",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-1000",
+            to: "#nna-ff100000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: "a311d_hw.RESET2_LEVEL",
+                        size: 0x4,
+                        mask: 0x1000,
+                    },
+                ],
+            },
+        },
+        {
+            name: "register-memory-pd",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff63c000",
+            to: "#nna-ff100000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0x10c,
+                        size: 0x4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x110,
+                        size: 0x4,
+                        mask: 0xffffffff,
+                    },
+                ],
+            },
+        },
+        {
+            name: "register-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff800000",
+            to: "#nna-ff100000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0xe8,
+                        size: 0x4,
+                        mask: 0x30000,
+                    },
+                    {
+                        offset: 0xec,
+                        size: 0x4,
+                        mask: 0x30000,
+                    },
+                ],
+            },
+        },
+        {
+            name: "clock-core",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#nna-ff100000",
+            constraints: { clock_id: 65550 },
+        },
+        {
+            name: "clock-axi",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#nna-ff100000",
+            constraints: { clock_id: 65551 },
+        },
+    ],
+}

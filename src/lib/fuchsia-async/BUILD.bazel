@@ -1,0 +1,106 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "fuchsia-async",
+    srcs = [
+        "src/condition.rs",
+        "src/handle/mod.rs",
+        "src/lib.rs",
+        "src/net/mod.rs",
+        "src/runtime/epoch.rs",
+        "src/runtime/instrument.rs",
+        "src/runtime/mod.rs",
+        "src/runtime/scope.rs",
+        "src/test_support.rs",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "src/handle/zircon/channel.rs",
+            "src/handle/zircon/fifo.rs",
+            "src/handle/zircon/mod.rs",
+            "src/handle/zircon/on_interrupt.rs",
+            "src/handle/zircon/on_signals.rs",
+            "src/handle/zircon/rwhandle.rs",
+            "src/handle/zircon/socket.rs",
+            "src/net/fuchsia/mod.rs",
+            "src/net/fuchsia/tcp.rs",
+            "src/net/fuchsia/udp.rs",
+            "src/runtime/fuchsia/executor/atomic_future.rs",
+            "src/runtime/fuchsia/executor/atomic_future/hooks.rs",
+            "src/runtime/fuchsia/executor/atomic_future/spawnable_future.rs",
+            "src/runtime/fuchsia/executor/blocking.rs",
+            "src/runtime/fuchsia/executor/common.rs",
+            "src/runtime/fuchsia/executor/local.rs",
+            "src/runtime/fuchsia/executor/mod.rs",
+            "src/runtime/fuchsia/executor/packets.rs",
+            "src/runtime/fuchsia/executor/scope.rs",
+            "src/runtime/fuchsia/executor/send.rs",
+            "src/runtime/fuchsia/executor/time.rs",
+            "src/runtime/fuchsia/mod.rs",
+            "src/runtime/fuchsia/task.rs",
+            "src/runtime/fuchsia/timer.rs",
+        ],
+        "//conditions:default": [
+            "src/net/portable/mod.rs",
+            "src/net/portable/udp.rs",
+            "src/runtime/portable.rs",
+            "src/runtime/portable/scope.rs",
+        ],
+    }),
+    edition = "2024",
+    link_deps = select({
+        "@platforms//os:fuchsia": ["//sdk/lib/fdio"],
+        "//conditions:default": [],
+    }),
+    proc_macro_deps = [
+        "//src/lib/fuchsia-async-macro",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:pin-project-lite",
+        "//third_party/rust_crates/vendor:smallvec",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/rust/zx",
+            "//third_party/rust_crates/vendor:crossbeam",
+            "//third_party/rust_crates/vendor:libc",
+            "//third_party/rust_crates/vendor:rustc-hash",
+            "//third_party/rust_crates/vendor:socket2",
+            "//third_party/rust_crates/vendor:zerocopy",
+        ],
+        "//conditions:default": [
+            "//third_party/rust_crates/vendor:futures-lite",
+            "//third_party/rust_crates/vendor:tokio",
+        ],
+    }),
+)
+
+rustc_test(
+    name = "fuchsia-async_test",
+    crate = ":fuchsia-async",
+    # Preserve the GN unit test output_name expected by meta/fuchsia_async_lib_test.cml.
+    crate_name = "fuchsia_async_lib_test",
+    deps = [
+        "//third_party/rust_crates/vendor:assert_matches",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//third_party/rust_crates/vendor:futures-test",
+            "//third_party/rust_crates/vendor:rand",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+wrap_host_rust_test(
+    name = "fuchsia-async_host_test",
+    binary_name = "fuchsia-async_test",
+)

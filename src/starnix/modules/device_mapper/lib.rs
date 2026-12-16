@@ -1,0 +1,2487 @@
+// Copyright 2024 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#![recursion_limit = "512"]
+
+use bitflags::bitflags;
+use dm_verity::{
+    DmVerityError, DmVerityTargetOptionalParams, DmVerityTargetParams, HashAlgorithm,
+    MerkleVerifier,
+};
+use fuchsia_rcu::{RcuReadScope, RcuWeak};
+use linux_uapi::DM_UUID_LEN;
+use mundane::hash::{Digest, Hasher, Sha256, Sha512};
+use starnix_core::device::DeviceMode;
+use starnix_core::device::kobject::{Device, DeviceMetadata};
+use starnix_core::fs::sysfs::{BlockDeviceInfo, build_block_device_directory, get_sysfs};
+use starnix_core::mm::memory::MemoryObject;
+use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, ProtectionFlags};
+use starnix_core::security;
+use starnix_core::task::{CurrentTask, Kernel};
+use starnix_core::vfs::buffers::{InputBuffer, VecOutputBuffer};
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
+use starnix_core::vfs::{
+    FileHandle, FileObject, FileObjectState, FileOps, FileReleaser, FileToken, FsString,
+    NamespaceNode, OutputBuffer, fileops_impl_dataless, fileops_impl_noop_sync,
+    fileops_impl_seekable, fileops_impl_seekless,
+};
+use starnix_ext::map_ext::EntryExt;
+use starnix_logging::{bug_ref, log_trace, track_stub};
+use starnix_sync::{
+    DeviceMapperRegistryDevicesLock, DmDeviceStateLock, LockDepGuard, LockDepMutex, LockGuarded,
+};
+use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
+use starnix_uapi::auth::CAP_SYS_ADMIN;
+use starnix_uapi::device_id::{DEVICE_MAPPER_MAJOR, DeviceId, LOOP_MAJOR};
+use starnix_uapi::errors::{ENOTSUP, Errno};
+use starnix_uapi::file_mode::mode;
+use starnix_uapi::open_flags::OpenFlags;
+use starnix_uapi::user_address::{UserCString, UserRef};
+use starnix_uapi::{
+    DM_ACTIVE_PRESENT_FLAG, DM_BUFFER_FULL_FLAG, DM_DEV_ARM_POLL, DM_DEV_CREATE, DM_DEV_REMOVE,
+    DM_DEV_RENAME, DM_DEV_SET_GEOMETRY, DM_DEV_STATUS, DM_DEV_SUSPEND, DM_DEV_WAIT,
+    DM_GET_TARGET_VERSION, DM_IMA_MEASUREMENT_FLAG, DM_INACTIVE_PRESENT_FLAG, DM_LIST_DEVICES,
+    DM_LIST_VERSIONS, DM_MAX_TYPE_NAME, DM_NAME_LEN, DM_NAME_LIST_FLAG_DOESNT_HAVE_UUID,
+    DM_NAME_LIST_FLAG_HAS_UUID, DM_READONLY_FLAG, DM_REMOVE_ALL, DM_STATUS_TABLE_FLAG,
+    DM_SUSPEND_FLAG, DM_TABLE_CLEAR, DM_TABLE_DEPS, DM_TABLE_LOAD, DM_TABLE_STATUS, DM_TARGET_MSG,
+    DM_UEVENT_GENERATED_FLAG, DM_VERSION, DM_VERSION_MAJOR, DM_VERSION_MINOR,
+    DM_VERSION_PATCHLEVEL, errno, error, uapi,
+};
+use std::cell::RefCell;
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::ops::Sub;
+use std::sync::{Arc, Weak};
+
+const MAX_DM_DELEGATION_DEPTH: usize = 8;
+
+thread_local! {
+    static ACTIVE_DM_DELEGATIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Per-thread RAII guard preventing cyclic or overly deep backing-file delegation once
+/// `DmDeviceStateLock` has been released (for example, a `loop` -> `dm` -> `loop` cycle formed
+/// after `DM_TABLE_LOAD`).
+struct DmDelegationGuard {
+    device_addr: usize,
+}
+
+impl DmDelegationGuard {
+    fn enter(device: &DmDevice) -> Result<Self, Errno> {
+        let device_addr = std::ptr::from_ref(device) as usize;
+        ACTIVE_DM_DELEGATIONS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.contains(&device_addr) || active.len() >= MAX_DM_DELEGATION_DEPTH {
+                return error!(ELOOP);
+            }
+            active.push(device_addr);
+            Ok(Self { device_addr })
+        })
+    }
+}
+
+impl Drop for DmDelegationGuard {
+    fn drop(&mut self) {
+        ACTIVE_DM_DELEGATIONS.with(|active| {
+            let popped = active.borrow_mut().pop();
+            debug_assert_eq!(popped, Some(self.device_addr));
+        });
+    }
+}
+
+fn validate_verity_block_device(
+    dm_device: &Arc<DmDevice>,
+    block_device: &FileHandle,
+) -> Result<(), Errno> {
+    let mut visited: Vec<FileHandle> = Vec::new();
+    let mut dm_depth = 1;
+    let mut file = block_device.clone();
+    loop {
+        if let Some(dm_file) = file.downcast_file::<DmDeviceFile>() {
+            if Arc::ptr_eq(&dm_file.device, dm_device) {
+                return error!(ELOOP);
+            }
+            dm_depth += 1;
+            if dm_depth > MAX_DM_DELEGATION_DEPTH {
+                return error!(ELOOP);
+            }
+        }
+        if visited.iter().any(|existing| Arc::ptr_eq(existing, &file)) {
+            return error!(ELOOP);
+        }
+        let Some(next) = file.ops().backing_file() else {
+            break;
+        };
+        visited.push(file);
+        file = next;
+    }
+    Ok(())
+}
+
+const SECTOR_SIZE: u64 = 512;
+// The value of the data_size field in the output dm_ioctl struct when no data is returned as per
+// Linux 6.6.15.
+const DATA_SIZE: u32 = 305;
+// Observed version values for the dm-verity target as per Linux 6.6.15.
+const DM_VERITY_VERSION_MAJOR: u32 = 1;
+const DM_VERITY_VERSION_MINOR: u32 = 9;
+const DM_VERITY_VERSION_PATCHLEVEL: u32 = 0;
+
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct DeviceMapperFlags: u32 {
+        const ACTIVE_PRESENT = DM_ACTIVE_PRESENT_FLAG;
+        const INACTIVE_PRESENT = DM_INACTIVE_PRESENT_FLAG;
+        const READONLY = DM_READONLY_FLAG;
+        const SUSPEND = DM_SUSPEND_FLAG;
+        const UEVENT_GENERATED = DM_UEVENT_GENERATED_FLAG;
+        const BUFFER_FULL = DM_BUFFER_FULL_FLAG;
+        const STATUS_TABLE = DM_STATUS_TABLE_FLAG;
+        const IMA_MEASUREMENT = DM_IMA_MEASUREMENT_FLAG;
+        const DM_NAME_LIST_HAS_UUID = DM_NAME_LIST_FLAG_HAS_UUID;
+        const DM_NAME_LIST_NO_UUID = DM_NAME_LIST_FLAG_DOESNT_HAVE_UUID;
+    }
+}
+
+pub fn device_mapper_init(kernel: &Kernel) -> Result<(), Errno> {
+    kernel.device_registry.register_major(
+        "device-mapper".into(),
+        DeviceMode::Block,
+        DEVICE_MAPPER_MAJOR,
+        get_or_create_dm_device,
+    )?;
+
+    let dir_mode = 0o755;
+    kernel.device_registry.objects.root.edit(&get_sysfs(kernel), |root| {
+        root.subdir("module", dir_mode, |dir| {
+            dir.subdir("dm_bufio", dir_mode, |dir| {
+                dir.subdir("parameters", dir_mode, |dir| {
+                    dir.entry(
+                        "max_age_seconds",
+                        StubBytesFile::new_node_read_only(
+                            bug_ref!("https://fxbug.dev/452096300"),
+                            b"",
+                        ),
+                        mode!(IFREG, 0o644),
+                    );
+                });
+            });
+            dir.subdir("dm_verity", dir_mode, |dir| {
+                dir.subdir("parameters", dir_mode, |dir| {
+                    dir.entry(
+                        "prefetch_cluster",
+                        StubBytesFile::new_node_read_only(
+                            bug_ref!("https://fxbug.dev/322893670"),
+                            b"",
+                        ),
+                        mode!(IFREG, 0o644),
+                    );
+                });
+            });
+        });
+    });
+
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+pub struct DeviceMapperRegistry {
+    devices: LockDepMutex<BTreeMap<u32, Arc<DmDevice>>, DeviceMapperRegistryDevicesLock>,
+}
+
+impl DeviceMapperRegistry {
+    /// Looks up a dm-device based on strictly one of the following: name, uuid, or dev number.
+    fn get(&self, io: &uapi::dm_ioctl) -> Result<Arc<DmDevice>, Errno> {
+        if io.name != [0; DM_NAME_LEN as usize] {
+            if io.uuid != [0; DM_UUID_LEN as usize] || io.dev > 0 {
+                return error!(EINVAL);
+            } else {
+                return self.get_by_name(io.name);
+            }
+        }
+        if io.uuid != [0; DM_UUID_LEN as usize] {
+            if io.dev > 0 {
+                return error!(EINVAL);
+            } else {
+                return self.get_by_uuid(io.uuid);
+            }
+        }
+        let dev_minor = ((io.dev >> 12 & 0xffffff00) | (io.dev & 0xff)) as u32;
+        self.devices.lock().get(&dev_minor).ok_or_else(|| errno!(ENODEV)).cloned()
+    }
+
+    fn get_by_name(
+        &self,
+        name: [std::ffi::c_char; DM_NAME_LEN as usize],
+    ) -> Result<Arc<DmDevice>, Errno> {
+        let devices = self.devices.lock();
+        let entry = devices.iter().find(|(_, device)| {
+            let state = device.state.lock();
+            state.name == name
+        });
+        if let Some((_, device)) = entry { Ok(device.clone()) } else { error!(ENODEV) }
+    }
+
+    fn get_by_uuid(
+        &self,
+        uuid: [std::ffi::c_char; DM_UUID_LEN as usize],
+    ) -> Result<Arc<DmDevice>, Errno> {
+        let devices = self.devices.lock();
+        let entry = devices.iter().find(|(_, device)| {
+            let state = device.state.lock();
+            state.uuid == uuid
+        });
+        if let Some((_, device)) = entry { Ok(device.clone()) } else { error!(ENODEV) }
+    }
+
+    fn get_or_create_by_minor(
+        &self,
+        current_task: &CurrentTask,
+        minor: u32,
+    ) -> Result<Arc<DmDevice>, Errno> {
+        self.devices
+            .lock()
+            .entry(minor)
+            .or_insert_with_fallible(|| DmDevice::new(current_task, minor))
+            .cloned()
+    }
+
+    /// Finds a free minor number in the DeviceMapperRegistry. Returns that minor number along with
+    /// a new DmDevice associated with that minor number.
+    fn find(&self, current_task: &CurrentTask) -> Result<Arc<DmDevice>, Errno> {
+        let mut devices = self.devices.lock();
+        for minor in 0..u32::MAX {
+            match devices.entry(minor) {
+                Entry::Vacant(e) => {
+                    let device = DmDevice::new(current_task, minor)?;
+                    e.insert(device.clone());
+                    return Ok(device);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        error!(ENODEV)
+    }
+
+    /// Removes `device` from both the Device and DeviceMapper registries.
+    fn remove(
+        &self,
+        current_task: &CurrentTask,
+        devices: &mut BTreeMap<u32, Arc<DmDevice>>,
+        minor: u32,
+        k_device: &Option<Device>,
+    ) -> Result<(), Errno> {
+        devices.remove(&minor).ok_or_else(|| errno!(ENODEV))?;
+        let kernel = current_task.kernel();
+        let registry = &kernel.device_registry;
+        if let Some(dev) = &k_device {
+            registry.remove_device(current_task, dev.clone());
+        } else {
+            return error!(EINVAL);
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Default)]
+pub struct DmDevice {
+    number: DeviceId,
+    state: LockDepMutex<DmDeviceState, DmDeviceStateLock>,
+    active_verity_backing_file: LockGuarded<RcuWeak<FileReleaser>, DmDeviceState>,
+}
+
+impl DmDevice {
+    fn new(current_task: &CurrentTask, minor: u32) -> Result<Arc<Self>, Errno> {
+        let kernel = current_task.kernel();
+        let registry = &kernel.device_registry;
+        let dm_device_name = FsString::from(format!("dm-{minor}"));
+        let block_class = registry.objects.block_class();
+        let device = Arc::new(Self {
+            number: DeviceId::new(DEVICE_MAPPER_MAJOR, minor),
+            ..Default::default()
+        });
+        let device_weak = Arc::<DmDevice>::downgrade(&device);
+        let k_device = registry.add_major_device(
+            current_task.kernel(),
+            dm_device_name.as_ref(),
+            DeviceMetadata::new(
+                dm_device_name.clone(),
+                DeviceId::new(DEVICE_MAPPER_MAJOR, minor),
+                DeviceMode::Block,
+            )
+            .with_devtype("disk"),
+            /* parent = */ None,
+            block_class,
+            |device, dir| build_block_device_directory(device, device_weak, dir),
+        )?;
+        {
+            let mut state = device.state.lock();
+            state.set_k_device(k_device);
+        }
+        Ok(device)
+    }
+
+    fn create_file_ops(self: &Arc<Self>) -> Box<dyn FileOps> {
+        let mut state = self.state.lock();
+        state.open_count += 1;
+        Box::new(DmDeviceFile { device: self.clone() })
+    }
+
+    fn sync_active_verity_backing_file(&self, state: &LockDepGuard<'_, DmDeviceState>) {
+        let backing =
+            state.active_verity_block_device().ok().map(Arc::downgrade).unwrap_or_else(Weak::new);
+        self.active_verity_backing_file.write(state).update(backing);
+    }
+
+    fn suspend(&self, state: &mut LockDepGuard<'_, DmDeviceState>) {
+        state.suspended = true;
+        self.sync_active_verity_backing_file(state);
+    }
+
+    fn resume(&self, state: &mut LockDepGuard<'_, DmDeviceState>) {
+        // Keep the displaced table alive until after `sync_active_verity_backing_file` updates
+        // the RCU weak reference so readers never observe a newly expired pointer before the
+        // replacement reference is published.
+        let _old_table = if let Some(inactive_table) = state.inactive_table.take() {
+            state.active_table.replace(inactive_table)
+        } else {
+            None
+        };
+        state.suspended = false;
+        self.sync_active_verity_backing_file(state);
+    }
+
+    fn remove_active_table(&self, state: &mut LockDepGuard<'_, DmDeviceState>) {
+        // Keep the removed table alive until after `sync_active_verity_backing_file` clears the
+        // RCU weak reference.
+        let _old_table = state.active_table.take();
+        state.suspended = false;
+        self.sync_active_verity_backing_file(state);
+    }
+
+    fn active_verity_block_device(&self) -> Result<FileHandle, Errno> {
+        let state = self.state.lock();
+        match state.active_verity_block_device() {
+            Ok(block_device) => Ok(block_device.clone()),
+            Err(e) => {
+                if state.suspended {
+                    track_stub!(
+                        TODO("https://fxbug.dev/338241090"),
+                        "Defer io for suspended devices."
+                    );
+                } else if e == ENOTSUP {
+                    track_stub!(
+                        TODO("https://fxbug.dev/339701082"),
+                        "Support pager-backed vmos for multiple targets."
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl BlockDeviceInfo for DmDevice {
+    fn size(&self) -> Result<usize, Errno> {
+        let state = self.state.lock();
+        if !state.suspended {
+            if let Some(active_table) = &state.active_table {
+                Ok(active_table.size())
+            } else {
+                Ok(0)
+            }
+        } else {
+            Ok(0)
+        }
+    }
+}
+struct DmDeviceFile {
+    device: Arc<DmDevice>,
+}
+
+impl FileOps for DmDeviceFile {
+    fileops_impl_seekable!();
+
+    // Writes aren't supported for these files, no need to sync the data.
+    fileops_impl_noop_sync!();
+
+    fn backing_file(&self) -> Option<FileHandle> {
+        // Note: Unlike FUSE passthrough (which transitions monotonically `Some -> None`),
+        // `active_verity_backing_file` can transition `None -> Some` or `Some(A) -> Some(B)` on
+        // `DM_DEV_SUSPEND` resume. `FileObject::can_map_executable()` and `default_mmap()`
+        // currently snapshot `backing_files()` once up front, so a concurrent resume between that
+        // snapshot and `ops().can_map_executable()` / `ops().get_memory()` can observe a stale
+        // snapshot (`get_memory()` still validates the live backing file on delegation).
+        // Re-validating non-monotonic `backing_file()` transitions in `FileObject` is left for a
+        // follow-up in `FileObject`.
+        self.device.active_verity_backing_file.upgrade()
+    }
+
+    fn can_map_executable(&self) -> bool {
+        // Capability checks across backing chains are performed iteratively by
+        // `FileObject::can_map_executable()` via `backing_files()` (see the non-monotonic resume
+        // note on `backing_file()` above).
+        self.device.active_verity_backing_file.strong_count(&RcuReadScope::new()) > 0
+    }
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _offset: usize,
+        _data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        error!(ENOTSUP)
+    }
+
+    fn read(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
+        let device = &self.device;
+        let mut state = device.state.lock();
+        if state.suspended {
+            track_stub!(TODO("https://fxbug.dev/338241090"), "Defer io for suspended devices.");
+            return Ok(0);
+        }
+        if let Some(active_table) = &mut state.active_table {
+            let mut bytes_read = 0;
+            let to_read = std::cmp::min(
+                data.available(),
+                active_table.size().checked_sub(offset).ok_or_else(|| errno!(EINVAL))?,
+            );
+            let mut buffer = VecOutputBuffer::new(to_read);
+            if active_table.targets.is_empty() {
+                return error!(EINVAL);
+            }
+            if active_table.targets.len() > 1 {
+                track_stub!(
+                    TODO("https://fxbug.dev/339701082"),
+                    "Support reads for multiple targets."
+                );
+                return error!(ENOTSUP);
+            }
+            let target = &mut active_table.targets[0];
+            let start = (target.sector_start * SECTOR_SIZE) as usize;
+            debug_assert!(start == 0);
+            let size = (target.length * SECTOR_SIZE) as usize;
+            if offset >= start && offset < start + size {
+                match &mut target.target_type {
+                    TargetType::Verity(verity_target) => {
+                        if to_read % verity_target.params.hash_block_size as usize != 0 {
+                            return error!(EINVAL);
+                        }
+                        let read = verity_target.block_device.ops().read(
+                            &verity_target.block_device,
+                            current_task,
+                            offset - start,
+                            &mut buffer,
+                        )?;
+                        bytes_read += read;
+                        if let Err(_) = verity_target.verifier.verify(offset - start, buffer.data())
+                        {
+                            verity_target.corrupted = true;
+                            return error!(EINVAL);
+                        }
+                    }
+                    TargetType::Error => {
+                        return error!(EIO);
+                    }
+                }
+            }
+            let read = data.write_all(buffer.data())?;
+            debug_assert!(read == bytes_read);
+            Ok(bytes_read)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn get_memory(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        length: Option<usize>,
+        prot: ProtectionFlags,
+    ) -> Result<Arc<MemoryObject>, Errno> {
+        let _guard = DmDelegationGuard::enter(&self.device)?;
+        self.device.active_verity_block_device()?.get_memory(current_task, length, prot)
+    }
+
+    fn get_file_token(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+    ) -> Result<FileToken, Errno> {
+        let _guard = DmDelegationGuard::enter(&self.device)?;
+        // `get_file_token` only succeeds when `block_device` is backed by a Fuchsia
+        // package blob (`RemoteBundle` / `VmoBlob` in `pkg-cache`), which is already
+        // cryptographically verified at page-in time against the Fuchsia blob's Merkle
+        // tree by `BlobPagerAndVerifier` before any child VMO pages are supplied.
+        // Furthermore, `VerityTarget::create_and_verify` has already verified the
+        // dm-verity root digest and leaf hashes during `DM_TABLE_LOAD`.
+        self.device.active_verity_block_device()?.get_file_token(current_task)
+    }
+
+    fn ioctl(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        request: u32,
+        arg: SyscallArg,
+    ) -> Result<SyscallResult, Errno> {
+        let device = &self.device;
+        let mut state = device.state.lock();
+        if !state.suspended {
+            if let Some(active_table) = &mut state.active_table {
+                if active_table.targets.len() == 1 {
+                    let target = &mut active_table.targets[0];
+                    if let TargetType::Verity(args) = &mut target.target_type {
+                        return args.block_device.ops().ioctl(
+                            &*args.block_device,
+                            current_task,
+                            request,
+                            arg,
+                        );
+                    }
+                }
+            }
+        }
+
+        error!(ENOTTY)
+    }
+
+    fn close(self: Box<Self>, _file: &FileObjectState, _current_task: &CurrentTask) {
+        let mut state = self.device.state.lock();
+        state.open_count -= 1;
+    }
+}
+#[derive(Debug)]
+struct DmDeviceState {
+    version: [u32; 3],
+    target_count: u32,
+    open_count: u64,
+    name: [std::ffi::c_char; 128],
+    uuid: [std::ffi::c_char; 129],
+    active_table: Option<DmDeviceTable>,
+    inactive_table: Option<DmDeviceTable>,
+    flags: DeviceMapperFlags,
+    suspended: bool,
+    k_device: Option<Device>,
+}
+
+impl Default for DmDeviceState {
+    fn default() -> Self {
+        DmDeviceState {
+            version: [0; 3],
+            name: [0 as std::ffi::c_char; 128],
+            uuid: [0 as std::ffi::c_char; 129],
+            target_count: 0,
+            open_count: 0,
+            active_table: None,
+            inactive_table: None,
+            flags: DeviceMapperFlags::empty(),
+            suspended: false,
+            k_device: None,
+        }
+    }
+}
+
+impl DmDeviceState {
+    fn active_verity_block_device(&self) -> Result<&FileHandle, Errno> {
+        if self.suspended {
+            return error!(EINVAL);
+        }
+        let Some(active_table) = &self.active_table else {
+            return error!(EINVAL);
+        };
+        if active_table.targets.is_empty() {
+            return error!(EINVAL);
+        }
+        if active_table.targets.len() > 1 {
+            return error!(ENOTSUP);
+        }
+        match &active_table.targets[0].target_type {
+            TargetType::Verity(verity_target) => Ok(&verity_target.block_device),
+            TargetType::Error => error!(EIO),
+        }
+    }
+
+    fn set_version(&mut self) {
+        self.version = [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL];
+    }
+
+    fn set_name(&mut self, name: [std::ffi::c_char; 128]) {
+        self.name = name;
+    }
+
+    fn set_uuid(&mut self, uuid: [std::ffi::c_char; 129]) {
+        self.uuid = uuid;
+    }
+
+    fn set_inactive_table(&mut self, inactive_table: DmDeviceTable) {
+        self.inactive_table = Some(inactive_table);
+    }
+
+    fn set_target_count(&mut self, target_count: u32) {
+        self.target_count = target_count;
+    }
+
+    fn get_target_count(&self) -> u32 {
+        if let Some(_) = self.active_table { self.target_count } else { 0 }
+    }
+
+    fn add_flags(&mut self, flags: DeviceMapperFlags) {
+        self.flags |= flags;
+    }
+
+    fn get_flags(&self) -> DeviceMapperFlags {
+        let mut flags = DeviceMapperFlags::empty();
+        if let Some(active_table) = &self.active_table {
+            flags |= DeviceMapperFlags::ACTIVE_PRESENT;
+            if active_table.readonly {
+                flags |= DeviceMapperFlags::READONLY;
+            }
+        }
+        if let Some(_) = &self.inactive_table {
+            flags |= DeviceMapperFlags::INACTIVE_PRESENT;
+        }
+        if self.suspended {
+            flags |= DeviceMapperFlags::SUSPEND;
+        }
+        flags
+    }
+
+    fn set_k_device(&mut self, k_device: Device) {
+        self.k_device = Some(k_device);
+    }
+}
+#[derive(Debug, Clone)]
+struct DmDeviceTarget {
+    sector_start: u64,
+    length: u64,
+    status: i32,
+    name: [std::ffi::c_char; DM_MAX_TYPE_NAME as usize],
+    target_type: TargetType,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DmDeviceTable {
+    targets: Vec<DmDeviceTarget>,
+    readonly: bool,
+}
+
+impl DmDeviceTable {
+    fn size(&self) -> usize {
+        let mut size = 0;
+        for target in &self.targets {
+            size += (SECTOR_SIZE * target.length) as usize;
+        }
+        size
+    }
+}
+
+struct DeviceMapper {
+    registry: Arc<DeviceMapperRegistry>,
+}
+
+impl DeviceMapper {
+    pub fn new(registry: Arc<DeviceMapperRegistry>) -> Self {
+        Self { registry: registry }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TargetType {
+    Verity(Box<VerityTarget>),
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct VerityTarget {
+    verifier: MerkleVerifier,
+    params: DmVerityTargetParams,
+    block_device: FileHandle,
+    corrupted: bool,
+}
+
+impl VerityTarget {
+    fn create_and_verify(
+        params: DmVerityTargetParams,
+        block_device: FileHandle,
+        leaf_hashes: Box<[u8]>,
+    ) -> Result<Self, Errno> {
+        let verifier = dm_verity::create_verifier(&params, leaf_hashes).map_err(|e| match &e {
+            DmVerityError::RootHashMismatch => {
+                starnix_logging::log_warn!(
+                    "Merkle tree root hash mismatch. Expected: {}",
+                    params.root_digest
+                );
+                errno!(EINVAL)
+            }
+            DmVerityError::UnsupportedAlgorithm(algorithm) => {
+                starnix_logging::log_warn!(
+                    "dm-verity verifier creation failed for unsupported algorithm: {}",
+                    algorithm
+                );
+                errno!(ENOTSUP)
+            }
+            _ => {
+                starnix_logging::log_warn!("dm-verity verifier creation failed: {:?}", e);
+                errno!(EINVAL)
+            }
+        })?;
+        Ok(Self { verifier, params, block_device, corrupted: false })
+    }
+
+    fn parameter_string(&self) -> String {
+        let params = &self.params;
+        let base_string = format!(
+            "{} {} {} {} {} {} {} {} {} {}",
+            params.version,
+            params.block_device_path,
+            params.hash_device_path,
+            params.data_block_size,
+            params.hash_block_size,
+            params.num_data_blocks,
+            params.hash_start_block,
+            params.hash_algorithm.as_str(),
+            params.root_digest,
+            params.salt
+        );
+        let mut optional_arg_count = 0;
+        let mut optional_string = String::new();
+        if params.optional_params.ignore_zero_blocks {
+            optional_arg_count += 1;
+            optional_string.push_str(" ignore_zero_blocks");
+        }
+        if params.optional_params.restart_on_corruption {
+            optional_arg_count += 1;
+            optional_string.push_str(" restart on corruption");
+        }
+        if optional_arg_count > 0 {
+            format!("{base_string} {optional_arg_count}{optional_string}")
+        } else {
+            base_string
+        }
+    }
+}
+
+// Returns the FileHandle and minor number of the device found at `device path` formatted as
+// either /dev/loop# of MAJOR:MINOR
+
+fn open_device(
+    current_task: &CurrentTask,
+    device_path: String,
+) -> Result<(u64, FileHandle), Errno> {
+    let device_path_vec: Vec<&str> = device_path.split(":").collect();
+    if device_path_vec.len() == 1 {
+        let dev = current_task.open_file(device_path.as_str().into(), OpenFlags::RDONLY)?;
+        let loop_device_vec: Vec<&str> = device_path.split("loop").collect();
+        let minor = loop_device_vec[1].parse::<u64>().unwrap();
+        Ok((minor, dev))
+    } else {
+        let minor = device_path_vec[1].parse::<u64>().unwrap();
+        let dev = current_task
+            .open_file(format!("/dev/loop{minor}").as_str().into(), OpenFlags::RDONLY)?;
+        Ok((minor, dev))
+    }
+}
+
+fn size_of_merkle_tree_preceding_leaf_nodes(
+    leaf_nodes_size: u64,
+    hash_size: u64,
+    hash_block_size: u64,
+) -> u64 {
+    let mut total_size = 0;
+    let mut data_size = leaf_nodes_size;
+    while data_size > hash_block_size {
+        let num_hashes = data_size.div_ceil(hash_block_size);
+        let hashes_per_block = hash_block_size.div_ceil(hash_size);
+        let hash_blocks = num_hashes.div_ceil(hashes_per_block);
+        data_size = hash_blocks * hash_block_size;
+        total_size += data_size;
+    }
+    total_size
+}
+
+// Parse the parameter string into a TargetType.
+
+fn parse_parameter_string(
+    current_task: &CurrentTask,
+    target_type: &str,
+    parameter_str: String,
+) -> Result<TargetType, Errno> {
+    match target_type {
+        "verity" => {
+            let v: Vec<&str> = parameter_str.split(" ").collect();
+            let hash_algorithm = v[7].parse::<HashAlgorithm>().map_err(|_| errno!(ENOTSUP))?;
+            let mut params = DmVerityTargetParams {
+                version: String::from(v[0]),
+                block_device_path: String::from(v[1]),
+                hash_device_path: String::from(v[2]),
+                data_block_size: v[3].parse::<u64>().unwrap(),
+                hash_block_size: v[4].parse::<u64>().unwrap(),
+                num_data_blocks: v[5].parse::<u64>().unwrap(),
+                hash_start_block: v[6].parse::<u64>().unwrap(),
+                hash_algorithm,
+                root_digest: String::from(v[8]),
+                salt: String::from(v[9]),
+                optional_params: DmVerityTargetOptionalParams::default(),
+            };
+
+            if v.len() > 10 {
+                let num_optional_args = v[10].parse::<u64>().unwrap();
+                if num_optional_args > 2 {
+                    return error!(ENOTSUP);
+                }
+                for i in 0..num_optional_args {
+                    if v[11 + i as usize] == "ignore_zero_blocks" {
+                        params.optional_params.ignore_zero_blocks = true;
+                    } else if v[11 + i as usize] == "restart_on_corruption" {
+                        track_stub!(
+                            TODO("https://fxbug.dev/338243823"),
+                            "Support restart on corruption."
+                        );
+                        params.optional_params.restart_on_corruption = true;
+                    } else {
+                        return error!(ENOTSUP);
+                    }
+                }
+            }
+
+            let (minor, block_device) = open_device(current_task, params.block_device_path)?;
+            params.block_device_path = format!("{LOOP_MAJOR}:{minor}");
+
+            let (minor, hash_device) = if params.hash_device_path == params.block_device_path {
+                (minor, block_device.clone())
+            } else {
+                open_device(current_task, params.hash_device_path)?
+            };
+            params.hash_device_path = format!("{LOOP_MAJOR}:{minor}");
+
+            let hash_size: u64 = match params.hash_algorithm {
+                HashAlgorithm::Sha256 => <Sha256 as Hasher>::Digest::DIGEST_LEN as u64,
+                HashAlgorithm::Sha512 => <Sha512 as Hasher>::Digest::DIGEST_LEN as u64,
+            };
+
+            debug_assert!(params.hash_block_size > 0);
+            let data_size = params.num_data_blocks * params.data_block_size;
+            let num_hashes = data_size.div_ceil(params.hash_block_size);
+            let hashes_per_block = params.hash_block_size.div_ceil(hash_size);
+            let hash_blocks = num_hashes.div_ceil(hashes_per_block);
+            let leaf_nodes_size = hash_blocks * params.hash_block_size;
+            let mut buffer = VecOutputBuffer::new(leaf_nodes_size as usize);
+            let offset = params.hash_start_block * params.hash_block_size
+                + size_of_merkle_tree_preceding_leaf_nodes(
+                    leaf_nodes_size,
+                    hash_size,
+                    params.hash_block_size,
+                );
+            let bytes_read =
+                hash_device.ops().read(&hash_device, current_task, offset as usize, &mut buffer)?;
+            debug_assert!(bytes_read == leaf_nodes_size as usize);
+
+            let leaf_hashes: Vec<u8> = buffer.into();
+            let verity_target = VerityTarget::create_and_verify(
+                params,
+                block_device,
+                leaf_hashes.into_boxed_slice(),
+            )?;
+            Ok(TargetType::Verity(Box::new(verity_target)))
+        }
+        "error" => Ok(TargetType::Error),
+        _ => error!(ENOTSUP),
+    }
+}
+
+fn check_version_compatibility(major: u32, minor: u32) -> Result<(), Errno> {
+    // The version field of the input dm-ioctl struct should represent the version of the interface
+    // that the client was compiled with. The major number must match the kernel's, the minor
+    // number is backwards compatible, and the patchlevel is forwards and backwards compatible.
+    if major != DM_VERSION_MAJOR || minor > DM_VERSION_MINOR {
+        return error!(EINVAL);
+    }
+    return Ok(());
+}
+
+impl FileOps for DeviceMapper {
+    fileops_impl_seekless!();
+    fileops_impl_dataless!();
+    fileops_impl_noop_sync!();
+
+    fn ioctl(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        request: u32,
+        arg: SyscallArg,
+    ) -> Result<SyscallResult, Errno> {
+        security::check_task_capable(current_task, CAP_SYS_ADMIN).map_err(|_| errno!(EACCES))?;
+        let user_info = UserRef::<uapi::dm_ioctl>::from(arg);
+        let info_addr: starnix_uapi::user_address::UserAddress = user_info.addr();
+        let info = current_task.read_object(user_info)?;
+        let flags = DeviceMapperFlags::from_bits_truncate(info.flags);
+        match request {
+            DM_DEV_CREATE => {
+                // Expect name and version to be set. This should not fail if uuid is not set.
+                if info.name == [0; DM_NAME_LEN as usize] || info.version == [0; 3] {
+                    return error!(EINVAL);
+                }
+                let dm_device = self.registry.find(current_task)?;
+                let mut state = dm_device.state.lock();
+                check_version_compatibility(info.version[0], info.version[1])?;
+                state.set_version();
+                state.set_name(info.name);
+                state.set_uuid(info.uuid);
+                let i = uapi::dm_ioctl {
+                    name: state.name,
+                    version: state.version,
+                    uuid: state.uuid,
+                    dev: dm_device.number.bits(),
+                    data_size: DATA_SIZE,
+                    data_start: 0,
+                    ..Default::default()
+                };
+                log_trace!("DM_DEV_CREATE returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            DM_TABLE_LOAD => {
+                let mut start_addr = (info_addr + info.data_start)?;
+                let mut num_targets = 0;
+                let dm_device = self.registry.get(&info)?;
+                let mut state = dm_device.state.lock();
+                let mut table = DmDeviceTable { ..Default::default() };
+                if flags.contains(DeviceMapperFlags::READONLY) {
+                    table.readonly = true;
+                    state.add_flags(DeviceMapperFlags::READONLY);
+                }
+                if info.target_count > 1 {
+                    track_stub!(TODO("https://fxbug.dev/339701082"), "Support multiple targets.");
+                    return error!(ENOTSUP);
+                }
+                track_stub!(
+                    TODO("https://fxbug.dev/338245544"),
+                    "Make sure targets are contiguous and non-overlapping"
+                );
+                while num_targets < info.target_count {
+                    let target_ref = UserRef::<uapi::dm_target_spec>::new(start_addr);
+                    let target = current_task.read_object(target_ref)?;
+                    let parameter_cstring = UserCString::new(target_ref.next()?.addr());
+                    let parameters = current_task.read_c_string_to_vec(
+                        parameter_cstring,
+                        target.next as usize - std::mem::size_of::<uapi::dm_target_spec>(),
+                    )?;
+                    let target_type_addr = start_addr
+                        .checked_add(
+                            2 * std::mem::size_of::<u64>()
+                                + std::mem::size_of::<u32>()
+                                + std::mem::size_of::<i32>(),
+                        )
+                        .ok_or_else(|| errno!(EINVAL))?;
+                    let target_type_cstring = UserCString::new(target_type_addr);
+                    let target_type = current_task
+                        .read_c_string_to_vec(target_type_cstring, DM_MAX_TYPE_NAME as usize)?;
+
+                    let parsed_target_type = parse_parameter_string(
+                        current_task,
+                        &target_type.to_string(),
+                        parameters.to_string(),
+                    )?;
+                    if let TargetType::Verity(verity_target) = &parsed_target_type {
+                        validate_verity_block_device(&dm_device, &verity_target.block_device)?;
+                    }
+                    let device_target = DmDeviceTarget {
+                        sector_start: target.sector_start,
+                        length: target.length,
+                        status: target.status,
+                        name: target.target_type,
+                        target_type: parsed_target_type,
+                    };
+                    table.targets.push(device_target);
+                    num_targets += 1;
+                    debug_assert!(target.next % 8 == 0);
+                    start_addr = start_addr
+                        .checked_add(target.next as usize)
+                        .ok_or_else(|| errno!(EINVAL))?;
+                }
+
+                // Update the metadata of the dm device
+                state.set_inactive_table(table);
+                state.set_target_count(num_targets);
+                let i = uapi::dm_ioctl {
+                    name: state.name,
+                    version: state.version,
+                    uuid: state.uuid,
+                    dev: dm_device.number.bits(),
+                    data_size: DATA_SIZE,
+                    data_start: 0,
+                    flags: state.get_flags().bits(),
+                    target_count: state.get_target_count(),
+                    ..Default::default()
+                };
+                log_trace!("DM_TABLE_LOAD returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            DM_DEV_SUSPEND => {
+                let dm_device = self.registry.get(&info)?;
+                let mut state = dm_device.state.lock();
+                if flags.contains(DeviceMapperFlags::SUSPEND) {
+                    dm_device.suspend(&mut state);
+                } else {
+                    dm_device.resume(&mut state);
+                }
+                let mut out_flags = state.get_flags();
+                if !flags.contains(DeviceMapperFlags::SUSPEND) {
+                    out_flags |= DeviceMapperFlags::UEVENT_GENERATED;
+                }
+                let i = uapi::dm_ioctl {
+                    name: state.name,
+                    version: state.version,
+                    uuid: state.uuid,
+                    dev: dm_device.number.bits(),
+                    data_size: DATA_SIZE,
+                    data_start: 0,
+                    flags: out_flags.bits(),
+                    target_count: state.get_target_count(),
+                    ..Default::default()
+                };
+                log_trace!("DM_DEV_SUSPEND returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            DM_DEV_STATUS => {
+                let dm_device = self.registry.get(&info)?;
+                let state = dm_device.state.lock();
+                let i = uapi::dm_ioctl {
+                    name: state.name,
+                    version: state.version,
+                    uuid: state.uuid,
+                    dev: dm_device.number.bits(),
+                    data_size: DATA_SIZE,
+                    data_start: 0,
+                    flags: state.get_flags().bits(),
+                    target_count: state.get_target_count(),
+                    ..Default::default()
+                };
+                log_trace!("DM_DEV_STATUS returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            DM_DEV_REMOVE => {
+                let dm_device = self.registry.get(&info)?;
+                let mut devices = self.registry.devices.lock();
+                let mut state = dm_device.state.lock();
+                if state.open_count > 0 {
+                    return error!(ENOTSUP);
+                }
+                self.registry.remove(
+                    current_task,
+                    &mut devices,
+                    dm_device.number.minor(),
+                    &state.k_device,
+                )?;
+                dm_device.remove_active_table(&mut state);
+                let i = uapi::dm_ioctl {
+                    name: state.name,
+                    version: state.version,
+                    uuid: state.uuid,
+                    dev: dm_device.number.bits(),
+                    data_size: DATA_SIZE,
+                    data_start: 0,
+                    flags: (state.get_flags() | DeviceMapperFlags::UEVENT_GENERATED).bits(),
+                    target_count: state.get_target_count(),
+                    ..Default::default()
+                };
+                log_trace!("DM_DEV_REMOVE returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            DM_LIST_DEVICES => {
+                if flags.contains(DeviceMapperFlags::DM_NAME_LIST_HAS_UUID)
+                    || flags.contains(DeviceMapperFlags::DM_NAME_LIST_NO_UUID)
+                {
+                    return error!(ENOTSUP);
+                }
+                let mut name_list_addr = user_info.next()?.addr();
+                let mut total_size = std::mem::size_of::<uapi::dm_ioctl>() as u32;
+                for (_, device) in self.registry.devices.lock().iter() {
+                    let state = device.state.lock();
+                    let dm_name_list = UserRef::<uapi::dm_name_list>::new(name_list_addr);
+                    let name = state.name.iter().map(|v| *v as u8).collect::<Vec<u8>>();
+                    let name_c_str = std::ffi::CStr::from_bytes_until_nul(name.as_slice())
+                        .map_err(|_| errno!(EINVAL))?;
+                    let mut name_vec_with_nul = name_c_str.to_bytes_with_nul().to_vec();
+                    let mut size = (std::mem::size_of::<uapi::dm_name_list>() - 4
+                        + name_vec_with_nul.len()) as u32;
+                    let mut padding = 0;
+                    if size % 8 != 0 {
+                        padding = 8 - (size % 8);
+                        size += padding;
+                    };
+                    // For the event_nr and flags.
+                    size += 8;
+                    let name_list = uapi::dm_name_list {
+                        dev: device.number.bits(),
+                        next: size,
+                        ..Default::default()
+                    };
+                    if total_size + size > info.data_size {
+                        let i = uapi::dm_ioctl {
+                            data_size: DATA_SIZE,
+                            data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
+                            flags: DeviceMapperFlags::BUFFER_FULL.bits(),
+                            ..Default::default()
+                        };
+                        log_trace!("DM_LIST_DEVICES returned dm_ioctl: {:?}", i);
+                        current_task.write_object(user_info, &i)?;
+                        return Ok(SUCCESS);
+                    }
+                    total_size += size;
+                    let mut name_addr = dm_name_list.next()?.addr();
+                    name_addr = name_addr.sub(4 as usize)?;
+                    current_task.write_object(dm_name_list, &name_list)?;
+                    name_vec_with_nul.extend(vec![0; padding as usize + 8]);
+                    current_task.write_memory(name_addr, name_vec_with_nul.as_slice())?;
+                    name_list_addr =
+                        name_list_addr.checked_add(size as usize).ok_or_else(|| errno!(EINVAL))?;
+                }
+                let i = uapi::dm_ioctl {
+                    data_size: total_size,
+                    data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
+                    ..Default::default()
+                };
+                log_trace!("DM_LIST_DEVICE returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            DM_LIST_VERSIONS => {
+                let version_list_addr = user_info.next()?.addr();
+                let dm_versions_list = UserRef::<uapi::dm_target_versions>::new(version_list_addr);
+                let name_c_str =
+                    std::ffi::CString::new(String::from("verity")).map_err(|_| errno!(EINVAL))?;
+                let mut name_vec_with_nul = name_c_str.as_bytes_with_nul().to_vec();
+                let mut size = (std::mem::size_of::<uapi::dm_target_versions>()
+                    + name_vec_with_nul.len()) as u32;
+                let mut padding = 0;
+                if size % 8 != 0 {
+                    padding = 8 - (size % 8);
+                    size += padding;
+                };
+                name_vec_with_nul.extend(vec![0; padding as usize]);
+                if std::mem::size_of::<uapi::dm_ioctl>() as u32 + size > info.data_size {
+                    let i = uapi::dm_ioctl {
+                        data_size: DATA_SIZE,
+                        data_start: 0,
+                        flags: DeviceMapperFlags::BUFFER_FULL.bits(),
+                        ..Default::default()
+                    };
+                    log_trace!("DM_LIST_VERSIONS returned dm_ioctl: {:?}", i);
+                    current_task.write_object(user_info, &i)?;
+                    return Ok(SUCCESS);
+                }
+                let target_versions = uapi::dm_target_versions {
+                    next: size,
+                    version: [
+                        DM_VERITY_VERSION_MAJOR,
+                        DM_VERITY_VERSION_MINOR,
+                        DM_VERITY_VERSION_PATCHLEVEL,
+                    ],
+                    ..Default::default()
+                };
+                let name_addr = dm_versions_list.next()?.addr();
+                current_task.write_object(dm_versions_list, &target_versions)?;
+                current_task.write_memory(name_addr, name_vec_with_nul.as_slice())?;
+
+                let i = uapi::dm_ioctl {
+                    data_size: std::mem::size_of::<uapi::dm_ioctl>() as u32 + size,
+                    data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
+                    ..Default::default()
+                };
+                log_trace!("DM_LIST_VERSIONS returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            DM_TABLE_STATUS => {
+                let dm_device = self.registry.get(&info)?;
+                let state = dm_device.state.lock();
+                let mut total_data_size = 0;
+                let mut data_padding = 0;
+                let mut target_spec_addr = user_info.next()?.addr();
+                let mut out_flags = DeviceMapperFlags::empty();
+                let space_for_data = info.data_size as usize
+                    - std::cmp::min(info.data_size as usize, std::mem::size_of::<uapi::dm_ioctl>());
+                if let Some(active_table) = &state.active_table {
+                    for target in &active_table.targets {
+                        let target_spec_info =
+                            UserRef::<uapi::dm_target_spec>::new(target_spec_addr);
+                        let mut data_size = std::mem::size_of::<uapi::dm_target_spec>();
+                        if total_data_size + data_size - data_padding >= space_for_data {
+                            out_flags |= DeviceMapperFlags::BUFFER_FULL;
+                            break;
+                        }
+                        let data_addr = target_spec_info.next()?.addr();
+                        if flags.contains(DeviceMapperFlags::STATUS_TABLE) {
+                            match &target.target_type {
+                                TargetType::Verity(args) => {
+                                    let param_str = std::ffi::CString::new(args.parameter_string())
+                                        .map_err(|_| errno!(EINVAL))?;
+                                    let mut args_bytes = param_str.into_bytes_with_nul();
+                                    if args_bytes.len() % 8 != 0 {
+                                        data_padding = 8 - args_bytes.len() % 8;
+                                        args_bytes.extend(vec![0 as u8; data_padding]);
+                                    }
+                                    data_size += args_bytes.len();
+                                    if total_data_size + data_size - data_padding >= space_for_data
+                                    {
+                                        out_flags |= DeviceMapperFlags::BUFFER_FULL;
+                                        break;
+                                    }
+                                    current_task.write_memory(data_addr, args_bytes.as_slice())?;
+                                }
+                                TargetType::Error => {
+                                    // Error target has no parameters.
+                                }
+                            }
+                        } else if flags.contains(DeviceMapperFlags::IMA_MEASUREMENT) {
+                            // Linux 6.6.15 does not currently support IMA for dm-verity.
+                            return error!(ENOTSUP);
+                        } else {
+                            match &target.target_type {
+                                TargetType::Verity(args) => {
+                                    let status = if args.corrupted { "C" } else { "V" };
+                                    let status_c_str = std::ffi::CString::new(String::from(status))
+                                        .map_err(|_| errno!(EINVAL))?;
+                                    let mut status_bytes = status_c_str.into_bytes_with_nul();
+                                    if status_bytes.len() % 8 != 0 {
+                                        data_padding = 8 - status_bytes.len() % 8;
+                                        status_bytes.extend(vec![0 as u8; data_padding]);
+                                    }
+                                    data_size += status_bytes.len();
+                                    if total_data_size + data_size - data_padding >= space_for_data
+                                    {
+                                        out_flags |= DeviceMapperFlags::BUFFER_FULL;
+                                        break;
+                                    }
+                                    current_task
+                                        .write_memory(data_addr, status_bytes.as_slice())?;
+                                }
+                                TargetType::Error => {
+                                    // Status for error target is not used much but we can provide something.
+                                }
+                            }
+                        }
+                        total_data_size += data_size;
+                        let target_spec = uapi::dm_target_spec {
+                            sector_start: target.sector_start,
+                            length: target.length,
+                            status: target.status,
+                            target_type: target.name,
+                            next: total_data_size as u32,
+                        };
+                        current_task.write_object(target_spec_info, &target_spec)?;
+                        target_spec_addr = target_spec_addr
+                            .checked_add(data_size)
+                            .ok_or_else(|| errno!(EINVAL))?;
+                    }
+                } else {
+                    let i = uapi::dm_ioctl {
+                        name: state.name,
+                        version: state.version,
+                        uuid: state.uuid,
+                        dev: dm_device.number.bits(),
+                        data_size: DATA_SIZE,
+                        data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
+                        flags: state.get_flags().bits(),
+                        ..Default::default()
+                    };
+                    log_trace!("DM_TABLE_STATUS returned dm_ioctl: {:?}", i);
+                    current_task.write_object(user_info, &i)?;
+                    return Ok(SUCCESS);
+                }
+                // Linux removes the size of the data padding when calculating the data size field
+                // returned.
+                let total_size = if out_flags.contains(DeviceMapperFlags::BUFFER_FULL) {
+                    DATA_SIZE
+                } else {
+                    (total_data_size + std::mem::size_of::<uapi::dm_ioctl>() - data_padding) as u32
+                };
+                out_flags |= state.get_flags();
+
+                let i = uapi::dm_ioctl {
+                    name: state.name,
+                    version: state.version,
+                    uuid: state.uuid,
+                    dev: dm_device.number.bits(),
+                    data_size: total_size,
+                    data_start: std::mem::size_of::<uapi::dm_ioctl>() as u32,
+                    flags: out_flags.bits(),
+                    ..Default::default()
+                };
+                log_trace!("DM_TABLE_STATUS returned dm_ioctl: {:?}", i);
+                current_task.write_object(user_info, &i)?;
+                Ok(SUCCESS)
+            }
+            // These dm ioctls are not used by Android
+            DM_VERSION
+            | DM_DEV_RENAME
+            | DM_DEV_WAIT
+            | DM_TABLE_CLEAR
+            | DM_TABLE_DEPS
+            | DM_REMOVE_ALL
+            | DM_TARGET_MSG
+            | DM_DEV_SET_GEOMETRY
+            | DM_DEV_ARM_POLL
+            | DM_GET_TARGET_VERSION => return error!(ENOTSUP),
+            _ => error!(ENOTTY),
+        }
+    }
+}
+
+pub fn create_device_mapper(
+    current_task: &CurrentTask,
+    _id: DeviceId,
+    _node: &NamespaceNode,
+    _flags: OpenFlags,
+) -> Result<Box<dyn FileOps>, Errno> {
+    Ok(Box::new(DeviceMapper::new(current_task.kernel().expando.get::<DeviceMapperRegistry>())))
+}
+
+fn get_or_create_dm_device(
+    current_task: &CurrentTask,
+    id: DeviceId,
+    _node: &NamespaceNode,
+    _flags: OpenFlags,
+) -> Result<Box<dyn FileOps>, Errno> {
+    Ok(current_task
+        .kernel()
+        .expando
+        .get::<DeviceMapperRegistry>()
+        .get_or_create_by_minor(current_task, id.minor())?
+        .create_file_ops())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starnix_core::fs::tmpfs::TmpFs;
+    use starnix_core::mm::syscalls::do_mmap;
+    use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, VMEX_RESOURCE};
+    use starnix_core::task::TaskContainer;
+    use starnix_core::testing::{anon_test_file, spawn_kernel_and_run};
+    use starnix_core::vfs::{
+        Anon, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Namespace, WeakFileHandle,
+    };
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::personality::PersonalityFlags;
+    use starnix_uapi::seal_flags::SealFlags;
+    use starnix_uapi::user_address::UserAddress;
+    use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+
+    struct OverPermissiveBackingOps {
+        memory: Arc<MemoryObject>,
+        can_map_executable: bool,
+        backing: Option<WeakFileHandle>,
+        file_token: Option<(zx::Event, u64)>,
+    }
+
+    impl OverPermissiveBackingOps {
+        fn new(memory: Arc<MemoryObject>) -> Self {
+            Self { memory, can_map_executable: true, backing: None, file_token: None }
+        }
+
+        fn with_can_map_executable(mut self, can_map_executable: bool) -> Self {
+            self.can_map_executable = can_map_executable;
+            self
+        }
+
+        fn with_backing(mut self, backing: WeakFileHandle) -> Self {
+            self.backing = Some(backing);
+            self
+        }
+
+        fn with_file_token(mut self, event: zx::Event, offset: u64) -> Self {
+            self.file_token = Some((event, offset));
+            self
+        }
+    }
+
+    impl FileOps for OverPermissiveBackingOps {
+        fileops_impl_dataless!();
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+
+        fn backing_file(&self) -> Option<FileHandle> {
+            self.backing.as_ref().and_then(Weak::upgrade)
+        }
+
+        fn can_map_executable(&self) -> bool {
+            self.can_map_executable
+        }
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            _prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            Ok(Arc::clone(&self.memory))
+        }
+
+        fn get_file_token(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+        ) -> Result<FileToken, Errno> {
+            let Some((event, offset)) = &self.file_token else {
+                return error!(ENOTSUP);
+            };
+            let (client, _server) = zx::Channel::create();
+            Ok(FileToken {
+                token: event
+                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                    .expect("duplicate token event"),
+                offset: *offset,
+                keep_alive: fidl_fuchsia_io::FileSynchronousProxy::new(client),
+            })
+        }
+    }
+
+    fn new_full_rights_memory() -> Arc<MemoryObject> {
+        let vmo = zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, *PAGE_SIZE)
+            .expect("create resizable VMO")
+            .replace_as_executable(&VMEX_RESOURCE)
+            .expect("make VMO executable");
+        Arc::new(MemoryObject::from(vmo))
+    }
+
+    fn new_verity_target(block_device: FileHandle) -> DmDeviceTarget {
+        let params = DmVerityTargetParams {
+            version: "1".to_string(),
+            block_device_path: "7:0".to_string(),
+            hash_device_path: "7:0".to_string(),
+            data_block_size: *PAGE_SIZE,
+            hash_block_size: *PAGE_SIZE,
+            num_data_blocks: 1,
+            hash_start_block: 1,
+            hash_algorithm: HashAlgorithm::Sha256,
+            root_digest: "00".repeat(32),
+            salt: String::new(),
+            optional_params: DmVerityTargetOptionalParams::default(),
+        };
+        let verity =
+            VerityTarget::create_and_verify(params, block_device, vec![0u8; 32].into_boxed_slice())
+                .expect("create_and_verify test verity target");
+        DmDeviceTarget {
+            sector_start: 0,
+            length: *PAGE_SIZE / SECTOR_SIZE,
+            status: 0,
+            name: [0; DM_MAX_TYPE_NAME as usize],
+            target_type: TargetType::Verity(Box::new(verity)),
+        }
+    }
+
+    fn new_error_target() -> DmDeviceTarget {
+        DmDeviceTarget {
+            sector_start: 0,
+            length: *PAGE_SIZE / SECTOR_SIZE,
+            status: 0,
+            name: [0; DM_MAX_TYPE_NAME as usize],
+            target_type: TargetType::Error,
+        }
+    }
+
+    fn new_dm_device(active_table: Option<DmDeviceTable>, suspended: bool) -> Arc<DmDevice> {
+        let device = Arc::new(DmDevice::default());
+        {
+            let mut state = device.state.lock();
+            state.active_table = active_table;
+            state.suspended = suspended;
+            device.sync_active_verity_backing_file(&state);
+        }
+        device
+    }
+
+    fn open_dm_device_file(
+        current_task: &CurrentTask,
+        device: &Arc<DmDevice>,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        Anon::new_file(current_task, device.create_file_ops(), open_flags, "[dm_test]")
+            .expect("create test dm device file")
+    }
+
+    fn new_dm_device_file(
+        current_task: &CurrentTask,
+        active_table: Option<DmDeviceTable>,
+        suspended: bool,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        let device = new_dm_device(active_table, suspended);
+        open_dm_device_file(current_task, &device, open_flags)
+    }
+
+    fn new_verity_dm_device(block_device: FileHandle) -> Arc<DmDevice> {
+        new_dm_device(
+            Some(DmDeviceTable { targets: vec![new_verity_target(block_device)], readonly: true }),
+            false,
+        )
+    }
+
+    fn new_verity_dm_file(
+        current_task: &CurrentTask,
+        block_device: FileHandle,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        let device = new_verity_dm_device(block_device);
+        open_dm_device_file(current_task, &device, open_flags)
+    }
+
+    fn resume_with_table(dm_device: &DmDevice, table: DmDeviceTable) {
+        let mut state = dm_device.state.lock();
+        state.set_inactive_table(table);
+        dm_device.resume(&mut state);
+    }
+
+    fn new_noexec_tmpfs_file(
+        current_task: &CurrentTask,
+        name: &str,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        let node = Namespace::new_with_flags(
+            TmpFs::new_fs(current_task.kernel()),
+            MountpointFlags::NOEXEC,
+        )
+        .root()
+        .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
+        .expect("create noexec tmpfs file");
+        let reopened = {
+            let rw = node.open(current_task, OpenFlags::RDWR).expect("open noexec tmpfs RW");
+            rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate noexec tmpfs file");
+            node.open(current_task, open_flags).expect("reopen noexec tmpfs file")
+        };
+        current_task.trigger_delayed_releaser();
+        reopened
+    }
+
+    fn mmap_page(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        prot: u32,
+        flags: u32,
+    ) -> Result<UserAddress, Errno> {
+        do_mmap(current_task, UserAddress::default(), *PAGE_SIZE as usize, prot, flags, fd, 0)
+    }
+
+    fn mmap_page_read_implies_exec(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        flags: u32,
+    ) -> Result<UserAddress, Errno> {
+        current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+        let res = mmap_page(current_task, fd, PROT_READ, flags);
+        current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+        res
+    }
+
+    fn protect_page(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+        prot: ProtectionFlags,
+    ) -> Result<(), Errno> {
+        current_task.mm().unwrap().protect(current_task, addr, *PAGE_SIZE as usize, prot)
+    }
+
+    fn unmap_page(current_task: &CurrentTask, addr: UserAddress) {
+        current_task.mm().unwrap().unmap(addr, *PAGE_SIZE as usize).unwrap();
+    }
+
+    fn read_smaps_entry(current_task: &CurrentTask, addr: UserAddress) -> String {
+        let mm = current_task.mm().unwrap();
+        let smaps_file = anon_test_file(
+            current_task,
+            Box::new(ProcSmapsFile::new(
+                Arc::downgrade(&mm),
+                TaskContainer::from_task(&current_task.task),
+            )),
+            OpenFlags::RDONLY,
+        );
+        let mut buf = VecOutputBuffer::new(64 * 1024);
+        let read = smaps_file.read(current_task, &mut buf).expect("read smaps");
+        let smaps = std::str::from_utf8(&buf.data()[..read]).expect("smaps utf8");
+        let header_prefix = format!("{:08x}-{:08x} ", addr.ptr(), addr.ptr() + *PAGE_SIZE as usize);
+        let mut lines = smaps.lines().skip_while(|line| !line.starts_with(&header_prefix));
+        let mut entry = String::new();
+        let header = lines
+            .next()
+            .unwrap_or_else(|| panic!("missing smaps entry for {header_prefix} in:\n{smaps}"));
+        entry.push_str(header);
+        entry.push('\n');
+        for line in lines {
+            entry.push_str(line);
+            entry.push('\n');
+            if line.starts_with("VmFlags:") {
+                break;
+            }
+        }
+        entry
+    }
+
+    fn smaps_perms(entry: &str) -> &str {
+        entry
+            .lines()
+            .next()
+            .and_then(|header| header.split_whitespace().nth(1))
+            .expect("smaps header permissions")
+    }
+
+    fn smaps_has_vm_flag(entry: &str, flag: &str) -> bool {
+        entry
+            .lines()
+            .find_map(|line| line.strip_prefix("VmFlags:"))
+            .expect("VmFlags line in smaps entry")
+            .split_whitespace()
+            .any(|f| f == flag)
+    }
+
+    #[::fuchsia::test]
+    async fn device_mapper_init_registers_sysfs_module_parameters() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            device_mapper_init(kernel).expect("device_mapper_init should succeed");
+
+            let root = &kernel.device_registry.objects.root;
+            let max_age_seconds = root
+                .lookup("module/dm_bufio/parameters/max_age_seconds".into())
+                .expect("dm_bufio max_age_seconds should exist");
+            assert_eq!(max_age_seconds.info().mode, mode!(IFREG, 0o644));
+
+            let prefetch_cluster = root
+                .lookup("module/dm_verity/parameters/prefetch_cluster".into())
+                .expect("dm_verity prefetch_cluster should exist");
+            assert_eq!(prefetch_cluster.info().mode, mode!(IFREG, 0o644));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn verity_get_memory_enforces_backing_open_flags_and_rights() {
+        spawn_kernel_and_run(async |current_task| {
+            let full_memory = new_full_rights_memory();
+
+            // 1. An `O_RDWR` dm-verity device backed by an `O_RDONLY` block device whose
+            // `FileOps::get_memory()` returns an over-permissive VMO must reject `WRITE` and
+            // `MAP_SHARED | PROT_WRITE` with `EACCES`, strip unrequested rights on both
+            // `FileObject::get_memory()` and `FileOps::get_memory()`, avoid holding a
+            // `WriteMapping` guard on `MAP_SHARED | PROT_READ`, reject `mprotect(PROT_WRITE)`,
+            // and allow `mprotect(PROT_EXEC)` and `MAP_PRIVATE | PROT_WRITE`.
+            let ro_backing = anon_test_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(Arc::clone(&full_memory))),
+                OpenFlags::RDONLY,
+            );
+            let dm_file = new_verity_dm_file(current_task, ro_backing.clone(), OpenFlags::RDWR);
+            assert!(!dm_file.supports_shared_mmap_write_upgrade());
+
+            assert_eq!(
+                dm_file.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                dm_file
+                    .ops()
+                    .get_memory(&dm_file, current_task, None, ProtectionFlags::WRITE)
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+
+            for mem in [
+                dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap(),
+                dm_file
+                    .ops()
+                    .get_memory(&dm_file, current_task, None, ProtectionFlags::READ)
+                    .unwrap(),
+            ] {
+                assert!(mem.get_rights().contains(zx::Rights::READ));
+                assert!(
+                    !mem.get_rights()
+                        .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+                );
+            }
+
+            for mem in [
+                dm_file
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap(),
+                dm_file
+                    .ops()
+                    .get_memory(
+                        &dm_file,
+                        current_task,
+                        None,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    )
+                    .unwrap(),
+            ] {
+                assert!(mem.get_rights().contains(zx::Rights::READ | zx::Rights::EXECUTE));
+                assert!(!mem.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE));
+            }
+
+            dm_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let dm_fd = current_task.add_file(dm_file.clone(), FdFlags::empty()).unwrap();
+            assert_eq!(
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_WRITE, MAP_SHARED),
+                error!(EACCES)
+            );
+
+            let shared_addr = mmap_page(current_task, dm_fd, PROT_READ, MAP_SHARED).unwrap();
+            assert_eq!(
+                dm_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    shared_addr,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES)
+            );
+            protect_page(current_task, shared_addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .unwrap();
+            unmap_page(current_task, shared_addr);
+
+            let priv_addr =
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_WRITE, MAP_PRIVATE).unwrap();
+            unmap_page(current_task, priv_addr);
+
+            // 2. An `O_RDWR` dm-verity device backed by an `O_WRONLY` block device must reject
+            // `READ` and `mmap(PROT_READ)` with `EACCES`.
+            let wo_backing = anon_test_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(Arc::clone(&full_memory))),
+                OpenFlags::WRONLY,
+            );
+            let dm_over_wo = new_verity_dm_file(current_task, wo_backing, OpenFlags::RDWR);
+            assert_eq!(
+                dm_over_wo.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                dm_over_wo
+                    .ops()
+                    .get_memory(&dm_over_wo, current_task, None, ProtectionFlags::READ)
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+            let dm_over_wo_fd = current_task.add_file(dm_over_wo, FdFlags::empty()).unwrap();
+            assert_eq!(
+                mmap_page(current_task, dm_over_wo_fd, PROT_READ, MAP_SHARED),
+                error!(EACCES)
+            );
+            assert_eq!(
+                mmap_page(current_task, dm_over_wo_fd, PROT_READ, MAP_PRIVATE),
+                error!(EACCES)
+            );
+
+            // 3. An `O_WRONLY` dm-verity device backed by an `O_RDONLY` block device rejects both
+            // `READ` and `WRITE` with `EACCES` and strips all data rights for empty `prot`.
+            let wo_dm_file = new_verity_dm_file(current_task, ro_backing, OpenFlags::WRONLY);
+            assert_eq!(
+                wo_dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                wo_dm_file.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            let empty_mem =
+                wo_dm_file.get_memory(current_task, None, ProtectionFlags::empty()).unwrap();
+            assert!(!empty_mem.get_rights().intersects(
+                zx::Rights::READ | zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE
+            ));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn verity_get_memory_enforces_backing_exec_restrictions() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let assert_exec_blocked = |label: &str, dm_file: &FileHandle| {
+                assert!(
+                    !dm_file.can_map_executable(),
+                    "{label}: expected can_map_executable() == false"
+                );
+                assert_eq!(
+                    dm_file
+                        .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                        .unwrap_err(),
+                    errno!(EPERM),
+                    "{label}: FileObject::get_memory(READ | EXEC) should fail with EPERM"
+                );
+                assert_eq!(
+                    dm_file
+                        .ops()
+                        .get_memory(
+                            dm_file,
+                            current_task,
+                            None,
+                            ProtectionFlags::READ | ProtectionFlags::EXEC,
+                        )
+                        .unwrap_err(),
+                    errno!(EPERM),
+                    "{label}: FileOps::get_memory(READ | EXEC) should fail with EPERM"
+                );
+
+                let dm_fd = current_task.add_file(dm_file.clone(), FdFlags::empty()).unwrap();
+                for flags in [MAP_PRIVATE, MAP_SHARED] {
+                    assert_eq!(
+                        mmap_page(current_task, dm_fd, PROT_READ | PROT_EXEC, flags),
+                        error!(EPERM),
+                        "{label}: mmap(PROT_READ | PROT_EXEC, {flags:#x}) should fail with EPERM"
+                    );
+                    let addr = mmap_page(current_task, dm_fd, PROT_READ, flags).unwrap();
+                    let smaps_before = read_smaps_entry(current_task, addr);
+                    assert!(
+                        !smaps_has_vm_flag(&smaps_before, "me"),
+                        "{label}: smaps should omit `me`:\n{smaps_before}"
+                    );
+                    assert_eq!(
+                        protect_page(
+                            current_task,
+                            addr,
+                            ProtectionFlags::READ | ProtectionFlags::EXEC,
+                        ),
+                        error!(EACCES),
+                        "{label}: mprotect(READ | EXEC) should fail with EACCES"
+                    );
+                    if flags == MAP_PRIVATE {
+                        assert_eq!(
+                            protect_page(
+                                current_task,
+                                addr,
+                                ProtectionFlags::READ
+                                    | ProtectionFlags::WRITE
+                                    | ProtectionFlags::EXEC,
+                            ),
+                            error!(EACCES),
+                            "{label}: mprotect(READ | WRITE | EXEC) should fail with EACCES"
+                        );
+                        let smaps_after = read_smaps_entry(current_task, addr);
+                        assert_eq!(
+                            smaps_perms(&smaps_after),
+                            "r--p",
+                            "{label}: failed mprotect(READ | WRITE | EXEC) must not mutate lazy private mapping:\n{smaps_after}"
+                        );
+                        assert_eq!(
+                            mm.get_mapping_memory(
+                                addr,
+                                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                            )
+                            .unwrap_err(),
+                            errno!(EACCES),
+                            "{label}: failed mprotect must not make mapping writable"
+                        );
+                    }
+                    unmap_page(current_task, addr);
+                }
+
+                // `READ_IMPLIES_EXEC` must map non-executable rather than failing with `EPERM`.
+                let rie_addr = mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE)
+                    .unwrap_or_else(|e| panic!("{label}: READ_IMPLIES_EXEC mmap failed: {e:?}"));
+                assert_eq!(
+                    mm.get_mapping_memory(rie_addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                        .unwrap_err(),
+                    errno!(EACCES),
+                    "{label}: READ_IMPLIES_EXEC must not imply PROT_EXEC"
+                );
+                let (rie_mem, _) = mm
+                    .get_mapping_memory(rie_addr, ProtectionFlags::READ)
+                    .expect("READ_IMPLIES_EXEC mapping should remain readable");
+                assert!(
+                    !rie_mem.get_rights().contains(zx::Rights::EXECUTE),
+                    "{label}: READ_IMPLIES_EXEC handle must lack EXECUTE right"
+                );
+                let rie_smaps = read_smaps_entry(current_task, rie_addr);
+                assert!(
+                    !smaps_has_vm_flag(&rie_smaps, "me"),
+                    "{label}: READ_IMPLIES_EXEC smaps should omit `me`:\n{rie_smaps}"
+                );
+                unmap_page(current_task, rie_addr);
+            };
+
+            // 1. Backing file on a `NOEXEC` mount blocks `EXEC` through `get_memory()`, `mmap()`,
+            // `mprotect()`, `READ_IMPLIES_EXEC`, and `/proc/self/smaps`.
+            let noexec_backing =
+                new_noexec_tmpfs_file(current_task, "dm_noexec_backing", OpenFlags::RDONLY);
+            let dm_noexec =
+                new_verity_dm_file(current_task, noexec_backing.clone(), OpenFlags::RDONLY);
+            assert_exec_blocked("noexec_mount", &dm_noexec);
+
+            // 2. Backing file whose `FileOps::can_map_executable()` is `false` blocks `EXEC` even
+            // when its `ops().get_memory()` returns a VMO carrying `zx::Rights::EXECUTE`.
+            let non_exec_ops_backing = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_can_map_executable(false),
+                ),
+                OpenFlags::RDONLY,
+            );
+            let dm_non_exec =
+                new_verity_dm_file(current_task, non_exec_ops_backing, OpenFlags::RDONLY);
+            let ro_mem = dm_non_exec.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(ro_mem.get_rights().contains(zx::Rights::READ));
+            assert!(
+                !ro_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            assert_exec_blocked("non_exec_ops", &dm_non_exec);
+
+            // 3. Backing file whose `FileOps::backing_file()` points to a `NOEXEC` `O_RDONLY` leaf
+            // enforces the leaf's open flags and `NOEXEC` restrictions.
+            let passthrough_backing = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_backing(Arc::downgrade(&noexec_backing)),
+                ),
+                OpenFlags::RDWR,
+            );
+            let dm_passthrough =
+                new_verity_dm_file(current_task, passthrough_backing, OpenFlags::RDWR);
+            assert_eq!(
+                dm_passthrough.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_exec_blocked("backing_file_chain", &dm_passthrough);
+        })
+        .await;
+    }
+
+    fn unavailable_target_cases(
+        backing: &FileHandle,
+    ) -> [(&'static str, Option<DmDeviceTable>, bool, Errno); 5] {
+        [
+            ("no active table", None, false, errno!(EINVAL)),
+            (
+                "empty targets",
+                Some(DmDeviceTable { targets: vec![], readonly: true }),
+                false,
+                errno!(EINVAL),
+            ),
+            (
+                "suspended device",
+                Some(DmDeviceTable {
+                    targets: vec![new_verity_target(backing.clone())],
+                    readonly: true,
+                }),
+                true,
+                errno!(EINVAL),
+            ),
+            (
+                "multiple targets",
+                Some(DmDeviceTable {
+                    targets: vec![
+                        new_verity_target(backing.clone()),
+                        new_verity_target(backing.clone()),
+                    ],
+                    readonly: true,
+                }),
+                false,
+                errno!(ENOTSUP),
+            ),
+            (
+                "error target",
+                Some(DmDeviceTable { targets: vec![new_error_target()], readonly: true }),
+                false,
+                errno!(EIO),
+            ),
+        ]
+    }
+
+    #[::fuchsia::test]
+    async fn dm_device_backing_file_and_exec_state_transitions() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let backing = Anon::new_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(new_full_rights_memory())),
+                OpenFlags::RDONLY,
+                "[dm_backing]",
+            )
+            .expect("create backing file");
+
+            // Unbacked, empty, multi-target, error-target, and suspended dm devices report no
+            // backing file, `can_map_executable() == false`, and suppress `READ_IMPLIES_EXEC`.
+            for (label, table, suspended, expected_err) in unavailable_target_cases(&backing) {
+                let dm_file = new_dm_device_file(current_task, table, suspended, OpenFlags::RDONLY);
+                assert!(
+                    dm_file.ops().backing_file().is_none(),
+                    "{label}: expected backing_file() == None"
+                );
+                assert!(
+                    !dm_file.ops().can_map_executable(),
+                    "{label}: expected ops().can_map_executable() == false"
+                );
+                assert!(
+                    !dm_file.can_map_executable(),
+                    "{label}: expected FileObject::can_map_executable() == false"
+                );
+                let dm_fd = current_task.add_file(dm_file, FdFlags::empty()).unwrap();
+                let mmap_res = mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE);
+                assert_eq!(
+                    mmap_res,
+                    Err(expected_err),
+                    "{label}: READ_IMPLIES_EXEC mmap should preserve target error rather than EPERM"
+                );
+            }
+
+            // Active verity device mirrors its backing file lock-free and updates across suspend,
+            // resume (with and without an `inactive_table` swap), and removal.
+            let dm_device = new_verity_dm_device(backing.clone());
+            let dm_file = open_dm_device_file(current_task, &dm_device, OpenFlags::RDONLY);
+            let mirrored = dm_file.ops().backing_file().expect("active backing_file");
+            assert!(Arc::ptr_eq(&mirrored, &backing));
+            assert!(dm_file.ops().can_map_executable());
+            assert!(dm_file.can_map_executable());
+
+            let dm_fd = current_task.add_file(dm_file.clone(), FdFlags::empty()).unwrap();
+
+            // `READ_IMPLIES_EXEC` implies `PROT_EXEC` on an active executable dm-verity device.
+            let rie_addr = mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE).unwrap();
+            let (rie_mem, _) = mm
+                .get_mapping_memory(rie_addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .expect("READ_IMPLIES_EXEC should imply PROT_EXEC");
+            assert!(rie_mem.get_rights().contains(zx::Rights::EXECUTE));
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, rie_addr), "me"));
+            unmap_page(current_task, rie_addr);
+
+            // Create an active executable mapping and a non-executable mapping, plus an
+            // `ExecMapping` guard on the dm device; verify behavior across suspend -> resume.
+            let active_exec_addr =
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE).unwrap();
+            let non_exec_addr = mmap_page(current_task, dm_fd, PROT_READ, MAP_PRIVATE).unwrap();
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, active_exec_addr), "me"));
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, non_exec_addr), "me"));
+
+            let assert_exec_preserved_and_non_exec_blocked = |label: &str| {
+                assert!(
+                    smaps_has_vm_flag(&read_smaps_entry(current_task, active_exec_addr), "me"),
+                    "{label}: active exec mapping should preserve `me`"
+                );
+                protect_page(current_task, active_exec_addr, ProtectionFlags::READ).unwrap();
+                protect_page(
+                    current_task,
+                    active_exec_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                )
+                .unwrap();
+
+                let non_exec_smaps = read_smaps_entry(current_task, non_exec_addr);
+                assert!(
+                    !smaps_has_vm_flag(&non_exec_smaps, "me"),
+                    "{label}: non-exec mapping should lose `me`:\n{non_exec_smaps}"
+                );
+                assert_eq!(
+                    protect_page(
+                        current_task,
+                        non_exec_addr,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+                    ),
+                    error!(EACCES),
+                    "{label}: mprotect(READ | WRITE | EXEC) should fail with EACCES"
+                );
+                assert_eq!(
+                    smaps_perms(&read_smaps_entry(current_task, non_exec_addr)),
+                    "r--p",
+                    "{label}: failed mprotect must keep non-exec mapping r--p"
+                );
+                assert_eq!(
+                    mm.get_mapping_memory(
+                        non_exec_addr,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    )
+                    .unwrap_err(),
+                    errno!(EACCES),
+                    "{label}: failed mprotect must not make non-exec mapping writable"
+                );
+            };
+
+            let exec_mapping =
+                FileMapping::new(dm_file.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("FileMapping ExecMapping");
+            assert_eq!(
+                backing.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.suspend(&mut state);
+            }
+            assert!(dm_file.ops().backing_file().is_none());
+            assert!(!dm_file.ops().can_map_executable());
+            assert!(!dm_file.can_map_executable());
+
+            // The active executable mapping preserves `me` and allows toggling `PROT_EXEC`, while
+            // the non-executable mapping loses `me` and rejects `mprotect(READ | WRITE | EXEC)`
+            // without mutating it to writable.
+            assert_exec_preserved_and_non_exec_blocked("suspended");
+
+            // `ExecMapping` stays held on the backing node across suspend and releases on drop.
+            assert_eq!(
+                backing.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(exec_mapping);
+            let _write_guard = backing
+                .node()
+                .create_write_guard(FileWriteGuardMode::WriteFile)
+                .expect("WriteFile succeeds once ExecMapping is dropped");
+
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.resume(&mut state);
+            }
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &backing));
+            assert!(dm_file.can_map_executable());
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, non_exec_addr), "me"));
+
+            // Populating `inactive_table` without resuming must not affect the active mirror.
+            let noexec_backing =
+                new_noexec_tmpfs_file(current_task, "dm_swap_noexec", OpenFlags::RDONLY);
+            {
+                let mut state = dm_device.state.lock();
+                state.set_inactive_table(DmDeviceTable {
+                    targets: vec![new_verity_target(noexec_backing.clone())],
+                    readonly: true,
+                });
+            }
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &backing));
+            assert!(dm_file.can_map_executable());
+
+            // Resuming with a `NOEXEC` verity `inactive_table` swaps `active_verity_backing_file`
+            // to `noexec_backing`; existing non-exec mappings lose `me` and reject `mprotect`,
+            // while existing exec mappings preserve `me`, and `READ_IMPLIES_EXEC` maps non-exec.
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.resume(&mut state);
+            }
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &noexec_backing));
+            assert!(dm_file.ops().can_map_executable());
+            assert!(!dm_file.can_map_executable());
+            assert_exec_preserved_and_non_exec_blocked("noexec swap");
+            assert_eq!(
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE),
+                error!(EPERM)
+            );
+            let swapped_rie_addr =
+                mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE).unwrap();
+            assert!(!smaps_has_vm_flag(&read_smaps_entry(current_task, swapped_rie_addr), "me"));
+            unmap_page(current_task, swapped_rie_addr);
+
+            // Swapping to an error target or a multi-target table clears
+            // `active_verity_backing_file` and updates target errors while preserving active exec
+            // mappings.
+            for (label, replacement_table, expected_err) in [
+                (
+                    "error target swap",
+                    DmDeviceTable { targets: vec![new_error_target()], readonly: true },
+                    errno!(EIO),
+                ),
+                (
+                    "multi-target swap",
+                    DmDeviceTable {
+                        targets: vec![
+                            new_verity_target(backing.clone()),
+                            new_verity_target(backing.clone()),
+                        ],
+                        readonly: true,
+                    },
+                    errno!(ENOTSUP),
+                ),
+            ] {
+                resume_with_table(&dm_device, replacement_table);
+                assert!(
+                    dm_file.ops().backing_file().is_none(),
+                    "{label}: expected backing_file() == None"
+                );
+                assert!(
+                    !dm_file.ops().can_map_executable(),
+                    "{label}: expected ops().can_map_executable() == false"
+                );
+                assert!(
+                    !dm_file.can_map_executable(),
+                    "{label}: expected FileObject::can_map_executable() == false"
+                );
+                assert_eq!(
+                    dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                    expected_err,
+                    "{label}: get_memory error mismatch"
+                );
+                assert_exec_preserved_and_non_exec_blocked(label);
+            }
+
+            // Swapping back to the executable verity target restores `backing_file()` and `me`.
+            resume_with_table(
+                &dm_device,
+                DmDeviceTable { targets: vec![new_verity_target(backing.clone())], readonly: true },
+            );
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &backing));
+            assert!(dm_file.can_map_executable());
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, non_exec_addr), "me"));
+
+            unmap_page(current_task, active_exec_addr);
+            unmap_page(current_task, non_exec_addr);
+
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.remove_active_table(&mut state);
+            }
+            assert!(dm_file.ops().backing_file().is_none());
+            assert!(!dm_file.can_map_executable());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn nested_dm_device_releases_state_lock_before_delegation() {
+        spawn_kernel_and_run(async |current_task| {
+            let token_event = zx::Event::create();
+            let expected_koid = token_event.koid().expect("token event koid");
+            let expected_offset = *PAGE_SIZE * 2;
+            let backing = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_file_token(token_event, expected_offset),
+                ),
+                OpenFlags::RDONLY,
+            );
+            let inner_device = new_verity_dm_device(backing);
+            let inner_dm = open_dm_device_file(current_task, &inner_device, OpenFlags::RDONLY);
+            let outer_dm = new_verity_dm_file(current_task, inner_dm.clone(), OpenFlags::RDWR);
+
+            let mem = outer_dm.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(mem.get_rights().contains(zx::Rights::READ));
+            assert!(
+                !mem.get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            assert_eq!(
+                outer_dm.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+
+            for (label, dm_file) in [("single", &inner_dm), ("nested", &outer_dm)] {
+                let file_token = dm_file
+                    .get_file_token(current_task)
+                    .unwrap_or_else(|e| panic!("{label}: get_file_token failed: {e:?}"));
+                assert_eq!(
+                    file_token.token.koid().expect("returned token koid"),
+                    expected_koid,
+                    "{label}: returned token KOID mismatch"
+                );
+                assert_eq!(
+                    file_token.offset, expected_offset,
+                    "{label}: returned token offset mismatch"
+                );
+            }
+
+            assert!(outer_dm.can_map_executable());
+            {
+                let mut state = inner_device.state.lock();
+                inner_device.suspend(&mut state);
+            }
+            assert!(!outer_dm.can_map_executable());
+            {
+                let mut state = inner_device.state.lock();
+                inner_device.resume(&mut state);
+            }
+            assert!(outer_dm.can_map_executable());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn dm_device_rejects_cyclic_and_overly_deep_backing_chains() {
+        struct LateBoundDelegatingOps {
+            target: Arc<std::sync::OnceLock<FileHandle>>,
+        }
+
+        impl FileOps for LateBoundDelegatingOps {
+            fileops_impl_dataless!();
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+
+            fn get_memory(
+                &self,
+                _file: &FileObject,
+                current_task: &CurrentTask,
+                length: Option<usize>,
+                prot: ProtectionFlags,
+            ) -> Result<Arc<MemoryObject>, Errno> {
+                self.target.get().ok_or_else(|| errno!(EBADF))?.get_memory(
+                    current_task,
+                    length,
+                    prot,
+                )
+            }
+
+            fn get_file_token(
+                &self,
+                _file: &FileObject,
+                current_task: &CurrentTask,
+            ) -> Result<FileToken, Errno> {
+                self.target.get().ok_or_else(|| errno!(EBADF))?.get_file_token(current_task)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            // 1. Direct self-cycle (`dm -> dm`): rejected by both table-load validation and
+            // runtime delegation guards.
+            let self_device = new_dm_device(None, false);
+            let self_file = open_dm_device_file(current_task, &self_device, OpenFlags::RDONLY);
+            assert_eq!(validate_verity_block_device(&self_device, &self_file), error!(ELOOP));
+            resume_with_table(
+                &self_device,
+                DmDeviceTable {
+                    targets: vec![new_verity_target(self_file.clone())],
+                    readonly: true,
+                },
+            );
+            assert_eq!(
+                self_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(self_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+            {
+                let mut state = self_device.state.lock();
+                self_device.remove_active_table(&mut state);
+            }
+
+            // 2. Indirect cycle formed after table load via an opaque wrapper without
+            // `backing_file()` (modeling `dm -> loop -> dm` where `loop` is bound after
+            // `DM_TABLE_LOAD`): rejected at runtime with `ELOOP`.
+            let late_target = Arc::new(std::sync::OnceLock::new());
+            let late_wrapper = anon_test_file(
+                current_task,
+                Box::new(LateBoundDelegatingOps { target: Arc::clone(&late_target) }),
+                OpenFlags::RDONLY,
+            );
+            let cyclic_device = new_verity_dm_device(late_wrapper);
+            let cyclic_file = open_dm_device_file(current_task, &cyclic_device, OpenFlags::RDONLY);
+            late_target.set(cyclic_file.clone()).expect("bind late cycle");
+            assert_eq!(
+                cyclic_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(cyclic_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+            {
+                let mut state = cyclic_device.state.lock();
+                cyclic_device.remove_active_table(&mut state);
+            }
+
+            // 3. Indirect 2-device cycle (`dm_a -> dm_b -> dm_a`): rejected by table-load
+            // validation on `dm_b`, by `visited` duplicate detection for an unrelated device, and
+            // by runtime delegation guards.
+            let dm_a = new_dm_device(None, false);
+            let dm_a_file = open_dm_device_file(current_task, &dm_a, OpenFlags::RDONLY);
+            let dm_b = new_verity_dm_device(dm_a_file.clone());
+            let dm_b_file = open_dm_device_file(current_task, &dm_b, OpenFlags::RDONLY);
+            assert_eq!(validate_verity_block_device(&dm_a, &dm_b_file), error!(ELOOP));
+            resume_with_table(
+                &dm_a,
+                DmDeviceTable { targets: vec![new_verity_target(dm_b_file)], readonly: true },
+            );
+            let unrelated_dm = new_dm_device(None, false);
+            assert_eq!(validate_verity_block_device(&unrelated_dm, &dm_a_file), error!(ELOOP));
+            assert_eq!(
+                dm_a_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(dm_a_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+            {
+                let mut state = dm_a.state.lock();
+                dm_a.remove_active_table(&mut state);
+            }
+
+            // 4. Bounded nesting depth: `MAX_DM_DELEGATION_DEPTH` nested devices succeed, while
+            // `MAX_DM_DELEGATION_DEPTH + 1` fails both table-load validation and runtime
+            // delegation with `ELOOP`.
+            let token_event = zx::Event::create();
+            let expected_koid = token_event.koid().expect("depth token event koid");
+            let mut chain_file = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_file_token(token_event, *PAGE_SIZE),
+                ),
+                OpenFlags::RDONLY,
+            );
+            for _ in 0..MAX_DM_DELEGATION_DEPTH {
+                let next_device = new_dm_device(None, false);
+                assert_eq!(validate_verity_block_device(&next_device, &chain_file), Ok(()));
+                resume_with_table(
+                    &next_device,
+                    DmDeviceTable { targets: vec![new_verity_target(chain_file)], readonly: true },
+                );
+                chain_file = open_dm_device_file(current_task, &next_device, OpenFlags::RDONLY);
+            }
+            let max_depth_mem =
+                chain_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(max_depth_mem.get_rights().contains(zx::Rights::READ));
+            let max_depth_token = chain_file.get_file_token(current_task).unwrap();
+            assert_eq!(max_depth_token.token.koid().unwrap(), expected_koid);
+
+            let too_deep_device = new_dm_device(None, false);
+            assert_eq!(validate_verity_block_device(&too_deep_device, &chain_file), error!(ELOOP));
+            resume_with_table(
+                &too_deep_device,
+                DmDeviceTable { targets: vec![new_verity_target(chain_file)], readonly: true },
+            );
+            let too_deep_file =
+                open_dm_device_file(current_task, &too_deep_device, OpenFlags::RDONLY);
+            assert_eq!(
+                too_deep_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(too_deep_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn dm_device_memory_and_token_target_errors() {
+        spawn_kernel_and_run(async |current_task| {
+            let backing = anon_test_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(new_full_rights_memory())),
+                OpenFlags::RDONLY,
+            );
+
+            for (label, table, suspended, expected_err) in unavailable_target_cases(&backing) {
+                let dm_file = new_dm_device_file(current_task, table, suspended, OpenFlags::RDONLY);
+                assert_eq!(
+                    dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                    expected_err,
+                    "{label}: get_memory error mismatch"
+                );
+                assert_eq!(
+                    dm_file.get_file_token(current_task).err(),
+                    Some(expected_err),
+                    "{label}: get_file_token error mismatch"
+                );
+            }
+        })
+        .await;
+    }
+}

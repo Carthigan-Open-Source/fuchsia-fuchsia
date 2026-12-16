@@ -1,0 +1,157 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "nandpart-dml",
+    dml = "meta/nandpart.dml",
+    driver_name = "nandpart",
+)
+
+driver_bind_bytecode(
+    name = "nandpart-bind",
+    bind_output = "nandpart.bindbc",
+    dml = ":nandpart-dml",
+    deps = ["//src/devices/bind/fuchsia.nand"],
+)
+
+# Transitively #includes headers from visibility-restricted target
+# //sdk/banjo/fuchsia.hardware.nandinfo:fuchsia.hardware.nandinfo_banjo_c.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-bad-block.cc",
+        "bad-block.cc",
+        "nandpart.cc",
+        "nandpart-utils.cc",
+    ],
+    hdrs = [
+        "aml-bad-block.h",
+        "bad-block.h",
+        "nandpart.h",
+        "nandpart-utils.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
+        "//src/devices/lib/dev-operation",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/sync",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/zbi-format",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "nandpart-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "nandpart",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "nandpart-component",
+    component_name = "nandpart",
+    dml = ":nandpart-dml",
+    visibility = [
+        "//src/devices/nand/drivers/ram-nand:__pkg__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
+    deps = [
+        ":nandpart-bind",
+        ":nandpart-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in boards/* and vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "nandpart",
+    archive = "@gn_targets//src/devices/nand/drivers/nandpart:package",
+    drivers = [
+        "meta/nandpart.cm",
+    ],
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+# Transitively #includes headers from visibility-restricted target
+# //sdk/banjo/fuchsia.hardware.nandinfo:fuchsia.hardware.nandinfo_banjo_c.
+# In GN, nandpart-test includes //sdk/lib/fidl/cpp:cpp_base directly;
+# Bazel visibility on cpp_base is limited to FIDL macros.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:deps += [ "//sdk/lib/fidl/cpp:cpp_base" ]
+fx_cc_test_binary(
+    name = "nandpart-test-bin",
+    srcs = [
+        "test/aml-bad-block-test.cc",
+        "test/nandpart-test.cc",
+        "test/nandpart-utils-test.cc",
+    ],
+    gn_output_name = "nandpart-test",
+    deps = [
+        ":common",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fdio",
+        "//sdk/lib/stdcompat",
+        "//src/lib/ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "nandpart-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":nandpart-test-bin"],
+)

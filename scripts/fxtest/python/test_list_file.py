@@ -1,0 +1,310 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Data model and associated methods for test-list.json files.
+
+test-list.json is a post-processed version of tests.json that is
+produced by //tools/test_list_tool. It provides basic execution
+instructions and categorization for tests that are part of the
+Fuchsia build.
+
+test-list.json is typically stored at the root of the output directory
+for the Fuchsia build.
+"""
+
+import json
+import os
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from typing import Self
+
+import package_repository
+import tests_json_file
+from dataparse import dataparse
+
+
+@dataparse
+@dataclass
+class TestListTagKV:
+    """Key/Value pair for test tags."""
+
+    key: str
+    value: str
+
+
+@dataparse
+@dataclass
+class TestListExecutionEntry:
+    """The entry describing how to execute a test in test-list.json."""
+
+    # If set, this is the component URL to execute using ffx test.
+    component_url: str
+
+    # If set, this is the --realm argument for ffx test.
+    realm: str | None = None
+
+    # If set, this is the --max-severity-logs argument for ffx test.
+    max_severity_logs: str | None = None
+
+    # If set, this is the --min-severity-logs argument for ffx test.
+    min_severity_logs: str | None = None
+
+    # If set, this is test filters to pass to ffx test.
+    test_filters: list[str] | None = None
+
+    # If set, the test_filter selecting an empty set of cases to run is
+    # treated as success rather than failure.
+    no_cases_equals_success: bool | None = None
+
+
+@dataparse
+@dataclass
+class TestListEntry:
+    """A single test entry stored in test-list.json."""
+
+    # The name of the test. Must be unique in the file for device tests, may
+    # overlap for host.
+    name: str
+
+    # A list of tags for the test, stored as KV pairs.
+    tags: list[TestListTagKV]
+
+    # Execution details for the test.
+    execution: TestListExecutionEntry | None = None
+
+    def is_hermetic(self) -> bool:
+        """Determine if a test is hermetic.
+
+        A test is hermetic only if it has a tag "hermetic" set to
+        "true". Otherwise we assume the test may be non-hermetic.
+
+        Hermetic tests run in isolation, so knowing that a test is hermetic means
+        we can run that test in parallel with other tests safely.
+
+        Returns:
+            bool: True if the test is definitely hermetic, False otherwise.
+        """
+        return any(
+            tag.key == "hermetic" and tag.value == "true" for tag in self.tags
+        )
+
+
+@dataparse
+@dataclass
+class TestListFile:
+    """Top-level data model for test-list.json files."""
+
+    # The list of test list entries stored in the file.
+    data: list[TestListEntry]
+
+    @classmethod
+    def entries_from_file(
+        cls, file: str | os.PathLike[str]
+    ) -> dict[str, TestListEntry]:
+        """Parse the file at the given path as a test-list.json file.
+
+        This method converts the flat list in the file into a dictionary
+        keyed by test name.
+
+        Args:
+            file: The file path to parse.
+
+        Returns:
+            dict[str, TestListEntry]: Map from test name to entry for that test in the file.
+
+        Raises:
+            OSError: If the file could not be read.
+            json.JSONDecodeError: If the file is not valid JSON.
+            DataParseError: If the data in the file does not match the data model.
+        """
+        with open(file) as f:
+            data = json.load(f)
+        # pyrefly: ignore[missing-attribute]
+        parsed: Self = cls.from_dict(data)  # type: ignore[attr-defined]
+        return {value.name: value for value in parsed.data}
+
+
+@dataclass
+class Test:
+    """Wrapper containing data from both tests.json and test-list.json.
+
+    tests.json contains build-specific information about tests,
+    while test-list.json provides the necessary information to
+    execute and categorize tests. Since both pieces of information
+    are needed to make sense of tests, this dataclass combines both
+    pieces for a test.
+
+    Note that info is added lazily because we need to complete a build before
+    loading a test-list.json. Regenerating the top-level file can be very
+    expensive, so we opt to generate a test-list.json once tests.json and
+    selected tests are built only.
+    """
+
+    # The test as described by tests.json.
+    build: tests_json_file.TestEntry
+
+    # The info for this test loaded from test-list.json
+    # This is lazily loaded since we need to build test packages before
+    # test-list.json is generated.
+    _maybe_info: TestListEntry | None = None
+
+    def __hash__(self) -> int:
+        return hash(self.build.test.name)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Test):
+            return self.build == other.build
+        return False
+
+    def needs_device(self) -> bool:
+        """Determine if this test requires a device.
+
+        Device tests require one or more target devices to execute.
+
+        Returns:
+            bool: True only if the test requires a device to run.
+        """
+        return self.is_pure_device_test() or self.is_e2e_test()
+
+    def needs_package_server(self) -> bool:
+        """Determine if this test requires a running package server.
+
+        Returns:
+            bool: True only if the test requires a package server to run.
+        """
+        if self.build.needs_package_server is not None:
+            return self.build.needs_package_server
+        return self.needs_device()
+
+    def is_host_test(self) -> bool:
+        """Determine if this test is a pure host test.
+
+        Pure host tests run on the host without requiring a Fuchsia device,
+        which excludes pure device tests (even when they have a host path),
+        E2E tests, boot tests, and bootfs tests.
+
+        Returns:
+            bool: True only if the test is a pure host test.
+        """
+        return (
+            self.build.test.path is not None
+            and self.build.test.os.lower() != "fuchsia"
+            and not self.needs_device()
+            and not self.is_boot_test()
+        )
+
+    def join_info(self, entries: Mapping[str, TestListEntry]) -> None:
+        """Add info from test-list.json to this test.
+
+        This is done in two stages to support lazily creating test-list.json
+        following the build.
+
+        Args:
+            entries: Result of parsing test-list.json.
+        """
+        self._maybe_info = entries[self.name()]
+
+    def name(self) -> str:
+        """Return the unique name of this test.
+
+        Returns:
+            str: This test's name, which is unique among Tests.
+        """
+        return self.build.test.name
+
+    @property
+    def info(self) -> TestListEntry:
+        if self._maybe_info is None:
+            raise ValueError(
+                f"Test {self.name()} has not been joined with test-list.json"
+            )
+        return self._maybe_info
+
+    def is_e2e_test(self) -> bool:
+        """Determine if this test is an E2E test.
+
+        E2E tests run on the host system (Linux) and also have a device_type
+        set in their environments, or explicitly expect SSH.
+
+        Returns:
+            bool: True only if the test is an E2E test.
+        """
+        is_linux = self.build.test.os.lower() == "linux"
+        has_device = any(
+            env.dimensions.device_type is not None
+            for env in self.build.environments or ()
+        )
+        expects_ssh = bool(self.build.expects_ssh)
+        # End-to-end tests are treated as linux host tests, because they are
+        # largely self-contained linux executables, hence `is_linux` below.
+        # A device is required to run them, so we look for a device type or
+        # the expectation that ssh will be used. Vanilla device tests and boot
+        # tests, which are not e2e tests, may pass the first two checks, so we
+        # explicitly check for the packet URL indicative of a vanilla device test
+        # and for qualification as a boot test to rule those out.
+        return (
+            is_linux
+            and (has_device or expects_ssh)
+            and self.build.test.package_url is None
+            and not self.is_boot_test()
+        )
+
+    def is_pure_device_test(self) -> bool:
+        """Determine if this test is a pure device test.
+
+        Pure device tests run directly on target devices.
+
+        Returns:
+            bool: True only if the test is a pure device test.
+        """
+        return self.build.test.package_url is not None
+
+    def is_boot_test(self) -> bool:
+        """Determine if this test is a boot test.
+
+        Boot tests specify is_boot_test and reboot the device.
+
+        Returns:
+            bool: True only if this test is a boot test.
+        """
+        return bool(self.build.is_boot_test)
+
+    def package_name(self) -> str | None:
+        """Get the package name for this test if applicable.
+
+        If the test in question is a host test, returns None.
+
+        Returns:
+            str | None: Package name if this is a device test, None otherwise.
+        """
+        if self.build.test.package_url is None:
+            return None
+        return package_repository.extract_package_name_from_url(
+            self.build.test.package_url
+        )
+
+    @classmethod
+    def augment_tests_with_info(
+        _cls,
+        test_entries: Collection[Self],
+        test_list_entries: Mapping[str, TestListEntry],
+    ) -> None:
+        """Augment a collection of Tests with info fields in place.
+
+        Args:
+            test_entries: Tests to augment.
+            test_list_entries: The contents parsed from test-list.json.
+
+        Raises:
+            ValueError: If a test from tests.json does not have a corresponding entry in test-list.json.
+        """
+        try:
+            for entry in test_entries:
+                entry.join_info(test_list_entries)
+        except KeyError as e:
+            raise ValueError(
+                f"Test '{e.args[0]}' was found in "
+                "tests.json, but not test-list.json.\nYou may need to run "
+                "`fx build //:test-list` or a full `fx build`."
+            ) from e

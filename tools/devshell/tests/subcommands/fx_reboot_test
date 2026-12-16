@@ -1,0 +1,50 @@
+#!/bin/bash
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### Test expected behavior of fx reboot
+
+BT_FILE_DEPS=(
+  "scripts/fx"
+  "tools/devshell/lib/fx-cmd-locator.sh"
+  "tools/devshell/lib/fx-optional-features.sh"
+  "tools/devshell/lib/generate-ssh-config.sh"
+  "tools/devshell/lib/vars.sh"
+  "tools/devshell/lib/is_invoked_by_agent.sh"
+  "tools/devshell/lib/agent_session_ids.txt"
+  "tools/devshell/lib/agents.txt"
+  "tools/devshell/lib/platform.sh"
+  "tools/devshell/reboot"
+)
+
+declare fx ffx
+
+BT_SET_UP() {
+  source "${BT_TEMP_DIR}/tools/devshell/lib/vars.sh"
+  source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
+  fx="$(btf::setup_fx)"
+  fx-config-read
+  ffx="$(btf::make_installed_hosttools_mock ffx)"
+}
+
+TEST_reboot_default() {
+  BT_EXPECT ${fx} reboot
+  btf::expect-mock-args "${ffx}.mock_state" target reboot
+}
+
+TEST_reboot_recovery() {
+  BT_EXPECT ${fx} reboot -r
+  btf::expect-mock-args "${ffx}.mock_state" target reboot --recovery
+}
+
+TEST_reboot_bootloader() {
+  BT_EXPECT ${fx} reboot --bootloader
+  btf::expect-mock-args "${ffx}.mock_state" target reboot --bootloader
+}
+
+TEST_reboot_extra_args_fail() {
+  BT_EXPECT_FAIL ${fx} reboot extra_arg 2>/dev/null
+}
+
+BT_RUN_TESTS "$@"

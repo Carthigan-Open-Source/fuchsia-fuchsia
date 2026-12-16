@@ -1,0 +1,325 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load(
+    "@fuchsia_build_info//:args.bzl",
+    "build_id_format",
+    "experimental_elf_page_size",
+    "scudo_default_options",
+    "use_ccache",
+)
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "DYNAMIC_LINKER_OVERRIDE_FEATURES")
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/config/sanitizers:sanitizer_default_options.bzl", "sanitizer_default_options")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(dynamic_rust_standard_library)
+build_flags(
+    name = "dynamic_rust_standard_library",
+    rustflags = ["-Cprefer-dynamic"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:dynamic_rust_standard_library)
+
+# LINT.IfChange(static_rust_standard_library)
+build_flags(
+    name = "static_rust_standard_library",
+    rustflags = ["-Cprefer-dynamic=no"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:static_rust_standard_library)
+
+# LINT.IfChange(large_rust_stack)
+# Configure a larger (2MB) stack size for Rust binaries.
+#
+# Currently, threads created by Rust's libstd have a hardcoded default stack
+# size of 2MB on Fuchsia. This can create overflows when moving code to the
+# main thread, whose default stack size is 256kB. To remove this wrinkle, the
+# default stack size is changed to 2MB for Rust binaries.
+build_flags(
+    name = "large_rust_stack",
+    rustflags = ["-Clink-args=-Wl,-zstack-size=0x200000"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:large_rust_stack)
+
+# LINT.IfChange(ccache)
+build_flags(
+    name = "ccache",
+    cflags = [
+        "-Wno-error",
+        "-Qunused-arguments",
+        "-Wno-parentheses-equality",
+        "-Wno-self-assign",
+        "-Wno-tautological-compare",
+        "-Wno-unused-command-line-argument",
+    ],
+    # NOTE: asmflags is not supported. Bazel passes cflags to assembly actions.
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:ccache)
+
+# LINT.IfChange(compiler_sysroot)
+# In Bazel, sysroot is provided by the cc_toolchain sysroot attribute and
+# rust_toolchain sysroot, not via explicit response files.
+build_flags(
+    name = "compiler_sysroot",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler_sysroot)
+
+# LINT.IfChange(compiler_target)
+# In Bazel, compiler target is passed by the cc_toolchain target_triple and
+# rust_toolchain target_triple.
+build_flags(
+    name = "compiler_target",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler_target)
+
+# LINT.IfChange(compiler_fuchsia_api_level)
+# NOTE: This assumes is_gcc == false && is_fuchsia == true in Bazel.
+# In Bazel, API level is configured by the cc_toolchain fuchsia_api_level
+# feature and Fuchsia SDK transitions.
+build_flags(
+    name = "compiler_fuchsia_api_level",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler_fuchsia_api_level)
+
+# LINT.IfChange(max-page-size)
+# NOTE: This assumes is_gcc == false in Bazel.
+compiler_build_flags(
+    name = "max-page-size",
+    linker_flags = ["-zmax-page-size={}".format(experimental_elf_page_size)] if int(experimental_elf_page_size) != 4096 else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:max-page-size)
+
+# LINT.IfChange(compiler)
+# NOTE: This assumes is_pecoff == false in Bazel.
+#
+# In Bazel, @rules_rust emits cc_toolchain link flags (which set
+# `-Wl,-dynamic-linker=<variant>/ld.so.1` when a variant with a custom
+# libprefix is active) before rust_common_infos. Because ld.lld uses last-wins
+# semantics for `-dynamic-linker`, only emit the default `-dynamic-linker=ld.so.1`
+# when no custom-libprefix variant feature is active.
+selects.config_setting_group(
+    name = "variant_overrides_dynamic_linker",
+    match_any = [
+        "//build/bazel/config/variant_features:{}_true".format(f)
+        for f in DYNAMIC_LINKER_OVERRIDE_FEATURES
+    ],
+)
+
+compiler_build_flags(
+    name = "compiler",
+    linker_flags = ["--build-id={}".format(build_id_format)] if build_id_format else [],
+    rust_linker_flags = select({
+        ":variant_overrides_dynamic_linker": [
+            "--pack-dyn-relocs=relr",
+            "-zrel",
+        ],
+        "//conditions:default": [
+            "--pack-dyn-relocs=relr",
+            "-dynamic-linker=ld.so.1",
+            "-zrel",
+        ],
+    }),
+    subflags = [
+        ":compiler_sysroot",
+        ":compiler_target",
+        ":compiler_fuchsia_api_level",
+        ":max-page-size",
+        "//build/config:cpu_baseline",
+    ] + ([":ccache"] if use_ccache else []) + (
+        ["//build/config/rust:one_codegen_unit"] if is_release else ["//build/config/rust:codegen_units_16"]
+    ),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:compiler)
+
+# NOTE: In Bazel, -fPIC vs -fPIE is controlled by the C++ toolchain's `pic`
+# feature rather than response files so that a single fx_cc_library() target
+# can compile both *.pic.o (-fPIC) and *.o (-fPIE).
+# See //build/bazel/BAZEL_PIE_VS_PIC.md for full details.
+# LINT.IfChange(shared_library_config)
+build_flags(
+    name = "shared_library_config",
+    visibility = ["//visibility:public"],
+)
+
+# LINT.ThenChange(BUILD.gn:shared_library_config)
+
+# LINT.IfChange(fdio_config)
+extra_linker_flags(
+    name = "fdio_config",
+    executable_link_deps = select({
+        "@platforms//os:fuchsia": ["//sdk/lib/fdio"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:fdio_config)
+
+# NOTE: See comment on shared_library_config above and
+# //build/bazel/BAZEL_PIE_VS_PIC.md.
+# LINT.IfChange(executable_config)
+build_flags(
+    name = "executable_config",
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:executable_config)
+
+# LINT.IfChange(fatal_linker_warnings)
+compiler_build_flags(
+    name = "fatal_linker_warnings",
+    linker_flags = ["--fatal-warnings"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(
+#   BUILD.gn:fatal_linker_warnings,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:fatal_linker_warnings,
+# )
+
+# LINT.IfChange(zircon_asserts)
+build_flags(
+    name = "enable_zircon_asserts",
+    defines = ["ZX_ASSERT_LEVEL=2"],
+    visibility = ["//visibility:public"],
+)
+
+build_flags(
+    name = "zircon_asserts",
+    subflags = [":enable_zircon_asserts"] if not is_release else [],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:zircon_asserts)
+
+# LINT.IfChange(no_cpp_standard_library)
+build_flags(
+    name = "no_cpp_standard_library",
+    ldflags = ["-nostdlib++"],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:no_cpp_standard_library)
+
+# LINT.IfChange(static_cpp_standard_library)
+# Links the C++ standard library (libc++) and the unwinder (libunwind)
+# statically.
+#
+# Like all `ldflags`, these only apply to targets that link, i.e. binaries and
+# shared libraries, such as the `cc_shared_library()` created by
+# `fx_cc_shared_library()`. They have no effect on `cc_library()` targets.
+#
+# The `static_cpp_standard_library` C++ toolchain feature provides a subset of
+# these flags. Use this target where the equivalent GN config is needed, e.g.
+# for targets converted to GN by bazel2gn.
+#
+# Rust targets that link C++ code need these libraries too, but the `rustflags`
+# intentionally differ from BUILD.gn, because GN and Bazel give rustc a
+# different linker program, and `-Clink-arg` passes its value verbatim to
+# that program:
+#
+# * GN overrides rustc's linker with lld itself (`-Clinker=.../lld` in the
+#   `compiler` config), so BUILD.gn passes raw lld arguments:
+#   `--push-state -Bstatic -lc++ -Bdynamic -lm --pop-state -l:libunwind.a`.
+# * Bazel has no such override: @rules_rust always links with the C++
+#   toolchain's linker (`cc_common.get_tool_for_action()`), which is clang with
+#   `--driver-mode=g++` (the `clang_driver_mode_cxx` feature in
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl).
+#   clang rejects the raw lld arguments ("unknown argument: '--push-state'"),
+#   so pass it the `ldflags` themselves, which it expands to lld arguments
+#   equivalent to the ones GN passes.
+_STATIC_CPP_STANDARD_LIBRARY_LDFLAGS = [
+    # Use libc++ as the C++ standard library.
+    "-stdlib=libc++",
+
+    # Use libunwind as the unwinder.
+    "-unwindlib=libunwind",
+
+    # Request static linking for standard C++ library. Despite the name, this
+    # option applies to both libstdc++ and libc++, whichever is used by Clang.
+    "-static-libstdc++",
+
+    # Request static linking for unwinder. Despite the name, this option
+    # applies to both libgcc and libunwind, whichever is used by Clang.
+    "-static-libgcc",
+]
+
+build_flags(
+    name = "static_cpp_standard_library",
+    ldflags = _STATIC_CPP_STANDARD_LIBRARY_LDFLAGS,
+    rustflags = ["-Clink-arg=" + flag for flag in _STATIC_CPP_STANDARD_LIBRARY_LDFLAGS],
+    visibility = ["//visibility:public"],
+)
+# LINT.ThenChange(BUILD.gn:static_cpp_standard_library)
+
+# LINT.IfChange(static-pie-config)
+# This config is also used by Linux binaries, such as
+# //src/starnix/containers/default_init.
+# TODO(https://fxbug.dev/484422864): Prevent this from being used by host Linux
+# targets.
+compiler_build_flags(
+    name = "static-pie-config",
+    cflags = [
+        "-fno-sanitize=all",
+        "-fno-stack-protector",
+    ],
+    ldflags = [
+        "-nostdlib",
+        "-nostartfiles",
+    ],
+    linker_flags = ["-no-dynamic-linker"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(BUILD.gn:static-pie-config)
+
+# LINT.IfChange(scudo_default_options)
+sanitizer_default_options(
+    name = "scudo_default_options",
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "maybe_scudo_default_options",
+    executable_link_deps = select({
+        "@platforms//os:fuchsia": [":scudo_default_options"],
+        "//conditions:default": [],
+    }) if scudo_default_options and scudo_default_options != [""] else [],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(BUILD.gn:scudo_default_options)
+
+# LINT.IfChange(uses-outline-atomics-fxbug98632)
+# TODO(https://fxbug.dev/42180987): This works around a toolchain issue in LTO
+# builds where code generation results in a dependency on a Zircon vDSO call
+# but doesn't link -lzircon to supply it at link time. This is added to deps of
+# the few targets where this has caused link failures to just explicitly link
+# it in. As soon as the toolchain issues are resolved, this and the deps on it
+# will all be removed.
+fx_cc_library(
+    name = "uses-outline-atomics-fxbug98632",
+    visibility = [
+        "//src/developer/debug/debug_agent/test_data:__pkg__",
+        "//src/developer/debug/e2e_tests/inferiors:__pkg__",
+        "//src/graphics/examples/vkproto:__pkg__",
+        "//src/graphics/examples/vkproto/cmd-buf-benchmark:__pkg__",
+        "//third_party/boringssl:__pkg__",
+        "//third_party/ffmpeg:__pkg__",
+        "//third_party/icu/default:__pkg__",
+        "//third_party/icu/latest:__pkg__",
+    ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_arm64": ["//src/zircon/lib/zircon"],
+        "//conditions:default": [],
+    }),
+)
+# LINT.ThenChange(BUILD.gn:uses-outline-atomics-fxbug98632)

@@ -1,0 +1,260 @@
+[
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_example_bin.actual(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_bin",
+        "bazel_config": "host",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_example_bin_with_linker_args.actual(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_bin_with_linker_args",
+        "bazel_config": "host",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_example_lib.actual(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_lib",
+        "bazel_config": "host",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_c_example_lib(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_c_example_lib",
+        "bazel_config": "host",
+        "type": "c_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_lib(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_lib",
+        "bazel_config": "host",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_asm_example_lib(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_asm_example_lib",
+        "bazel_config": "host",
+        "type": "assemble"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_bin(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_bin",
+        "bazel_config": "host",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_shlib(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_shlib",
+        "bazel_config": "host",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_example_bin.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_bin",
+        "bazel_config": "fuchsia_platform",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_example_lib.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_c_example_lib",
+        "bazel": "//build/beads/verifications/cc:beads_c_example_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "c_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_lib",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_asm_example_lib",
+        "bazel": "//build/beads/verifications/cc:beads_asm_example_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "assemble"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_bin",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_bin",
+        "bazel_config": "fuchsia_platform",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_lib(//build/toolchain/fuchsia:x64-shared)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_shlib(//build/toolchain/fuchsia:x64-shared)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_shlib",
+        "bazel_config": "fuchsia_platform",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_example_bin.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_bin",
+        "bazel_config": "fuchsia_sdk",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_example_lib.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_lib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_c_example_lib",
+        "bazel": "//build/beads/verifications/cc:beads_c_example_lib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "c_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_lib",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_lib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_asm_example_lib",
+        "bazel": "//build/beads/verifications/cc:beads_asm_example_lib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "assemble"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_bin",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_bin",
+        "bazel_config": "fuchsia_sdk",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_werror_lib(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_werror_lib",
+        "bazel_config": "host",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_werror_lib",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_werror_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_werror_lib",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_werror_lib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib",
+        "bazel_config": "host",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "cpp_compile"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_inst_bin(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_inst_bin",
+        "bazel_config": "host",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_inst_bin",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_inst_bin",
+        "bazel_config": "fuchsia_platform",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/cc:beads_cc_no_inst_bin",
+        "bazel": "//build/beads/verifications/cc:beads_cc_no_inst_bin",
+        "bazel_config": "fuchsia_sdk",
+        "type": "cpp_link"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_no_werror_lib.actual(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/rust:beads_rust_no_werror_lib",
+        "bazel_config": "host",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_no_werror_lib.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_no_werror_lib",
+        "bazel_config": "fuchsia_platform",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_no_werror_lib.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_no_werror_lib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:_beads_rust_example_staticlib_rustc_static.actual(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_staticlib",
+        "bazel_config": "host",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:_beads_rust_example_staticlib_rustc_static.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_staticlib",
+        "bazel_config": "fuchsia_platform",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:_beads_rust_example_staticlib_rustc_static.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_staticlib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:_beads_rust_example_cdylib_rustc.actual(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_cdylib",
+        "bazel_config": "host",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:_beads_rust_example_cdylib_rustc.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_cdylib",
+        "bazel_config": "fuchsia_platform",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:_beads_rust_example_cdylib_rustc.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_example_cdylib",
+        "bazel_config": "fuchsia_sdk",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_no_inst_bin.actual(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/rust:beads_rust_no_inst_bin",
+        "bazel_config": "host",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_no_inst_bin.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_no_inst_bin",
+        "bazel_config": "fuchsia_platform",
+        "type": "rustc"
+    },
+    {
+        "gn": "//build/beads/verifications/rust:beads_rust_no_inst_bin.actual",
+        "bazel": "//build/beads/verifications/rust:beads_rust_no_inst_bin",
+        "bazel_config": "fuchsia_sdk",
+        "type": "rustc"
+    }
+]

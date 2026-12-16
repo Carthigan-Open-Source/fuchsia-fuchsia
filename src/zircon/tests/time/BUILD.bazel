@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:raw_attribute:output_dir = "$root_out_dir/zircon-migrated"
+fx_cc_binary(
+    name = "time",
+    testonly = True,
+    srcs = ["time_test.cc"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "time-bootfs-test",
+    binary = ":time",
+    test_name = "time",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

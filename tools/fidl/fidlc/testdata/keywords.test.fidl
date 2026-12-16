@@ -1,0 +1,71 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library test.keywords;
+
+const MAX_IPV6_ADDRS uint32 = 16;
+const HZ_44100 uint32 = 44100;
+
+type KeywordFields = struct {
+    type uint32;
+    match uint32;
+    in uint32;
+    self uint32;
+    super uint32;
+    ref uint32;
+    move uint32;
+    fn uint32;
+    default uint32;
+    class uint32;
+    namespace uint32;
+    delete uint32;
+    new uint32;
+    static uint32;
+    package uint32;
+    chan uint32;
+    map uint32;
+    range uint32;
+    from uint32;
+    drop uint32;
+    clone uint32;
+    read uint32;
+    write uint32;
+};
+
+type KeywordTable = table {
+    1: reserved uint32;
+    2: default uint32;
+    3: type uint32;
+};
+
+type KeywordEnum = strict enum {
+    DEFAULT = 1;
+    UNION = 2;
+    IN = 3;
+    FN = 4;
+    IPV4 = 5;
+    IPV6 = 6;
+};
+
+type Ipv4Address = struct {
+    octets array<uint8, 4>;
+};
+
+type Usb3Payload = struct {
+    video_stream_v2 uint32;
+    audio_3d_control bool;
+};
+
+// C++ and HLCPP cannot compile a protocol with a method of the same name.
+@bindings_denylist("cpp, hlcpp")
+closed protocol Boost {
+    strict Boost();
+};
+
+closed protocol KeywordMethods {
+    strict AddTileFromURL(struct {
+        url string;
+    });
+    strict Delete();
+};

@@ -1,0 +1,292 @@
+// Copyright 2024 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use crate::task::{CurrentTask, Task};
+use crate::vfs::{
+    DirEntry, DirEntryHandle, FileHandle, FileObject, FileSystem, FsNode, FsNodeHandle, FsStr,
+    NamespaceNode, PathWithReachability,
+};
+use bstr::BStr;
+use fuchsia_rcu::RcuReadScope;
+use hex;
+use linux_uapi::AUDIT_AVC;
+use selinux::permission_check::{PermissionCheck, PermissionCheckResult};
+use selinux::{KernelPermissionSet, SecurityId};
+use starnix_logging::CATEGORY_STARNIX_SECURITY;
+use std::fmt::{Display, Error};
+
+/// Container for a reference to kernel state from which to include details when emitting audit
+/// logging.  [`Auditable`] instances are created from references to objects via `into()`, e.g:
+///
+///   fn my_lovely_hook(current_task: &CurrentTask, ...) {
+///     let audit_context = current_task.into();
+///     check_permission(..., audit_context)
+///   }
+///
+/// Call-sites which need to include context from multiple sources into audit logs can do so by
+/// creating an array of [`Auditable`] instances from those sources, and using `into()` to create
+/// an [`Auditable`] from a reference to that array, e.g:
+///
+///   fn my_lovelier_hook(current_task: &CurrentTask,..., audit_context: Auditable<'_>) {
+///     let audit_context = [audit_context, current_task.into()];
+///     check_permission(..., (&audit_context).into())
+///   }
+///
+/// [`Auditable`] instances are parameterized with the lifetime of the references they contain,
+/// which will be automagically derived by Rust. Since they only consist of a type discriminator and
+/// reference they are cheap to copy, avoiding the need to pass them by-reference if the same
+/// context is to be applied to multiple permission checks.
+#[derive(Debug, Clone, Copy)]
+pub enum Auditable<'a> {
+    // keep-sorted start
+    AuditContext(&'a [Auditable<'a>]),
+    CurrentTask,
+    DirEntry(&'a DirEntry),
+    FileObject(&'a FileObject),
+    FileSystem(&'a FileSystem),
+    FsNode(&'a FsNode),
+    IoctlCommand(u16),
+    Location(&'a std::panic::Location<'a>),
+    Name(&'a FsStr),
+    NamespaceNode(&'a NamespaceNode),
+    NlMsgtype(u16),
+    None,
+    SockOptArguments(u32, u32),
+    Task(&'a Task),
+    // keep-sorted end
+}
+
+impl<'a> From<&'a CurrentTask> for Auditable<'a> {
+    fn from(_value: &'a CurrentTask) -> Self {
+        // This case is vestigal and will be removed.
+        Auditable::CurrentTask
+    }
+}
+
+impl<'a> From<&'a Task> for Auditable<'a> {
+    fn from(value: &'a Task) -> Self {
+        Auditable::Task(value)
+    }
+}
+
+impl<'a> From<&'a DirEntry> for Auditable<'a> {
+    fn from(value: &'a DirEntry) -> Self {
+        Auditable::DirEntry(value)
+    }
+}
+
+impl<'a> From<&'a DirEntryHandle> for Auditable<'a> {
+    fn from(value: &'a DirEntryHandle) -> Self {
+        Auditable::DirEntry(&*value)
+    }
+}
+
+impl<'a> From<&'a FileObject> for Auditable<'a> {
+    fn from(value: &'a FileObject) -> Self {
+        Auditable::FileObject(value)
+    }
+}
+
+impl<'a> From<&'a FileHandle> for Auditable<'a> {
+    fn from(value: &'a FileHandle) -> Self {
+        Auditable::FileObject(value)
+    }
+}
+
+impl<'a> From<&'a FsNode> for Auditable<'a> {
+    fn from(value: &'a FsNode) -> Self {
+        Auditable::FsNode(value)
+    }
+}
+
+impl<'a> From<&'a FsNodeHandle> for Auditable<'a> {
+    fn from(value: &'a FsNodeHandle) -> Self {
+        Auditable::FsNode(value)
+    }
+}
+
+impl<'a> From<&'a FileSystem> for Auditable<'a> {
+    fn from(value: &'a FileSystem) -> Self {
+        Auditable::FileSystem(value)
+    }
+}
+
+impl<'a> From<&'a std::panic::Location<'a>> for Auditable<'a> {
+    fn from(value: &'a std::panic::Location<'a>) -> Self {
+        Auditable::Location(value)
+    }
+}
+
+impl<'a> From<&'a NamespaceNode> for Auditable<'a> {
+    fn from(value: &'a NamespaceNode) -> Self {
+        Auditable::NamespaceNode(value)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [Auditable<'a>; N]> for Auditable<'a> {
+    fn from(value: &'a [Auditable<'a>; N]) -> Self {
+        Auditable::AuditContext(value)
+    }
+}
+
+/// Emits an audit log entry with the supplied details. See the SELinux Project's "AVC Audit Events"
+/// description (at https://selinuxproject.org/page/NB_AL) for details of the format and fields in
+/// audit logs.
+///
+/// The supplied `permission_check` is used to serialize the `source_sid` and `target_sid` into
+/// their string forms.
+///
+/// `permissions` must be the non-empty subset of permissions to be audited (see
+/// [`PermissionCheckResult::audit_permissions`]). They are logged in kernel permission-Id order,
+/// which may differ from policy declaration order.
+///
+/// Callers must supply an [`Auditable`] with context for the check (e.g. the calling task, target
+/// file object or filesystem node, etc.).
+pub(super) fn audit_decision(
+    current_task: &CurrentTask,
+    permission_check: &PermissionCheck<'_>,
+    result: PermissionCheckResult,
+    source_sid: SecurityId,
+    target_sid: SecurityId,
+    permissions: KernelPermissionSet,
+    audit_data: Auditable<'_>,
+) {
+    debug_assert!(!permissions.is_empty());
+    fuchsia_trace::instant!(
+        CATEGORY_STARNIX_SECURITY,
+        if result.granted { c"audit.granted" } else { c"audit.denied" },
+        fuchsia_trace::Scope::Thread
+    );
+
+    let decision = if result.granted { "granted" } else { "denied" };
+
+    let audit_logger = current_task.kernel().audit_logger();
+    audit_logger.audit_log(
+        AUDIT_AVC as u16,
+        || {
+            let tclass = permissions.class().name();
+            let permission_names =
+                itertools::join(permissions.iter().map(|permission| permission.name()), " ");
+
+            // The source and target SIDs are by definition allocated to Security Contexts, so there is no
+            // need to handle `sid_to_security_context()` failure.
+            let security_server = permission_check.security_server();
+            let scontext = security_server.sid_to_security_context(source_sid).unwrap();
+            let scontext = BStr::new(&scontext);
+            let tcontext = security_server.sid_to_security_context(target_sid).unwrap();
+            let tcontext = BStr::new(&tcontext);
+
+            // Gather details about the calling task.
+            let pid = current_task.get_pid();
+            let command = current_task.command();
+            let command = hex_escape(command.comm_name());
+
+            let is_permissive = result.permissive as u8;
+
+            format!("avc: {decision} {{ {permission_names} }} for pid={pid} comm={command}{audit_data} scontext={scontext} tcontext={tcontext} tclass={tclass} permissive={is_permissive}")
+        }
+    );
+}
+
+impl Display for Auditable<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), Error> {
+        match self {
+            Auditable::AuditContext(audit_context) => {
+                for item in *audit_context {
+                    item.fmt(f)?;
+                }
+                Ok(())
+            }
+            Auditable::CurrentTask => Ok(()),
+            Auditable::DirEntry(entry) => {
+                let scope = RcuReadScope::new();
+                write!(f, " name={}", hex_escape(entry.local_name(&scope)))
+            }
+            Auditable::FileObject(file) => {
+                write!(f, " path={}", hex_escape(&file.name.path_escaping_chroot()))
+            }
+            Auditable::FileSystem(fs) => {
+                let dev: &[u8] = if fs.options.source.is_empty() {
+                    fs.name()
+                } else {
+                    fs.options.source.as_ref()
+                };
+                write!(f, " dev={}", hex_escape(dev))
+            }
+            Auditable::FsNode(node) => {
+                write!(f, " ino={}{}", node.ino, Auditable::FileSystem(&node.fs()))
+            }
+            Auditable::IoctlCommand(ioctl) => {
+                write!(f, " ioctlcmd={:#x}", ioctl)
+            }
+            Auditable::NlMsgtype(message_type) => {
+                write!(f, " nl-msgtype={}", message_type)
+            }
+            Auditable::Location(location) => {
+                write!(f, " caller={:?}", location)
+            }
+            Auditable::Name(name) => {
+                write!(f, " name={}", hex_escape(name))
+            }
+            Auditable::NamespaceNode(node) => {
+                let PathWithReachability::Reachable(path) = node.path_from_root(None) else {
+                    return Ok(());
+                };
+                write!(f, " path={}", hex_escape(&path))
+            }
+            Auditable::SockOptArguments(level, optname) => {
+                write!(f, " level={} optname={}", level, optname)
+            }
+            Auditable::None => Ok(()),
+            Auditable::Task(task) => {
+                write!(f, " pid={} comm={}", task.get_pid(), hex_escape(task.command().comm_name()))
+            }
+        }
+    }
+}
+
+struct EscapedString<'a> {
+    value: &'a [u8],
+}
+
+impl<'a> Display for EscapedString<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), Error> {
+        // SELinux escapes strings containing spaces, quotes, or control characters, to prevent
+        // userspace being able to construct names that confuse audit-log parsing tooling.
+        // Additionally enforcing that strings are valid UTF-8 encoded allows non-UTF-8 strings to
+        // be expressed losslessy (via hex escaping) rather than being formatted lossily by `bstr`.
+        let maybe_utf8 = str::from_utf8(self.value).ok();
+        if let Some(utf8) = maybe_utf8 {
+            if utf8.find(|c| c <= ' ' || c == '"' || c == '\x7f').is_none() {
+                return write!(f, "\"{}\"", BStr::new(self.value));
+            }
+        }
+        hex::encode_upper(self.value).fmt(f)
+    }
+}
+
+fn hex_escape<'a>(value: &'a [u8]) -> EscapedString<'a> {
+    EscapedString { value }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex_escape;
+
+    #[::fuchsia::test]
+    fn hex_escape_printable_ascii() {
+        assert_eq!(hex_escape(b"normal_name-1.0").to_string(), "\"normal_name-1.0\"");
+        assert_eq!(hex_escape(b"").to_string(), "\"\"");
+    }
+
+    #[::fuchsia::test]
+    fn hex_escape_spaces_quotes_and_control_chars() {
+        assert_eq!(hex_escape(b"has space").to_string(), "686173207370616365");
+        assert_eq!(hex_escape(b"has\"quote").to_string(), "6861732271756F7465");
+        assert_eq!(hex_escape(b"has\nnewline").to_string(), "6861730A6E65776C696E65");
+        assert_eq!(hex_escape(b"has\x01ctrl").to_string(), "686173016374726C");
+        assert_eq!(hex_escape(b"has\x7fdel").to_string(), "6861737F64656C");
+        assert_eq!(hex_escape(b"invalid\xffutf8").to_string(), "696E76616C6964FF75746638");
+    }
+}

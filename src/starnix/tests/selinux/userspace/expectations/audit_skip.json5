@@ -1,0 +1,42 @@
+{
+    "audit-skip": [
+        // Reads the raw `AUDIT_AVC` records directly to verify the `comm=` field.
+        "InheritTest.UnauthorizedFdDenialLogsPostExecComm",
+
+        // These tests do not produce any useful audit logs.
+        "NetlinkAuditLockedTest.LockAuditConfiguration",
+        "NetlinkAuditTest.AuditRequestWithoutAckDoesNotNotifyEpoll",
+        "NetlinkAuditTest.AuditResponseNotifiesEpoll",
+        "NetlinkAuditTest.AuditUnderHeldKernelLocks",
+        "NetlinkAuditTest.AvcHexEscapesComm",
+        "NetlinkAuditTest.ChildDaemonReadsParentsMessageFromNewSocket",
+        "NetlinkAuditTest.DeregisterInexistentAuditDaemon",
+        "NetlinkAuditTest.ForkedChildReadsParentsQueuedMessage",
+        "NetlinkAuditTest.ForkedChildUnregistersParentOnOneSocket",
+        "NetlinkAuditTest.GetStatusReportsPid",
+        "NetlinkAuditTest.MessageReceivedOnlyOnDaemonSocket",
+        "NetlinkAuditTest.RegisterAuditDaemon",
+        "NetlinkAuditTest.RegisterAuditDaemonTwice",
+        "NetlinkAuditTest.RegisterAuditDaemonWithOtherPid",
+        "NetlinkAuditTest.SetAuditEnabled",
+        "NetlinkAuditTest.SetInvalidFailureAction",
+        "NetlinkAuditTest.SetRateLimit",
+
+        // Uses `AUDIT_STATUS_PID` with `AUDIT_SET` which consumes the start sentinel.
+        "NetlinkSocketTests/NetlinkSocketTest.CheckNetlinkMsgPermission/NETLINK_AUDIT__AUDIT_SET__0x5__test_socket_netlink_nlmsg_write_t",
+
+        // TODO: https://fxbug.dev/515346567 - Remove once the tests always run on a kernel that supports netlink xperms.
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/0",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/1",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/10",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/11",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/2",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/3",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/4",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/5",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/6",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/7",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/8",
+        "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/9",
+    ],
+}

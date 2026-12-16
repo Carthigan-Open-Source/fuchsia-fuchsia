@@ -1,0 +1,109 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+# Dual-build with BUILD.gn via bazel2gn; `usbfs_linux_trace_exec` and
+# `usbfs_trace_recorder` remain in BUILD.gn above the bazel2gn sentinel until
+# the Bazel `linux_starnix` toolchains support linking std Rust binaries.
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["starnix_replayer.rs"],
+    visibility = ["//src/starnix/modules/usbfs:__pkg__"],
+)
+
+# Note: scenarios_list.json is strict JSON parsed by GN's read_file()
+# and Python's json.load(), so it cannot contain IFTTT lint comments.
+# @bazel2gn:skip
+_SCENARIOS = [
+    # LINT.IfChange
+    "discovery_and_descriptors",
+    "sync_control_and_bulk",
+    "async_urb_basic",
+    "error_precedence_rdonly_and_ptrs",
+    "interface_claims_and_getdriver",
+    "config_interface_and_halt",
+    "control_recip_and_printer_quirk",
+    "urb_flags_and_cancellation",
+    "hotplug_disconnect_and_reconnect",
+    "compat_arch32_ioctls",
+    "fido_hid_ctap_interrupt_session",
+    "fido_hid_control_reports_and_cancel",
+    "fido_hid_pipelined_ring",
+    "fido_hid_compat32",
+    # LINT.ThenChange(scenarios_list.json)
+]
+
+# Generate `scenarios.rs` embedding all golden trace files listed in
+# `scenarios_list.json` along with `divergences.json`.
+# @bazel2gn:skip
+genrule(
+    name = "generate_scenarios_rs",
+    srcs = ["generated/%s.json" % s for s in _SCENARIOS] + [
+        "divergences.json",
+        "scenarios_list.json",
+        "trace_generator.py",
+    ],
+    outs = ["gen/scenarios.rs"],
+    # The traces are checked-in sources, not build outputs. Genrule commands
+    # run from the execution root, where this package's sources are under
+    # package_name().
+    cmd = "$(execpath @prebuilt_python//:python3) $(execpath trace_generator.py) --generate-rs --output $@ --trace-dir " + package_name() + "/generated --divergences $(execpath divergences.json) --names " + " ".join(_SCENARIOS),
+    tools = [
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+
+# Copy `schema.rs` alongside `gen/scenarios.rs` so `pub mod scenarios;` resolves
+# relative to `crate_root` in Bazel.
+# @bazel2gn:skip
+copy_file(
+    name = "copy_schema_sources",
+    src = "schema.rs",
+    out = "gen/schema.rs",
+)
+
+rustc_library(
+    name = "usbfs_trace_schema",
+    testonly = True,
+    srcs = [
+        # In Bazel, generated files are placed in `gen/` to avoid colliding with
+        # checked-in `schema.rs`, whereas GN generates them in `$target_gen_dir`.
+        ":gen/scenarios.rs",  # @bazel2gn:path_overwrite:$target_gen_dir/scenarios.rs
+        # Placed in `gen/` in Bazel alongside `gen/scenarios.rs`; GN uses `$target_gen_dir`.
+        ":gen/schema.rs",  # @bazel2gn:path_overwrite:$target_gen_dir/schema.rs
+    ],
+    # Match GN's `$target_gen_dir/schema.rs` crate root path.
+    crate_root = ":gen/schema.rs",  # @bazel2gn:raw_overwrite:"$target_gen_dir/schema.rs"
+    # GN depends on `:copy_schema_sources` and `:generate_scenarios_rs` via
+    # `non_rust_deps` (Bazel `data` -> GN `non_rust_deps`).
+    data = [
+        ":copy_schema_sources",
+        ":generate_scenarios_rs",
+    ],
+    edition = "2024",
+    visibility = [
+        "//src/starnix/modules/usbfs:__subpackages__",
+        "//src/starnix/tests/syscalls/rust:__subpackages__",
+    ],
+    deps = [
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+host_rustc_test(
+    name = "usbfs_trace_schema_test",
+    crate = ":usbfs_trace_schema",
+    # `inlineRustTestCrates` does not inherit `data` from `crate`; keep the GN
+    # test depending on `:copy_schema_sources` and `:generate_scenarios_rs`.
+    data = [
+        ":copy_schema_sources",
+        ":generate_scenarios_rs",
+    ],
+)

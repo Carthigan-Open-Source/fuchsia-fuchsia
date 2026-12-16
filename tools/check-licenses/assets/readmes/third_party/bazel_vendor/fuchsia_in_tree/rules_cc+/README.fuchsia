@@ -1,0 +1,10 @@
+Name: rules_cc+
+URL: https://github.com/bazelbuild/rules_cc
+Version: 0.2.25
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+
+Description:
+  C++ rules for Bazel.

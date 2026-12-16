@@ -1,0 +1,121 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "block_adapter_lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "block_adapter",
+    edition = "2024",
+    visibility = ["//src/storage/fuchsia-fatfs:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//src/storage/lib/block_client/rust:block-client",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_binary(
+    name = "block_adapter",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    visibility = ["//src/storage/fuchsia-fatfs:__pkg__"],
+    deps = [
+        ":block_adapter_lib",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+rustc_test(
+    name = "block_adapter_lib_test",
+    crate = ":block_adapter_lib",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+rustc_binary(
+    name = "block_adapter_test_child",
+    testonly = True,
+    srcs = ["test/test_child.rs"],
+    crate_root = "test/test_child.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "block_adapter_lib_test_packaged_bin",
+    testonly = True,
+    binary = ":block_adapter_lib_test",
+    binary_name = "block_adapter_lib_test",
+)
+
+fx_packaged_binary(
+    name = "block_adapter_test_child_packaged_bin",
+    testonly = True,
+    binary = ":block_adapter_test_child",
+    binary_name = "block_adapter_test_child",
+)
+
+fx_component_manifest(
+    name = "block-adapter-test-manifest",
+    testonly = True,
+    component_name = "block_adapter_lib_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/block_adapter_lib_test.cml",
+)
+
+fx_test_component(
+    name = "block-adapter-test-component",
+    compiled_manifest = ":block-adapter-test-manifest",
+    deps = [
+        ":block_adapter_lib_test_packaged_bin",
+        ":block_adapter_test_child_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "block-adapter-tests-package",
+    package_name = "block-adapter-tests",
+    test_components = [":block-adapter-test-component"],
+)
+
+fx_test(
+    name = "block-adapter_test",
+    package = ":block-adapter-tests-package",
+)

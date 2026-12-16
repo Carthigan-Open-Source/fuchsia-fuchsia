@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+load("//build/vx:zx_curry_library.bzl", "VX_SYSCALLS", "zx_curry_vdso_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+vx_rust_library(
+    name = "vx_vdso",
+    srcs = ["src/lib.rs"],
+    crate_name = "vx_vdso",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+    visibility = ["//sdk/vx:__subpackages__"],
+)
+
+zx_curry_vdso_library(
+    name = "vx_vdso_trampolines",
+    crate_name = "vx_vdso_trampolines",
+    syscalls = VX_SYSCALLS,
+    types_dep = "//sdk/vx/vx_types",
+    vdso_lookup_dep = ":vx_vdso",
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
+    ],
+)

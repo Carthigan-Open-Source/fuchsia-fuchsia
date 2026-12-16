@@ -1,0 +1,82 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/exceptions.cml"],
+    visibility = ["//src/developer/forensics:__pkg__"],
+)
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "constants",
+    hdrs = ["constants.h"],
+    visibility = [
+        "//src/developer/forensics/exceptions/handler:__pkg__",
+        "//src/developer/forensics/exceptions/tests:__pkg__",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "crash_counter.cc",
+        "exception_broker.cc",
+        "handler_manager.cc",
+        "json_utils.cc",
+        "pending_exception.cc",
+        "process_handler.cc",
+        "process_limbo_manager.cc",
+    ],
+    hdrs = [
+        "crash_counter.h",
+        "exception_broker.h",
+        "handler_manager.h",
+        "json_utils.h",
+        "pending_exception.h",
+        "process_handler.h",
+        "process_limbo_manager.h",
+    ],
+    implementation_deps = [":constants"],
+    visibility = ["//src/developer/forensics/exceptions/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.exception:fuchsia.exception_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/exceptions/fidl:fuchsia.exception.internal_cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//third_party/rapidjson",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "main",
+    srcs = ["main.cc"],
+    hdrs = ["main.h"],
+    implementation_deps = [
+        ":constants",
+        ":lib",
+        "//src/developer/forensics:exceptions_config",
+        "//src/developer/forensics/utils/component",
+    ],
+    visibility = [
+        "//src/developer/forensics:__pkg__",
+        "//src/developer/forensics/exceptions:__subpackages__",
+    ],
+    alwayslink = True,
+)

@@ -1,0 +1,122 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "bin",
+    srcs = ["test.cc"],
+    # Depends on Fuchsia-only structured config library `:config_lib`.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":config_lib",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "sc_elf_test_runner",
+    install_root = "test/",
+)
+
+fx_cc_test_binary(
+    name = "sc_gtest",
+    srcs = ["gtest.cc"],
+    # Depends on Fuchsia-only structured config library `:config_lib`.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":config_lib",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_packaged_binary(
+    name = "sc_gtest_packaged_bin",
+    testonly = True,
+    binary = ":sc_gtest",
+    binary_name = "sc_gtest",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "cpp_elf_processes_manifest",
+    testonly = True,
+    component_name = "cpp_elf_processes",
+    includes = [
+        "meta/config.cml",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/elf:create_raw_processes_ambient_exec.shard.cml",
+    ],
+    manifest = "meta/test_processes.cml",
+)
+
+fx_test_component(
+    name = "cpp_elf_processes",
+    compiled_manifest = ":cpp_elf_processes_manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "cpp_gtest_manifest",
+    testonly = True,
+    component_name = "cpp_gtest",
+    includes = [
+        "meta/config.cml",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/gtest.cml",
+)
+
+fx_test_component(
+    name = "cpp_gtest",
+    compiled_manifest = ":cpp_gtest_manifest",
+    deps = [":sc_gtest_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "config_manifest",
+    testonly = True,
+    manifest = "meta/config.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "config_lib",
+    testonly = True,
+    cm_label = ":config_manifest",
+    namespace = "receiver_config",
+)
+
+fx_package(
+    name = "sc_cpp_test_runner",
+    test_components = [
+        ":cpp_elf_processes",
+        ":cpp_gtest",
+    ],
+)
+
+fx_test(
+    name = "sc_cpp_test_runner_test",
+    package = ":sc_cpp_test_runner",
+)

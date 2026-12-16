@@ -1,0 +1,288 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests of FIDL macros and bindings."""
+
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/idk:idk_molecule.bzl", "idk_molecule")
+load(
+    "//build/bazel/rules/idk:idk_transitions.bzl",
+    "build_in_all_idk_api_level_and_cpu_combinations",
+)
+load("//build/bazel/rules/tests:rules.bzl", "build_for_host")
+load(":fidl_cc_linking_test.bzl", "fidl_cc_linking_test")
+load(":hlcpp_visibility_test.bzl", "hlcpp_visibility_test")
+load(":vendor_fidl_library_test.bzl", "vendor_fidl_library_test_suite")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Contains atoms that can only be built in the main "PLATFORM" build.
+idk_molecule(
+    name = "main_platform_build_test_molecule_idk",
+    testonly = True,
+    allowed_in_configurations = "once",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/bazel_idk/tests:__pkg__"],
+    deps = [
+        # Test FIDL using real libraries because there are no test libraries
+        # like there are for C++ libraries.
+        # Tests compatibility testing with different expectations per API level.
+        # As of F30+, this library has elements added at 28, 29, and NEXT.
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_idk",
+        # This tests direct FIDL library dependencies.
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_idk",
+        "//zircon/vdso/zx:zx_idk",
+    ],
+)
+
+filegroup(
+    name = "all_test_executables",
+    testonly = True,
+    srcs = [
+        "//build/bazel/rules/fidl/tests/cc:test_executable_using_fidl_cc",
+        "//build/bazel/rules/fidl/tests/rust:test_executable_using_fidl_rust",
+    ],
+)
+
+hlcpp_visibility_test(
+    name = "hlcpp_visibility_test",
+)
+
+vendor_fidl_library_test_suite(
+    name = "vendor_fidl_library_tests",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_cpp_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_under_test = "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_driver_cpp_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_hlcpp_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_under_test = "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_cpp_testing_header_only_test",
+    size = "small",
+    expect_archive = False,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+)
+
+fidl_cc_linking_test(
+    name = "fidl_cpp_hlcpp_conversion_header_only_test",
+    size = "small",
+    expect_archive = False,
+    target_under_test = "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp_hlcpp_conversion",
+)
+
+fidl_cc_linking_test(
+    name = "fostr_fidl_lazy_linking_test",
+    size = "small",
+    expect_archive = True,
+    target_under_test = "//src/lib/fostr/fidl/fuchsia.math",
+)
+
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":fidl_cpp_hlcpp_conversion_header_only_test",
+        ":fidl_cpp_lazy_linking_test",
+        ":fidl_cpp_testing_header_only_test",
+        ":fidl_driver_cpp_lazy_linking_test",
+        ":fidl_hlcpp_lazy_linking_test",
+        ":fostr_fidl_lazy_linking_test",
+        ":vendor_fidl_library_tests",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Exercises various FIDL library cases.
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":hlcpp_visibility_test",
+
+        # Depend on the IDK atom targets.
+        ":main_platform_build_test_molecule_idk",
+
+        # Linking executables verifies that all deps are properly specified and
+        # that FIDL bindings were generated correctly.
+        ":all_test_executables",
+
+        # FIDL libraries with the same library name in the same package.
+        "//examples/fidl/fuchsia.examples.docs",
+        "//examples/fidl/fuchsia.examples.docs:versioning",
+
+        # Bindings for a test library that depends on "zx" and has a zx constant.
+        "//sdk/testing/fidl/types_tests:test.types_rust",
+        "//sdk/testing/fidl/types_tests:test.types_rust_fdomain",
+
+        # Bindings for a library with dependencies.
+        # It also depends on "zx", which is handled uniquely and does not
+        # support HLCPP or Rust.
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain_flex",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_flex",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_next",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain_next",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_next_convert",
+
+        # A library with indirect dependencies.
+        # It is also a library not in a category.
+        "//sdk/fidl/fuchsia.hardware.display.engine",
+        "//sdk/fidl/fuchsia.hardware.display.engine:fuchsia.hardware.display.engine_cpp",
+        "//sdk/fidl/fuchsia.hardware.display.engine:fuchsia.hardware.display.engine_rust",
+        "//sdk/fidl/fuchsia.hardware.display.engine:fuchsia.hardware.display.engine_rust_fdomain",
+        "//sdk/fidl/fuchsia.hardware.display.engine:fuchsia.hardware.display.engine_rust_next",
+        "//sdk/fidl/fuchsia.hardware.display.engine:fuchsia.hardware.display.engine_rust_fdomain_next",
+        "//sdk/fidl/fuchsia.hardware.display.engine:fuchsia.hardware.display.engine_rust_next_convert",
+
+        # fdomain uses `excluded_checks` and `experimental_flags`.
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_cpp",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_fdomain",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_next",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_fdomain_next",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_next_convert",
+
+        # Tests linting exemptions and a source file with the same base name as the target name.
+        "//sdk/fidl/zbi",
+
+        # This library is not in the IDK or a dependency of any other target in this list.
+        # This dependency can be used to verify that aspects find FIDL libraries
+        # via bindings targets. For example, by depending on this target in
+        # `//build/fidl:all_fidl_ir_json_files`.
+        "//sdk/fidl/fuchsia.camera2.debug:fuchsia.camera2.debug_cpp",
+
+        # A library with `contains_drivers = True`.
+        "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
+        "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust",
+        "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust_fdomain",
+        "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust_next",
+        "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust_fdomain_next",
+        "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust_next_convert",
+
+        # Banjo C, C++, C++ mock, and Rust bindings.
+        "//build/bazel/rules/fidl/tests/banjo:build_only_tests",
+        "//sdk/banjo/fuchsia.hardware.gdc:fuchsia.hardware.gdc_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp_mock",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_rust",
+
+        # Build some of the targets on the host toolchain.
+        ":build_only_tests_in_host_configuration",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//build/bazel/bazel_idk/tests:__pkg__",
+        "//build/bazel/rules/tests:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "targets_to_build_in_host_configurations",
+    testonly = True,
+    srcs = [
+        ":all_test_executables",
+
+        # Exercise FIDL bindings.
+        # Bindings for a library with dependencies.
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_common",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust_fdomain_flex",
+        # fuchsia.sysmem2 uses zx.Rights, which is only supported on Fuchsia in fidl_next_codec;
+        # exercise host Rust next bindings on fuchsia.math instead.
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_common",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_next",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain_next",
+        "//sdk/testing/fidl/types_tests:test.types_python",
+        "//sdk/testing/fidl/types_tests:test.types_rust_common",
+        "//sdk/testing/fidl/types_tests:test.types_rust_fdomain",
+
+        # Banjo Rust bindings on host.
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_rust",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/bazel/bazel_idk/tests:__pkg__",
+        "//build/bazel/rules/tests:__pkg__",
+    ],
+)
+
+build_for_host(
+    name = "build_only_tests_in_host_configuration",
+    testonly = True,
+    stamp = "build_only_tests_in_host_configuration.stamp",
+    # This target transitions to the host config ("exec") to build the test targets.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":targets_to_build_in_host_configurations"],
+)
+
+# A filegroup of non-atom targets to build for each CPU and API level combination.
+# Grouping the targets means that the transition will only run once per
+# combination and allows `select()` statements to run in the context of the
+# combination.
+filegroup(
+    name = "targets_to_build_for_each_cpu_and_api_level_combination",
+    testonly = True,
+    srcs = [
+        # Exercise FIDL.
+        # TODO(https://fxbug.dev/443762519): Remove these once FIDL bindings are
+        # being used in API level configurations.
+        "//examples/fidl/fuchsia.examples.docs",
+        "//examples/fidl/fuchsia.examples.docs:versioning",
+        # This tests indirect FIDL library dependencies.
+        "//sdk/fidl/fuchsia.hardware.display.engine",
+        # A FIDL library in a category.
+        # Note that the "..._idk" IDK atom targets are not built in combinations.
+        "//sdk/fidl/fuchsia.feedback",
+    ] + select({
+        # TODO(https://fxbug.dev/505380228): Merge these targets into the main
+        # list once sysroots are available for all CPU architectures.
+        "//build/bazel/platforms:is_fuchsia_" + target_cpu: [
+            # Linking executables verifies that all deps are properly specified
+            # and that FIDL bindings were generated correctly.
+            ":all_test_executables",
+        ],
+        "//conditions:default": [],
+    }),
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/bazel_idk/tests:__pkg__"],
+)
+
+build_in_all_idk_api_level_and_cpu_combinations(
+    name = "api_level_and_cpu_combinations_build_only_tests",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+    # Do not add to this list. Add to
+    # ":targets_to_build_for_each_cpu_and_api_level_combination" instead.
+    deps = [":targets_to_build_for_each_cpu_and_api_level_combination"],
+)

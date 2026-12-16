@@ -1,0 +1,685 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <string>
+
+#include <gtest/gtest.h>
+#include <linux/capability.h>    /* Definition of _LINUX_CAPABILITY_VERSION_3 */
+#include <linux/hw_breakpoint.h> /* Definition of HW_* constants */
+#include <linux/perf_event.h>    /* Definition of PERF_* constants */
+
+#include "fbl/unique_fd.h"
+#include "gmock/gmock.h"
+#include "src/lib/files/file.h"
+#include "src/starnix/tests/selinux/userspace/util.h"
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+
+extern std::string GetTestPolicyName() { return "perf_event_policy"; }
+
+namespace {
+
+constexpr int kAllTasksPid = -1;
+constexpr int kCurrentTaskPid = 0;
+
+int perf_event_open(struct perf_event_attr* attr, pid_t pid, int cpu) {
+  return (int)syscall(__NR_perf_event_open, attr, pid, cpu, /*group_fd=*/-1, /*flags=*/0);
+}
+
+class PerfEventTest : public ::testing::Test {};
+
+uint64_t GetValidTracepointId() {
+  static const uint64_t kValidTracepointId = []() -> uint64_t {
+    if (test_helper::IsStarnix()) {
+      // Starnix does not expose `/events/sched/sched_switch/id` in tracefs, and accepts tracepoint
+      // ID 1 directly.
+      return 1;
+    }
+    auto mount =
+        test_helper::ScopedMount::Mount("tracefs", "/sys/kernel/tracing", "tracefs", 0, "");
+    EXPECT_THAT(mount, SyscallResultIsOk());
+    std::string content;
+    EXPECT_TRUE(
+        files::ReadFileToString("/sys/kernel/tracing/events/sched/sched_switch/id", &content));
+    uint64_t id = 1;
+    EXPECT_EQ(sscanf(content.c_str(), "%lu", &id), 1);
+    return id;
+  }();
+  return kValidTracepointId;
+}
+
+struct perf_event_attr GetPerfEventAttr(uint32_t type, uint64_t config,
+                                        bool exclude_kernel = false) {
+  struct perf_event_attr pe = {};
+
+  // Set parameters for the event we want to measure:
+  pe.type = type;
+  pe.size = sizeof(struct perf_event_attr);
+  pe.config = config;
+
+  // Include or exclude count for events that happen in kernel space.
+  // When `0` the `kernel` permission is always checked.
+  pe.exclude_kernel = exclude_kernel;
+
+  return pe;
+}
+
+struct PerfEventExpectations {
+  testing::Matcher<int> all_tasks_kernel;
+  testing::Matcher<int> all_tasks_user;
+  testing::Matcher<int> current_task_kernel;
+  testing::Matcher<int> current_task_user;
+};
+
+void CheckFourPerfEventCombinations(struct perf_event_attr pe, PerfEventExpectations expected) {
+  auto check = [&](pid_t pid, bool exclude_kernel, const testing::Matcher<int>& matcher,
+                   const char* label) {
+    pe.exclude_kernel = exclude_kernel;
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), matcher) << label;
+  };
+  check(kAllTasksPid, /*exclude_kernel=*/false, expected.all_tasks_kernel,
+        "pid=all, exclude_kernel=0");
+  check(kAllTasksPid, /*exclude_kernel=*/true, expected.all_tasks_user,
+        "pid=all, exclude_kernel=1");
+  check(kCurrentTaskPid, /*exclude_kernel=*/false, expected.current_task_kernel,
+        "pid=self, exclude_kernel=0");
+  check(kCurrentTaskPid, /*exclude_kernel=*/true, expected.current_task_user,
+        "pid=self, exclude_kernel=1");
+}
+
+uint64_t GetConfigForPerfType(uint32_t perf_type) {
+  return perf_type == PERF_TYPE_TRACEPOINT ? GetValidTracepointId() : 1;
+}
+
+class OpenTypeHardware : public PerfEventTest,
+                         public testing::WithParamInterface<std::tuple<int, int>> {};
+
+TEST_P(OpenTypeHardware, OpenEventsAllPermissions) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping HW counter tests on Linux";
+  }
+  /// When all permissions are provided, perf_event_open with type Hardware succeeds.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  auto& [config, pid] = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_HARDWARE, config, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST_P(OpenTypeHardware, OpenEventsNoKernel) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping HW counter tests on Linux";
+  }
+  /// When exclude_kernel is 1, perf_event_open doesn't require the kernel permission.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  auto& [config, pid] = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_HARDWARE, config, /*exclude_kernel=*/true);
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST_P(OpenTypeHardware, OpenEventsNoKernelFails) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping HW counter tests on Linux";
+  }
+  /// When exclude_kernel is 0, and kernel permission is missing, expect a failure.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  auto& [config, pid] = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_HARDWARE, config,
+                               /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Missing values: PERF_COUNT_HW_BUS_CYCLES, PERF_COUNT_HW_REF_CPU_CYCLES
+// Because those fail with "No such file or directory".
+const auto kPerfEventOpenHardware = ::testing::Combine(
+    ::testing::Values(PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS,
+                      PERF_COUNT_HW_CACHE_REFERENCES, PERF_COUNT_HW_CACHE_MISSES,
+                      PERF_COUNT_HW_BRANCH_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES,
+                      PERF_COUNT_HW_STALLED_CYCLES_FRONTEND, PERF_COUNT_HW_STALLED_CYCLES_BACKEND),
+    ::testing::Values(kAllTasksPid, kCurrentTaskPid));
+INSTANTIATE_TEST_SUITE_P(PerfEventTest, OpenTypeHardware, kPerfEventOpenHardware);
+
+class OpenTypeSoftware : public PerfEventTest,
+                         public testing::WithParamInterface<std::tuple<int, int>> {};
+
+TEST_P(OpenTypeSoftware, OpenEventsAllPermissions) {
+  /// When all permissions are provided, perf_event_open with type Software succeeds.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  auto& [config, pid] = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, config, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST_P(OpenTypeSoftware, OpenEventsNoKernel) {
+  /// When exclude_kernel is 1, perf_event_open doesn't require the kernel permission.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  auto& [config, pid] = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, config, /*exclude_kernel=*/true);
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST_P(OpenTypeSoftware, OpenEventsNoKernelFails) {
+  /// When exclude_kernel is 0, and kernel permission is missing, expect a failure.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  auto& [config, pid] = GetParam();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, config, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// All correct values of config for PERF_EVENT_TYPE_SOFTWARE.
+const auto kPerfEventOpenSoftware = ::testing::Combine(
+    ::testing::Range(0, (int)PERF_COUNT_SW_MAX), ::testing::Values(kAllTasksPid, kCurrentTaskPid));
+INSTANTIATE_TEST_SUITE_P(PerfEventTest, OpenTypeSoftware, kPerfEventOpenSoftware);
+
+class OpenTypeHWCacheOrTracepoint : public PerfEventTest,
+                                    public testing::WithParamInterface<uint32_t> {};
+
+TEST_P(OpenTypeHWCacheOrTracepoint, OpenEventsAllPermissions) {
+  // perf_event_open succeeds over different values of `pid` and `exclude_kernel`.
+  const auto perf_type = OpenTypeHWCacheOrTracepoint::GetParam();
+  if (perf_type == PERF_TYPE_HW_CACHE && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping HW cache tests on Linux";
+  }
+  const auto config = GetConfigForPerfType(perf_type);
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(perf_type, config),
+                                   {
+                                       .all_tasks_kernel = SyscallSucceeds(),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+TEST_P(OpenTypeHWCacheOrTracepoint, OpenEventsNoKernel) {
+  // Without the kernel permission, perf_event_open only succeeds when `exclude_kernel` == 1.
+  const auto perf_type = OpenTypeHWCacheOrTracepoint::GetParam();
+  if (perf_type == PERF_TYPE_HW_CACHE && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping HW cache tests on Linux";
+  }
+  const auto config = GetConfigForPerfType(perf_type);
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(perf_type, config),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+TEST_P(OpenTypeHWCacheOrTracepoint, OpenEventsNoCpu) {
+  // Without the CPU permission, perf_event_open only succeeds when `pid` == 0.
+  const auto perf_type = OpenTypeHWCacheOrTracepoint::GetParam();
+  if (perf_type == PERF_TYPE_HW_CACHE && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping HW cache tests on Linux";
+  }
+  const auto config = GetConfigForPerfType(perf_type);
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(perf_type, config),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+const auto kPerfEventOpenHWCacheOrTracepoint =
+    ::testing::Values(PERF_TYPE_HW_CACHE, PERF_TYPE_TRACEPOINT);
+INSTANTIATE_TEST_SUITE_P(PerfEventTest, OpenTypeHWCacheOrTracepoint,
+                         kPerfEventOpenHWCacheOrTracepoint);
+
+TEST(PerfEventTest, OpenEventsNoTracepoint) {
+  // perf_event_open fails for PERF_TYPE_TRACEPOINT without the tracepoint permission.
+  const uint64_t tracepoint_id = GetValidTracepointId();
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id),
+                                   {
+                                       .all_tasks_kernel = SyscallSucceeds(),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsNoTracepointNoPerfmon) {
+  // perf_event_open fails for PERF_TYPE_TRACEPOINT without the tracepoint permission.
+  const uint64_t tracepoint_id = GetValidTracepointId();
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_no_perfmon_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                       .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsNoPerfmon) {
+  const uint64_t tracepoint_id = GetValidTracepointId();
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_perfmon_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
+    fbl::unique_fd fd(perf_event_open(&pe, -1 /* All tasks */, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsNoPerfmonWithSysAdmin) {
+  const uint64_t tracepoint_id = GetValidTracepointId();
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_perfmon_with_sys_admin_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
+    fbl::unique_fd fd(perf_event_open(&pe, -1 /* All tasks */, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsBreakpoint) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  int watched_variable = 0;
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1);
+    pe.bp_type = HW_BREAKPOINT_W;
+    pe.bp_addr = (uint64_t)&watched_variable;
+    pe.bp_len = sizeof(int);
+    CheckFourPerfEventCombinations(pe, {
+                                           .all_tasks_kernel = SyscallSucceeds(),
+                                           .all_tasks_user = SyscallSucceeds(),
+                                           .current_task_kernel = SyscallSucceeds(),
+                                           .current_task_user = SyscallSucceeds(),
+                                       });
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsBreakpointNoKernel) {
+  // perf_event_open with type Breakpoint fails when exclude_kernel == 1 and kernel permission is
+  // missing.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  int watched_variable = 0;
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1);
+    pe.bp_type = HW_BREAKPOINT_W;
+    pe.bp_addr = (uint64_t)&watched_variable;
+    pe.bp_len = sizeof(int);
+    CheckFourPerfEventCombinations(pe, {
+                                           .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                           .all_tasks_user = SyscallSucceeds(),
+                                           .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                           .current_task_user = SyscallSucceeds(),
+                                       });
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsBreakpointNoCpu) {
+  // perf_event_open with type Breakpoint fails when pid == -1 and cpu permission is
+  // missing.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  int watched_variable = 0;
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_BREAKPOINT, 1);
+    pe.bp_type = HW_BREAKPOINT_W;
+    pe.bp_addr = (uint64_t)&watched_variable;
+    pe.bp_len = sizeof(int);
+    CheckFourPerfEventCombinations(pe, {
+                                           .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                           .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                           .current_task_kernel = SyscallSucceeds(),
+                                           .current_task_user = SyscallSucceeds(),
+                                       });
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsRaw) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping Raw event tests on Linux";
+  }
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  // Define the raw event code (Event 0x24, Umask 0x41, combined)
+  auto RAW_L2_RQSTS_EVENT = 0x4124;
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT),
+                                   {
+                                       .all_tasks_kernel = SyscallSucceeds(),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsRawNoKernel) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping Raw event tests on Linux";
+  }
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  // Define the raw event code (Event 0x24, Umask 0x41, combined)
+  auto RAW_L2_RQSTS_EVENT = 0x4124;
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_kernel_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallSucceeds(),
+                                       .current_task_kernel = SyscallFailsWithErrno(EACCES),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsRawNoCpu) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Skipping Raw event tests on Linux";
+  }
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  // Define the raw event code (Event 0x24, Umask 0x41, combined)
+  auto RAW_L2_RQSTS_EVENT = 0x4124;
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
+    CheckFourPerfEventCombinations(GetPerfEventAttr(PERF_TYPE_RAW, RAW_L2_RQSTS_EVENT),
+                                   {
+                                       .all_tasks_kernel = SyscallFailsWithErrno(EACCES),
+                                       .all_tasks_user = SyscallFailsWithErrno(EACCES),
+                                       .current_task_kernel = SyscallSucceeds(),
+                                       .current_task_user = SyscallSucceeds(),
+                                   });
+  }));
+}
+
+TEST(PerfEventTest, ReadWriteEventsAllPermissions) {
+  // When all permissions are provided, perf_event_open and then read succeed.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_RESET, 0), SyscallSucceeds());
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_ENABLE, 0), SyscallSucceeds());
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_DISABLE, 0), SyscallSucceeds());
+
+    uint64_t count;
+    EXPECT_THAT(read(fd.get(), &count, sizeof(count)), SyscallSucceeds());
+  }));
+}
+
+TEST(PerfEventTest, ReadEventsNoReadPermission) {
+  // When the read permission is missing, perf_event_open succeeds but read fails.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_read_t:s0", [&] {
+    const size_t map_size = 2 * sysconf(_SC_PAGESIZE);
+
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+
+    // There are no read checks for the ioctl syscall.
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_RESET, 0), SyscallSucceeds());
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_ENABLE, 0), SyscallSucceeds());
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_DISABLE, 0), SyscallSucceeds());
+
+    // Both read and mmap attempts should fail due to lack of read access.
+    uint64_t count;
+    EXPECT_THAT(read(fd.get(), &count, sizeof(count)), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                              fd.get(), 0),
+                SyscallResultIsErrno(EACCES));
+  }));
+}
+
+TEST(PerfEventTest, WriteEventsNoWritePermission) {
+  // When the write permission is missing, perf_event_open succeeds but ioctl fails.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_write_t:s0", [&] {
+    const size_t map_size = 2 * sysconf(_SC_PAGESIZE);
+
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+
+    // Write checks should fail on the ioctl syscall.
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_RESET, 0), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_ENABLE, 0), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(ioctl(fd.get(), PERF_EVENT_IOC_DISABLE, 0), SyscallFailsWithErrno(EACCES));
+
+    // The read check should succeed.
+    uint64_t count;
+    EXPECT_THAT(read(fd.get(), &count, sizeof(count)), SyscallSucceeds());
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                              fd.get(), 0),
+                SyscallResultIsOk());
+  }));
+}
+
+TEST(PerfEventTest, MmapInvalidArgumentsCheckOrder) {
+  // Calling mmap with invalid arguments, while also having no read permissions, should fail with
+  // EINVAL instead of EACCES. I.e. the arguments are checked before performing the security checks.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_read_t:s0", [&] {
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+
+    // read should fail with EACCES.
+    uint64_t count;
+    EXPECT_THAT(read(fd.get(), &count, sizeof(count)), SyscallFailsWithErrno(EACCES));
+    // mmap fails with EINVAL, instead of EACCES.
+    EXPECT_THAT(
+        test_helper::ScopedMMap::MMap(nullptr, 0, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0),
+        SyscallResultIsErrno(EINVAL));
+  }));
+}
+
+TEST(PerfEventTest, InvalidTracepointIdAndNoPermission) {
+  // This test checks that perf_event_open fails with EINVAL for non existent tracepoint IDs
+  // while lacking the `tracepoint` permission.
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_tracepoint_t:s0", [&] {
+    // Use a bogus tracepoint ID.
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, 0x7FFFFFFF, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsWithSelinuxButNoCapabilityFails) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+    test_helper::DropAllCapabilities();
+
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+TEST(PerfEventTest, PermissiveOpenEventsNoPermissions) {
+  /// Checks the order of checking the different permission types.
+  auto enforce = ScopedEnforcement::SetPermissive();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_permissions_t:s0", [&] {
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST(PerfEventTest, PermissiveOpenEventsNoCapabilities) {
+  auto enforce = ScopedEnforcement::SetPermissive();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_permissions_t:s0", [&] {
+    test_helper::DropAllCapabilities();
+
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Runs `action` in a subprocess with no capabilities, after transitioning to `label`. The
+// capabilities are dropped before the transition, so `label` needs no `process { setcap }`.
+template <typename T>
+::testing::AssertionResult RunSubprocessWithoutCapabilitiesAs(std::string_view label, T action) {
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&] {
+    test_helper::DropAllCapabilities();
+    ASSERT_TRUE(WriteTaskAttr("current", label).is_ok());
+    action();
+  });
+  return fork_helper.WaitForChildren();
+}
+
+TEST(PerfEventTest, ParanoidMinusOneAllowsOpenWithoutCapabilities) {
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(
+      RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+        for (int pid : {kCurrentTaskPid, kAllTasksPid}) {
+          for (bool exclude_kernel : {false, true}) {
+            auto pe = GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, exclude_kernel);
+            fbl::unique_fd fd(perf_event_open(&pe, pid, 0 /* this CPU */));
+            EXPECT_THAT(fd.get(), SyscallSucceeds())
+                << "pid=" << pid << " exclude_kernel=" << exclude_kernel;
+          }
+        }
+      }));
+}
+
+TEST(PerfEventTest, ParanoidMinusOneStillRequiresOpenPermission) {
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_open_t:s0", [&] {
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/true);
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+TEST(PerfEventTest, ParanoidMinusOneRequiresCpuPermission) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Only Starnix requires `perf_event { cpu }` when the capability is waived";
+  }
+  // Starnix samples job-wide regardless of the target (https://fxbug.dev/427246425), so when a
+  // low `perf_event_paranoid` waives the capability requirement it requires `perf_event { cpu }`
+  // instead, even for events that would otherwise not need it.
+  const uint64_t tracepoint_id = GetValidTracepointId();
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(-1);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id,
+                               /*exclude_kernel=*/true);
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+TEST(PerfEventTest, ParanoidTwoRequiresCapability) {
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(
+      RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_all_permissions_t:s0", [&] {
+        auto pe =
+            GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/true);
+        fbl::unique_fd fd(perf_event_open(&pe, kAllTasksPid, 0 /* this CPU */));
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+
+        pe =
+            GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+        fd = fbl::unique_fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+      }));
+}
+
+TEST(PerfEventTest, ParanoidTwoTracepointOnSelfRequiresNoCpuPermission) {
+  // A tracepoint on the calling task that excludes the kernel needs no capability. The capability
+  // was not waived by `perf_event_paranoid`, so `perf_event { cpu }` is not required either.
+  const uint64_t tracepoint_id = GetValidTracepointId();
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessWithoutCapabilitiesAs("test_u:test_r:test_perf_event_no_cpu_t:s0", [&] {
+    auto pe = GetPerfEventAttr(PERF_TYPE_TRACEPOINT, tracepoint_id, /*exclude_kernel=*/true);
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+TEST(PerfEventTest, OpenEventsNoPermissionsChecksOpenBeforeCapabilities) {
+  // `perf_event { open }` is checked before the capabilities, so only its denial is audited.
+  auto paranoid = test_helper::ScopedSysctl::PerfEventParanoid(2);
+  ASSERT_THAT(paranoid, SyscallResultIsOk());
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_perf_event_no_permissions_t:s0", [&] {
+    auto pe =
+        GetPerfEventAttr(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_CPU_CLOCK, /*exclude_kernel=*/false);
+    fbl::unique_fd fd(perf_event_open(&pe, kCurrentTaskPid, 0 /* this CPU */));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+}  // namespace

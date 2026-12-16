@@ -1,0 +1,12 @@
+Name: freetype2
+URL: https://fuchsia.googlesource.com/third_party/freetype2
+Revision: 377e8abc5949250e296b3f5bc48ba327cc5a544d
+Security Critical: yes
+
+License: BSD-3-Clause, FTL, MIT
+License File: src/LICENSE.TXT
+License File: src/docs/FTL.TXT
+Generated Notice File: NOTICE.fuchsia
+
+Description:
+  FreeType is a freely available software library to render fonts.

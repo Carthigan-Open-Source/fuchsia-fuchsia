@@ -1,0 +1,10 @@
+Name: bazel_features+
+URL: https://github.com/bazel-contrib/bazel_features
+Version: 1.36.0
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+
+Description:
+  Starlark feature detection library for Bazel.

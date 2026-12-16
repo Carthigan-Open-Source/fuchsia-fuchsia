@@ -1,0 +1,4 @@
+include /src/graphics/OWNERS
+
+# Driver Framework Team for refactoring.
+include /src/devices/driver_framework/OWNERS

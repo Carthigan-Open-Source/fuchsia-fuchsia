@@ -1,0 +1,14 @@
+{
+    "allowed_licenses": {
+        "Minpack": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved Minpack license usage for eigen3 projects",
+                "paths": [
+                    "vendor/third_party/eigen3",
+                    "vendor/third_party/eigen3/unsupported/Eigen/src/LevenbergMarquardt"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "tpm-lpc",
+    program: {
+        compat: "driver/tpm-lpc.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            acpi: { hid: "MSFT0101" },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.tpmimpl.Service" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.acpi.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.tpmimpl.Service",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,7 @@
+Name: aosp_qemu_kernels
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/aosp_gki/virt
+Revision: bid:16411494
+Security Critical: no
+
+License: GPL-2.0
+License File: LICENSE

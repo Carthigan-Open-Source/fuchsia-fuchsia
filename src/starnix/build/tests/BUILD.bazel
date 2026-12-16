@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for `starnix_docker_container()`."""
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load(
+    "//src/starnix/build:starnix_docker_container.bzl",
+    "starnix_docker_container",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+py_binary(
+    name = "make_test_docker_archive",
+    srcs = ["make_test_docker_archive.py"],
+    main = "make_test_docker_archive.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+genrule(
+    name = "test_docker_archive",
+    testonly = True,
+    outs = ["test_docker_archive.tar"],
+    cmd = "$(execpath :make_test_docker_archive) $@",
+    tools = [":make_test_docker_archive"],
+)
+
+starnix_docker_container(
+    name = "test_docker_container",
+    package_name = "test_docker_container",
+    testonly = True,
+    container_features = ["rootfs_rw"],
+    input = ":test_docker_archive",
+)

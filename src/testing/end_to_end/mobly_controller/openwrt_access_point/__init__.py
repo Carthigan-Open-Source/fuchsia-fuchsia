@@ -1,0 +1,1319 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+"""Library for interacting with OpenWRT Access Points."""
+
+import json
+import logging
+import os
+import re
+import string
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, List
+
+from honeydew.typing.custom_types import MacAddress
+from iperf.iperf_server import IPerfServerOverSsh
+from legacy_access_point.ap_lib import hostapd_constants
+from libs import ip_utils
+from libs.commands.tcpdump import LinuxTcpdumpCommand
+from libs.ip_utils import AddrType as AddrType
+from libs.ssh import connection, settings
+from libs.types import ControllerConfig, Json
+from libs.validation import MapValidator
+from mobly import logger, utils
+from openwrt_access_point.lib import capabilities, syslog
+from openwrt_access_point.lib.access_point_config import (
+    AccessPointConfig,
+    Band,
+    BssSettings,
+    CapabilitySelection,
+    SecurityOpen,
+    SecurityOweTransition,
+    SecurityWep,
+)
+from openwrt_access_point.lib.dhcp_config import DhcpConfig as DhcpConfig
+from openwrt_access_point.lib.dhcp_config import Dnsmasq as Dnsmasq
+from openwrt_access_point.lib.dhcp_config import Lan as Lan
+from openwrt_access_point.lib.dhcp_controller import DhcpController
+from openwrt_access_point.lib.extended_capabilities import ExtendedCapabilities
+from openwrt_access_point.lib.network_config import Ipv6Route as Ipv6Route
+from openwrt_access_point.lib.network_config import (
+    NetworkConfig as NetworkConfig,
+)
+from openwrt_access_point.lib.network_controller import NetworkController
+from openwrt_access_point.lib.uci_commands import (
+    build_custom_uci_commands,
+    format_uci_value,
+)
+
+_LOGGER: logging.Logger = logging.getLogger(__name__)
+
+
+MOBLY_CONTROLLER_CONFIG_NAME: str = "OpenWrtAP"
+
+PHY_2G: str = "phy0"
+PHY_5G: str = "phy1"
+
+_WEP_HEX_LENGTH: list[int] = [10, 26, 32, 58]
+_WEP_STR_LENGTH: list[int] = [5, 13, 16]
+
+
+def create(configs: List[ControllerConfig]) -> List[OpenWrtAP]:
+    """Creates OpenWRT controller objects from testbed configs.
+
+    Args:
+      configs: A list of dictionaries, each representing a configuration for
+        one OpenWRT device.
+
+    Returns:
+      A list of instantiated OpenWRT objects.
+    """
+    logging.info("Creating OpenWRT controllers with configs: %s", configs)
+    return [OpenWrtAP(config) for config in configs]
+
+
+def destroy(objects: List[OpenWrtAP]) -> None:
+    """Destroys OpenWRT controller objects.
+
+    Args:
+      objects: A list of OpenWRT objects to be destroyed.
+    """
+    logging.info("Destroying OpenWRT controllers.")
+    for ap in objects:
+        ap.stop_wifi()
+        ap.reset_wifi_config()
+        ap.network.reset()
+        ap.dhcp.reset_dhcp_config()
+        if ap._iperf_server is not None:
+            ap._iperf_server.stop()
+            # iperf_server.stop() only terminates the remote iperf3 process and does
+            # not close IPerfServerOverSsh's SSH connection, so close it explicitly.
+            ap._iperf_server.close_ssh()
+        ap.ssh.close()
+
+
+def get_info(objects: List[OpenWrtAP]) -> List[Json]:
+    """Gets information from OpenWRT controller objects.
+
+    Args:
+      objects: A list of OpenWRT objects.
+
+    Returns:
+      A list of hostnames for each OpenWRT device.
+    """
+    return [ap.ssh_settings.hostname for ap in objects]
+
+
+class Radio(StrEnum):
+    RADIO_2G = "radio0"
+    RADIO_5G = "radio1"
+
+
+class InterfaceName(StrEnum):
+    lan = "br-lan"
+    """The default LAN interface."""
+
+
+def generate_mac_pair() -> tuple[MacAddress, MacAddress]:
+    """Generate a pair of BSSIDs for the open BSS and OWE BSS of an OWE transition network."""
+    left = (
+        MacAddress.random()
+        .with_unicast_bit()
+        .with_locally_administered_bit()
+        .with_last_octet(0x00)
+    )
+    right = left.with_last_octet_incremented()
+    return left, right
+
+
+@dataclass
+class StationTelemetry:
+    """Represents RF and PHY telemetry of a station connected to an AP."""
+
+    rssi: int | None = None
+    tx_rate_mbps: float | None = None
+    rx_rate_mbps: float | None = None
+    snr: int | None = None
+    phy_mode: str | None = None
+    nss: int | None = None
+
+
+@dataclass
+class StationStatus:
+    """Represents the connection status of a station on OpenWrt."""
+
+    auth: bool
+    assoc: bool
+    authorized: bool
+    rssi: int | None = None
+    rssi_per_chain: Sequence[int] | None = None
+    tx_rate_mbps: float | None = None
+    rx_rate_mbps: float | None = None
+    snr: int | None = None
+    phy_mode: str | None = None
+    nss: int | None = None
+
+
+def _parse_iw_station_rssi_per_chain(output: str) -> Sequence[int] | None:
+    """Parses per-chain RSSI (dBm) from `iw dev <iface> station get <mac>`."""
+    for pattern in (
+        r"^\s*signal avg:\s*(?:-?\d+\s*)?\[([^\]]+)\]",
+        r"^\s*signal:\s*(?:-?\d+\s*)?\[([^\]]+)\]",
+    ):
+        if (match := re.search(pattern, output, re.MULTILINE)) is not None:
+            values = tuple(
+                int(stripped)
+                for v in match.group(1).split(",")
+                if (stripped := v.strip())
+            )
+            if values:
+                return values
+    return None
+
+
+def parse_iwinfo_ubus_assoclist(
+    output: object, mac: MacAddress
+) -> StationTelemetry:
+    """Parses station telemetry from `ubus call iwinfo assoclist` output."""
+    if hasattr(output, "stdout"):
+        output = output.stdout
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    if isinstance(output, str):
+        output = json.loads(output)
+
+    if not isinstance(output, (dict, list)):
+        raise ValueError(
+            f"Unexpected ubus iwinfo assoclist output format: {output}"
+        )
+
+    mac_str = str(mac).lower()
+    sta_entry: dict[str, Json] | None = None
+
+    if isinstance(output, list):
+        for entry in output:
+            if (
+                isinstance(entry, dict)
+                and str(entry.get("mac", "")).lower() == mac_str
+            ):
+                sta_entry = entry
+                break
+    elif isinstance(output, dict):
+        if "results" in output:
+            results = output["results"]
+            if isinstance(results, list):
+                for entry in results:
+                    if (
+                        isinstance(entry, dict)
+                        and str(entry.get("mac", "")).lower() == mac_str
+                    ):
+                        sta_entry = entry
+                        break
+            elif isinstance(results, dict):
+                for k, v in results.items():
+                    if k.lower() == mac_str or (
+                        isinstance(v, dict)
+                        and str(v.get("mac", "")).lower() == mac_str
+                    ):
+                        sta_entry = v if isinstance(v, dict) else None
+                        break
+        elif str(output.get("mac", "")).lower() == mac_str:
+            sta_entry = output
+
+    if not sta_entry:
+        raise ValueError(
+            f"Station {mac} not found in ubus iwinfo assoclist output"
+        )
+
+    sig = sta_entry.get("signal")
+    if sig is None:
+        sig = sta_entry.get("signal_avg")
+    if sig is None or not isinstance(sig, (int, float, str)):
+        raise ValueError(
+            f"No signal information for station {mac} in {sta_entry}"
+        )
+
+    sig_val = int(sig)
+    if sig_val > 0x7FFFFFFF:
+        sig_val -= 0x100000000
+    elif sig_val > 128:
+        sig_val -= 256
+    rssi = sig_val
+
+    tx_info = sta_entry.get("tx")
+    if isinstance(tx_info, dict):
+        tx_raw = tx_info.get("rate")
+    else:
+        tx_raw = sta_entry.get("tx_rate")
+    if tx_raw is None or not isinstance(tx_raw, (int, float, str)):
+        raise ValueError(f"No valid TX rate for station {mac} in {sta_entry}")
+    tx_val = float(tx_raw)
+    if tx_val <= 0:
+        raise ValueError(f"No valid TX rate for station {mac} in {sta_entry}")
+    tx_rate_mbps = round(tx_val / 1000.0, 2)
+
+    rx_info = sta_entry.get("rx")
+    if isinstance(rx_info, dict):
+        rx_raw = rx_info.get("rate")
+    else:
+        rx_raw = sta_entry.get("rx_rate")
+    if rx_raw is None or not isinstance(rx_raw, (int, float, str)):
+        raise ValueError(f"No valid RX rate for station {mac} in {sta_entry}")
+    rx_val = float(rx_raw)
+    if rx_val <= 0:
+        raise ValueError(f"No valid RX rate for station {mac} in {sta_entry}")
+    rx_rate_mbps = round(rx_val / 1000.0, 2)
+
+    snr: int | None = None
+    if "snr" in sta_entry and isinstance(sta_entry["snr"], (int, float)):
+        snr = int(sta_entry["snr"])
+    else:
+        noise = sta_entry.get("noise")
+        if noise is not None and isinstance(noise, (int, float, str)):
+            try:
+                noise_val = int(noise)
+                if noise_val > 0x7FFFFFFF:
+                    noise_val -= 0x100000000
+                elif noise_val > 128:
+                    noise_val -= 256
+                if noise_val < 0:
+                    snr = rssi - noise_val
+            except ValueError:
+                pass
+
+    phy_mode: str | None = None
+    for info in [tx_info, rx_info, sta_entry]:
+        if isinstance(info, dict):
+            if info.get("eht"):
+                phy_mode = "eht"
+                break
+            elif info.get("he"):
+                phy_mode = "he"
+                break
+            elif info.get("vht"):
+                phy_mode = "vht"
+                break
+            elif info.get("ht"):
+                phy_mode = "ht"
+                break
+
+    nss: int | None = None
+    for info in [tx_info, rx_info]:
+        if isinstance(info, dict):
+            raw_nss = info.get("nss")
+            if isinstance(raw_nss, (int, float, str)):
+                try:
+                    nss = int(raw_nss)
+                    break
+                except (ValueError, TypeError):
+                    pass
+    if nss is None and phy_mode == "ht":
+        for info in [tx_info, rx_info]:
+            if isinstance(info, dict):
+                raw_mcs = info.get("mcs")
+                if isinstance(raw_mcs, (int, float, str)):
+                    try:
+                        mcs = int(raw_mcs)
+                        if mcs >= 0:
+                            nss = (mcs // 8) + 1
+                            break
+                    except (ValueError, TypeError):
+                        pass
+
+    return StationTelemetry(
+        rssi=rssi,
+        tx_rate_mbps=tx_rate_mbps,
+        rx_rate_mbps=rx_rate_mbps,
+        snr=snr,
+        phy_mode=phy_mode,
+        nss=nss,
+    )
+
+
+class OpenWrtAP:
+    """A basic client to interact with an OpenWRT AP via SSH."""
+
+    def __init__(self, config: ControllerConfig) -> None:
+        """Initializes the OpenWrt controller.
+
+        Args:
+            config: The configuration for the OpenWRT device.
+        """
+        logging.info("Connecting to OpenWRT AP with config: %s", config)
+        c = MapValidator(config)
+        self.allow_regdb_bypass = c.get(bool, "allow_regdb_bypass", False)
+        self.ssh_settings = settings.from_config(c.get(dict, "ssh_config"))
+        self.ssh = connection.SshConnection(self.ssh_settings)
+        self.dhcp = DhcpController(self.ssh)
+        self.network = NetworkController(self.ssh)
+        self._tcpdump: LinuxTcpdumpCommand | None = None
+        self._iperf_server: IPerfServerOverSsh | None = None
+        self.network.reset()
+        self.dhcp.reset_dhcp_config()
+        self.reset_wifi_config()
+        # TODO(https://fxbug.dev/592281162): Remove once the custom OpenWrt One
+        # image with packet_steering disabled is rolled out to infra testbeds.
+        self.disable_packet_steering()
+
+    @property
+    def tcpdump(self) -> LinuxTcpdumpCommand:
+        """Lazily initializes and returns the LinuxTcpdumpCommand instance."""
+        if self._tcpdump is None:
+            try:
+                self.ssh.run("which tcpdump")
+            except Exception:
+                _LOGGER.error("tcpdump command not found on OpenWrt AP")
+            self._tcpdump = LinuxTcpdumpCommand(self.ssh)
+        return self._tcpdump
+
+    @property
+    def iperf_server(self) -> IPerfServerOverSsh:
+        """Lazily initializes and returns the IPerfServerOverSsh instance."""
+        if self._iperf_server is None:
+            self._iperf_server = IPerfServerOverSsh(
+                ssh_settings=self.ssh_settings,
+                port=5201,
+                test_interface=InterfaceName.lan,
+                use_killall=True,
+            )
+        return self._iperf_server
+
+    @property
+    def default_subnet(self) -> str:
+        """Returns the default subnet for the AP."""
+        return "192.168.1.0/24"
+
+    @property
+    def wlan_2g_interface(self) -> str:
+        """Returns the default 2G wireless interface."""
+        return f"{PHY_2G}-ap0"
+
+    @property
+    def wlan_5g_interface(self) -> str:
+        """Returns the default 5G wireless interface."""
+        return f"{PHY_5G}-ap0"
+
+    def configure_wifi(self, config: AccessPointConfig) -> None:
+        """Configures the Wi-Fi on the Access Point.
+
+        Args:
+            config: The Wi-Fi configuration containing multiple radios.
+        """
+        _LOGGER.info(f"Configuring Wi-Fi with config: {config}")
+        ssh_commands = _build_reset_wifi_config_commands()
+
+        for radio_config in config.radios:
+            match radio_config.channel.band:
+                case Band.BAND_2G:
+                    radio = Radio.RADIO_2G
+                case Band.BAND_5G:
+                    radio = Radio.RADIO_5G
+            disabled_val = "0" if radio_config.enabled else "1"
+            ssh_commands.extend(
+                [
+                    f"uci set wireless.{radio}.disabled='{disabled_val}'",
+                    f"uci set wireless.{radio}.channel='{radio_config.channel.number}'",
+                    f"uci set wireless.{radio}.htmode='{radio_config.channel.phy_mode.uci_htmode}'",
+                ]
+            )
+            ssh_commands.extend(
+                _build_capability_commands(
+                    radio,
+                    radio_config.n_capabilities,
+                    radio_config.ac_capabilities,
+                )
+            )
+
+            country = radio_config.country
+            if str(radio_config.channel.number) in ["12", "13", "14"]:
+                country = "AU"
+            if country == "XF" and not self.allow_regdb_bypass:
+                _LOGGER.error(
+                    "country=XF requested without allow_regdb_bypass. Falling back to US."
+                )
+                country = "US"
+            ssh_commands.append(f"uci set wireless.{radio}.country='{country}'")
+
+            ssh_commands.extend(
+                build_custom_uci_commands(
+                    "wireless", radio, radio_config.custom_uci_options
+                )
+            )
+
+            # Apply hostapd options
+            if hasattr(radio_config, "custom_hostapd_options"):
+                for (
+                    option,
+                    value,
+                ) in radio_config.custom_hostapd_options.items():
+                    v = format_uci_value(value)
+                    ssh_commands.append(
+                        f"uci add_list wireless.{radio}.hostapd_options='{option}={v}'"
+                    )
+
+            if radio_config.bss_settings:
+                for bss in radio_config.bss_settings:
+                    ssh_commands.extend(_build_bss_commands(bss, radio))
+
+        ssh_commands.append("uci commit wireless")
+        ssh_commands.extend(self._start_wifi_commands())
+        self.ssh.run(" && ".join(ssh_commands))
+
+        for radio_config in config.radios:
+            if radio_config.enabled:
+                self._verify_wifi_status(radio_config.channel.band)
+
+    def get_configured_ssids(self) -> list[str]:
+        """Retrieves all currently configured SSIDs from the AP's wireless configuration."""
+        try:
+            res = self.ssh.run("uci -q show wireless")
+            output = res.stdout.decode("utf-8")
+            ssids = []
+            for line in output.splitlines():
+                if ".ssid=" in line:
+                    ssid_val = line.split("=", 1)[-1].strip("'\"")
+                    ssids.append(ssid_val)
+            return ssids
+        except Exception:
+            return []
+
+    def _get_hostapd_interfaces(self, band: Band) -> list[str]:
+        """Gets all hostapd interface names for a specific band."""
+        match band:
+            case Band.BAND_2G:
+                phy = PHY_2G
+            case Band.BAND_5G:
+                phy = PHY_5G
+            case _:
+                raise ValueError(f"Unsupported band: {band}")
+        res = self.ssh.run(f"ubus list hostapd.{phy}*")
+        return [
+            iface.strip().removeprefix("hostapd.")
+            for iface in res.stdout.decode("utf-8").splitlines()
+        ]
+
+    def _is_ap_enabled(
+        self, band: Band, expected_ssids: list[str] | None = None
+    ) -> tuple[bool, dict[str, dict[str, Any]]]:
+        """Checks if the active hostapd instances for a specific band are reporting 'ENABLED' status.
+
+        Returns:
+            A tuple containing:
+                - A boolean indicating if all interfaces are enabled and matching.
+                - A dictionary mapping interface name to its status data.
+        """
+        status_map = {}
+        try:
+            interfaces = self._get_hostapd_interfaces(band)
+            if not interfaces:
+                return False, {}
+            for iface in interfaces:
+                status_res = self.ssh.run(
+                    f"ubus -t 2 call hostapd.{iface} get_status"
+                )
+                status_data = json.loads(status_res.stdout.decode("utf-8"))
+                status_map[iface] = status_data
+                if status_data.get("status") != "ENABLED":
+                    return False, status_map
+                ssid = status_data.get("ssid")
+                if expected_ssids and ssid not in expected_ssids:
+                    return False, status_map
+            return True, status_map
+        except Exception:
+            return False, status_map
+
+    def get_sta_status(self, mac: MacAddress, band: Band) -> StationStatus:
+        """Get station status for a specific band on OpenWrt."""
+        result: dict[str, StationStatus] = {}
+        interfaces = self._get_hostapd_interfaces(band)
+        for iface in interfaces:
+            clients_res = self.ssh.run(f"ubus call hostapd.{iface} get_clients")
+            clients_out = clients_res.stdout.decode("utf-8", errors="replace")
+            clients_data = json.loads(clients_out)
+            clients = clients_data.get("clients", {})
+            for client_mac, status in clients.items():
+                if client_mac.lower() == str(mac).lower():
+                    telemetry = StationTelemetry()
+                    marker = "---IW_STATION---"
+                    combined_res = self.ssh.run(
+                        f'ubus call iwinfo assoclist \'{{"device": "{iface}", "mac": "{mac}"}}\' '
+                        f'&& echo "{marker}" '
+                        f"&& (iw dev {iface} station get {mac} || true)"
+                    )
+                    combined_out = combined_res.stdout.decode(
+                        "utf-8", errors="replace"
+                    )
+                    ubus_out, _, iw_out = combined_out.partition(marker)
+                    try:
+                        telemetry = parse_iwinfo_ubus_assoclist(ubus_out, mac)
+                    except (ValueError, json.JSONDecodeError):
+                        pass
+                    rssi_per_chain = _parse_iw_station_rssi_per_chain(iw_out)
+                    result[iface] = StationStatus(
+                        auth=status.get("auth", False),
+                        assoc=status.get("assoc", False),
+                        authorized=status.get("authorized", False),
+                        rssi=telemetry.rssi,
+                        rssi_per_chain=rssi_per_chain,
+                        tx_rate_mbps=telemetry.tx_rate_mbps,
+                        rx_rate_mbps=telemetry.rx_rate_mbps,
+                        snr=telemetry.snr,
+                        phy_mode=telemetry.phy_mode,
+                        nss=telemetry.nss,
+                    )
+        if len(result) == 0:
+            raise RuntimeError(
+                f"Station {mac} not found on any interface {interfaces} for band {band}"
+            )
+        if len(result) > 1:
+            raise RuntimeError(
+                f"Expected exactly one station status for {mac} on band {band}, "
+                f"but found {len(result)} on interfaces {list(result.keys())}"
+            )
+        return list(result.values())[0]
+
+    def _is_ap_broadcasting(
+        self, interface: str, expected_ssids: list[str]
+    ) -> bool:
+        """Verifies via iwinfo that the radio is actively broadcasting one of the expected SSIDs."""
+        try:
+            res = self.ssh.run(f"iwinfo {interface} info")
+            output = res.stdout.decode("utf-8")
+            for ssid in expected_ssids:
+                target_string = f'ESSID: "{ssid}"'
+                if target_string in output:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def get_bssid_from_ssid(self, ssid: str, band: Band) -> MacAddress:
+        """Gets the BSSID for a given SSID and band."""
+        if band == Band.BAND_2G:
+            ifname = self.wlan_2g_interface
+        else:
+            ifname = self.wlan_5g_interface
+
+        iw = self.ssh.run(f"iw dev {ifname} info")
+        iw_out = iw.stdout.decode("utf-8")
+        iw_lines = iw_out.splitlines()
+
+        for line in iw_lines:
+            if "ssid" in line and ssid in line:
+                for line in iw_lines:
+                    if "addr" in line:
+                        tokens = line.split()
+                        bssid = tokens[1]
+                        try:
+                            return MacAddress(bssid)
+                        except ValueError as e:
+                            raise AssertionError(
+                                f"Invalid BSSID format: {bssid}"
+                            ) from e
+                raise RuntimeError(
+                    f"iw dev info contained ssid but not addr: \n{iw_out}"
+                )
+        raise RuntimeError(f'iw dev did not contain ssid "{ssid}"')
+
+    def get_sta_extended_capabilities(
+        self, mac: MacAddress, band: Band
+    ) -> dict[str, ExtendedCapabilities]:
+        """Gets the extended capabilities of a station for all interfaces."""
+        result: dict[str, ExtendedCapabilities] = {}
+        try:
+            interfaces = self._get_hostapd_interfaces(band)
+            for iface in interfaces:
+                cmd = f"hostapd_cli -i {iface} sta {mac}"
+                try:
+                    res = self.ssh.run(cmd)
+                    output = res.stdout.decode("utf-8")
+                    m = re.search(
+                        r"ext_capab=([0-9A-Faf]+)", output, re.MULTILINE
+                    )
+                    if m:
+                        raw_ext_capab = m.group(1)
+                        result[iface] = ExtendedCapabilities(
+                            bytearray.fromhex(raw_ext_capab)
+                        )
+                except Exception:
+                    # Station might not be associated with this specific interface
+                    continue
+        except Exception as e:
+            raise RuntimeError(f"Failed to run hostapd_cli on OpenWrt: {e}")
+        return result
+
+    def send_bss_transition_management_req(
+        self, mac: MacAddress, band: Band, btm_req: Any
+    ) -> None:
+        """Sends a BSS Transition Management request to a station.
+
+        Note:
+            This implementation is derived from Antlion's `hostapd.py`
+            (`legacy_access_point.ap_lib.hostapd._bss_tm_req`) to construct
+            the command for `hostapd_cli`.
+        """
+
+        phy = "phy0" if band == Band.BAND_2G else "phy1"
+        try:
+            res = self.ssh.run(f"ubus list hostapd.{phy}*")
+            interfaces = res.stdout.decode("utf-8").splitlines()
+            if not interfaces:
+                raise RuntimeError(f"No hostapd interface found for {phy}")
+            iface = interfaces[0].strip().replace("hostapd.", "")
+
+            bss_tm_req_cmd = f"bss_tm_req {mac}"
+            if btm_req.abridged:
+                bss_tm_req_cmd += " abridged=1"
+            if (
+                btm_req.bss_termination_included
+                and btm_req.bss_termination_duration
+            ):
+                bss_tm_req_cmd += (
+                    f" bss_term={btm_req.bss_termination_duration.duration}"
+                )
+            if btm_req.disassociation_imminent:
+                bss_tm_req_cmd += " disassoc_imminent=1"
+            if btm_req.disassociation_timer is not None:
+                bss_tm_req_cmd += (
+                    f" disassoc_timer={btm_req.disassociation_timer}"
+                )
+            if btm_req.preferred_candidate_list_included:
+                bss_tm_req_cmd += " pref=1"
+            if btm_req.session_information_url:
+                bss_tm_req_cmd += f" url={btm_req.session_information_url}"
+            if btm_req.validity_interval:
+                bss_tm_req_cmd += f" valid_int={btm_req.validity_interval}"
+            if btm_req.candidate_list is not None:
+                for neighbor in btm_req.candidate_list:
+                    bssid = neighbor.bssid
+                    bssid_info = hex(neighbor.bssid_information)
+                    op_class = neighbor.operating_class
+                    chan_num = neighbor.channel_number
+                    phy_type = int(neighbor.phy_type)
+                    bss_tm_req_cmd += f" neighbor={bssid},{bssid_info},{op_class},{chan_num},{phy_type}"
+
+            cmd = f"hostapd_cli -i {iface} {bss_tm_req_cmd}"
+            self.ssh.run(cmd)
+        except Exception as e:
+            raise RuntimeError(f"Failed to send BTM request on OpenWrt: {e}")
+
+    # TODO(https://fxbug.dev/487804746): Use async functions in this file.
+    def _verify_wifi_status(
+        self,
+        band: Band,
+        timeout_sec: int = 70,  # On DFS channels, there may be up to a 60s wait for the CAC.
+    ) -> None:
+        """Polls the AP until the hostapd BSS is actively transmitting beacons.
+
+        Args:
+            band: The band to verify the status for.
+            timeout_sec: Maximum time in seconds to wait for AP to be 'ENABLED'.
+
+        Raises:
+            RuntimeError: If the AP is not 'ENABLED' or broadcasting within the timeout.
+        """
+        match band:
+            case Band.BAND_2G:
+                interface = self.wlan_2g_interface
+            case Band.BAND_5G:
+                interface = self.wlan_5g_interface
+            case _:
+                raise ValueError(f"Unsupported band: {band}")
+        configured_ssids = self.get_configured_ssids()
+        start_time = time.time()
+        end_time = start_time + timeout_sec
+        while time.time() < end_time:
+            is_enabled, status_map = self._is_ap_enabled(band, configured_ssids)
+            if is_enabled and self._is_ap_broadcasting(
+                interface, configured_ssids
+            ):
+                for iface, status_data in status_map.items():
+                    _LOGGER.info(
+                        f"Verified Wi-Fi status for {iface}: {status_data}"
+                    )
+                return
+            time.sleep(1)
+        raise RuntimeError(
+            f"Wi-Fi band {band} failed to start transmitting beacons within {timeout_sec}s."
+        )
+
+    def start_wifi(self) -> None:
+        """Starts the access point."""
+        self.ssh.run(" && ".join(self._start_wifi_commands()))
+
+    def _start_wifi_commands(self) -> list[str]:
+        """Builds shell commands to start the access point."""
+        return ["wifi up"]
+
+    def stop_wifi(self) -> None:
+        """Stops the access point."""
+        self.ssh.run("wifi down")
+
+    def hard_reboot_and_reset_wifi_config(
+        self,
+        unreachable_timeout: int = 30,
+        ssh_timeout: int = 180,
+    ) -> None:
+        """Simulates a hard reboot on the OpenWrt AP via `reboot -f`.
+
+        Resets wireless config without reloading Wi-Fi so hostapd transmits
+        no deauth frames before reset and does not auto-start Wi-Fi on boot.
+        """
+        hostname = self.ssh_settings.hostname
+        pre_boot_id = (
+            self.ssh.run("cat /proc/sys/kernel/random/boot_id")
+            .stdout.decode("utf-8")
+            .strip()
+        )
+        _LOGGER.info(
+            "OpenWrt AP (%s) pre-reboot boot_id: %s", hostname, pre_boot_id
+        )
+
+        # Reset persisted wireless config (without reloading wifi) so Wi-Fi
+        # stays off after reboot without sending 802.11 deauth frames now.
+        self.reset_wifi_config()
+
+        _LOGGER.info(
+            "Triggering OpenWrt AP (%s) hard reset via reboot -f.", hostname
+        )
+        try:
+            self.ssh.run(
+                "sync && reboot -f",
+                timeout_sec=3.0,
+                ignore_status=True,
+                attempts=1,
+            )
+        except Exception as e:
+            _LOGGER.debug("Expected SSH drop during OpenWrt hard reset: %s", e)
+
+        _LOGGER.info("Verifying OpenWrt AP (%s) becomes unreachable.", hostname)
+        self.ssh.wait_until_unreachable(timeout_sec=unreachable_timeout)
+        _LOGGER.info("OpenWrt AP (%s) is unreachable as expected.", hostname)
+
+        _LOGGER.info(
+            "Waiting for OpenWrt AP (%s) to become available via SSH.", hostname
+        )
+        self.ssh.wait_until_reachable(timeout_sec=ssh_timeout)
+        _LOGGER.info("OpenWrt AP (%s) responded to SSH.", hostname)
+
+        post_boot_id = (
+            self.ssh.run("cat /proc/sys/kernel/random/boot_id")
+            .stdout.decode("utf-8")
+            .strip()
+        )
+        _LOGGER.info(
+            "OpenWrt AP (%s) post-reboot boot_id: %s", hostname, post_boot_id
+        )
+        if post_boot_id == pre_boot_id:
+            raise RuntimeError(
+                f"OpenWrt AP boot_id did not change after hard_reboot_and_reset_wifi_config ({post_boot_id})."
+            )
+
+    def ping(self, dest_ip: str, count: int = 3, timeout_sec: int = 1) -> None:
+        """Pings from AP to dest_ip.
+
+        Args:
+            dest_ip: IP address to ping.
+            count: Number of ping packets to send.
+            timeout_sec: Timeout in seconds.
+
+        Raises:
+            Exception: If the ping command fails (non-zero return code).
+        """
+        self.ssh.run(
+            f"ping -c {count} -W {timeout_sec} {dest_ip}",
+            ignore_status=False,
+        )
+
+    def set_txpower(self, interface: str, dbm: int) -> None:
+        """Sets the transmit power for the radio device associated with the interface.
+
+        Note: the txpower value is only persisted during the phy's lifetime. If
+        the phy is disabled and re-enabled (e.g. via `wifi reload`, which
+        happens during `configure_wifi()`), the txpower will be reset to the
+        default.
+
+        Args:
+            interface: The interface name (e.g. wlan_2g_interface, wlan_5g_interface).
+            dbm: The power level in dBm
+        """
+        if interface == self.wlan_2g_interface:
+            phy = PHY_2G
+        elif interface == self.wlan_5g_interface:
+            phy = PHY_5G
+        else:
+            raise ValueError(f"Unknown interface: {interface}")
+
+        mbm = dbm * 100
+        self.ssh.run(f"iw phy {phy} set txpower limit {mbm}")
+
+    def reset_txpower(self, interface: str) -> None:
+        """Resets the transmit power to the regulatory default maximum (full power).
+
+        Args:
+            interface: The interface name (e.g. wlan_2g_interface, wlan_5g_interface).
+        """
+        if interface == self.wlan_2g_interface:
+            phy = PHY_2G
+        elif interface == self.wlan_5g_interface:
+            phy = PHY_5G
+        else:
+            raise ValueError(f"Unknown interface: {interface}")
+
+        self.ssh.run(f"iw phy {phy} set txpower auto")
+
+    def _set_radio_enabled(self, radio: Radio, enabled: bool) -> None:
+        """Enables or disables the given radio.
+
+        Args:
+            radio: The radio (e.g. Radio.RADIO_2G, Radio.RADIO_5G).
+            enabled: True to enable, False to disable.
+        """
+        disabled_val = "0" if enabled else "1"
+        self.ssh.run(f"uci set wireless.{radio}.disabled='{disabled_val}'")
+        self.ssh.run("uci commit wireless")
+        self.ssh.run(f"wifi reload {radio}")
+
+    def enable_radio(self, radio: Radio) -> None:
+        """Enables the given radio and verifies it starts transmitting.
+
+        Args:
+            radio: The radio (e.g. Radio.RADIO_2G, Radio.RADIO_5G).
+        """
+        self._set_radio_enabled(radio, True)
+        if radio == Radio.RADIO_2G:
+            band = Band.BAND_2G
+        elif radio == Radio.RADIO_5G:
+            band = Band.BAND_5G
+        else:
+            raise ValueError(f"Unsupported radio: {radio}")
+        self._verify_wifi_status(band)
+
+    def disable_radio(self, radio: Radio) -> None:
+        """Disables the given radio.
+
+        Args:
+            radio: The radio (e.g. Radio.RADIO_2G, Radio.RADIO_5G).
+        """
+        self._set_radio_enabled(radio, False)
+
+    def reset_wifi_config(self) -> None:
+        """Resets wireless configuration to system defaults.
+
+        On the OpenWRT One version 24.10.4 r28959-29397011cc, the default config
+        generated by `wifi config` (as seen at `cat /etc/config/wireless`) is:
+
+        config wifi-device 'radio0'
+                option type 'mac80211'
+                option path 'platform/soc/18000000.wifi'
+                option band '2g'
+                option channel '1'
+                option htmode 'HE20'
+                option num_global_macaddr '7'
+                option disabled '1'
+
+        config wifi-iface 'default_radio0'
+                option device 'radio0'
+                option network 'lan'
+                option mode 'ap'
+                option ssid 'OpenWrt'
+                option encryption 'none'
+
+        config wifi-device 'radio1'
+                option type 'mac80211'
+                option path 'platform/soc/18000000.wifi+1'
+                option band '5g'
+                option channel '36'
+                option htmode 'HE80'
+                option num_global_macaddr '7'
+                option disabled '1'
+
+        config wifi-iface 'default_radio1'
+                option device 'radio1'
+                option network 'lan'
+                option mode 'ap'
+                option ssid 'OpenWrt'
+                option encryption 'none'
+        """
+        self.ssh.run(" && ".join(_build_reset_wifi_config_commands()))
+
+    # TODO(https://fxbug.dev/592281162): Remove once the custom OpenWrt One
+    # image with packet_steering disabled is rolled out to infra testbeds.
+    def disable_packet_steering(self) -> None:
+        """Disables OpenWrt packet_steering and unpins mt76/napi kernel threads.
+
+        On dual-core MT7981 DBDC devices (such as OpenWrt One running mt7915e),
+        both 2.4 GHz (phy0) and 5 GHz (phy1) share a single WMAC whose kernel
+        threads (`mt76-tx phy0` at SCHED_FIFO and `napi/phy0-*` at SCHED_OTHER)
+        are all named after phy0. With OpenWrt's default packet_steering enabled,
+        bringing up 2.4 GHz (`phy0-ap0`) first triggers
+        `/usr/libexec/network/packet-steering.uc` to hard-pin all shared Wi-Fi
+        threads onto CPU 1, serializing TX submission against TX-completion and
+        RX-ACK NAPI and capping 5 GHz 80 MHz TCP RX at ~660 Mbps instead of
+        ~800+ Mbps.
+
+        Because `packet-steering.uc 0` only resets affinity for currently active
+        phy0 netdevs, this also explicitly restores `mt76*` and `napi/phy*`
+        thread affinities to all online CPUs so previously pinned APs recover
+        without a reboot.
+        """
+        self.ssh.run(
+            "uci set network.@globals[0].packet_steering='0' && "
+            "uci commit network && "
+            "/etc/init.d/packet_steering reload"
+        )
+        self.ssh.run(
+            "set -e; "
+            "cpus=$(cat /sys/devices/system/cpu/online); "
+            "for f in /proc/[0-9]*/comm; do "
+            "p=${f#/proc/}; p=${p%/comm}; "
+            'c=$(cat "$f" 2>/dev/null) || continue; '
+            'case "$c" in mt76*|napi/phy*) '
+            'taskset -pc "$cpus" "$p" >/dev/null || [ ! -d "/proc/$p" ];; '
+            "esac; "
+            "done"
+        )
+
+    def get_addr(
+        self,
+        interface: InterfaceName,
+        addr_type: AddrType,
+        timeout_sec: int = 30,
+    ) -> str:
+        """Get the requested type of IP address for an interface.
+
+        Args:
+            interface: The interface name on the device.
+            addr_type: Type of address to get.
+            timeout_sec: Seconds to wait to acquire an address.
+
+        Returns:
+            A string containing the requested address.
+
+        Raises:
+            TimeoutError: No address is available after timeout_sec.
+            ValueError: Several addresses are available or unknown addr_type.
+        """
+        return ip_utils.get_addr(self.ssh, interface, addr_type, timeout_sec)
+
+    def get_interface_ip_addresses(
+        self, interface: str
+    ) -> dict[AddrType, list[str]]:
+        """Gets all of the IP addresses associated with a particular interface name.
+
+        Args:
+            interface: The interface name on the device.
+
+        Returns:
+            A dictionary of the various IP addresses:
+                ipv4_private: Any 192.168, 172.16, 10, or 169.254 addresses
+                ipv4_public: Any IPv4 public addresses
+                ipv6_link_local: Any fe80:: addresses
+                ipv6_private_local: Any fd00:: addresses
+                ipv6_public: Any publicly routable addresses
+        """
+        return ip_utils.get_interface_ip_addresses(self.ssh, interface)
+
+    def log_to_syslog(self, message: str) -> None:
+        """Log a message to syslog on the access point.
+
+        Args:
+            message: The message to log.
+        """
+        self.ssh.run(f'logger "{message}"')
+
+    def download_logs(self, path: str, start_marker: str | None = None) -> None:
+        """Download all available logs from the OpenWRT AP.
+
+        Args:
+            path: Path to write the logs to.
+            start_marker: If provided, only logs after this marker will be saved.
+        """
+        timestamp = logger.normalize_log_line_timestamp(
+            logger.epoch_to_log_line_timestamp(utils.get_current_epoch_time())
+        )
+
+        logread_out = syslog.read_syslog(self.ssh)
+        hostname = self.ssh_settings.hostname.replace(".", "_")
+        logread_path = os.path.join(
+            path, f"openwrt_{hostname}_logread_{timestamp}.log"
+        )
+
+        if start_marker:
+            logs = logread_out.splitlines()
+            try:
+                marker_index = next(
+                    i for i, line in enumerate(logs) if start_marker in line
+                )
+                filtered_logs = "\n".join(logs[marker_index:])
+            except StopIteration:
+                _LOGGER.warning(
+                    "Test start marker '%s' not found in logread output.",
+                    start_marker,
+                )
+                filtered_logs = logread_out
+        else:
+            filtered_logs = logread_out
+
+        with open(logread_path, "w") as f:
+            f.write(filtered_logs)
+        _LOGGER.debug("Wrote OpenWRT logread to %s", logread_path)
+
+    def channel_switch(
+        self,
+        interface: str,
+        channel_num: int,
+        csa_beacon_count: int = 10,
+    ) -> None:
+        """Switch to a different channel on the given AP interface.
+
+        Args:
+            interface: The interface name (e.g. "phy0-ap0")
+            channel_num: Channel number to switch to
+            csa_beacon_count: Number of CSA beacons to send
+        """
+
+        try:
+            channel_freq = hostapd_constants.FREQUENCY_MAP[channel_num]
+        except KeyError:
+            raise ValueError(f"Invalid channel number {channel_num}")
+
+        cmd = f"hostapd_cli -i {interface} chan_switch {csa_beacon_count} {channel_freq}"
+        self.ssh.run(cmd)
+
+    def get_current_channel(self, interface: str) -> int:
+        """Find the current channel on the given AP interface.
+
+        Args:
+            interface: The interface name (e.g. "phy0-ap0")
+
+        Returns:
+            The current channel number as an integer.
+        """
+        cmd = f"hostapd_cli -i {interface} status"
+        res = self.ssh.run(cmd)
+        output = res.stdout.decode("utf-8")
+        match = re.search(r"^channel=(\d+)$", output, re.MULTILINE)
+        if not match:
+            raise RuntimeError(
+                f"Current channel could not be determined for interface {interface}"
+            )
+        return int(match.group(1))
+
+
+def _get_wep_key(password: str) -> str:
+    """Formats a WEP password for hostapd.
+
+    Args:
+        password: The raw WEP password string.
+
+    Returns:
+        The WEP key formatted for hostapd (quoted for ASCII, unquoted for Hex).
+
+    Raises:
+        ValueError: If the password does not match any valid WEP key lengths.
+    """
+    if len(password) in _WEP_HEX_LENGTH:
+        if all(c in string.hexdigits for c in password):
+            return password
+    if len(password) in _WEP_STR_LENGTH:
+        return f'"{password}"'
+    raise ValueError(
+        f"WEP key must be a hex string of {_WEP_HEX_LENGTH} characters "
+        f"or an ASCII string of {_WEP_STR_LENGTH} characters."
+    )
+
+
+def _build_wep_commands(section_name: str, bss: BssSettings) -> list[str]:
+    """Builds UCI commands to configure WEP parameters directly in hostapd to bypass fragile UCI translation.
+
+    Args:
+        section_name: The UCI wireless interface section name.
+        bss: The BSS configuration containing the WEP security and password.
+
+    Returns:
+        A list of UCI commands configuring WEP hostapd options, or an empty list
+        if no password is set.
+
+    Raises:
+        TypeError: If `bss.security` is not `SecurityWep`.
+    """
+    if not bss.password:
+        return []
+    if not isinstance(bss.security, SecurityWep):
+        raise TypeError(
+            f"Expected SecurityWep security configuration, got {type(bss.security)}"
+        )
+
+    auth_algs = 2 if bss.security.auth_mode == "shared" else 1
+    wep_key = _get_wep_key(bss.password)
+
+    # Standard OpenWrt UCI WEP settings (e.g. key1, key) are deprecated or
+    # ignored in modern OpenWrt releases.
+    # Direct hostapd injection via hostapd_bss_options is used instead to
+    # ensure robust, version-independent configuration.
+    return [
+        f"uci add_list wireless.{section_name}.hostapd_bss_options='wep_default_key=0'",
+        f"uci add_list wireless.{section_name}.hostapd_bss_options='wep_key0={wep_key}'",
+        f"uci add_list wireless.{section_name}.hostapd_bss_options='auth_algs={auth_algs}'",
+    ]
+
+
+def _build_owe_transition_commands(
+    open_iface_section: str, bss: BssSettings, radio: Radio
+) -> list[str]:
+    """Builds UCI commands to configure an OWE Transition BSS and link it to the Open BSS.
+
+    Args:
+        open_iface_section: The UCI wireless interface section name for the Open BSS.
+        bss: The BSS configuration, which includes OWE Transition settings.
+        radio: The radio device name.
+
+    Returns:
+        A list of UCI commands configuring the OWE Transition link, OWE BSS,
+        and any custom UCI options on the OWE BSS section.
+
+    Raises:
+        TypeError: If `bss.security` is not `SecurityOweTransition`.
+    """
+    if not isinstance(bss.security, SecurityOweTransition):
+        raise TypeError(
+            "Expected SecurityOweTransition security configuration, "
+            f"got {type(bss.security)}"
+        )
+    security = bss.security
+    open_bssid = security.open_bssid
+    owe_bssid = security.owe_bssid
+
+    owe_ssid = f"{bss.ssid}-owe"
+    owe_iface_section = f"{open_iface_section}_owe"
+
+    commands = [
+        # Update the Open BSS (under `open_iface_section`) to point to the OWE BSS.
+        f"uci set wireless.{open_iface_section}.owe_transition_ssid='{owe_ssid}'",
+        f"uci set wireless.{open_iface_section}.owe_transition_bssid='{owe_bssid}'",
+        f"uci set wireless.{open_iface_section}.macaddr='{open_bssid}'",
+        # Configure the OWE BSS
+        f"uci set wireless.{owe_iface_section}='wifi-iface'",
+        f"uci set wireless.{owe_iface_section}.device='{radio}'",
+        f"uci set wireless.{owe_iface_section}.network='lan'",
+        f"uci set wireless.{owe_iface_section}.mode='ap'",
+        f"uci set wireless.{owe_iface_section}.ssid='{owe_ssid}'",
+        f"uci set wireless.{owe_iface_section}.encryption='owe'",
+        # The OWE BSS must also point back to the open BSS
+        f"uci set wireless.{owe_iface_section}.owe_transition_ssid='{bss.ssid}'",
+        f"uci set wireless.{owe_iface_section}.owe_transition_bssid='{open_bssid}'",
+        f"uci set wireless.{owe_iface_section}.macaddr='{owe_bssid}'",
+        f"uci set wireless.{owe_iface_section}.hidden='1'",
+    ]
+    commands.extend(
+        build_custom_uci_commands(
+            "wireless", owe_iface_section, bss.custom_uci_options
+        )
+    )
+    return commands
+
+
+def _build_bss_commands(bss: BssSettings, radio: Radio) -> list[str]:
+    """Builds UCI commands to configure a BSS on the Access Point.
+
+    Args:
+        bss: The BSS configuration containing SSID, password, band, etc.
+        radio: The radio device name.
+
+    Returns:
+        A list of UCI commands configuring the BSS section(s).
+    """
+    section_name = f"{bss.name}_{radio}"
+    encryption = bss.security.uci_encryption
+    commands = [
+        f"uci set wireless.{section_name}='wifi-iface'",
+        f"uci set wireless.{section_name}.device='{radio}'",
+        f"uci set wireless.{section_name}.network='lan'",
+        f"uci set wireless.{section_name}.mode='ap'",
+        f"uci set wireless.{section_name}.ssid='{bss.ssid}'",
+        f"uci set wireless.{section_name}.encryption='{encryption}'",
+        f"uci set wireless.{section_name}.ieee80211w='{bss.security.pmf_support.value}'",
+    ]
+
+    if bss.password and not isinstance(bss.security, SecurityOpen):
+        if isinstance(bss.security, SecurityWep):
+            commands.extend(_build_wep_commands(section_name, bss))
+        else:
+            commands.append(
+                f"uci set wireless.{section_name}.key='{bss.password}'"
+            )
+
+    hidden = "1" if bss.hidden else "0"
+    commands.append(f"uci set wireless.{section_name}.hidden='{hidden}'")
+
+    # OWE transition has two sections; _build_owe_transition_commands also
+    # applies custom_uci_options to the OWE section.
+    if isinstance(bss.security, SecurityOweTransition):
+        commands.extend(
+            _build_owe_transition_commands(section_name, bss, radio)
+        )
+
+    commands.extend(
+        build_custom_uci_commands(
+            "wireless", section_name, bss.custom_uci_options
+        )
+    )
+    return commands
+
+
+def _build_capability_commands(
+    radio: str,
+    n_sel: CapabilitySelection,
+    ac_sel: CapabilitySelection,
+) -> list[str]:
+    """Builds UCI commands to apply the Wi-Fi capabilities to the specified radio.
+
+    For a list of available OpenWrt UCI capabilities, refer to:
+    https://openwrt.org/docs/guide-user/network/wifi/basic#ht_high_throughput_capabilities
+
+    Args:
+        radio: The UCI wireless radio section name (e.g. "radio0").
+        n_sel: The 802.11n (HT) capability selection.
+        ac_sel: The 802.11ac (VHT) capability selection.
+
+    Returns:
+        A list of UCI commands setting HT/VHT capability options on the radio.
+    """
+    uci_options: dict[str, int] = {}
+    provided_caps: list[str] = []
+
+    for sel, disabled_options in (
+        (n_sel, capabilities.UCI_N_DISABLED_OPTIONS),
+        (ac_sel, capabilities.UCI_AC_DISABLED_OPTIONS),
+    ):
+        if sel.mode in ("DISABLED", "CUSTOM"):
+            uci_options.update(disabled_options)
+            provided_caps.extend(c for c in sel.capabilities if c)
+
+    if not uci_options:
+        return []
+
+    for cap in provided_caps:
+        cap_info = capabilities.to_openwrt_capability(cap)
+        uci_options[cap_info.uci_option] = cap_info.value
+
+    return [
+        f"uci set wireless.{radio}.{k}='{v}'" for k, v in uci_options.items()
+    ]
+
+
+def _build_reset_wifi_config_commands() -> list[str]:
+    """Builds shell commands to regenerate default wireless config on OpenWrt."""
+    # Regenerate default wifi config as documented at
+    # https://openwrt.org/docs/guide-user/network/wifi/basic#regenerate_configuration
+    return [
+        "rm -f /etc/config/wireless",
+        "wifi config",
+        # Delete all default BSSs generated by `wifi config` to ensure a clean slate.
+        "while uci -q delete wireless.@wifi-iface[0]; do :; done",
+        "uci commit wireless",
+    ]

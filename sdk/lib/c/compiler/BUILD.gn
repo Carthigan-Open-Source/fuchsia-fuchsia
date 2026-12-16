@@ -1,0 +1,40 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("../libc.gni")
+
+llvm_libc_source_set("compiler") {
+  basic_abi = true
+
+  functions = [ "__stack_chk_fail" ]
+  os_functions = functions
+  global_symbols = functions
+
+  local_deps = [ "//zircon/system/ulib/zircon-internal" ]
+
+  no_test_functions = functions
+  test_sources = [ "stack_chk_guard_test.cpp" ]
+}
+
+# Shared production libc builds (libc.so and new-libc) define hidden-visibility
+# replaceable operator new/delete overloads that forward to the interposable C
+# allocator entry points. Static libc.a (:static) omits this target so static
+# PIE C++ binaries link their own replaceable overloads or -lc++, and the
+# .testonly subtarget is unused so sanitizer unit tests retain the sanitizer
+# runtime's C++ operator new/delete vs. malloc/free pairing checks.
+#
+# TODO(https://fxbug.dev/590565093): Add non-sanitizer .testonly tests
+# verifying the production interposable-malloc contract, align
+# include-preempt/src/__support/CPP/new.h with upstream llvm-libc, and revisit
+# sanitizer-variant production policy once libc is decoupled from legacy
+# ld.so.1 bootstrapping.
+libc_source_set("shared-only") {
+  visibility = [ "..:*" ]
+  sources = [
+    "forbid-throwing-new.S",
+    "new-delete.cc",
+    "new-delete.h",
+  ]
+  deps = [ "//zircon/kernel/lib/arch:headers" ]
+}

@@ -1,0 +1,153 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("//build/bazel/rules/host_tests:host_shac_test.bzl", "host_shac_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_shac_test(
+    name = "bazel2gn_test",
+    src = "bazel2gn_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "bazel_migration_fidl_test",
+    src = "bazel_migration_fidl_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "bazel_migration_test",
+    src = "bazel_migration_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "bazel_migration_test_parity_test",
+    src = "bazel_migration_test_parity_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "bazel_test",
+    src = "bazel_test.star",
+    data = [
+        # Executed for real, rather than mocked.
+        "//:prebuilt_python_files",
+        "//scripts/shac:starlark_files",
+        "//scripts/shac/bazel_lint:files",
+    ],
+)
+
+host_shac_test(
+    name = "bug_urls_test",
+    src = "bug_urls_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "cml_test",
+    src = "cml_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "commit_msg_test",
+    src = "commit_msg_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "confusing_characters_test",
+    src = "confusing_characters_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "cpp_test",
+    src = "cpp_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "dml_test",
+    src = "dml_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "docs_test",
+    src = "docs_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "fidl_test",
+    src = "fidl_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "fx_host_tools_test",
+    src = "fx_host_tools_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "gn_test",
+    src = "gn_test.star",
+    data = [
+        # Executed for real, rather than mocked.
+        "//:prebuilt/third_party/gn/%s/gn" % build_config.host_tag,
+        "//scripts/shac:starlark_files",
+    ],
+)
+
+host_shac_test(
+    name = "keep_sorted_test",
+    src = "keep_sorted_test.star",
+    data = [
+        # Executed for real, rather than mocked.
+        "//:prebuilt/third_party/keep-sorted/%s/keep-sorted" % build_config.host_tag,
+        "//scripts/shac:starlark_files",
+    ],
+)
+
+host_shac_test(
+    name = "mirror_blocklists_test",
+    src = "mirror_blocklists_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "prebuilts_test",
+    src = "prebuilts_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "python_test",
+    src = "python_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "skills_test",
+    src = "skills_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "starlark_test",
+    src = "starlark_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
+    name = "underscore_vs_dash_test",
+    src = "underscore_vs_dash_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)

@@ -1,0 +1,214 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load(
+    ":fx_bash_test.bzl",
+    "default_runfiles_manifest",
+    "fx_bash_test",
+    "fx_bash_test_runtime",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["helpdoc"],
+    visibility = ["//tools/devshell/fx_cli:__pkg__"],
+)
+
+# Bash devshell tests rely on GNU/Linux bash 4+ features and run only on Linux hosts.
+_LINUX_HOST_CONSTRAINTS = [
+    "@platforms//os:linux",
+    "//build/bazel/platforms:linux_flavor_host",
+]
+
+# Test scripts executed by fx_script_tests.
+_TEST_SCRIPTS = [
+    "tests/fx-internal/bash_test_framework_test",
+    "tests/fx-internal/disktools_test",
+    "tests/fx-internal/ffx_target_list_usage_test",
+    "tests/fx-internal/fvm_test",
+    "tests/fx-internal/fx_completions_test",
+    "tests/fx-internal/fx_helpers_test",
+    "tests/fx-internal/fx_registered_host_tool_test",
+    "tests/fx-internal/fx_test",
+    "tests/fx-internal/fx_update_path_test",
+    "tests/fx-internal/hermetic_env_test",
+    "tests/fx-internal/metrics_test",
+    "tests/fx-internal/mock_test",
+    "tests/fx-internal/optional-features_test",
+    "tests/fx-internal/reentry_test",
+    "tests/fx-internal/regenerator_test",
+    "tests/fx-internal/vars_test",
+    "tests/fx-internal/verify_default_keys_test",
+    "tests/subcommands/fx_add_test_test",
+    "tests/subcommands/fx_build_forkserver_test",
+    "tests/subcommands/fx_build_test",
+    "tests/subcommands/fx_clean_test",
+    "tests/subcommands/fx_config_load_test",
+    "tests/subcommands/fx_cp_test",
+    "tests/subcommands/fx_flash_fuchsia_test",
+    "tests/subcommands/fx_format_code_test",
+    "tests/subcommands/fx_get_device_test",
+    "tests/subcommands/fx_get_flash_source_test",
+    "tests/subcommands/fx_helpdoc_test",
+    "tests/subcommands/fx_host_tool_test",
+    "tests/subcommands/fx_klog_test",
+    "tests/subcommands/fx_lint_test",
+    "tests/subcommands/fx_list_build_artifacts_test",
+    "tests/subcommands/fx_log_test",
+    "tests/subcommands/fx_mkzedboot_test",
+    "tests/subcommands/fx_ota_test",
+    "tests/subcommands/fx_reboot_test",
+    "tests/subcommands/fx_remote_test",
+    "tests/subcommands/fx_serve_test",
+    "tests/subcommands/fx_set_device_test",
+    "tests/subcommands/fx_set_test",
+    "tests/subcommands/fx_setup_go_test",
+    "tests/subcommands/fx_ssh_test",
+    "tests/subcommands/fx_sync_test",
+    "tests/subcommands/fx_test_test",
+    "tests/subcommands/fx_unset_device_test",
+    "tests/subcommands/fx_use_test",
+]
+
+_DEVSHELL_FILES = [
+    "build",
+    "build-forkserver",
+    "clean",
+    "cp",
+    "flash",
+    "flash-remote",
+    "format-code",
+    "format_code.py",
+    "fx_host_tools.json",
+    "get-device",
+    "get-device-addr",
+    "get-flash-source",
+    "go",
+    "helpdoc",
+    "host-tool",
+    "klog",
+    "lint",
+    "lint.py",
+    "list-build-artifacts",
+    "log",
+    "metrics",
+    "mkzedboot",
+    "ota",
+    "rbe",
+    "reboot",
+    "serve",
+    "serve-remote",
+    "set",
+    "set-device",
+    "shell",
+    "sync",
+    "test",
+    "tests/subcommands/data/fx_format_code_test/cml.cml",
+    "tests/subcommands/data/fx_format_code_test/cplusplus.cc",
+    "tests/subcommands/data/fx_format_code_test/fidl.test.fidl",
+    "tests/subcommands/data/fx_format_code_test/gidl.gidl",
+    "tests/subcommands/data/fx_format_code_test/gn.gn",
+    "tests/subcommands/data/fx_format_code_test/gn.gni",
+    "tests/subcommands/data/fx_format_code_test/json5.json5",
+    "tests/subcommands/data/fx_format_code_test/python3.py",
+    "tests/subcommands/data/fx_format_code_test/rust.rs",
+    "unset-device",
+    "use",
+    "vendor",
+]
+
+# Runtime dependencies required by the Python fx_cli front door (paired with
+# btf::add_fx_cli_deps in tests/lib/fuchsia-mock.sh and checked by
+# :fx_cli_deps_parity_test).
+_FX_CLI_RUNTIME_DEPS = [
+    "//build/scripts:lock_utils",
+    "//tools/devshell/fx_cli:runtime_files",
+]
+
+# Shared runtime bundle for fx Bash integration tests in //tools/devshell and
+# //vendor/..., insulating downstream callers from individual file additions or
+# removals in fuchsia.git.
+fx_bash_test_runtime(
+    name = "fx_bash_test_runtime",
+    testonly = True,
+    data = _FX_CLI_RUNTIME_DEPS + [
+        "jq.fx",
+        "tests/lib/bash_test_framework.sh",
+        "tests/lib/fuchsia-mock.sh",
+        "tests/lib/mock.sh",
+        "tests/lib/script_runner.sh",
+        "//scripts:devshell_test_files",
+        "//tools/devshell/lib:devshell_test_files",
+    ],
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    visibility = [
+        "//tools/devshell:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
+)
+
+default_runfiles_manifest(
+    name = "fx_cli_expected_runfiles",
+    testonly = True,
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    deps = _FX_CLI_RUNTIME_DEPS,
+)
+
+default_runfiles_manifest(
+    name = "fx_bash_test_runtime_runfiles",
+    testonly = True,
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    deps = [":fx_bash_test_runtime"],
+)
+
+fx_bash_test(
+    name = "fx_script_tests",
+    # Runs all 46 devshell bash test scripts.
+    timeout = "long",
+    srcs = _TEST_SCRIPTS,
+    data = _DEVSHELL_FILES + [
+        "//build/auth:auth_env",
+        "//build/bazel/config:bazel_top_dir_file",
+        "//build/force_clean:force_clean_if_needed",
+        "//build/rbe/profiles:default_profile",
+        "//build/resultstore/profiles:default_profile",
+        "//build/scripts:main_build",
+        "//scripts/zsh-completion:_fx",
+        "//scripts/zsh-completion:_fx_vendor",
+        "//tools/devshell/contrib:devshell_test_files",
+    ],
+)
+
+host_py_test(
+    name = "fx_cli_deps_parity_test",
+    testonly = True,
+    srcs = ["tests/fx-internal/fx_cli_deps_parity_test.py"],
+    data = [
+        ":fx_bash_test_runtime_runfiles",
+        ":fx_cli_expected_runfiles",
+    ],
+    main = "tests/fx-internal/fx_cli_deps_parity_test.py",
+    target_compatible_with = _LINUX_HOST_CONSTRAINTS,
+    test_data = [
+        ":fx_bash_test_runtime",
+    ],
+)
+
+host_py_test(
+    name = "fx_completions_py_test",
+    srcs = ["tests/fx-internal/fx_completions_py_test.py"],
+    data = [
+        "fx_host_tools.json",
+        "//build/prebuilt/third_party/jq",
+        "//scripts:devshell_test_files",
+        "//scripts/zsh-completion:_fx",
+        "//scripts/zsh-completion:_fx_vendor",
+        "//tools/devshell/fx_cli:runtime_files",
+    ],
+    main = "tests/fx-internal/fx_completions_py_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

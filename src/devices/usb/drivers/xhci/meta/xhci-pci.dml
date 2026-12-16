@@ -1,0 +1,32 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "xhci-pci",
+    include: [
+        "//src/devices/usb/drivers/xhci/meta/xhci-common.shard.cml",
+        "driver/dml/pci.constants.dml",
+    ],
+    program: {
+        binary: "driver/xhci.so",
+    },
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    class: "pci.CLASS.SERIAL_BUS_CONTROLLER",
+                    subclass: "pci.SERIAL_SUBCLASS.USB",
+                    interface: "pci.SERIAL_USB_INTERFACE.XHCI",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+}

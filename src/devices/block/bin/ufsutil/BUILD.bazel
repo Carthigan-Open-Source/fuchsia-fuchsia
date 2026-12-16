@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "ufsutil",
+    srcs = [
+        "common.h",
+        "error-history.cc",
+        "error-history.h",
+        "main.cc",
+        "query.cc",
+        "query.h",
+        "rpmb.cc",
+        "rpmb.h",
+        "rpmb-frame.h",
+        "ufsutil.cc",
+        "ufsutil.h",
+        "uic.cc",
+        "uic.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
+        "//src/lib/files",
+        "//src/zircon/lib/zircon",
+        "//third_party/boringssl:crypto",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "ufsutil-test-bin",
+    srcs = [
+        "common.h",
+        "error-history.cc",
+        "error-history.h",
+        "query.cc",
+        "query.h",
+        "rpmb.cc",
+        "rpmb.h",
+        "rpmb-frame.h",
+        "rpmb-test.cc",
+        "ufsutil.cc",
+        "ufsutil.h",
+        "ufsutil-test.cc",
+        "uic.cc",
+        "uic.h",
+    ],
+    # Error history and RPMB read tests write their output files under /tmp.
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    gn_output_name = "ufsutil-test",
+    # Packaged into :ufsutil-test below; do not run bare.
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
+        "//src/lib/files",
+        "//src/zircon/lib/zircon",
+        "//third_party/boringssl:crypto",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zxtest",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+fx_unittest_package(
+    name = "ufsutil-test",
+    unit_tests = [":ufsutil-test-bin"],
+)

@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Run mypy in GN for downstream consumers until Pyrefly errors are fixed (https://fxbug.dev/570694755).
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "openwrt_access_point",
+    testonly = True,
+    srcs = [
+        "__init__.py",
+        "lib/__init__.py",
+        "lib/access_point_config.py",
+        "lib/access_point_config_mapper.py",
+        "lib/capabilities.py",
+        "lib/dhcp_config.py",
+        "lib/dhcp_controller.py",
+        "lib/extended_capabilities.py",
+        "lib/hostapd_options.py",
+        "lib/network_config.py",
+        "lib/network_controller.py",
+        "lib/profiles/actiontec.py",
+        "lib/profiles/asus.py",
+        "lib/profiles/belkin.py",
+        "lib/profiles/linksys.py",
+        "lib/profiles/netgear.py",
+        "lib/profiles/securifi.py",
+        "lib/profiles/tplink.py",
+        "lib/syslog.py",
+        "lib/uci_bss_options.py",
+        "lib/uci_commands.py",
+        "lib/uci_dhcp_options.py",
+        "lib/uci_options.py",
+        "lib/uci_radio_options.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/libs",
+        "//src/testing/end_to_end/mobly_controller/iperf",
+        "//src/testing/end_to_end/mobly_controller/legacy_access_point",
+    ],
+)

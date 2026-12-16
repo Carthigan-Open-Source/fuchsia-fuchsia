@@ -1,0 +1,21 @@
+# Copyright 2018 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_host_tool.gni")
+import("//build/sdk/sdk_host_tool.gni")
+
+if (is_host) {
+  bazel_host_tool("cmc") {
+    bazel_target = ":cmc"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/cmc"
+  }
+
+  # TODO(https://fxbug.dev/438572714): Remove once the IDK uses the Bazel atom.
+  sdk_host_tool("cmc_sdk") {
+    category = "partner"
+    output_name = "cmc"
+    sdk_area = "Component Framework"
+    deps = [ ":cmc" ]
+  }
+}

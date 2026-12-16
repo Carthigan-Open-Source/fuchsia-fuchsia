@@ -1,0 +1,64 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    actions: [
+        // Import the default behaviour (gVisor tests running on tmpfs)
+        {
+            include: "default.json5",
+        },
+        {
+            type: "expect_pass",
+            matchers: [
+                // partial usercopy
+                "WriteTest.PartialWriteSIGSEGV",
+
+                // TODO(https://fxbug.dev/594424337): READV partial read then fault passes on Fxfs.
+                "IOUringTest.READVPartialReadThenFault",
+            ],
+        },
+
+        // Define tests that failed when running on Fxfs
+        {
+            type: "expect_failure",
+            matchers: [
+                // mmap_test
+                // These test cases fail with pager-backed filesystems currently.
+                // TODO(https://fxbug.dev/42083295): Re-enable once these pass on fxfs.
+                "MMapFileTest.ReadSharedTruncateSIGBUS",
+                "MMapFileTest.WriteSharedTruncateSIGBUS",
+
+                // TODO(https://fxbug.dev/347826447): Re-enable once FAULT_BEYOND_CONTENT_SIZE implemented.
+                "MMapFileTest.InternalSigBus",
+                "MMapFileTest.InternalSigBusZeroing",
+                "MMapFileTest.MapOffsetBeyondEnd",
+                "*/MMapFileParamTest.SigBusDeath/*",
+                "WriteTest.PartialWriteSIGBUS",
+                "*/*SocketPairTest.SendFromMmapBeyondEof/*",
+
+                // fallocate_test
+                // TODO(https://fxbug.dev/568843982): Support FALLOC_FL_KEEP_SIZE and update timestamps in FxFile::allocate.
+                "AllocateTest.FallocateKeepSize",
+                "AllocateTest.FallocateTimestamps",
+
+                // rename_test
+                // TODO(https://fxbug.dev/568844233): Support renameat2 RENAME_EXCHANGE on RemoteFs.
+                "Renameat2Test.ExchangeConcurrentWithGetcwd",
+                "Renameat2Test.ExchangeDirectories",
+                "Renameat2Test.ExchangeFileAndDirectory",
+                "Renameat2Test.ExchangeFiles",
+                "Renameat2Test.ExchangeFilesSameParent",
+
+                // partial_bad_buffer_test
+                "PartialBadBufferTest.PwriteBig",
+                "PartialBadBufferTest.PwriteSmall",
+                "PartialBadBufferTest.PwritevBig",
+                "PartialBadBufferTest.PwritevSmall",
+                "PartialBadBufferTest.WriteBig",
+                "PartialBadBufferTest.WriteSmall",
+                "PartialBadBufferTest.WritevBig",
+                "PartialBadBufferTest.WritevSmall",
+            ],
+        },
+    ],
+}

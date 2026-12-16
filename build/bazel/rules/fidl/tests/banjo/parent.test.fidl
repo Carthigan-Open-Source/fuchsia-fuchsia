@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library test.banjo.parent;
+
+const MAX_ITEMS uint32 = 4;
+
+type Mode = strict enum : uint8 {
+    FAST = 1;
+    SAFE = 2;
+};
+
+type Item = struct {
+    id uint32;
+    mode Mode;
+};

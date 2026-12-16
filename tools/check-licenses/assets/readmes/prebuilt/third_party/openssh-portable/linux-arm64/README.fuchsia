@@ -1,0 +1,5 @@
+Name: openssh-portable linux-arm64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/openssh-portable/linux-arm64
+Version: 9.1
+Revision: version:2@9.1
+Security Critical: no

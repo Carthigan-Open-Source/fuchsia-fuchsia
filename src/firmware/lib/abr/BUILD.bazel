@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/331991540): Determine an appropriate solution for building firmware SDK.
+# Bazel does not build the Firmware SDK, so `sdk_publishable = "firmware_sdk"`
+# is preserved in GN via raw_attribute.
+# @bazel2gn:raw_attribute:sdk_publishable = "firmware_sdk"
+fx_cc_source_library_zx(
+    name = "abr",
+    srcs = [
+        "flow.c",
+        "util.c",
+    ],
+    hdrs = [
+        "include/lib/abr/abr.h",
+        "include/lib/abr/data.h",
+        "include/lib/abr/ops.h",
+        "include/lib/abr/sysdeps.h",
+        "include/lib/abr/util.h",
+    ],
+    # `zx_library()` in GN always adds `"include"` to `include_dirs`, and its
+    # `zircon_toolchain != false` branch rejects `includes` as unused.
+    # TODO(https://fxbug.dev/456186319): Remove once `zx_library.gni` handles
+    # `includes` in `zircon_toolchain != false`.
+    # @bazel2gn:skip
+    includes = ["include"],
+    visibility = [
+        "//sdk/firmware:__pkg__",
+        "//src/firmware/lib/zircon_boot:__pkg__",
+        "//src/firmware/paver:__subpackages__",
+    ],
+)
+
+# In-tree library.
+# This is necessary because in-tree targets use //zircon/system/public
+# as the sysroot dependency, which is not available to sdk_publishable
+# targets.
+# TODO(https://fxbug.dev/570694755): The kernel build is not yet supported in
+# Bazel, so the kernel-only dependency is emitted in GN via raw_attribute.
+# @bazel2gn:raw_attribute:if (is_kernel) { public_deps = [ "//zircon/kernel/lib/libc" ] }
+fx_cc_source_library_zx(
+    name = "in_tree",
+    srcs = [
+        "flow.c",
+        "util.c",
+    ],
+    hdrs = [
+        "include/lib/abr/abr.h",
+        "include/lib/abr/data.h",
+        "include/lib/abr/ops.h",
+        "include/lib/abr/sysdeps.h",
+        "include/lib/abr/util.h",
+    ],
+    implementation_deps = ["//zircon/system/public"],
+    # `zx_library()` in GN always adds `"include"` to `include_dirs`, and its
+    # `zircon_toolchain != false` branch rejects `includes` as unused.
+    # TODO(https://fxbug.dev/456186319): Remove once `zx_library.gni` handles
+    # `includes` in `zircon_toolchain != false`.
+    # @bazel2gn:skip
+    includes = ["include"],
+    visibility = [
+        "//src/firmware/gigaboot/cpp/tests:__pkg__",
+        "//src/firmware/lib/abr/test:__pkg__",
+        "//src/firmware/lib/zircon_boot:__subpackages__",
+    ],
+)

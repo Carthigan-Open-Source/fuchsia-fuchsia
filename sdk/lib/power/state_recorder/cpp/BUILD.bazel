@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library(
+    name = "cpp",
+    hdrs = [
+        "common.h",
+        "common_internal.h",
+        "concepts.h",
+        "enum_state_recorder.h",
+        "enum_state_recorder_internal.h",
+        "inspect_buffer.h",
+        "inspect_buffer_internal.h",
+        "numeric_state_recorder.h",
+        "numeric_state_recorder_internal.h",
+    ],
+    api_area = "Power",
+    category = "partner",
+    idk_name = "power_state_recorder_cpp",
+    include_base = "//sdk",
+    stable = False,
+    # Uses Zircon syscalls and clock types and depends on Fuchsia-only inspect
+    # and trace libraries.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/inspect/component/cpp",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+)

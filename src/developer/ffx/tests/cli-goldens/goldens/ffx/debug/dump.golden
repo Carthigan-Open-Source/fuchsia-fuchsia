@@ -1,0 +1,42 @@
+{
+  "name": "dump",
+  "description": "save a Zircon core dump of a live process or job",
+  "examples": [
+    "To dump a process or job by koid:\n\n    $ ffx debug dump 12345\n\nTo dump every process of a component (a job archive):\n\n    $ ffx debug dump /core/ffx-laboratory:my_app -o my_app.a.zst"
+  ],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    },
+    {
+      "kind": {
+        "Option": {
+          "arg_name": "output"
+        }
+      },
+      "optionality": "optional",
+      "long": "--output",
+      "short": "o",
+      "description": "output file. Defaults to core.<koid>.zst or core.<component>.zst in the current directory.",
+      "hidden": false
+    }
+  ],
+  "notes": [
+    "The target keeps running. Its processes are suspended while their state is\ncollected. Open the result with `zxdb --core <file>`."
+  ],
+  "commands": [],
+  "positionals": [
+    {
+      "name": "target",
+      "description": "what to dump: a process or job koid (decimal or 0x-hex), a component moniker (e.g. /core/ffx-laboratory:foo) or a component URL. A component target dumps the component's job.",
+      "optionality": "required",
+      "hidden": false
+    }
+  ],
+  "error_codes": []
+}

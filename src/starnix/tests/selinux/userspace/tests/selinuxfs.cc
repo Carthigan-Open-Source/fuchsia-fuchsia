@@ -1,0 +1,1003 @@
+// Copyright 2024 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <fcntl.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/result.h>
+#include <unistd.h>
+
+#include <string>
+
+#include <fbl/unique_fd.h>
+#include <gtest/gtest.h>
+#include <linux/fs.h>
+
+#include "src/lib/files/file.h"
+#include "src/lib/fxl/strings/string_number_conversions.h"
+#include "src/lib/fxl/strings/string_printf.h"
+#include "src/starnix/tests/selinux/userspace/util.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+
+extern std::string GetTestPolicyName() { return "selinuxfs_policy"; }
+
+namespace {
+
+using SeLinuxApiResult = fit::result<int, std::string>;
+
+/// Calls the specified `api` with the supplied `request` and returns the resulting output.
+SeLinuxApiResult CallSeLinuxApi(std::string_view api, std::string_view request) {
+  constexpr char kSeLinuxFsApiFmt[] = "/sys/fs/selinux/%s";
+
+  auto api_path = fxl::StringPrintf(kSeLinuxFsApiFmt, std::string(api).data());
+  fbl::unique_fd api_fd(open(api_path.data(), O_RDWR));
+  if (!api_fd.is_valid()) {
+    return fit::error(errno);
+  }
+
+  if (!request.empty() && write(api_fd.get(), request.data(), request.length()) < 0) {
+    return fit::error(errno);
+  }
+
+  std::string result;
+  if (!files::ReadFileDescriptorToString(api_fd.get(), &result)) {
+    return fit::error(errno);
+  }
+  return fit::ok(std::move(result));
+}
+
+/// Calls CallSeLinuxApi() and expects the result to be empty, or to have a trailing NUL, which is
+/// removed.
+SeLinuxApiResult CallSeLinuxApiAndRemoveNul(std::string_view api, std::string_view request) {
+  auto result = CallSeLinuxApi(api, request);
+  if (result.is_error()) {
+    return result;
+  }
+  return RemoveTrailingNul(result.value());
+}
+
+/// Reads a `uint32_t` value from the SELinuxFS `path` and returns it, if it is well-formed.
+uint32_t ReadSeLinuxFsU32(std::string path) {
+  auto result = CallSeLinuxApi(path, std::string_view());
+  uint32_t class_id{};
+  if (result.is_error() || !fxl::StringToNumberWithError(result.value(), &class_id)) {
+    ADD_FAILURE() << "Failed to read SELinuxFS U32: " << path;
+    return 0u;
+  }
+  return class_id;
+}
+
+uint32_t GetClassId(std::string_view class_name) {
+  constexpr char kSeLinuxFsClassIndexApiNameFmt[] = "class/%s/index";
+
+  auto api_name = fxl::StringPrintf(kSeLinuxFsClassIndexApiNameFmt, std::string(class_name).data());
+  return ReadSeLinuxFsU32(api_name);
+}
+
+uint32_t GetPermissionId(std::string_view class_name, std::string_view perm_name) {
+  constexpr char kSeLinuxFsPermissionIndexApiNameFmt[] = "class/%s/perms/%s";
+
+  auto api_name = fxl::StringPrintf(kSeLinuxFsPermissionIndexApiNameFmt,
+                                    std::string(class_name).data(), std::string(perm_name).data());
+  return ReadSeLinuxFsU32(api_name);
+}
+
+uint32_t GetAccessVector(std::string_view class_name, std::string_view perm_name) {
+  auto perm_index = GetPermissionId(class_name, perm_name);
+  if (perm_index < 1 || perm_index > 32) {
+    ADD_FAILURE() << "Read invalid permission Id: " << perm_index;
+    return 0u;
+  }
+  uint32_t perm_mask = 1 << (perm_index - 1);
+  return perm_mask;
+}
+
+SeLinuxApiResult ValidateContext(std::string_view context) {
+  return CallSeLinuxApiAndRemoveNul("context", context);
+}
+
+SeLinuxApiResult ComputeCreateContext(std::string_view source_context,
+                                      std::string_view target_context,
+                                      std::string_view target_class) {
+  auto class_id = GetClassId(target_class);
+  constexpr char kSeLinuxCreateRequestFmt[] = "%s %s %hu";
+  auto request = fxl::StringPrintf(kSeLinuxCreateRequestFmt, std::string(source_context).data(),
+                                   std::string(target_context).data(), class_id);
+  return CallSeLinuxApiAndRemoveNul("create", request);
+}
+
+SeLinuxApiResult ComputeAccess(std::string_view source_context, std::string_view target_context,
+                               std::string_view target_class, uint32_t requested) {
+  auto class_id = GetClassId(target_class);
+  constexpr char kSeLinuxCreateRequestFmt[] = "%s %s %hu %x";
+  auto request = fxl::StringPrintf(kSeLinuxCreateRequestFmt, std::string(source_context).data(),
+                                   std::string(target_context).data(), class_id, requested);
+  return CallSeLinuxApi("access", request);
+}
+
+struct ParsedAccessDecision {
+  uint32_t allowed = 0;
+  uint32_t decided = 0;
+  uint32_t auditallow = 0;
+  uint32_t auditdeny = 0;
+};
+
+fit::result<int, ParsedAccessDecision> ComputeParsedAccess(std::string_view source_context,
+                                                           std::string_view target_context,
+                                                           std::string_view target_class,
+                                                           uint32_t requested = UINT32_MAX) {
+  auto result = ComputeAccess(source_context, target_context, target_class, requested);
+  if (result.is_error()) {
+    return result.take_error();
+  }
+  ParsedAccessDecision decision{};
+  uint32_t seqno = 0;
+  uint32_t flags = 0;
+  if (sscanf(result.value().c_str(), "%x %x %x %x %u %x", &decision.allowed, &decision.decided,
+             &decision.auditallow, &decision.auditdeny, &seqno, &flags) != 6) {
+    ADD_FAILURE() << "Unexpected access result format: " << result.value();
+    return fit::error(EINVAL);
+  }
+  return fit::ok(decision);
+}
+
+SeLinuxApiResult ReadBoolean(std::string_view name) {
+  return ReadFile(fxl::StringPrintf("/sys/fs/selinux/booleans/%s", std::string(name).c_str()));
+}
+
+fit::result<int> SetPendingBoolean(std::string_view name, bool value) {
+  return WriteExistingFile(
+      fxl::StringPrintf("/sys/fs/selinux/booleans/%s", std::string(name).c_str()),
+      value ? "1" : "0");
+}
+
+fit::result<int> CommitPendingBooleans() {
+  return WriteExistingFile("/sys/fs/selinux/commit_pending_bools", "1");
+}
+
+void CheckOneRequestPerInstance(const char* api_path, std::string_view valid_request) {
+  fbl::unique_fd api_fd(open(api_path, O_RDWR));
+  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
+
+  ASSERT_THAT(write(api_fd.get(), valid_request.data(), valid_request.size()),
+              SyscallSucceedsWithValue(valid_request.size()));
+
+  EXPECT_THAT(write(api_fd.get(), valid_request.data(), valid_request.size()),
+              SyscallFailsWithErrno(EBUSY));
+}
+
+std::string WriteAndReadByteByByte(const char* api_path, std::string_view valid_request) {
+  fbl::unique_fd api_fd(open(api_path, O_RDWR));
+  EXPECT_TRUE(api_fd.is_valid()) << strerror(errno);
+  if (!api_fd.is_valid()) {
+    return {};
+  }
+
+  ssize_t write_result = write(api_fd.get(), valid_request.data(), valid_request.size());
+  EXPECT_THAT(write_result, SyscallSucceedsWithValue(valid_request.size()));
+  if (write_result != static_cast<ssize_t>(valid_request.size())) {
+    return {};
+  }
+
+  // Read the result back one byte at a time.
+  std::string result;
+  for (;;) {
+    char buf;
+    auto read_result = read(api_fd.get(), &buf, sizeof(buf));
+    if (read_result <= 0) {
+      if (read_result < 0) {
+        ADD_FAILURE() << "read() failed: " << strerror(errno);
+      }
+      break;
+    }
+    result.push_back(buf);
+  }
+  return result;
+}
+
+TEST(SeLinuxFsNull, HasPolicyDevnullContext) {
+  constexpr char kSeLinuxFsNull[] = "/sys/fs/selinux/null";
+
+  EXPECT_THAT(GetLabel(kSeLinuxFsNull), SyscallResultIsOk("system_u:object_r:devnull_t:s0"));
+}
+
+TEST(SeLinuxFs, RootNodeLabel) {
+  EXPECT_THAT(GetLabel("/sys/fs/selinux"), SyscallResultIsOk("system_u:object_r:selinuxfs_t:s0"));
+}
+
+TEST(SeLinuxFsContext, OneRequestPerInstance) {
+  constexpr char kMinimumValidContext[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  CheckOneRequestPerInstance("/sys/fs/selinux/context",
+                             std::string_view(kMinimumValidContext, sizeof(kMinimumValidContext)));
+}
+
+TEST(SeLinuxFsContext, OneRequestPerInstanceFailedWrite) {
+  fbl::unique_fd api_fd(open("/sys/fs/selinux/context", O_RDWR));
+  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
+
+  constexpr char kInvalidContext[] = "invalid_context";
+  ASSERT_THAT(write(api_fd.get(), kInvalidContext, sizeof(kInvalidContext)),
+              SyscallFailsWithErrno(EINVAL));
+
+  constexpr char kMinimumValidContext[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  EXPECT_THAT(write(api_fd.get(), kMinimumValidContext, sizeof(kMinimumValidContext)),
+              SyscallFailsWithErrno(EBUSY));
+}
+
+TEST(SeLinuxFsContext, ReadBeforeWrite) {
+  fbl::unique_fd api_fd(open("/sys/fs/selinux/context", O_RDWR));
+  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
+
+  char buf[1];
+  EXPECT_THAT(read(api_fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(0));
+}
+
+TEST(SeLinuxFsContext, ReadAfterFailedWrite) {
+  fbl::unique_fd api_fd(open("/sys/fs/selinux/context", O_RDWR));
+  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
+
+  constexpr char kInvalidContext[] = "invalid_context";
+  ASSERT_THAT(write(api_fd.get(), kInvalidContext, sizeof(kInvalidContext)),
+              SyscallFailsWithErrno(EINVAL));
+
+  char buf[1];
+  EXPECT_THAT(read(api_fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(0));
+}
+
+TEST(SeLinuxFsContext, ReadUpdatesSeekPosition) {
+  constexpr char kMinimumValidContext[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  std::string result =
+      WriteAndReadByteByByte("/sys/fs/selinux/context",
+                             std::string_view(kMinimumValidContext, sizeof(kMinimumValidContext)));
+  EXPECT_THAT(RemoveTrailingNul(result), SyscallResultIsOk(kMinimumValidContext));
+}
+
+TEST(SeLinuxFsContext, PreadPastEof) {
+  fbl::unique_fd api_fd(open("/sys/fs/selinux/context", O_RDWR));
+  ASSERT_TRUE(api_fd.is_valid()) << strerror(errno);
+
+  constexpr char kMinimumValidContext[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  ASSERT_THAT(write(api_fd.get(), kMinimumValidContext, sizeof(kMinimumValidContext)),
+              SyscallSucceedsWithValue(sizeof(kMinimumValidContext)));
+
+  char buf[256] = {};
+  ssize_t initial = pread(api_fd.get(), buf, sizeof(buf), 0);
+  ASSERT_THAT(initial, SyscallSucceedsWithValue(sizeof(kMinimumValidContext)));
+  ASSERT_LT(static_cast<size_t>(initial), sizeof(buf));
+
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), initial), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), initial + 1), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), 4096), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(api_fd.get(), buf, sizeof(buf), 1 << 20), SyscallSucceedsWithValue(0));
+}
+
+TEST(SeLinuxFsContext, ValidatesRequiredFieldsPresent) {
+  // Contexts that have too few colons to provide user, role, type & sensitivity are rejected.
+  EXPECT_THAT(ValidateContext("test_selinuxfs_u"), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ValidateContext("test_selinuxfs_u:test_selinuxfs_r"), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t"),
+              SyscallResultIsErrno(EINVAL));
+
+  // The minimum valid context has at least user, role, type and low/default sensitivity.
+  constexpr std::string_view kMinimumValidContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  EXPECT_THAT(ValidateContext(kMinimumValidContext), SyscallResultIsOk(kMinimumValidContext));
+}
+
+TEST(SeLinuxFsContext, ValidatesFieldValues) {
+  // Valid contexts are successfully written, and can be read-back.
+  constexpr std::string_view kValidContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0:c0-s2:c0.c2";
+  EXPECT_THAT(ValidateContext(kValidContext), SyscallResultIsOk(kValidContext));
+
+  // Context user must be defined by the policy.
+  EXPECT_THAT(ValidateContext("bad_value:test_selinuxfs_r:test_selinuxfs_t:s0:c0-s2:c0.c2"),
+              SyscallResultIsErrno(EINVAL));
+
+  // Context role must be defined by the policy.
+  EXPECT_THAT(ValidateContext("test_selinuxfs_u:bad_value:test_selinuxfs_t:s0:c0-s2:c0.c2"),
+              SyscallResultIsErrno(EINVAL));
+
+  // Context type/domain must be a concrete type defined by the policy, not an attribute.
+  EXPECT_THAT(ValidateContext("test_selinuxfs_u:test_selinuxfs_r:bad_value:s0:c0-s2:c0.c2"),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_a:s0:c0-s2:c0.c2"),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ValidateContext("test_selinuxfs_u:object_r:test_selinuxfs_a:s0:c0-s2:c0.c2"),
+              SyscallResultIsErrno(EINVAL));
+
+  // Context low & high sensitivities must be defined by the policy.
+  EXPECT_THAT(
+      ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:bad_value:c0-s2:c0.c2"),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0:c0-bad_value:c0.c2"),
+      SyscallResultIsErrno(EINVAL));
+
+  // Context low & high categories must be defined by the policy.
+  EXPECT_THAT(
+      ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0:bad_value-s2:c0.c2"),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0:c0-s2:c0.bad_value"),
+      SyscallResultIsErrno(EINVAL));
+}
+
+TEST(SeLinuxFsContext, ValidatesAllowedUserFieldValues) {
+  // The "test_selinuxfs_u" user is granted the full range of categories.
+  constexpr std::string_view kValidContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0:c0-s2:c0.c2";
+  EXPECT_THAT(ValidateContext(kValidContext), SyscallResultIsOk(kValidContext));
+
+  // The "test_selinuxfs_limited_u" user is granted only "s0" sensitivity, must have "c0" category
+  // and may have "c1" category.
+  constexpr std::string_view kLimitedContext_Valid =
+      "test_selinuxfs_limited_level_u:test_selinuxfs_r:test_selinuxfs_t:s0:c0";
+  EXPECT_THAT(ValidateContext(kLimitedContext_Valid), SyscallResultIsOk(kLimitedContext_Valid));
+
+  constexpr std::string_view kLimitedContext_MissingCategory =
+      "test_selinuxfs_limited_level_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  EXPECT_THAT(ValidateContext(kLimitedContext_MissingCategory), SyscallResultIsErrno(EINVAL));
+
+  constexpr std::string_view kLimitedContext_BadSensitivity =
+      "test_selinuxfs_limited_level_u:test_selinuxfs_r:test_selinuxfs_t:s1:c0";
+  EXPECT_THAT(ValidateContext(kLimitedContext_BadSensitivity), SyscallResultIsErrno(EINVAL));
+}
+
+TEST(SeLinuxFsContext, NormalizeCategories) {
+  // Expansion of a three-element category span results in the same Security Context as using the
+  // range syntax directly.
+  constexpr std::string_view kThreeCategoryContextFormA =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s2:c0.c2";
+  constexpr std::string_view kThreeCategoryContextFormB =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s2:c0,c1,c2";
+  EXPECT_EQ(ValidateContext(kThreeCategoryContextFormA),
+            ValidateContext(kThreeCategoryContextFormB));
+
+  // Using a pair of categories results in the same Security Context as a two-element range.
+  constexpr std::string_view kTwoCategoryContextFormA =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s2:c0.c1";
+  constexpr std::string_view kTwoCategoryContextFormB =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s2:c0,c1";
+  EXPECT_EQ(ValidateContext(kTwoCategoryContextFormA), ValidateContext(kTwoCategoryContextFormB));
+}
+
+// Validate that a range whose high level is equal to its low level results in the same Security
+// Context as specifying that level on its own.
+TEST(SeLinuxFsContext, NormalizeSingleLevelRange) {
+  EXPECT_EQ(ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0-s0"),
+            ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"));
+  EXPECT_EQ(ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s2:c0.c2-s2:c0.c2"),
+            ValidateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s2:c0.c2"));
+}
+
+// Validate that Security Contexts for new "process" class instances inherit the source role & type.
+TEST(SeLinuxFsCreate, DefaultComputeCreateForProcess) {
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0";
+
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "process"),
+              SyscallResultIsOk("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"));
+}
+
+TEST(SeLinuxFsCreate, OneRequestPerInstance) {
+  const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
+  const auto kValidRequest = fxl::StringPrintf(
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 %u",
+      kTargetClassId);
+  CheckOneRequestPerInstance("/sys/fs/selinux/create", kValidRequest);
+}
+
+TEST(SeLinuxFsCreate, ReadUpdatesSeekPosition) {
+  const uint32_t kTargetClassId = GetClassId("process");
+  const auto kValidRequest = fxl::StringPrintf(
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 %u",
+      kTargetClassId);
+  std::string result = WriteAndReadByteByByte("/sys/fs/selinux/create", kValidRequest);
+
+  constexpr char kExpected[] = "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  EXPECT_THAT(RemoveTrailingNul(result), SyscallResultIsOk(kExpected));
+}
+
+// Validate that Security Contexts for new socket-like class instances behave the same as "process".
+TEST(SeLinuxFsCreate, DefaultComputeCreateForSocket) {
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0";
+
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "tcp_socket"),
+              SyscallResultIsOk("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"));
+}
+
+// Validate that Security Contexts for non-process/socket-like class instances receive "object_r"
+// role, and the target/parent type.
+TEST(SeLinuxFsCreate, DefaultComputeCreateForFile) {
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0";
+
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "file"),
+              SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_create_target_t:s0"));
+}
+
+TEST(SeLinuxFsCreate, ComputeCreateForFifoFile) {
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0";
+
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "fifo_file"),
+              SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_create_target_t:s0"));
+}
+
+// Validate that the "glblub" default range gives the new object the greater of the two low levels
+// and the lesser of the two high levels, with the categories at each end intersected.
+TEST(SeLinuxFsCreate, ComputeCreateGlblubRange) {
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0:c0-s2:c0.c2";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:"
+      "s1:c1-s2:c0.c1";
+
+  EXPECT_THAT(
+      ComputeCreateContext(kSourceContext, kTargetContext, "test_selinuxfs_glblub_class"),
+      SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_create_target_t:s1-s2:c0,c1"));
+}
+
+// Validate that a "glblub" range whose bounds resolve to the same level describes a single level.
+TEST(SeLinuxFsCreate, ComputeCreateGlblubSingleLevelRange) {
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0:c0-s2:c0.c2";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0";
+
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "test_selinuxfs_glblub_class"),
+              SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_create_target_t:s0"));
+}
+
+// Validate that "glblub" fails if the source and target ranges do not overlap, in either direction.
+TEST(SeLinuxFsCreate, ComputeCreateGlblubNonOverlappingRanges) {
+  constexpr std::string_view kLowSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+  constexpr std::string_view kHighSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s2";
+  constexpr std::string_view kLowTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:"
+      "s0-s1";
+  constexpr std::string_view kHighTargetContext =
+      "test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:"
+      "s1-s2";
+
+  EXPECT_THAT(
+      ComputeCreateContext(kLowSourceContext, kHighTargetContext, "test_selinuxfs_glblub_class"),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      ComputeCreateContext(kHighSourceContext, kLowTargetContext, "test_selinuxfs_glblub_class"),
+      SyscallResultIsErrno(EINVAL));
+}
+
+// Validate handling of whitespace between request elements.
+TEST(SeLinuxFsCreate, ExtraWhitespace) {
+  constexpr std::string_view kExpectedContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0";
+
+  // Additional whitespace between elements is ignored.
+  EXPECT_THAT(
+      ComputeCreateContext(" test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process"),
+      SyscallResultIsOk(kExpectedContext));
+  EXPECT_THAT(
+      ComputeCreateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 ",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process"),
+      SyscallResultIsOk(kExpectedContext));
+  EXPECT_THAT(
+      ComputeCreateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 ", "process"),
+      SyscallResultIsOk(kExpectedContext));
+
+  // Fields are separated by spaces, with leading & trailing whitespace around each element ignored.
+  EXPECT_THAT(
+      ComputeCreateContext("\ttest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process"),
+      SyscallResultIsOk(kExpectedContext));
+  EXPECT_THAT(
+      ComputeCreateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\t",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process"),
+      SyscallResultIsOk(kExpectedContext));
+  EXPECT_THAT(
+      ComputeCreateContext("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\t", "process"),
+      SyscallResultIsOk(kExpectedContext));
+  EXPECT_THAT(
+      ComputeCreateContext("\ntest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\n", "process"),
+      SyscallResultIsOk(kExpectedContext));
+
+  // Although whitespace around elements is ignored, only spaces are valid separators.
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "create",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\ttest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\tprocess"),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "create",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\ntest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\nprocess"),
+      SyscallResultIsErrno(EINVAL));
+}
+
+// "create" API requests are appropriately validated.
+TEST(SeLinuxFsCreate, ComputeCreateRequestValidation) {
+  // Fewer than three arguments is an invalid request.
+  EXPECT_THAT(CallSeLinuxApi("create", "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "create",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"),
+      SyscallResultIsErrno(EINVAL));
+
+  // More than four arguments is an invalid request.
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "create",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 process test bad"),
+      SyscallResultIsErrno(EINVAL));
+
+  // If either security context is malformed, it is an invalid request.
+  EXPECT_THAT(
+      ComputeCreateContext("test_selinuxfs_non_existent_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                           "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process"),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ComputeCreateContext(
+                  "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                  "test_selinuxfs_non_existent_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process"),
+              SyscallResultIsErrno(EINVAL));
+}
+
+// Validate "create" handling of class Id values not defined in the loaded policy.
+// It appears that invalid class Ids may be "clamped" to the class Id range, resulting in their
+// being labeled according to whether the first/last class in the policy is process/socket-like, or
+// not.
+TEST(SeLinuxFsCreate, InvalidComputeCreateClassId) {
+  // Zero is not a valid class Id, but is apparently treated as process/socket-like.
+  EXPECT_THAT(
+      CallSeLinuxApiAndRemoveNul(
+          "create",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0 0"),
+      SyscallResultIsOk("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"));
+
+  // 65535 is not a valid class Id in the test policy, but is apparently treated as
+  // non-process/socket-like.
+  EXPECT_THAT(
+      CallSeLinuxApiAndRemoveNul(
+          "create",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0 65535"),
+      SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_create_target_t:s0"));
+}
+
+TEST(SeLinuxFsAccess, OneRequestPerInstance) {
+  const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
+  const auto kValidRequest = fxl::StringPrintf(
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:object_r:test_selinuxfs_access_myperm1234_target_t:s0 %u",
+      kTargetClassId);
+  CheckOneRequestPerInstance("/sys/fs/selinux/access", kValidRequest);
+}
+
+TEST(SeLinuxFsAccess, ReadUpdatesSeekPosition) {
+  const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
+  const auto kValidRequest = fxl::StringPrintf(
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 %u",
+      kTargetClassId);
+  std::string result = WriteAndReadByteByByte("/sys/fs/selinux/access", kValidRequest);
+
+  constexpr char kExpected[] = "0 ffffffff 0 ffffffff 1 0";
+  EXPECT_EQ(result, kExpected);
+}
+
+// Validate handling of whitespace between request elements.
+TEST(SeLinuxFsAccess, ExtraWhitespace) {
+  const auto kRequested = GetAccessVector("process", "fork");
+  const auto kExpectedResult =
+      ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                    "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process", kRequested)
+          .value();
+
+  // Additional whitespace between elements is ignored.
+  EXPECT_THAT(
+      ComputeAccess(" test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                    "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process", kRequested),
+      SyscallResultIsOk(kExpectedResult));
+  EXPECT_THAT(
+      ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 ",
+                    "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process", kRequested),
+      SyscallResultIsOk(kExpectedResult));
+  EXPECT_THAT(ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 ", "process",
+                            kRequested),
+              SyscallResultIsOk(kExpectedResult));
+
+  // Fields are separated by spaces, with leading & trailing whitespace around each element ignored.
+  EXPECT_THAT(
+      ComputeAccess("\ttest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                    "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process", kRequested),
+      SyscallResultIsOk(kExpectedResult));
+  EXPECT_THAT(
+      ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\t",
+                    "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process", kRequested),
+      SyscallResultIsOk(kExpectedResult));
+  EXPECT_THAT(ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\t", "process",
+                            kRequested),
+              SyscallResultIsOk(kExpectedResult));
+  EXPECT_THAT(ComputeAccess("\ntest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\n", "process",
+                            kRequested),
+              SyscallResultIsOk(kExpectedResult));
+
+  // Although whitespace around elements is ignored, only spaces are valid separators.
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "access",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\ttest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\tprocess\t1"),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "access",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\ntest_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0\nprocess\t1"),
+      SyscallResultIsErrno(EINVAL));
+}
+
+// "access" API requests with too few arguments are invalid.
+TEST(SeLinuxFsAccess, TooFewArgumentsIsInvalid) {
+  // Fewer than three arguments is an invalid request.
+  EXPECT_THAT(CallSeLinuxApi("access", "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"),
+              SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "access",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0"),
+      SyscallResultIsErrno(EINVAL));
+}
+
+// "access" API requests with three arguments are valid, even with trailing data.
+TEST(SeLinuxFsAccess, ClassIdMayHaveTrailingNonNumericData) {
+  const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
+  const auto kRequestBase = fxl::StringPrintf(
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:object_r:test_selinuxfs_access_myperm1234_target_t:s0 %u",
+      kTargetClassId);
+  const std::string_view kExpectedAccess = "f ffffffff 0 ffffffff 1 0";
+
+  // Three arguments (just the `kRequestBase` with no "requested" set) is valid.
+  ASSERT_THAT(CallSeLinuxApi("access", kRequestBase), SyscallResultIsOk(kExpectedAccess));
+
+  // Trailing non-numeric characters in the target class argument appear to be ignored. This is
+  // consistent with the way that `atoi()` handles trailing non-numeric characters.
+  EXPECT_THAT(CallSeLinuxApi("access", kRequestBase + "third_arg_trailing_junk"),
+              SyscallResultIsOk(kExpectedAccess));
+}
+
+// The class Id argument must be a valid decimal.
+TEST(SeLinuxFsAccess, ClassIdMustBeDecimal) {
+  // Non-numeric class Ids are rejected.
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "access",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0 bad"),
+      SyscallResultIsErrno(EINVAL));
+}
+
+// "access" API requests with a fourth argument containing arbitrary data is accepted.
+TEST(SeLinuxFsAccess, FourthArgumentIsNotValidated) {
+  const uint32_t kTargetClassId = GetClassId("test_selinuxfs_target_class");
+  const auto kRequestBase = fxl::StringPrintf(
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_u:object_r:test_selinuxfs_access_myperm1234_target_t:s0 %u",
+      kTargetClassId);
+  const std::string_view kExpectedAccess = "f ffffffff 0 ffffffff 1 0";
+
+  // Four arguments (i.e. including the "requested" set) is valid, though the requested set has no
+  // effect on the result.
+  EXPECT_THAT(CallSeLinuxApi("access", kRequestBase + " 0"), SyscallResultIsOk(kExpectedAccess));
+  EXPECT_THAT(CallSeLinuxApi("access", kRequestBase + " ffffffff"),
+              SyscallResultIsOk(kExpectedAccess));
+  EXPECT_THAT(CallSeLinuxApi("access", kRequestBase + " -1"), SyscallResultIsOk(kExpectedAccess));
+
+  // There is no validation that the requested set argument is a valid hex value.
+  EXPECT_THAT(CallSeLinuxApi("access", kRequestBase + " non_numeric"),
+              SyscallResultIsOk(kExpectedAccess));
+}
+
+// If either security context is malformed, it is an invalid request.
+TEST(SeLinuxFsAccess, SecurityContextsMustBeValid) {
+  const auto kRequested = GetAccessVector("process", "fork");
+  EXPECT_THAT(
+      ComputeAccess("test_selinuxfs_non_existent_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                    "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0", "process", kRequested),
+      SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_non_existent_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "process", kRequested),
+              SyscallResultIsErrno(EINVAL));
+}
+
+// Validate "access" handling of class Id values not defined in the loaded policy.
+// These queries appear to fall-back on the "handle unknown" behaviour, which is set to "deny" in
+// our test policy.
+TEST(SeLinuxFsAccess, UnknownClassIdIsAccepted) {
+  constexpr char kAllAccessDenied[] = "0 ffffffff 0 ffffffff 1 0";
+
+  // Zero is not a valid class Id.
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "access",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0 0 1"),
+      SyscallResultIsOk(kAllAccessDenied));
+
+  // 65535 is not a valid class Id in the test policy.
+  EXPECT_THAT(
+      CallSeLinuxApi(
+          "access",
+          "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0 test_selinuxfs_create_target_u:test_selinuxfs_create_target_r:test_selinuxfs_create_target_t:s0 65535 1"),
+      SyscallResultIsOk(kAllAccessDenied));
+}
+
+// Validate that a subject domain that is marked `permissive` in the policy is reported as having
+// no permissions allowed, but the permissive bit set in the "flags" argument of the result.
+TEST(SeLinuxFsAccess, ComputeAccessPermissiveSubject) {
+  constexpr uint32_t kAllPerms = UINT32_MAX;
+
+  EXPECT_THAT(
+      ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_access_permissive_t:s0",
+                    "test_selinuxfs_u:object_r:test_selinuxfs_access_no_perms_target_t:s0",
+                    "test_selinuxfs_target_class", kAllPerms),
+      SyscallResultIsOk("0 ffffffff 0 ffffffff 1 1"));
+}
+
+// Validate that the allowed permissions are reported correctly in the result.
+TEST(SeLinuxFsAccess, ComputeAccessPermissions) {
+  constexpr uint32_t kAllPerms = UINT32_MAX;
+
+  EXPECT_THAT(ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_u:object_r:test_selinuxfs_access_no_perms_target_t:s0",
+                            "test_selinuxfs_target_class", kAllPerms),
+              SyscallResultIsOk("0 ffffffff 0 ffffffff 1 0"));
+  EXPECT_THAT(ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_u:object_r:test_selinuxfs_access_myperm1_target_t:s0",
+                            "test_selinuxfs_target_class", kAllPerms),
+              SyscallResultIsOk("1 ffffffff 0 ffffffff 1 0"));
+  EXPECT_THAT(
+      ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                    "test_selinuxfs_u:object_r:test_selinuxfs_access_myperm1234_target_t:s0",
+                    "test_selinuxfs_target_class", kAllPerms),
+      SyscallResultIsOk("f ffffffff 0 ffffffff 1 0"));
+  EXPECT_THAT(ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_u:object_r:test_selinuxfs_access_all_target_t:s0",
+                            "test_selinuxfs_target_class", kAllPerms),
+              SyscallResultIsOk("f ffffffff 0 ffffffff 1 0"));
+}
+
+// Validate that the `auditallow` and `dontaudit` statements are taken into account in the reported
+// "audit allow" and "audit deny" sets.
+TEST(SeLinuxFsAccess, ComputeAccessAudit) {
+  constexpr uint32_t kAllPerms = UINT32_MAX;
+
+  EXPECT_THAT(ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                            "test_selinuxfs_u:object_r:test_selinuxfs_access_audit_all_target_t:s0",
+                            "test_selinuxfs_target_class", kAllPerms),
+              SyscallResultIsOk("0 ffffffff f ffffffff 1 0"));
+  EXPECT_THAT(
+      ComputeAccess("test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+                    "test_selinuxfs_u:object_r:test_selinuxfs_access_audit_none_target_t:s0",
+                    "test_selinuxfs_target_class", kAllPerms),
+      SyscallResultIsOk("0 ffffffff 0 fffffff0 1 0"));
+}
+
+// Validate whether cross-role `process` `transition` and `dyntransition` permissions are filtered
+// according to `allow <source_role> <target_role>;` rules when queried via
+// `/sys/fs/selinux/access`.
+TEST(SeLinuxFsAccess, ComputeAccessProcessRoleAllow) {
+  constexpr uint32_t kAllPerms = UINT32_MAX;
+  const uint32_t kFork = GetAccessVector("process", "fork");
+  const uint32_t kTransition = GetAccessVector("process", "transition");
+  const uint32_t kDynTransition = GetAccessVector("process", "dyntransition");
+  const uint32_t kAllGranted = kFork | kTransition | kDynTransition;
+
+  // Same role (`test_selinuxfs_r` -> `test_selinuxfs_r`): `fork`, `transition`, and
+  // `dyntransition` are all allowed.
+  EXPECT_THAT(
+      ComputeAccess(
+          "test_selinuxfs_access_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+          "test_selinuxfs_access_u:test_selinuxfs_r:test_selinuxfs_access_process_target_t:s0",
+          "process", kAllPerms),
+      SyscallResultIsOk(fxl::StringPrintf("%x ffffffff 0 ffffffff 1 0", kAllGranted)));
+
+  // Different role with `allow test_selinuxfs_r test_selinuxfs_access_allowed_r;`: `fork`,
+  // `transition`, and `dyntransition` are all allowed.
+  EXPECT_THAT(
+      ComputeAccess(
+          "test_selinuxfs_access_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+          "test_selinuxfs_access_u:test_selinuxfs_access_allowed_r:test_selinuxfs_access_process_target_t:s0",
+          "process", kAllPerms),
+      SyscallResultIsOk(fxl::StringPrintf("%x ffffffff 0 ffffffff 1 0", kAllGranted)));
+
+  // Different role without role `allow` rule (`test_selinuxfs_access_denied_r`): `fork` remains
+  // allowed, while `transition` and `dyntransition` are removed from the allowed set.
+  EXPECT_THAT(
+      ComputeAccess(
+          "test_selinuxfs_access_u:test_selinuxfs_r:test_selinuxfs_t:s0",
+          "test_selinuxfs_access_u:test_selinuxfs_access_denied_r:test_selinuxfs_access_process_target_t:s0",
+          "process", kAllPerms),
+      SyscallResultIsOk(fxl::StringPrintf("%x ffffffff 0 ffffffff 1 0", kFork)));
+}
+
+TEST(SeLinuxFsPolicy, ReadPolicyPermission) {
+  auto enforcement = ScopedEnforcement::SetEnforcing();
+
+  // Verify that a domain with read_policy permission (like unconfined_t) can read the policy.
+  ASSERT_TRUE(RunSubprocessAs("system_u:unconfined_r:unconfined_t:s0", []() {
+    fbl::unique_fd fd(open("/sys/fs/selinux/policy", O_RDONLY));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    char buf[1];
+    EXPECT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(1));
+  }));
+
+  // Verify that a domain without read_policy permission cannot read the policy.
+  ASSERT_TRUE(RunSubprocessAs("system_u:unconfined_r:test_selinuxfs_policy_read_denied_t:s0", []() {
+    fbl::unique_fd fd(open("/sys/fs/selinux/policy", O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+TEST(SeLinuxFsHashStats, ReadAvcAndSidtabHashStats) {
+  for (const char* path :
+       {"/sys/fs/selinux/avc/hash_stats", "/sys/fs/selinux/ss/sidtab_hash_stats"}) {
+    auto stats = ReadFile(path);
+    ASSERT_THAT(stats, SyscallResultIsOk()) << path;
+    unsigned int entries = 0;
+    unsigned int buckets_used = 0;
+    unsigned int total_buckets = 0;
+    unsigned int longest_chain = 0;
+    int chars_read = 0;
+    ASSERT_EQ(
+        sscanf(stats.value().c_str(), "entries: %u\nbuckets used: %u/%u\nlongest chain: %u\n%n",
+               &entries, &buckets_used, &total_buckets, &longest_chain, &chars_read),
+        4)
+        << path << ": " << stats.value();
+    EXPECT_EQ(static_cast<size_t>(chars_read), stats.value().size())
+        << path << ": " << stats.value();
+    EXPECT_GT(total_buckets, 0u) << path;
+    EXPECT_LE(buckets_used, total_buckets) << path;
+    EXPECT_LE(buckets_used, entries) << path;
+    EXPECT_LE(longest_chain, entries) << path;
+  }
+}
+
+TEST(SeLinuxFsBooleans, CommitUpdatesConditionalAccessDecisions) {
+  auto restore_booleans = fit::defer([]() {
+    EXPECT_TRUE(SetPendingBoolean("test_selinuxfs_bool_first", true).is_ok());
+    EXPECT_TRUE(SetPendingBoolean("test_selinuxfs_bool_second", false).is_ok());
+    EXPECT_TRUE(SetPendingBoolean("test_selinuxfs_bool_third", true).is_ok());
+    EXPECT_TRUE(CommitPendingBooleans().is_ok());
+  });
+
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_cond_source_t:s0";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_u:object_r:test_selinuxfs_cond_target_t:s0";
+
+  const uint32_t kGetAttr = GetAccessVector("file", "getattr");
+  const uint32_t kRead = GetAccessVector("file", "read");
+  const uint32_t kOpen = GetAccessVector("file", "open");
+  const uint32_t kWrite = GetAccessVector("file", "write");
+  const uint32_t kExecute = GetAccessVector("file", "execute");
+  const uint32_t kAppend = GetAccessVector("file", "append");
+  const uint32_t kSetAttr = GetAccessVector("file", "setattr");
+  const uint32_t kLock = GetAccessVector("file", "lock");
+
+  // Initial boolean states:
+  //   test_selinuxfs_bool_first = true
+  //   test_selinuxfs_bool_second = false
+  //   test_selinuxfs_bool_third = true
+  EXPECT_THAT(ReadBoolean("test_selinuxfs_bool_first"), SyscallResultIsOk("1 1"));
+  EXPECT_THAT(ReadBoolean("test_selinuxfs_bool_second"), SyscallResultIsOk("0 0"));
+  EXPECT_THAT(ReadBoolean("test_selinuxfs_bool_third"), SyscallResultIsOk("1 1"));
+
+  auto initial_decision = ComputeParsedAccess(kSourceContext, kTargetContext, "file");
+  ASSERT_TRUE(initial_decision.is_ok());
+  EXPECT_EQ(initial_decision->allowed, kGetAttr | kRead | kWrite | kAppend);
+  EXPECT_EQ(initial_decision->auditallow, kSetAttr);
+  EXPECT_EQ(initial_decision->auditdeny, ~0u);
+
+  // Stage a pending change to `test_selinuxfs_bool_first` without committing it yet.
+  ASSERT_TRUE(SetPendingBoolean("test_selinuxfs_bool_first", false).is_ok());
+  EXPECT_THAT(ReadBoolean("test_selinuxfs_bool_first"), SyscallResultIsOk("1 0"));
+
+  auto uncommitted_decision = ComputeParsedAccess(kSourceContext, kTargetContext, "file");
+  ASSERT_TRUE(uncommitted_decision.is_ok());
+  EXPECT_EQ(uncommitted_decision->allowed, kGetAttr | kRead | kWrite | kAppend);
+  EXPECT_EQ(uncommitted_decision->auditallow, kSetAttr);
+  EXPECT_EQ(uncommitted_decision->auditdeny, ~0u);
+
+  // Commit the pending boolean change and verify that conditional rules re-evaluate:
+  //   test_selinuxfs_bool_first = false
+  //   test_selinuxfs_bool_second = false
+  //   test_selinuxfs_bool_third = true
+  ASSERT_TRUE(CommitPendingBooleans().is_ok());
+  EXPECT_THAT(ReadBoolean("test_selinuxfs_bool_first"), SyscallResultIsOk("0 0"));
+
+  auto false_decision = ComputeParsedAccess(kSourceContext, kTargetContext, "file");
+  ASSERT_TRUE(false_decision.is_ok());
+  EXPECT_EQ(false_decision->allowed, kGetAttr | kOpen | kExecute);
+  EXPECT_EQ(false_decision->auditallow, 0u);
+  EXPECT_EQ(false_decision->auditdeny, ~kLock);
+
+  // Set `test_selinuxfs_bool_first = true` and `test_selinuxfs_bool_second = true`:
+  //   test_selinuxfs_bool_first = true
+  //   test_selinuxfs_bool_second = true
+  //   test_selinuxfs_bool_third = true
+  ASSERT_TRUE(SetPendingBoolean("test_selinuxfs_bool_first", true).is_ok());
+  ASSERT_TRUE(SetPendingBoolean("test_selinuxfs_bool_second", true).is_ok());
+  ASSERT_TRUE(CommitPendingBooleans().is_ok());
+
+  auto multi_decision = ComputeParsedAccess(kSourceContext, kTargetContext, "file");
+  ASSERT_TRUE(multi_decision.is_ok());
+  EXPECT_EQ(multi_decision->allowed, kGetAttr | kRead | kExecute | kAppend);
+  EXPECT_EQ(multi_decision->auditallow, kSetAttr);
+  EXPECT_EQ(multi_decision->auditdeny, ~0u);
+}
+
+TEST(SeLinuxFsBooleans, CommitUpdatesConditionalTypeTransition) {
+  auto restore_booleans = fit::defer([]() {
+    EXPECT_TRUE(SetPendingBoolean("test_selinuxfs_bool_first", true).is_ok());
+    EXPECT_TRUE(CommitPendingBooleans().is_ok());
+  });
+
+  constexpr std::string_view kSourceContext =
+      "test_selinuxfs_u:test_selinuxfs_r:test_selinuxfs_cond_source_t:s0";
+  constexpr std::string_view kTargetContext =
+      "test_selinuxfs_u:object_r:test_selinuxfs_cond_target_t:s0";
+
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "file"),
+              SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_cond_create_true_t:s0"));
+
+  ASSERT_TRUE(SetPendingBoolean("test_selinuxfs_bool_first", false).is_ok());
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "file"),
+              SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_cond_create_true_t:s0"));
+
+  ASSERT_TRUE(CommitPendingBooleans().is_ok());
+  EXPECT_THAT(ComputeCreateContext(kSourceContext, kTargetContext, "file"),
+              SyscallResultIsOk("test_selinuxfs_u:object_r:test_selinuxfs_cond_create_false_t:s0"));
+}
+
+TEST(SeLinuxFsBooleans, CommitUpdatesBinaryPolicy) {
+  auto restore_booleans = fit::defer([]() {
+    EXPECT_TRUE(SetPendingBoolean("test_selinuxfs_bool_second", false).is_ok());
+    EXPECT_TRUE(CommitPendingBooleans().is_ok());
+  });
+
+  auto initial_policy = ReadFile("/sys/fs/selinux/policy");
+  ASSERT_TRUE(initial_policy.is_ok());
+  ASSERT_FALSE(initial_policy->empty());
+
+  ASSERT_TRUE(SetPendingBoolean("test_selinuxfs_bool_second", true).is_ok());
+  ASSERT_TRUE(CommitPendingBooleans().is_ok());
+
+  auto modified_policy = ReadFile("/sys/fs/selinux/policy");
+  ASSERT_TRUE(modified_policy.is_ok());
+  EXPECT_EQ(modified_policy->size(), initial_policy->size());
+  EXPECT_NE(*modified_policy, *initial_policy);
+
+  ASSERT_TRUE(SetPendingBoolean("test_selinuxfs_bool_second", false).is_ok());
+  ASSERT_TRUE(CommitPendingBooleans().is_ok());
+
+  auto restored_policy = ReadFile("/sys/fs/selinux/policy");
+  ASSERT_TRUE(restored_policy.is_ok());
+  EXPECT_EQ(*restored_policy, *initial_policy);
+}
+
+}  // namespace

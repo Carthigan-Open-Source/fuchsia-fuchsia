@@ -1,0 +1,79 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "WatchOutput",
+    "description": "One line of `ffx target registry watch` output.",
+    "oneOf": [
+        {
+            "description": "`watch` started keeping the registry current.",
+            "type": "object",
+            "properties": {
+                "watching": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "description": "The registry file being kept current.",
+                            "type": "string"
+                        },
+                        "queries": {
+                            "description": "The queries whose targets are kept registered.",
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "required": [
+                        "path",
+                        "queries"
+                    ]
+                }
+            },
+            "required": [
+                "watching"
+            ],
+            "additionalProperties": false
+        },
+        {
+            "description": "`watch` added or updated an entry.",
+            "type": "object",
+            "properties": {
+                "registered": {
+                    "$ref": "#/definitions/RegistryEntry"
+                }
+            },
+            "required": [
+                "registered"
+            ],
+            "additionalProperties": false
+        }
+    ],
+    "definitions": {
+        "RegistryEntry": {
+            "description": "One target as recorded in the registry.",
+            "type": "object",
+            "properties": {
+                "nodename": {
+                    "description": "The target's nodename, if known.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "id": {
+                    "description": "The target's serial number, if known.",
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "address": {
+                    "description": "The address ffx connects to for this target.",
+                    "type": "string"
+                }
+            },
+            "required": [
+                "address"
+            ]
+        }
+    }
+}

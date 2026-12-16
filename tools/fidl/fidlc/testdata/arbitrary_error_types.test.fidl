@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library test.arbitraryerrortypes;
+
+type UnionError = flexible union {
+    1: code uint32;
+    2: message string;
+};
+
+type StructError = struct {
+    code uint32;
+    wrote uint64;
+};
+
+@no_resource
+open protocol Example {
+    flexible MethodWithUnionError() -> (struct {
+        value uint64;
+    }) error UnionError;
+    flexible MethodWithStructError() -> (struct {
+        wrote uint64;
+    }) error StructError;
+};

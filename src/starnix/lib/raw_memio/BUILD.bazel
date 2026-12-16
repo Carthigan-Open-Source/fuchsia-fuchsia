@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "raw_memio",
+    srcs = [
+        "src/lib.rs",
+    ] + select({
+        "@platforms//cpu:x86_64": ["src/x64.rs"],
+        "@platforms//cpu:arm64": ["src/arm64.rs"],
+        "@platforms//cpu:riscv64": ["src/riscv64.rs"],
+    }),
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = [
+        "//src/starnix/lib/ebpf:__pkg__",
+        "//src/starnix/lib/kernel_mapped_vmo:__pkg__",
+        "//src/starnix/lib/seq_lock:__pkg__",
+    ],
+    deps = [
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "raw_memio_test",
+    crate = ":raw_memio",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "raw_memio_tests",
+    unit_tests = [":raw_memio_test"],
+)

@@ -1,0 +1,1221 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package fint
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
+
+	fintpb "go.fuchsia.dev/fuchsia/tools/integration/fint/proto"
+	"go.fuchsia.dev/fuchsia/tools/lib/osmisc"
+	"go.fuchsia.dev/fuchsia/tools/lib/subprocess"
+)
+
+type fakeSubprocessRunner struct {
+	commandsRun   [][]string
+	capturedStdin []string
+	run           func(cmd []string, stdout io.Writer, stderr io.Writer) error
+	mockStdout    []byte
+	mockStderr    []byte
+	fail          bool
+	mu            sync.Mutex
+}
+
+var errSubprocessFailure = errors.New("exit status 1")
+
+func (r *fakeSubprocessRunner) Run(_ context.Context, cmd []string, options subprocess.RunOptions) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if options.Stdout == nil {
+		options.Stdout = os.Stdout
+	}
+	if options.Stderr == nil {
+		options.Stderr = os.Stderr
+	}
+	r.commandsRun = append(r.commandsRun, cmd)
+	if options.Stdin != nil {
+		b, _ := io.ReadAll(options.Stdin)
+		r.capturedStdin = append(r.capturedStdin, string(b))
+	} else {
+		r.capturedStdin = append(r.capturedStdin, "")
+	}
+	if r.run != nil {
+		return r.run(cmd, options.Stdout, options.Stderr)
+	}
+	options.Stdout.Write(r.mockStdout)
+	options.Stderr.Write(r.mockStderr)
+	if r.fail {
+		return errSubprocessFailure
+	}
+	return nil
+}
+
+func TestSet(t *testing.T) {
+	ctx := context.Background()
+
+	contextSpec := &fintpb.Context{
+		CheckoutDir: "/path/to/checkout",
+		BuildDir:    t.TempDir(),
+		ArtifactDir: "/tmp/fint-set-artifacts",
+	}
+	staticSpec := &fintpb.Static{
+		Board:           "boards/x64.gni",
+		CompilationMode: fintpb.Static_COMPILATION_MODE_DEBUG,
+		Product:         "products/bringup.gni",
+		TargetArch:      fintpb.Static_X64,
+		Variants:        []string{"asan"},
+	}
+
+	t.Run("sets artifacts metadata fields", func(t *testing.T) {
+		runner := &fakeSubprocessRunner{}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		expectedMetadata := &fintpb.SetArtifacts_Metadata{
+			Board:           staticSpec.Board,
+			CompilationMode: "debug",
+			Product:         staticSpec.Product,
+			TargetArch:      "x64",
+			Variants:        staticSpec.Variants,
+		}
+
+		if diff := cmp.Diff(expectedMetadata, artifacts.Metadata, protocmp.Transform()); diff != "" {
+			t.Fatalf("Unexpected diff reading Static (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("propagates regenerator stdout and stderr to failure summary in case of failure", func(t *testing.T) {
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("some stdout\n"),
+			mockStderr: []byte("some stderr\n"),
+			fail:       true,
+		}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if !errors.Is(err, errSubprocessFailure) {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		want := string(runner.mockStdout) + string(runner.mockStderr)
+		if artifacts.FailureSummary != want {
+			t.Errorf("Expected setImpl to propagate regenerator stdout and stderr to failure summary: %q != %q", want, artifacts.FailureSummary)
+		}
+	})
+
+	t.Run("populates set_artifacts fields (Rust)", func(t *testing.T) {
+		staticSpec := proto.Clone(staticSpec).(*fintpb.Static)
+		staticSpec.RustRbeEnable = true // This turns on RBE.
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("some stdout"),
+		}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if !strings.HasPrefix(artifacts.GnTracePath, contextSpec.ArtifactDir) {
+			t.Errorf("Expected setImpl to set a gn_trace_path in the artifact dir (%q) but got: %q",
+				contextSpec.ArtifactDir, artifacts.GnTracePath)
+		}
+		if !artifacts.EnableRbe {
+			t.Errorf("Expected setImpl to set enable_rbe")
+		}
+	})
+
+	t.Run("populates set_artifacts fields (C++)", func(t *testing.T) {
+		staticSpec := proto.Clone(staticSpec).(*fintpb.Static)
+		staticSpec.CxxRbeEnable = true // This turns on RBE.
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("some stdout"),
+		}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if !strings.HasPrefix(artifacts.GnTracePath, contextSpec.ArtifactDir) {
+			t.Errorf("Expected setImpl to set a gn_trace_path in the artifact dir (%q) but got: %q",
+				contextSpec.ArtifactDir, artifacts.GnTracePath)
+		}
+		if !artifacts.EnableRbe {
+			t.Errorf("Expected setImpl to set enable_rbe")
+		}
+	})
+
+	t.Run("populates set_artifacts fields (Bazel)", func(t *testing.T) {
+		staticSpec := proto.Clone(staticSpec).(*fintpb.Static)
+		staticSpec.BazelRbeEnable = true // This turns on RBE, not doesn't use reclient.
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("some stdout"),
+		}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if artifacts.EnableRbe {
+			t.Errorf("Bazel+RBE should not enable (reclient) 'enable_rbe'.")
+		}
+	})
+
+	t.Run("populates set_artifacts fields (build_event_service)", func(t *testing.T) {
+		buildEventService := "resultstore_infra"
+		canonicalized := "resultstore"
+		staticSpec := proto.Clone(staticSpec).(*fintpb.Static)
+		staticSpec.BuildEventService = buildEventService
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("some stdout"),
+		}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if artifacts.BuildEventService != canonicalized {
+			t.Errorf("Wrong build_event_service.  want: %v, got: %v", canonicalized, artifacts.BuildEventService)
+		}
+	})
+
+	t.Run("populates set_artifacts fields (experiments)", func(t *testing.T) {
+		staticSpec := proto.Clone(staticSpec).(*fintpb.Static)
+		staticSpec.Experiments = []string{"use_test_pilot"}
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("some stdout"),
+		}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if diff := cmp.Diff(artifacts.ExperimentSpecs, []string{"use_test_pilot"}); diff != "" {
+			t.Errorf("Wrong experiment_specs (-got +want):\n%s", diff)
+		}
+		if diff := cmp.Diff(artifacts.EnabledExperiments, []string{"use_test_pilot"}); diff != "" {
+			t.Errorf("Wrong enabled_experiments (-got +want):\n%s", diff)
+		}
+	})
+
+	t.Run("leaves failure summary empty in case of success", func(t *testing.T) {
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("some stdout"),
+		}
+		artifacts, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{})
+		if err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if artifacts.FailureSummary != "" {
+			t.Errorf("Expected setImpl to leave failure summary empty but got: %q", artifacts.FailureSummary)
+		}
+	})
+
+	t.Run("resets temporary go cache directory when UseTemporaryGoCache is enabled", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		cacheDir := filepath.Join(tmpDir, "fuchsia_go_cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		staleFile := filepath.Join(cacheDir, "stale")
+		if err := os.WriteFile(staleFile, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staticSpec := proto.Clone(staticSpec).(*fintpb.Static)
+		staticSpec.UseTemporaryGoCache = true
+		runner := &fakeSubprocessRunner{}
+		if _, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{}); err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if _, err := os.Stat(staleFile); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Expected setImpl to delete stale file in temporary go cache, stat err = %v", err)
+		}
+		entries, err := os.ReadDir(cacheDir)
+		if err != nil {
+			t.Fatalf("Expected temporary go cache dir to be recreated: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("Expected recreated temporary go cache dir to be empty, got: %v", entries)
+		}
+	})
+}
+
+func TestGetEnabledExperiments(t *testing.T) {
+	origSupported := supportedExperiments
+	origRandInt := randInt
+	defer func() {
+		supportedExperiments = origSupported
+		randInt = origRandInt
+	}()
+	supportedExperiments = []string{"exp0", "exp30", "exp50", "exp100", "exp_default"}
+
+	t.Run("stratification", func(t *testing.T) {
+		counts := make(map[string]int)
+		experiments := []string{"exp0:0", "exp30:30", "exp50:50", "exp100:100", "exp_default"}
+		for i := 0; i < 100; i++ {
+			randInt = func(n int) int {
+				if n != 100 {
+					t.Fatalf("unexpected randInt bound: got %d, want 100", n)
+				}
+				return i
+			}
+			got, err := GetEnabledExperiments(experiments)
+			if err != nil {
+				t.Fatalf("failed to get enabled experiments on iteration %d: %s", i, err)
+			}
+			for _, exp := range got {
+				counts[exp]++
+			}
+		}
+		wantCounts := map[string]int{
+			"exp30":       30,
+			"exp50":       50,
+			"exp100":      100,
+			"exp_default": 100,
+		}
+		if diff := cmp.Diff(counts, wantCounts); diff != "" {
+			t.Errorf("unexpected experiment enablement counts across 100 runs (-got +want):\n%s", diff)
+		}
+	})
+
+	errorTestCases := []struct {
+		name        string
+		experiments []string
+		wantErr     string
+	}{
+		{
+			name:        "empty experiment",
+			experiments: []string{""},
+			wantErr:     "Experiments must be non-empty",
+		},
+		{
+			name:        "too many colons",
+			experiments: []string{"exp30:50:60"},
+			wantErr:     `Invalid experiment format: "exp30:50:60"`,
+		},
+		{
+			name:        "unsupported experiment",
+			experiments: []string{"unsupported_exp"},
+			wantErr:     `unsupported experiment "unsupported_exp"`,
+		},
+		{
+			name:        "unsupported experiment with percentage",
+			experiments: []string{"unsupported_exp:50"},
+			wantErr:     `unsupported experiment "unsupported_exp"`,
+		},
+		{
+			name:        "non-integer percentage",
+			experiments: []string{"exp30:abc"},
+			wantErr:     `Invalid experiment format: "exp30:abc"`,
+		},
+		{
+			name:        "empty percentage after colon",
+			experiments: []string{"exp30:"},
+			wantErr:     `Invalid experiment format: "exp30:"`,
+		},
+		{
+			name:        "negative percentage",
+			experiments: []string{"exp30:-1"},
+			wantErr:     "invalid experiment percentage -1, must be between 0 and 100",
+		},
+		{
+			name:        "percentage over 100",
+			experiments: []string{"exp30:101"},
+			wantErr:     "invalid experiment percentage 101, must be between 0 and 100",
+		},
+	}
+
+	for _, tc := range errorTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := GetEnabledExperiments(tc.experiments)
+			if err == nil {
+				t.Fatalf("got nil error, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("got error %q, want error containing %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRunGen(t *testing.T) {
+	ctx := context.Background()
+
+	contextSpec := fintpb.Context{
+		CheckoutDir: "/path/to/checkout",
+		BuildDir:    t.TempDir(),
+	}
+
+	testCases := []struct {
+		name              string
+		staticSpec        *fintpb.Static
+		gnTracePath       string
+		expectedOptions   []string
+		unexpectedOptions []string
+	}{
+		{
+			name:            "gn trace",
+			gnTracePath:     "/tmp/gn_trace.json",
+			expectedOptions: []string{"--gn-tracelog=/tmp/gn_trace.json"},
+		},
+		{
+			name: "generate IDE files",
+			staticSpec: &fintpb.Static{
+				IdeFiles: []string{"json", "vs"},
+			},
+			expectedOptions: []string{
+				"--gn-ide=json",
+				"--gn-ide=vs",
+			},
+		},
+		{
+			name: "rust-project.json export enabled",
+			staticSpec: &fintpb.Static{
+				ExportRustProject: true,
+			},
+			unexpectedOptions: []string{
+				"--no-export-rust-project",
+			},
+		},
+		{
+			name: "rust-project.json export disabled",
+			staticSpec: &fintpb.Static{
+				ExportRustProject: false,
+			},
+			expectedOptions: []string{
+				"--no-export-rust-project",
+			},
+		},
+		{
+			name: "json ide scripts",
+			staticSpec: &fintpb.Static{
+				JsonIdeScripts: []string{"foo.py", "bar.py"},
+			},
+			expectedOptions: []string{"--gn-json-ide-script=foo.py", "--gn-json-ide-script=bar.py"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.staticSpec == nil {
+				tc.staticSpec = &fintpb.Static{}
+			}
+			runner := &fakeSubprocessRunner{
+				mockStdout: []byte("some stdout"),
+			}
+
+			failureSummary, err := runGen(ctx, runner, tc.staticSpec, &contextSpec, "mac-x64", tc.gnTracePath, []string{"arg1", "arg2"})
+			if err != nil {
+				t.Fatalf("Unexpected error from runGen: %s", err)
+			}
+
+			if string(failureSummary) != string(runner.mockStdout) {
+				t.Errorf("runGen produced the wrong failure output: %q, expected %q", failureSummary, runner.mockStdout)
+			}
+
+			if len(runner.commandsRun) != 2 {
+				t.Fatalf("Expected runGen to run two commands, but it ran %d", len(runner.commandsRun))
+			}
+			cmd := runner.commandsRun[1]
+			if len(cmd) < 4 {
+				t.Fatalf("runGen ran wrong command: %v", cmd)
+			}
+
+			exe, arg1, fuchsiaDir, arg3, buildDir := cmd[0], cmd[1], cmd[2], cmd[3], cmd[4]
+			otherOptions := cmd[5:]
+			if filepath.Base(exe) != "regenerator" {
+				t.Errorf("runGen ran wrong GN executable: wanted basename %q, got %q", "regenerator", exe)
+			}
+			if arg1 != "--fuchsia-dir" {
+				t.Errorf("runGen didn't use --fuchsia-dir as second argument, but: %q", arg1)
+			}
+			if fuchsiaDir != contextSpec.CheckoutDir {
+				t.Errorf("runGen didn't use correct --fuchsia-build-dir argument: %q, expected %q", fuchsiaDir, contextSpec.CheckoutDir)
+			}
+			if arg3 != "--fuchsia-build-dir" {
+				t.Errorf("runGen didn't use --fuchsia-build-dir as third argument, but: %q", arg3)
+			}
+			if buildDir != contextSpec.BuildDir {
+				t.Errorf("Expected runGen to use build dir from context (%s) but got %s", contextSpec.BuildDir, buildDir)
+			}
+			if _, err := os.Stat(filepath.Join(contextSpec.BuildDir, "args.gn")); err != nil {
+				t.Errorf("Failed to read args.gn file: %s", err)
+			}
+			assertSubset(t, tc.expectedOptions, otherOptions, false, false)
+			if len(tc.unexpectedOptions) > 0 {
+				assertNotOverlap(t, tc.unexpectedOptions, otherOptions)
+			}
+		})
+	}
+
+	t.Run("aborts without writing args.gn when context is canceled during gn format", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		buildDir := t.TempDir()
+		cancelContextSpec := fintpb.Context{
+			CheckoutDir: "/path/to/checkout",
+			BuildDir:    buildDir,
+		}
+		runner := &fakeSubprocessRunner{
+			run: func([]string, io.Writer, io.Writer) error {
+				cancel()
+				return context.Canceled
+			},
+		}
+		_, err := runGen(cancelCtx, runner, &fintpb.Static{}, &cancelContextSpec, "linux-x64", "", []string{"arg1=true"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runGen() error = %v, want %v", err, context.Canceled)
+		}
+		if len(runner.commandsRun) != 1 {
+			t.Errorf("Expected runGen to stop after gn format, ran %d commands: %v", len(runner.commandsRun), runner.commandsRun)
+		}
+		if _, statErr := os.Stat(filepath.Join(buildDir, "args.gn")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("Expected runGen not to write args.gn after cancellation, stat err = %v", statErr)
+		}
+	})
+}
+
+func TestToGNValue(t *testing.T) {
+	assertEqual := func(t *testing.T, actual, expected string) {
+		if actual != expected {
+			t.Errorf("toGNValue returned wrong value %q, expected %q", actual, expected)
+		}
+	}
+
+	t.Run("boolean", func(t *testing.T) {
+		assertEqual(t, toGNValue(true), "true")
+		assertEqual(t, toGNValue(false), "false")
+	})
+
+	t.Run("string", func(t *testing.T) {
+		assertEqual(t, toGNValue(""), `""`)
+		assertEqual(t, toGNValue("foo"), `"foo"`)
+		assertEqual(t, toGNValue(`a\b"c$d${e}`), `"a\\b\"c\$d\${e}"`)
+	})
+
+	t.Run("string containing GN scope", func(t *testing.T) {
+		assertEqual(t, toGNValue("{x=5}"), "{x=5}")
+	})
+
+	t.Run("slice of strings", func(t *testing.T) {
+		assertEqual(t, toGNValue([]string{}), `[]`)
+		assertEqual(t, toGNValue([]string{"foo"}), `["foo"]`)
+		assertEqual(t, toGNValue([]string{"foo", "bar"}), `["foo","bar"]`)
+	})
+}
+
+func TestGenArgs(t *testing.T) {
+	ctx := context.Background()
+
+	// Magic strings that will be replaced with the actual paths to mock
+	// checkout and build dirs before making any assertions.
+	checkoutDir := "$CHECKOUT_DIR"
+	buildDir := "$BUILD_DIR"
+
+	testCases := []struct {
+		name        string
+		contextSpec *fintpb.Context
+		staticSpec  *fintpb.Static
+		// Args that are expected to be included in the return value. Order does
+		// not matter.
+		expectedArgs []string
+		// Args that are not expected to be included in the return value.
+		unexpectedArgs []string
+		// Whether `expectedArgs` must be found in the same relative order in
+		// the return value. Disabled by default to make tests less fragile.
+		orderMatters bool
+		// Whether `isSubset` should enforce no duplicates or not.
+		allowDuplicateArgs bool
+		// Whether we expect genArgs to return an error.
+		expectErr bool
+		// Relative paths to files to create in the checkout dir prior to
+		// running the test case.
+		checkoutFiles []string
+		// Callback that will be called for each test case to add extra
+		// arbitrary validation of the resulting args.
+		extraChecks func(t *testing.T, args []string)
+		// Whether to skip any local arguments file.
+		skipLocalArgs bool
+		// assembly developer overrides strings
+		assemblyOverridesStrings []string
+		// enabled experiments
+		enabledExperiments []string
+	}{
+		{
+			name: "minimal specs",
+			expectedArgs: []string{
+				`target_cpu="x64"`,
+				`compilation_mode="debug"`,
+			},
+		},
+		{
+			name: "arm64 release",
+			staticSpec: &fintpb.Static{
+				TargetArch:      fintpb.Static_ARM64,
+				CompilationMode: fintpb.Static_COMPILATION_MODE_RELEASE,
+			},
+			expectedArgs: []string{`target_cpu="arm64"`, `compilation_mode="release"`},
+		},
+		{
+			name: "x64 sanitizer",
+			staticSpec: &fintpb.Static{
+				TargetArch:      fintpb.Static_X64,
+				CompilationMode: fintpb.Static_COMPILATION_MODE_SANITIZER,
+			},
+			expectedArgs: []string{`target_cpu="x64"`, `compilation_mode="sanitizer"`},
+		},
+		{
+			name: "clang toolchain",
+			contextSpec: &fintpb.Context{
+				ClangToolchainDir: "/tmp/clang_toolchain",
+			},
+			expectedArgs: []string{
+				`clang_prefix="/tmp/clang_toolchain/bin"`,
+			},
+		},
+		{
+			name: "gcc toolchain",
+			contextSpec: &fintpb.Context{
+				GccToolchainDir: "/tmp/gcc_toolchain",
+			},
+			expectedArgs: []string{
+				`gcc_tool_dir="/tmp/gcc_toolchain/bin"`,
+			},
+		},
+		{
+			name: "rust toolchain",
+			contextSpec: &fintpb.Context{
+				RustToolchainDir: "/tmp/rust_toolchain",
+			},
+			staticSpec: &fintpb.Static{},
+			expectedArgs: []string{
+				`rustc_prefix="/tmp/rust_toolchain"`,
+			},
+		},
+		{
+			name: "rust-bindgen",
+			contextSpec: &fintpb.Context{
+				RustBindgenDir: "/tmp/rust_bindgen",
+			},
+			staticSpec: &fintpb.Static{},
+			expectedArgs: []string{
+				`rust_bindgen_prefix="/tmp/rust_bindgen"`,
+			},
+		},
+		{
+			name: "test durations file",
+			staticSpec: &fintpb.Static{
+				TestDurationsFile:        "test_durations/foo.json",
+				DefaultTestDurationsFile: "test_durations/default.json",
+			},
+			checkoutFiles: []string{"test_durations/foo.json"},
+			expectedArgs: []string{
+				`default_test_durations_file="test_durations/default.json"`,
+				`test_durations_file="test_durations/foo.json"`,
+			},
+		},
+		{
+			name: "fall back to default test durations file",
+			staticSpec: &fintpb.Static{
+				TestDurationsFile:        "test_durations/foo.json",
+				DefaultTestDurationsFile: "test_durations/default.json",
+			},
+			expectedArgs:   []string{`test_durations_file="test_durations/default.json"`},
+			unexpectedArgs: []string{`default_test_durations_file="test_durations/default.json"`},
+		},
+		{
+			name: "product",
+			staticSpec: &fintpb.Static{
+				Product: "products/core.gni",
+			},
+			expectedArgs: []string{
+				`build_info_product="core"`,
+				`import("//products/core.gni")`,
+			},
+		},
+		{
+			name: "board",
+			staticSpec: &fintpb.Static{
+				Board: "boards/x64.gni",
+			},
+			expectedArgs: []string{
+				`build_info_board="x64"`,
+				`import("//boards/x64.gni")`,
+			},
+		},
+		{
+			name: "packages",
+			staticSpec: &fintpb.Static{
+				UniversePackages: []string{"//u1", "//u2"},
+				HostLabels:       []string{"//src:host-tests"},
+				BuildOnlyLabels:  []string{"//tools:build_only"},
+			},
+			expectedArgs: []string{
+				`target_labels=["//u1","//u2"]`,
+				`host_labels=["//src:host-tests"]`,
+				`build_only_labels=["//tools:build_only"]`,
+			},
+		},
+		{
+			name: "packages with product",
+			staticSpec: &fintpb.Static{
+				Product:          "products/core.gni",
+				UniversePackages: []string{"//u1", "//u2"},
+				TargetLabels:     []string{"//dt1", "//dt2"},
+				HostLabels:       []string{"//src:host-tests"},
+				BuildOnlyLabels:  []string{"//tools:build_only"},
+			},
+			expectedArgs: []string{
+				`target_labels=["//dt1","//dt2","//u1","//u2"]`,
+				`host_labels=["//src:host-tests"]`,
+				`build_only_labels=["//tools:build_only"]`,
+			},
+		},
+		{
+			name: "empty test groups",
+			staticSpec: &fintpb.Static{
+				Product: "products/core.gni",
+			},
+			orderMatters: true,
+			expectedArgs: []string{
+				`target_labels=[]`,
+			},
+		},
+		{
+			name: "test groups",
+			staticSpec: &fintpb.Static{
+				Product:              "products/core.gni",
+				HermeticTestPackages: []string{"//a"},
+				TestPackages:         []string{"//b"},
+				E2ETestLabels:        []string{"//c"},
+				HostTestLabels:       []string{"//d"},
+				DeveloperTestLabels:  []string{"//e"},
+			},
+			orderMatters: true,
+			expectedArgs: []string{
+				`host_labels=["//d"]`,
+				`target_labels=["//a","//b","//c","//e"]`,
+			},
+		},
+		{
+			name: "variant",
+			staticSpec: &fintpb.Static{
+				Variants: []string{`thinlto`, `{variant="asan-fuzzer"}`},
+			},
+			expectedArgs: []string{
+				`select_variant=["thinlto",{variant="asan-fuzzer"}]`,
+			},
+		},
+		{
+			name: "changed files and collect_coverage=true",
+			contextSpec: &fintpb.Context{
+				ChangedFiles: []*fintpb.Context_ChangedFile{
+					{Path: "src/foo.cc"},
+					{Path: "src/bar.cc"},
+					{Path: "tools/templates/${variant_snake_case}/BUILD.gn.template"},
+				},
+				CollectCoverage: true,
+			},
+			expectedArgs: []string{
+				`profile_source_files=["//src/foo.cc","//src/bar.cc","//tools/templates/\${variant_snake_case}/BUILD.gn.template"]`,
+			},
+		},
+		{
+			name: "changed files and collect_coverage=false",
+			contextSpec: &fintpb.Context{
+				ChangedFiles: []*fintpb.Context_ChangedFile{
+					{Path: "src/foo.cc"},
+					{Path: "src/bar.cc"},
+				},
+			},
+			unexpectedArgs: []string{
+				`profile_source_files=["//src/foo.cc","//src/bar.cc"]`,
+			},
+		},
+		{
+			name: "release version",
+			contextSpec: &fintpb.Context{
+				ReleaseVersion: "1234",
+			},
+			expectedArgs: []string{`build_info_version="1234"`},
+		},
+		{
+			name: "sdk id",
+			contextSpec: &fintpb.Context{
+				SdkId: "789",
+			},
+			expectedArgs: []string{`sdk_id="789"`},
+		},
+		{
+			name: "sorts imports first",
+			staticSpec: &fintpb.Static{
+				GnArgs:  []string{`foo="bar"`, `import("//foo.gni")`},
+				Product: "products/core.gni",
+			},
+			expectedArgs: []string{
+				`import("//foo.gni")`,
+				`import("//products/core.gni")`,
+				`build_info_product="core"`,
+				`foo="bar"`,
+			},
+			orderMatters: true,
+		},
+
+		{
+			name: "temporary go cache",
+			staticSpec: &fintpb.Static{
+				UseTemporaryGoCache: true,
+			},
+			extraChecks: func(t *testing.T, args []string) {
+				// The temporary gocache dir is dynamically generated so we
+				// don't care about its exact name, we just want to make sure
+				// that it is a temporary directory.
+				prefix := fmt.Sprintf(`gocache_dir="%s`, os.TempDir())
+				for _, arg := range args {
+					if strings.HasPrefix(arg, prefix) {
+						return
+					}
+				}
+				t.Errorf("Expected an arg with prefix %s in args: %s", prefix, args)
+			},
+		},
+		{
+			name:          "includes local/args.gn",
+			checkoutFiles: []string{"local/args.gn"},
+			skipLocalArgs: false,
+			expectedArgs:  []string{"\n\n# Local args from $CHECKOUT_DIR/local/args.gn:"},
+		},
+		{
+			name:           "excludes local/args.gn",
+			checkoutFiles:  []string{"local/args.gn"},
+			skipLocalArgs:  true,
+			unexpectedArgs: []string{"\n\n# Local args from $CHECKOUT_DIR/local/args.gn:"},
+		},
+		{
+			name: "pgo profile path",
+			contextSpec: &fintpb.Context{
+				PgoProfilePath: "/tmp/pgo_profile_path",
+			},
+			expectedArgs: []string{
+				`pgo_profile_path="/tmp/pgo_profile_path"`,
+			},
+		},
+		{
+			name:               "developer overrides",
+			orderMatters:       true,
+			allowDuplicateArgs: true,
+			assemblyOverridesStrings: []string{
+				"//build/images/fuchsia/*=//local:test_args",
+				"//build/images/bringup/*=//local:bringup_args",
+			},
+			expectedArgs: []string{
+				"\n\nproduct_assembly_overrides = [",
+				`assembly = "//build/images/fuchsia/*"`,
+				`overrides = "//local:test_args"`,
+				`assembly = "//build/images/bringup/*"`,
+				`overrides = "//local:bringup_args"`,
+				`]`,
+			},
+		},
+		{
+			name:               "developer overrides with main assembly override",
+			orderMatters:       true,
+			allowDuplicateArgs: true,
+			assemblyOverridesStrings: []string{
+				"//local:test_args",
+				"//build/images/bringup/*=//local:bringup_args",
+			},
+			expectedArgs: []string{
+				"\n\nproduct_assembly_overrides_label = \"//local:test_args\"",
+				"\n\nproduct_assembly_overrides = [",
+				`assembly = "//build/images/bringup/*"`,
+				`overrides = "//local:bringup_args"`,
+				`]`,
+			},
+		},
+		{
+			name:               "use_test_pilot experiment enabled",
+			enabledExperiments: []string{"use_test_pilot"},
+			expectedArgs: []string{
+				"use_test_pilot=true",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseStaticSpec := &fintpb.Static{
+				TargetArch:      fintpb.Static_X64,
+				CompilationMode: fintpb.Static_COMPILATION_MODE_DEBUG,
+			}
+			proto.Merge(baseStaticSpec, tc.staticSpec)
+			tc.staticSpec = baseStaticSpec
+
+			baseContextSpec := &fintpb.Context{
+				CheckoutDir: filepath.Join(t.TempDir(), "checkout"),
+				BuildDir:    filepath.Join(t.TempDir(), "build"),
+			}
+			proto.Merge(baseContextSpec, tc.contextSpec)
+			tc.contextSpec = baseContextSpec
+
+			// Replace all instances of the magic checkoutDir and builDir
+			// strings with the actual path to the checkout dir, which we only
+			// know at runtime.
+			for i, arg := range tc.expectedArgs {
+				tc.expectedArgs[i] = strings.NewReplacer(
+					buildDir, tc.contextSpec.BuildDir,
+					checkoutDir, tc.contextSpec.CheckoutDir,
+				).Replace(arg)
+			}
+
+			for _, path := range tc.checkoutFiles {
+				if f, err := osmisc.CreateFile(filepath.Join(tc.contextSpec.CheckoutDir, path)); err != nil {
+					t.Fatalf("Failed to create file %s", path)
+				} else {
+					f.Close()
+				}
+			}
+
+			args, err := genArgs(ctx, tc.staticSpec, tc.contextSpec, tc.skipLocalArgs, tc.assemblyOverridesStrings, tc.enabledExperiments)
+			if err != nil {
+				if tc.expectErr {
+					return
+				}
+				t.Fatalf("Unexpected genArgs() error: %s", err)
+			} else if tc.expectErr {
+				t.Fatalf("Expected genArgs() to return an error, but got nil")
+			}
+
+			assertSubset(t, tc.expectedArgs, args, tc.orderMatters, tc.allowDuplicateArgs)
+			if len(tc.unexpectedArgs) > 0 {
+				assertNotOverlap(t, tc.unexpectedArgs, args)
+			}
+
+			if tc.extraChecks != nil {
+				tc.extraChecks(t, args)
+			}
+		})
+	}
+}
+
+// assertSubset checks that every item in `subset` is also in `set`. If
+// `orderMatters`, then we'll also check that the relative ordering of the items
+// in `subset` is the same as their relative ordering in `set`.
+func assertSubset(t *testing.T, subset, set []string, orderMatters bool, allowDuplicates bool) {
+	if isSub, msg := isSubset(subset, set, orderMatters, allowDuplicates); !isSub {
+		t.Fatal(msg)
+	}
+}
+
+// assertNotOverlap checks that every item in `set1` is not in `set2`.
+func assertNotOverlap(t *testing.T, set1, set2 []string) {
+	for _, i := range set1 {
+		for _, j := range set2 {
+			if i == j {
+				t.Fatalf("%v and %v have one or more overlapping elements", set1, set2)
+			}
+		}
+	}
+}
+
+// isSubset is extracted from `assertSubset()` to make it possible to test this
+// logic.
+func isSubset(subset, set []string, orderMatters bool, allowDuplicates bool) (bool, string) {
+	indices := make(map[string]int)
+	for i, item := range set {
+		if !allowDuplicates {
+			if duplicateIndex, ok := indices[item]; ok {
+				// Disallowing duplicates makes this function simpler, and we have
+				// no need to handle duplicates.
+				return false, fmt.Sprintf("Duplicate item %q found at indices %d and %d", item, duplicateIndex, i)
+			}
+		}
+		indices[item] = i
+	}
+
+	var previousIndex int
+	for i, target := range subset {
+		index, ok := indices[target]
+		if !ok {
+			return false, fmt.Sprintf("Expected to find %q in %+v", target, set)
+		} else if orderMatters && index < previousIndex {
+			return false, fmt.Sprintf("Expected %q to precede %q, but it came after", subset[i-1], target)
+		}
+		previousIndex = index
+	}
+	return true, ""
+}
+
+func TestAssertSubset(t *testing.T) {
+	testCases := []struct {
+		name            string
+		subset          []string
+		set             []string
+		orderMatters    bool
+		expectFailure   bool
+		allowDuplicates bool
+	}{
+		{
+			name:   "empty subset and set",
+			subset: []string{},
+			set:    []string{},
+		},
+		{
+			name:   "empty subset",
+			subset: []string{},
+			set:    []string{"foo"},
+		},
+		{
+			name:          "empty set",
+			subset:        []string{"foo"},
+			set:           []string{},
+			expectFailure: true,
+		},
+		{
+			name:   "non-empty and equal",
+			subset: []string{"foo", "bar"},
+			set:    []string{"foo", "bar"},
+		},
+		{
+			name:   "non-empty strict subset",
+			subset: []string{"foo"},
+			set:    []string{"foo", "bar"},
+		},
+		{
+			name:          "one item missing from set",
+			subset:        []string{"foo", "bar", "baz"},
+			set:           []string{"foo", "bar"},
+			expectFailure: true,
+		},
+		{
+			name:   "order does not matter",
+			subset: []string{"foo", "bar"},
+			set:    []string{"bar", "foo"},
+		},
+		{
+			name:          "order matters if specified",
+			subset:        []string{"foo", "bar"},
+			set:           []string{"bar", "foo"},
+			orderMatters:  true,
+			expectFailure: true,
+		},
+		{
+			name:          "duplicate in set",
+			subset:        []string{"foo"},
+			set:           []string{"foo", "foo"},
+			expectFailure: true,
+		},
+		{
+			name:            "duplicates allowed in set",
+			subset:          []string{"foo"},
+			set:             []string{"foo", "foo"},
+			allowDuplicates: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			isSub, msg := isSubset(tc.subset, tc.set, tc.orderMatters, tc.allowDuplicates)
+			if tc.expectFailure && isSub {
+				t.Errorf("Expected assertSubset() to fail but it passed")
+			} else if !tc.expectFailure && !isSub {
+				t.Errorf("Expected assertSubset() to pass but it failed: %s", msg)
+			}
+		})
+	}
+}
+
+func TestFormatArgs(t *testing.T) {
+	t.Run("invokes gn format --stdin and returns formatted output without touching buildDir", func(t *testing.T) {
+		ctx := context.Background()
+		checkoutDir := t.TempDir()
+		buildDir := t.TempDir()
+		staticSpec := &fintpb.Static{
+			Board:           "boards/x64.gni",
+			CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+			Product:         "products/core.gni",
+			TargetArch:      fintpb.Static_X64,
+			GnArgs:          []string{`foo="bar"`},
+		}
+		contextSpec := &fintpb.Context{
+			CheckoutDir: checkoutDir,
+			BuildDir:    buildDir,
+		}
+		wantFormatted := "import(\"//boards/x64.gni\")\nimport(\"//products/core.gni\")\ncompilation_mode = \"balanced\"\nfoo = \"bar\"\n"
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte(wantFormatted),
+		}
+		got, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", true, nil)
+		if err != nil {
+			t.Fatalf("formatArgsImpl() unexpected error: %v", err)
+		}
+		if got != wantFormatted {
+			t.Errorf("formatArgsImpl() = %q, want %q", got, wantFormatted)
+		}
+		wantCmd := []string{
+			filepath.Join(checkoutDir, "prebuilt", "third_party", "gn", "linux-x64", "gn"),
+			"format",
+			"--stdin",
+		}
+		if diff := cmp.Diff([][]string{wantCmd}, runner.commandsRun); diff != "" {
+			t.Errorf("unexpected gn format command (-want +got):\n%s", diff)
+		}
+		if len(runner.capturedStdin) != 1 {
+			t.Fatalf("expected 1 stdin capture, got %d", len(runner.capturedStdin))
+		}
+		for _, wantSub := range []string{
+			`import("//boards/x64.gni")`,
+			`import("//products/core.gni")`,
+			`compilation_mode="balanced"`,
+			`foo="bar"`,
+		} {
+			if !strings.Contains(runner.capturedStdin[0], wantSub) {
+				t.Errorf("gn format stdin %q missing %q", runner.capturedStdin[0], wantSub)
+			}
+		}
+		entries, err := os.ReadDir(buildDir)
+		if err != nil {
+			t.Fatalf("ReadDir(buildDir) failed: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("formatArgsImpl() unexpectedly wrote to buildDir: %v", entries)
+		}
+	})
+
+	t.Run("includes local/args.gn when skipLocalArgs is false", func(t *testing.T) {
+		ctx := context.Background()
+		checkoutDir := t.TempDir()
+		localDir := filepath.Join(checkoutDir, "local")
+		if err := os.MkdirAll(localDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "args.gn"), []byte("local_flag = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staticSpec := &fintpb.Static{
+			Board:           "boards/x64.gni",
+			CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+			Product:         "products/core.gni",
+			TargetArch:      fintpb.Static_X64,
+		}
+		contextSpec := &fintpb.Context{
+			CheckoutDir: checkoutDir,
+			BuildDir:    t.TempDir(),
+		}
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("formatted\n"),
+		}
+		if _, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, nil); err != nil {
+			t.Fatalf("formatArgsImpl() unexpected error: %v", err)
+		}
+		if len(runner.capturedStdin) != 1 || !strings.Contains(runner.capturedStdin[0], "local_flag = true") {
+			t.Errorf("gn format stdin %q missing local/args.gn content", runner.capturedStdin)
+		}
+	})
+
+	t.Run("propagates gn format failure", func(t *testing.T) {
+		testCases := []struct {
+			name       string
+			mockStdout string
+			mockStderr string
+			wantErr    string
+		}{
+			{
+				name:       "stdout parse error",
+				mockStdout: "ERROR at line 1:4: Unexpected token\n",
+				wantErr:    "gn format failed: exit status 1: ERROR at line 1:4: Unexpected token",
+			},
+			{
+				name:       "stderr error",
+				mockStderr: "ERROR at line 1: syntax error\n",
+				wantErr:    "gn format failed: exit status 1: ERROR at line 1: syntax error",
+			},
+			{
+				name:       "stdout and stderr",
+				mockStdout: "ERROR at line 1: syntax error\n",
+				mockStderr: "additional stderr\n",
+				wantErr:    "gn format failed: exit status 1: ERROR at line 1: syntax error\nadditional stderr",
+			},
+			{
+				name:    "no output",
+				wantErr: "gn format failed: exit status 1",
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				staticSpec := &fintpb.Static{
+					Board:           "boards/x64.gni",
+					CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+					Product:         "products/core.gni",
+					TargetArch:      fintpb.Static_X64,
+				}
+				contextSpec := &fintpb.Context{
+					CheckoutDir: t.TempDir(),
+					BuildDir:    t.TempDir(),
+				}
+				runner := &fakeSubprocessRunner{
+					fail:       true,
+					mockStdout: []byte(tc.mockStdout),
+					mockStderr: []byte(tc.mockStderr),
+				}
+				_, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", true, nil)
+				if !errors.Is(err, errSubprocessFailure) {
+					t.Fatalf("formatArgsImpl() error = %v, want wrapped %v", err, errSubprocessFailure)
+				}
+				if err.Error() != tc.wantErr {
+					t.Errorf("formatArgsImpl() error = %q, want %q", err.Error(), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("does not modify temporary go cache directory", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		cacheDir := filepath.Join(tmpDir, "fuchsia_go_cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(cacheDir, "keep")
+		if err := os.WriteFile(marker, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staticSpec := &fintpb.Static{
+			Board:               "boards/x64.gni",
+			CompilationMode:     fintpb.Static_COMPILATION_MODE_BALANCED,
+			Product:             "products/core.gni",
+			TargetArch:          fintpb.Static_X64,
+			UseTemporaryGoCache: true,
+		}
+		contextSpec := &fintpb.Context{
+			CheckoutDir: t.TempDir(),
+			BuildDir:    t.TempDir(),
+		}
+		runner := &fakeSubprocessRunner{mockStdout: []byte("formatted\n")}
+		if _, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", true, nil); err != nil {
+			t.Fatalf("formatArgsImpl() unexpected error: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("formatArgsImpl() unexpectedly deleted temporary go cache marker: %v", err)
+		}
+	})
+
+	t.Run("requires checkout_dir", func(t *testing.T) {
+		ctx := context.Background()
+		staticSpec := &fintpb.Static{
+			Board:           "boards/x64.gni",
+			CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+		}
+		if _, err := FormatArgs(ctx, staticSpec, &fintpb.Context{}, true, nil); err == nil {
+			t.Fatalf("FormatArgs() expected error for empty checkout_dir")
+		}
+	})
+}

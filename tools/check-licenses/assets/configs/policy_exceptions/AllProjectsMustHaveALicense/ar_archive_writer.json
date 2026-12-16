@@ -1,0 +1,13 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "587695231",
+                "description": "Empty stub that is pulled into the graph as an unused build-dependency, not actually used.",
+                "paths": [
+                    "third_party/rust_crates/empty/ar_archive_writer"
+                ]
+            }
+        ]
+    }
+}

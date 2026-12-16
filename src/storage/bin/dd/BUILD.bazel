@@ -1,0 +1,66 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "lib",
+    srcs = ["dd.cc"],
+    hdrs = ["dd.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//src/storage/lib/block_client/cpp",
+        "//src/storage/lib/buffer",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    deps = [
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "dd",
+    srcs = ["main.cc"],
+    deps = [":lib"],
+)
+
+fx_cc_test_binary(
+    name = "dd_unittests",
+    srcs = ["dd_test.cc"],
+    # File I/O tests create temporary files under /tmp.
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp_testing",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//sdk/lib/vfs/cpp",
+        "//src/lib/files",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/lib/block_server:fake_block_server_cc",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "dd-tests",
+    unit_tests = [":dd_unittests"],
+)

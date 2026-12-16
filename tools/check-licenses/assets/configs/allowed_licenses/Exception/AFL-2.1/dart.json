@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "AFL-2.1": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved AFL-2.1 license usage for dart projects",
+                "paths": [
+                    "prebuilt/third_party/dart/linux-x64"
+                ]
+            }
+        ]
+    }
+}

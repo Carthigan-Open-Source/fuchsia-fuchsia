@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "directed_graph",
+    srcs = [
+        "src/lib.rs",
+    ],
+    crate_name = "directed_graph",
+    edition = "2024",
+    visibility = ["//:__subpackages__"],
+    with_unit_tests = True,
+)
+
+fx_unittest_package(
+    name = "directed_graph_tests",
+    unit_tests = [":directed_graph_test"],
+)

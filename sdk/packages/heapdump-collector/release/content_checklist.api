@@ -1,0 +1,10 @@
+{
+  "version": "1",
+  "content": {
+    "files": {
+      "meta/heapdump-collector.cm": {
+        "hash": "4d2342845e71faaa74b762205a1bca0e3e6844c5c9677a3fe44795612608dbc8"
+      }
+    }
+  }
+}

@@ -1,0 +1,331 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load(
+    ":driver_shared_libraries.bzl",
+    "driver_shared_libraries_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/driver-manager-base.shard",
+    shard = "meta/driver-manager-base.shard.cml",
+    visibility = [
+        "//sdk/lib/driver_test_realm:__pkg__",
+        "//src/devices/bin/driver_manager_rust:__pkg__",
+    ],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "driver_manager",
+    includes = [
+        "meta/driver-manager-base.shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/driver_manager.cml",
+    restricted_features = ["allow_long_names"],
+)
+
+fx_component_manifest(
+    name = "manifest_with_heapdump",
+    component_name = "driver_manager",
+    includes = [
+        "meta/driver-manager-base.shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/driver_manager_with_heapdump.cml",
+    restricted_features = ["allow_long_names"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "driver_manager_config",
+    cm_label = ":manifest",
+)
+
+fx_cc_library(
+    name = "driver_host_loader_service",
+    srcs = ["driver_host_loader_service.cc"],
+    hdrs = ["driver_host_loader_service.h"],
+    implementation_deps = [
+        "//src/devices/lib/log",
+        "//src/lib/files",
+    ],
+    visibility = ["//src/devices/bin/driver_manager/tests:__pkg__"],
+    deps = ["//src/lib/loader_service"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "component_owner",
+    hdrs = ["component_owner.h"],
+    visibility = ["//src/devices/bin/driver_manager/devfs:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "driver_runner",
+    srcs = [
+        "async_sharder.cc",
+        "bind/bind_manager.cc",
+        "bind/bind_resource_set.cc",
+        "bind/bind_result_tracker.cc",
+        "bootup_tracker.cc",
+        "composite/composite_node_spec.cc",
+        "composite/composite_node_spec_manager.cc",
+        "composite/parent_set_collector.cc",
+        "controller_allowlist_passthrough.cc",
+        "dictionary_util.cc",
+        "driver_host.cc",
+        "driver_host_runner.cc",
+        "driver_runner.cc",
+        "memory_attribution.cc",
+        "node.cc",
+        "offer_injection.cc",
+        "pending_node_manager.cc",
+        "power/all_drivers_element.cc",
+        "power/power_manager.cc",
+        "resource.cc",
+        "runner.cc",
+        "shutdown/node_removal_tracker.cc",
+        "shutdown/node_shutdown_coordinator.cc",
+        "shutdown/shutdown_manager.cc",
+    ],
+    hdrs = [
+        "async_sharder.h",
+        "bind/bind_manager.h",
+        "bind/bind_resource_set.h",
+        "bind/bind_result_tracker.h",
+        "bootup_tracker.h",
+        "composite/composite_manager_bridge.h",
+        "composite/composite_node_spec.h",
+        "composite/composite_node_spec_manager.h",
+        "composite/parent_set_collector.h",
+        "controller_allowlist_passthrough.h",
+        "dictionary_util.h",
+        "driver_host.h",
+        "driver_host_runner.h",
+        "driver_runner.h",
+        "memory_attribution.h",
+        "node.h",
+        "node_types.h",
+        "offer_injection.h",
+        "pending_node_manager.h",
+        "pkg_utils.h",
+        "power/all_drivers_element.h",
+        "power/power_manager.h",
+        "resource.h",
+        "runner.h",
+        "shutdown/node_removal_tracker.h",
+        "shutdown/node_remover.h",
+        "shutdown/node_shutdown_coordinator.h",
+        "shutdown/shutdown_manager.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/bin/driver_manager/driver_development:__pkg__",
+        "//src/devices/bin/driver_manager/tests:__pkg__",
+    ],
+    deps = [
+        ":component_owner",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp",
+        "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+        "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_cpp",
+        "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_cpp",
+        "//sdk/fidl/fuchsia.driver.loader:fuchsia.driver.loader_cpp",
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_cpp",
+        "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async_patterns/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/vfs/cpp",
+        "//src/devices/bin/driver_loader",
+        "//src/devices/bin/driver_manager/devfs",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/log",
+        "//src/lib/ddk",
+        "//src/storage/lib/vfs/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+# Keep GN toolchain_variant.libprefix defines in :ldsvc_config; in Bazel the
+# variant subdirectory matches get_variant_dest_select_map("@prebuilt_clang//").
+# @bazel2gn:skip
+_DRIVERHOST_LDSVC_CONFIG_DEFINES = select({
+    "@prebuilt_clang//:asan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"asan\\"'],
+    "@prebuilt_clang//:asan-sancov_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"asan-sancov\\"'],
+    "@prebuilt_clang//:asan-ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"asan-ubsan\\"'],
+    "@prebuilt_clang//:coverage_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"coverage\\"'],
+    "@prebuilt_clang//:coverage-cts_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"coverage-cts\\"'],
+    "@prebuilt_clang//:coverage-rust_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"coverage-rust\\"'],
+    "@prebuilt_clang//:heapdump_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"heapdump\\"'],
+    "@prebuilt_clang//:hwasan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"hwasan\\"'],
+    "@prebuilt_clang//:hwasan-ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"hwasan-ubsan\\"'],
+    "@prebuilt_clang//:profile_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile\\"'],
+    "@prebuilt_clang//:profile-rust_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile-rust\\"'],
+    "@prebuilt_clang//:profile-use_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile-use\\"'],
+    "@prebuilt_clang//:profile-use-rust_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"profile-use-rust\\"'],
+    "@prebuilt_clang//:ubsan_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"ubsan\\"'],
+    "@prebuilt_clang//:ubsan-sancov_variant": ['DRIVERHOST_LDSVC_CONFIG=\\"ubsan-sancov\\"'],
+    "//conditions:default": [],
+})
+
+# @bazel2gn:transformer=deps
+_DRIVER_MANAGER_DEPS = [
+    ":driver_host_loader_service",
+    ":driver_manager_config",
+    ":driver_runner",
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+    "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_cpp",
+    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/inspect/component/cpp",
+    "//src/devices/bin/driver_manager/devfs",
+    "//src/devices/bin/driver_manager/driver_development:driver_development_service",
+    "//src/devices/bin/driver_manager/firmware_crash",
+    "//src/devices/lib/log",
+    "//src/storage/lib/vfs/cpp",
+    "//src/sys/lib/stdout-to-debuglog/cpp",
+    "//src/zircon/lib/zircon",
+    "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    "//zircon/system/ulib/fbl",
+]
+
+# Keep GN toolchain_variant.libprefix defines for driver host loader config.
+# @bazel2gn:raw_attribute:configs += [ ":ldsvc_config" ]
+fx_cc_binary(
+    name = "driver_manager",
+    srcs = ["main.cc"],
+    # @bazel2gn:skip
+    local_defines = _DRIVERHOST_LDSVC_CONFIG_DEFINES,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//sdk/lib/driver_test_realm:__pkg__",
+        "//src/devices/bin:__pkg__",
+    ],
+    deps = _DRIVER_MANAGER_DEPS,
+)
+
+# Keep GN toolchain_variant.libprefix defines for driver host loader config.
+# @bazel2gn:raw_attribute:configs += [ ":ldsvc_config" ]
+fx_cc_binary(
+    name = "driver_manager_with_heapdump",
+    srcs = ["main.cc"],
+    # @bazel2gn:skip
+    local_defines = _DRIVERHOST_LDSVC_CONFIG_DEFINES,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _DRIVER_MANAGER_DEPS + [
+        "//src/memory/heapdump/instrumentation:autobind",
+    ],
+)
+
+fx_packaged_binary(
+    name = "driver_manager_packaged",
+    binary = ":driver_manager",
+    binary_name = "driver_manager",
+    visibility = ["//sdk/lib/driver_test_realm:__pkg__"],
+)
+
+fx_packaged_binary(
+    name = "driver_manager_with_heapdump_packaged",
+    binary = ":driver_manager_with_heapdump",
+    binary_name = "driver_manager_with_heapdump",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":driver_manager_packaged"],
+)
+
+fx_component(
+    name = "component_with_heapdump",
+    compiled_manifest = ":manifest_with_heapdump",
+    deps = [":driver_manager_with_heapdump_packaged"],
+)
+
+# GN defines group("driver_shared_libraries") above the bazel2gn sentinel.
+# @bazel2gn:skip
+driver_shared_libraries_bundle(
+    name = "driver_shared_libraries",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/async-default",
+        "//sdk/lib/fdio",
+        "//sdk/lib/svc",
+        "//sdk/lib/syslog/cpp:backend_fuchsia_globals",
+        "//sdk/lib/vfs/internal:vfs_internal",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/lib/driver",
+        "//src/security/lib/tee/tee-client-api",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/boringssl:crypto-shared",
+        "//zircon/system/ulib/trace-engine",
+    ],
+)

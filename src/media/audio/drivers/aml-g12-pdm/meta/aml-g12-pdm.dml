@@ -1,0 +1,46 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-g12-pdm",
+    composite_name: "aml_pdm",
+    program: {
+        compat: "driver/aml-g12-pdm.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,g12-audio-pdm" },
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+        },
+
+        // The clock parents below only constrain binding; the driver does not use their
+        // services through its namespace, so they produce no CML `use` entries.
+        {
+            name: "clock-gate",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "clock-pll",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+}

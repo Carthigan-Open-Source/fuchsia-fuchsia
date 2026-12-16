@@ -1,0 +1,35 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"])
+
+cc_library(
+    name = "pcie",
+    srcs = [
+        "ctxt-info.c",
+        "drv.c",
+        "rx.c",
+        "trans.c",
+        "trans-gen2.c",
+        "tx.c",
+        "tx-gen2.c",
+    ],
+    hdrs = [
+        "entry.h",
+        "internal.h",
+    ],
+    include_prefix = "third_party/iwlwifi/pcie",
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:__pkg__",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__",
+    ],
+    deps = [
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:core",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/fw",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/queue",
+        "@fuchsia_sdk//pkg/driver_mmio_cpp",
+    ],
+)

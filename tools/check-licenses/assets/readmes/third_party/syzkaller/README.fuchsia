@@ -1,0 +1,33 @@
+Name: syzkaller
+URL: https://fuchsia.googlesource.com/third_party/syzkaller
+Version: git
+Revision: f3ba1b5b7b3b1e8e178f239c514ba0c2cb50f214
+Security Critical: no
+
+License: Apache-2.0, BSD-3-Clause, MIT
+License File: LICENSE
+License File: vendor/cloud.google.com/go/LICENSE
+License File: vendor/github.com/BurntSushi/toml/COPYING
+License File: vendor/github.com/golang/groupcache/LICENSE
+License File: vendor/github.com/golang/protobuf/LICENSE
+License File: vendor/github.com/google/go-cmp/LICENSE
+License File: vendor/github.com/googleapis/gax-go/LICENSE
+License File: vendor/github.com/ianlancetaylor/demangle/LICENSE
+License File: vendor/github.com/jstemmer/go-junit-report/LICENSE
+License File: vendor/go.opencensus.io/LICENSE
+License File: vendor/golang.org/x/exp/LICENSE
+License File: vendor/golang.org/x/lint/LICENSE
+License File: vendor/golang.org/x/net/LICENSE
+License File: vendor/golang.org/x/oauth2/LICENSE
+License File: vendor/golang.org/x/sys/LICENSE
+License File: vendor/golang.org/x/text/LICENSE
+License File: vendor/golang.org/x/tools/LICENSE
+License File: vendor/google.golang.org/api/LICENSE
+License File: vendor/google.golang.org/api/internal/third_party/uritemplates/LICENSE
+License File: vendor/google.golang.org/appengine/LICENSE
+License File: vendor/google.golang.org/genproto/LICENSE
+License File: vendor/google.golang.org/grpc/LICENSE
+License File: vendor/honnef.co/go/tools/LICENSE
+License File: vendor/honnef.co/go/tools/LICENSE-THIRD-PARTY
+License File: vendor/honnef.co/go/tools/ir/LICENSE
+License File: vendor/honnef.co/go/tools/lint/LICENSE

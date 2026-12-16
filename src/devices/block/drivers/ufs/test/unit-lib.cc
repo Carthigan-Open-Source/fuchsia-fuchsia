@@ -1,0 +1,189 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "unit-lib.h"
+
+#include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/logging/cpp/logger.h>
+
+#include <memory>
+
+namespace ufs {
+
+ufs_mock_device::UfsMockDevice *TestUfs::mock_device_;
+bool TestUfs::supports_power_down_suspend_ = false;
+bool TestUfs::supports_runtime_power_management_ = false;
+uint32_t TestUfs::uic_command_timeout_usec_ = kUicTimeoutUsec;
+HostControllerCallback TestUfs::startup_host_controller_callback_;
+
+void UfsTest::InitMockDevice() {
+  TestUfs::SetSupportsPowerDownSuspend(false);
+  TestUfs::SetSupportsRuntimePowerManagement(false);
+  TestUfs::SetUicCommandTimeoutUsec(kUicTimeoutUsec);
+  TestUfs::SetStartupHostControllerCallback(nullptr);
+  std::unique_ptr<zx::interrupt> irq = std::make_unique<zx::interrupt>();
+  driver_test().RunInEnvironmentTypeContext([&](Environment &env) {
+    env.pci_server().CreateBar(0, RegisterMap::kRegisterSize, /*is_mmio=*/true);
+    ZX_ASSERT(env.pci_server().AddLegacyInterrupt().duplicate(ZX_RIGHT_SAME_RIGHTS, irq.get()) ==
+              ZX_OK);
+  });
+
+  // Configure mock device.
+  mock_device_.Init(std::move(irq));
+  ZX_ASSERT(mock_device_.AddLun(0) == ZX_OK);
+
+  // Init resets dma_handler_, so bind its new fake BTI afterward.
+  driver_test().RunInEnvironmentTypeContext(
+      [&](Environment &env) { env.pci_server().SetBti(mock_device_.GetFakeBti()); });
+}
+
+void UfsTest::StartDriver(bool supply_power_framework) {
+  TestUfs::SetMockDevice(&mock_device_);
+
+  // Emulate the power element that driver_manager creates for a node whose manifest sets
+  // `suspend_enabled`: the driver gets the ElementRunner server end and the dependency token
+  // through DriverStartArgs.power_element_args; the fake Power Broker keeps the other ends.
+  std::optional<fuchsia_driver_framework::PowerElementArgs> power_args;
+  if (supply_power_framework) {
+    auto [element_control_client, element_control_server] =
+        fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
+    auto [element_runner_client, element_runner_server] =
+        fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
+    fuchsia_power_broker::DependencyToken element_token;
+    ASSERT_OK(zx::event::create(0, &element_token));
+
+    fuchsia_driver_framework::PowerElementArgs local_power_args;
+    local_power_args.control_client() = std::move(element_control_client);
+    local_power_args.runner_server() = std::move(element_runner_server);
+    local_power_args.token() = std::move(element_token);
+    power_args = std::move(local_power_args);
+
+    driver_test().RunInEnvironmentTypeContext(
+        [control_server = std::move(element_control_server),
+         runner_client = std::move(element_runner_client)](Environment &env) mutable {
+          env.power_broker().AddHardwarePowerElement(std::move(control_server),
+                                                     std::move(runner_client));
+        });
+  }
+
+  zx::result result = driver_test().StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs &args) {
+    ufs_config::Config fake_config;
+    fake_config.enable_suspend() = supply_power_framework;
+    fake_config.storage_power_management_enabled() = supply_power_framework;
+    fake_config.enable_auto_hibernate() = true;
+    fake_config.auto_hibernate_timer_us() = 1000;
+    fake_config.link_idle_ahit_multiplier() = 2;
+    fake_config.command_timeout_sec() = static_cast<uint32_t>(kCommandTimeout.to_secs());
+    args.config(fake_config.ToVmo());
+    if (power_args.has_value()) {
+      args.power_element_args(std::move(power_args.value()));
+    }
+  });
+  ASSERT_OK(result);
+
+  if (supply_power_framework) {
+    // The driver must have registered the Execution State's dependency on the framework element
+    // (at level "on") with CpuElementManager.
+    driver_test().RunInEnvironmentTypeContext([&](Environment &env) {
+      EXPECT_TRUE(env.cpu_element_manager().execution_state_dependency_added());
+    });
+  }
+
+  dut_ = driver_test().driver();
+}
+
+void UfsTest::StopDriverAndResetHooks() {
+  if (!driver_stopped_) {
+    EXPECT_OK(driver_test_.StopDriver());
+    driver_stopped_ = true;
+  }
+  driver_test_.ShutdownAndDestroyDriver();
+  dut_ = nullptr;
+  mock_device_.GetRegisterMmioProcessor().Reset();
+  mock_device_.GetUicCmdProcessor().Reset();
+}
+
+void UfsTest::SetUp() {
+  InitMockDevice();
+  StartDriver(/*supply_power_framework=*/false);
+  dut_->GetTransferRequestProcessor().SetTimeout(kCommandTimeout);
+  dut_->GetTaskManagementRequestProcessor().SetTimeout(kCommandTimeout);
+}
+
+void UfsTest::TearDown() {
+  if (!driver_stopped_) {
+    zx::result<> result = driver_test().StopDriver();
+    ASSERT_OK(result);
+  }
+  TestUfs::SetSupportsPowerDownSuspend(false);
+  TestUfs::SetSupportsRuntimePowerManagement(false);
+  TestUfs::SetUicCommandTimeoutUsec(kUicTimeoutUsec);
+  TestUfs::SetStartupHostControllerCallback(nullptr);
+  mock_device_.GetRegisterMmioProcessor().Reset();
+  mock_device_.GetUicCmdProcessor().Reset();
+  mock_device_.GetTransferRequestProcessor().Reset();
+  mock_device_.GetTaskManagementRequestProcessor().Reset();
+  mock_device_.GetQueryRequestProcessor().Reset();
+  mock_device_.GetScsiCommandProcessor().Reset();
+  mock_device_.GetDmaHandler().Reset();
+  mock_device_.GetRegisters()->Reset();
+}
+
+zx_status_t UfsTest::DisableController() { return dut_->DisableHostController(); }
+
+zx_status_t UfsTest::EnableController() { return dut_->EnableHostController(); }
+
+zx::result<> UfsTest::TransferFillDescriptorAndSendRequest(uint8_t slot, DataDirection ddir,
+                                                           uint16_t resp_offset, uint16_t resp_len,
+                                                           uint16_t prdt_offset,
+                                                           uint16_t prdt_entry_count) {
+  std::lock_guard<std::mutex> lock(dut_->GetTransferRequestProcessor().slot_lock_);
+  return dut_->GetTransferRequestProcessor().FillDescriptorAndSendRequest(
+      slot, ddir, resp_offset, resp_len, prdt_offset, prdt_entry_count);
+}
+
+zx::result<> UfsTest::TaskManagementFillDescriptorAndSendRequest(
+    uint8_t slot, TaskManagementRequestUpiu &request) {
+  std::lock_guard<std::mutex> lock(dut_->GetTaskManagementRequestProcessor().slot_lock_);
+  return dut_->GetTaskManagementRequestProcessor().FillDescriptorAndSendRequest(slot, request);
+}
+
+zx::result<> UfsTest::MapVmo(zx::unowned_vmo &vmo, fzl::VmoMapper &mapper, uint64_t offset,
+                             uint64_t length) {
+  if (zx_status_t status = mapper.Map(*vmo, offset, length); status != ZX_OK) {
+    fdf::error("Failed to map IO buffer: {}", zx_status_get_string(status));
+    return zx::error(status);
+  }
+  return zx::ok();
+}
+
+uint8_t UfsTest::GetSlotStateCount(SlotState slot_state) {
+  std::lock_guard<std::mutex> lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+  uint8_t count = 0;
+  for (uint8_t slot_num = 0; slot_num < dut_->GetTransferRequestProcessor().GetSlotCount();
+       ++slot_num) {
+    if (dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot_num).state ==
+        slot_state) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+zx::result<uint32_t> UfsTest::ReadAttribute(Attributes attribute, uint8_t index) {
+  return dut_->GetDeviceManager().ReadAttribute(attribute, index);
+}
+
+zx::result<> UfsTest::WriteAttribute(Attributes attribute, uint32_t value, uint8_t index) {
+  return dut_->GetDeviceManager().WriteAttribute(attribute, value, index);
+}
+
+zx::result<fdf::MmioBuffer> TestUfs::CreateMmioBuffer(zx_off_t offset, size_t size, zx::vmo vmo) {
+  ZX_ASSERT(mock_device_ != nullptr);
+  return zx::ok(mock_device_->GetMmioBuffer(std::move(vmo)));
+}
+
+}  // namespace ufs
+
+FUCHSIA_DRIVER_EXPORT2(ufs::TestUfs);

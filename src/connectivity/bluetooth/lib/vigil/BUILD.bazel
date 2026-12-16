@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "vigil",
+    srcs = [
+        "src/dropped.rs",
+        "src/lib.rs",
+        "src/vigil.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    visibility = [
+        "//src/connectivity/bluetooth/lib:__subpackages__",
+        "//src/connectivity/bluetooth/profiles/bt-hfp-audio-gateway:__pkg__",
+        "//src/connectivity/bluetooth/profiles/bt-hfp-hands-free:__pkg__",
+    ],
+    deps = [
+        "//src/lib/diagnostics/inspect/derive",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_test(
+    name = "vigil_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":vigil",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/async-utils",
+        "//third_party/rust_crates/vendor:futures-test",
+    ],
+)
+
+fx_unittest_package(
+    name = "vigil-tests",
+    unit_tests = [":vigil_test"],
+)

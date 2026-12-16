@@ -1,0 +1,80 @@
+<link rel="stylesheet" href="../style.css" />
+
+[TOC]
+# test.importedconstvalues
+
+
+
+
+## **STRUCTS**
+
+### MyConstBounds  {#MyConstBounds data-text="MyConstBounds"}
+*Defined in [test.importedconstvalues/example.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl;l=11)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="MyConstBounds.arr">
+            <td><code>arr</code></td>
+            <td>
+                <code>array&lt;uint8,&nbsp;3&gt;</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="MyConstBounds.vec">
+            <td><code>vec</code></td>
+            <td>
+                <code>vector&lt;uint8&gt;:3</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="MyConstBounds.str">
+            <td><code>str</code></td>
+            <td>
+                <code>string:3</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### MyStruct  {#MyStruct data-text="MyStruct"}
+*Defined in [test.importedconstvalues/example.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl;l=9)*
+
+&lt;EMPTY&gt;
+
+
+
+
+
+
+## **CONSTANTS**
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Type</th><th>Description</th></tr>
+        <tr id="BITS_MEMBER">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl;l=17">BITS_MEMBER</a></td>
+            <td></td>
+        </tr>
+        <tr id="BITS_MEMBER_PRIMITIVE">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl;l=22">BITS_MEMBER_PRIMITIVE</a></td>
+                <td>
+                    <code><a class='link' href='../test.dependent/'>test.dependent</a>/<a class='link' href='../test.dependent/#MyBits.MEMBER'>MyBits.MEMBER</a></code>
+                </td>
+                <td><code>uint8</code></td>
+            <td></td>
+        </tr>
+        <tr id="ENUM_MEMBER">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl;l=18">ENUM_MEMBER</a></td>
+            <td></td>
+        </tr>
+        <tr id="ENUM_MEMBER_PRIMITIVE">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/imported_const_values/example.test.fidl;l=26">ENUM_MEMBER_PRIMITIVE</a></td>
+                <td>
+                    <code><a class='link' href='../test.dependent/'>test.dependent</a>/<a class='link' href='../test.dependent/#MyEnum.MEMBER'>MyEnum.MEMBER</a></code>
+                </td>
+                <td><code>uint8</code></td>
+            <td></td>
+        </tr>
+</table>

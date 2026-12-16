@@ -1,0 +1,133 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "multibind.test",
+    src = "multibind.test.bind",
+)
+
+dml_outputs(
+    name = "spec-composite-1-dml",
+    component_name = "spec-composite-1-driver",
+    dml = "meta/spec-composite-1.dml",
+    driver_name = "spec-composite-1",
+)
+
+dml_outputs(
+    name = "spec-composite-2-dml",
+    dml = "meta/spec-composite-2.dml",
+    driver_name = "spec-composite-2",
+)
+
+dml_outputs(
+    name = "root-driver-dml",
+    dml = "meta/root-driver.dml",
+    driver_name = "root-driver",
+)
+
+driver_bind_bytecode(
+    name = "root-driver-bind",
+    bind_output = "root-driver.bindbc",
+    dml = ":root-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "root-driver",
+    srcs = [
+        "root-driver.cc",
+        "root-driver.h",
+    ],
+    output_name = "multibind-root-driver",
+    deps = [
+        ":multibind.test_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "root",
+    dml = ":root-driver-dml",
+    visibility = ["//src/devices/tests/multibind-composite-test:__pkg__"],
+    deps = [
+        ":root-driver",
+        ":root-driver-bind",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "spec-composite-1-bind",
+    bind_output = "spec-composite-1.bindbc",
+    dml = ":spec-composite-1-dml",
+    deps = [
+        ":multibind.test",
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "spec-composite-1-driver",
+    srcs = ["composite.cc"],
+    output_name = "spec-composite-1",
+    deps = [
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "spec-composite-1",
+    dml = ":spec-composite-1-dml",
+    visibility = ["//src/devices/tests/multibind-composite-test:__pkg__"],
+    deps = [
+        ":spec-composite-1-bind",
+        ":spec-composite-1-driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "spec-composite-2-bind",
+    bind_output = "spec-composite-2.bindbc",
+    dml = ":spec-composite-2-dml",
+    deps = [
+        ":multibind.test",
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "spec-composite-2-driver",
+    srcs = ["composite.cc"],
+    output_name = "spec-composite-2",
+    deps = [
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "spec-composite-2",
+    dml = ":spec-composite-2-dml",
+    visibility = ["//src/devices/tests/multibind-composite-test:__pkg__"],
+    deps = [
+        ":spec-composite-2-bind",
+        ":spec-composite-2-driver",
+    ],
+)

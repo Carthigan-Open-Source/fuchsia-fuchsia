@@ -1,0 +1,756 @@
+# Copyright 2018 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
+import("//build/rust/rustc_binary.gni")
+import("//build/rust/rustc_library.gni")
+import("//build/rust/rustc_test.gni")
+
+declare_args() {
+  # Point this to the location of external image files to be included as extras
+  carnelian_static_images_extras = []
+
+  # Point this to the location of external rive files to be included as extras
+  carnelian_static_rives_extras = []
+
+  # Point this to the location of external txt files to be included as extras
+  carnelian_static_txts_extras = []
+
+  # Include a config in the example packages to attempt to use view mode
+  # direct.
+  use_direct_for_carnelian_examples = false
+}
+
+# LINT.IfChange(carnelian-performance)
+config("carnelian-performance") {
+  # Enable all optimizations that benefit speed, even if they increase size
+  configs = [ "//build/config:optimize_speed" ]
+
+  if (target_cpu == "x64") {
+    # TODO(https://fxbug.dev/42168719): not all x64 targets are haswell.
+    # Consider moving this to a board config.
+    configs += [ "//build/config/x64:haswell" ]
+  }
+
+  if (target_cpu == "arm64") {
+    # TODO(https://fxbug.dev/42168343): the flag below is not added by default.
+    # It's safe to remove the line below when //build/config/arm64:cortex-a53
+    # picks up this flag.
+    # Also note that not all arm64 targets are cortex-a53.
+    # Depending on your target board this optimization flag may actually
+    # cause a regression.
+    rustflags = [ "-Ctarget-cpu=cortex-a53" ]
+  }
+}
+
+# LINT.ThenChange(BUILD.bazel:carnelian-performance)
+
+# Stays in GN because //src/testing/fidl:placeholders_rust has no Bazel build
+# yet.
+rustc_binary("spinning_square") {
+  version = "0.1.0"
+  edition = "2024"
+  source_root = "examples/spinning_square.rs"
+  sources = [ "examples/spinning_square.rs" ]
+  deps = [
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-async",
+    "//src/lib/trace/rust:trace-provider",
+    "//src/lib/ui/carnelian",
+    "//src/testing/fidl:placeholders_rust",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+    "//third_party/rust_crates:futures",
+  ]
+}
+
+rustc_test("carnelian_integration_test_bin") {
+  name = "carnelian_integration_test"
+  edition = "2024"
+  source_root = "tests/carnelian_integration_test.rs"
+  sources = [ "tests/carnelian_integration_test.rs" ]
+  deps = [
+    "//sdk/rust/zx",
+    "//src/lib/ui/carnelian",
+    "//third_party/rust_crates:anyhow",
+  ]
+}
+
+fuchsia_test_component("carnelian-integration-test-component") {
+  manifest = "meta/carnelian_integration_test.cml"
+  deps = [ ":carnelian_integration_test_bin" ]
+  test_type = "system"
+}
+
+fuchsia_test_package("carnelian-integration-test") {
+  test_components = [ ":carnelian-integration-test-component" ]
+  subpackages = [ "//src/ui/testing/test_ui_stack:test-ui-stack" ]
+  deps = [ ":carnelian-integration-test-component" ]
+  test_specs = {
+    environments = [ nuc11_env ]
+  }
+}
+
+rustc_test("carnelian_fb_integration_test_bin") {
+  name = "carnelian_fb_integration_test"
+  edition = "2024"
+  source_root = "tests/carnelian_integration_test.rs"
+  sources = [ "tests/carnelian_integration_test.rs" ]
+  deps = [
+    "//sdk/rust/zx",
+    "//src/lib/ui/carnelian",
+    "//third_party/rust_crates:anyhow",
+  ]
+}
+
+fuchsia_test_component("carnelian-fb-integration-test-component") {
+  manifest = "meta/carnelian_fb_integration_test.cml"
+  deps = [ ":carnelian_fb_integration_test_bin" ]
+  test_type = "system"
+}
+
+fuchsia_test_package("carnelian-fb-integration-test") {
+  test_components = [ ":carnelian-fb-integration-test-component" ]
+  deps = [ ":carnelian-fb-integration-test-component" ]
+  test_specs = {
+    environments = [ nuc11_env ]
+  }
+}
+
+resource("robotoslab") {
+  deps = [ "//build/prebuilt/third_party/fonts:robotoslab_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf" ]
+  outputs = [ "data/fonts/{{source_file_part}}" ]
+}
+
+resource("quintessential") {
+  deps = [ "//build/prebuilt/third_party/fonts:quintessential_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/quintessential/Quintessential-Regular.ttf" ]
+  outputs = [ "data/fonts/{{source_file_part}}" ]
+}
+
+resource("droidserif") {
+  deps = [ "//build/prebuilt/third_party/fonts:droidserif_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/droidserif/DroidSerif-Regular.ttf" ]
+  outputs = [ "data/fonts/{{source_file_part}}" ]
+}
+
+resource("shortstack") {
+  deps = [ "//build/prebuilt/third_party/fonts:shortstack_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/shortstack/ShortStack-Regular.ttf" ]
+  outputs = [ "data/fonts/{{source_file_part}}" ]
+}
+
+resource("roboto") {
+  deps = [ "//build/prebuilt/third_party/fonts:roboto_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf" ]
+  outputs = [ "data/fonts/{{source_file_part}}" ]
+}
+
+resource("robotomono") {
+  deps = [ "//build/prebuilt/third_party/fonts:robotomono_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf" ]
+  outputs = [ "data/fonts/{{source_file_part}}" ]
+}
+
+resource("static_images") {
+  sources = [
+              "examples/static/baboon.png",
+              "examples/static/cross.png",
+              "examples/static/lenna.png",
+            ] + carnelian_static_images_extras
+  outputs = [ "data/static/{{source_file_part}}" ]
+}
+
+resource("static_sheds") {
+  sources = [ "examples/static/fuchsia.shed" ]
+  outputs = [ "data/static/{{source_file_part}}" ]
+}
+
+resource("static_rives") {
+  sources = [
+              "examples/static/juice.riv",
+              "examples/static/knight.riv",
+            ] + carnelian_static_rives_extras
+  outputs = [ "data/static/{{source_file_part}}" ]
+}
+
+resource("static_txts") {
+  sources = [
+              "examples/static/nyancat.txt",
+              "examples/static/spinningcursor.txt",
+            ] + carnelian_static_txts_extras
+  outputs = [ "data/static/{{source_file_part}}" ]
+}
+
+resource("direct_config") {
+  sources = [ "config/direct_config.toml" ]
+  outputs = [ "data/config/carnelian.toml" ]
+}
+
+# A custom template for carnelian examples
+template("carnelian_example") {
+  example_deps = invoker.deps
+  if (use_direct_for_carnelian_examples) {
+    example_deps += [ ":direct_config" ]
+  }
+
+  example_component_target = "$target_name" + "_component"
+  component_name = "$target_name"
+
+  fuchsia_component(example_component_target) {
+    component_name = component_name
+    manifest = invoker.manifest
+    deps = example_deps
+    manifest_deps = invoker.manifest_deps
+  }
+
+  fuchsia_package(target_name) {
+    deps = [ ":$example_component_target" ]
+  }
+}
+
+# To add an example to the build, add its name
+# and any addition dependencies like fonts or static image
+# assets to the list below.
+carnelian_examples = [
+  {
+    name = "button"
+    additional_deps = [ ":robotoslab" ]
+  },
+  {
+    name = "clockface"
+  },
+  {
+    name = "font_metrics"
+    additional_deps = [
+      ":droidserif",
+      ":quintessential",
+      ":roboto",
+      ":robotoslab",
+      ":shortstack",
+    ]
+  },
+  {
+    name = "gamma"
+  },
+  {
+    name = "layout_gallery"
+    additional_deps = [ ":robotoslab" ]
+  },
+  {
+    name = "png"
+    additional_deps = [ ":static_images" ]
+  },
+  {
+    name = "shapes"
+  },
+  {
+    name = "designer"
+  },
+  {
+    name = "spinning_square"
+    additional_deps = [ ":robotoslab" ]
+  },
+  {
+    name = "svg"
+    additional_deps = [ ":static_sheds" ]
+  },
+  {
+    name = "rive"
+    additional_deps = [ ":static_rives" ]
+  },
+  {
+    name = "textgrid"
+    additional_deps = [
+      ":robotomono",
+      ":static_txts",
+    ]
+  },
+]
+
+# List for populating the examples group below
+carnelian_examples_deps = []
+
+# Rebased path to the example shard
+carnelian_example_manifest_include =
+    "//" + rebase_path("meta/example.shard.cml", "//")
+
+foreach(carnelian_example_details, carnelian_examples) {
+  carnelian_example_package_name =
+      string_replace(carnelian_example_details.name, "_", "-") + "-rs"
+
+  carnelian_example_manifest_label =
+      "generate_${carnelian_example_details.name}_cml"
+
+  carnelian_example_manifest_path =
+      "${target_gen_dir}/${carnelian_example_package_name}.cml"
+
+  # Generate a manifest file for the example
+  # that has the name of the binary but otherwise
+  # just depends on the example.shard.cml for needed
+  # content
+  generated_file(carnelian_example_manifest_label) {
+    visibility = [ ":*" ]
+
+    outputs = [ carnelian_example_manifest_path ]
+    output_conversion = "json"
+    contents = {
+      include = [ carnelian_example_manifest_include ]
+      program = {
+        runner = "elf"
+        binary = "bin/${carnelian_example_details.name}"
+      }
+    }
+  }
+
+  # Use the carnelian_example template to create a target
+  # for the example
+  carnelian_example(carnelian_example_package_name) {
+    manifest = rebase_path(carnelian_example_manifest_path)
+
+    deps = [ ":" + carnelian_example_details.name ]
+    manifest_deps = [ ":${carnelian_example_manifest_label}" ]
+    if (defined(carnelian_example_details.additional_deps)) {
+      deps += carnelian_example_details.additional_deps
+    }
+  }
+  carnelian_examples_deps +=
+      [ "//src/lib/ui/carnelian:" + carnelian_example_package_name ]
+}
+
+group("examples") {
+  public_deps = carnelian_examples_deps
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+_CARNELIAN_PERFORMANCE_RUSTC_FLAGS = []
+_CARNELIAN_PERFORMANCE_RUSTC_FLAGS += [ "-Copt-level=3" ]
+if (current_cpu == "arm64") {
+  _CARNELIAN_PERFORMANCE_RUSTC_FLAGS += [ "-Ctarget-cpu=cortex-a53" ]
+} else if (current_cpu == "x64") {
+  _CARNELIAN_PERFORMANCE_RUSTC_FLAGS += [ "-Ctarget-cpu=haswell" ]
+}
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_CARNELIAN_PERFORMANCE_RUSTC_FLAGS" ])
+
+rustc_library("carnelian") {
+  sources = [
+    "src/app.rs",
+    "src/app/strategies.rs",
+    "src/app/strategies/base.rs",
+    "src/app/strategies/flatland.rs",
+    "src/app/strategies/framebuffer.rs",
+    "src/color.rs",
+    "src/drawing.rs",
+    "src/geometry.rs",
+    "src/input.rs",
+    "src/input/flatland.rs",
+    "src/input/key3.rs",
+    "src/input/report.rs",
+    "src/input/tests.rs",
+    "src/input_ext.rs",
+    "src/lib.rs",
+    "src/message.rs",
+    "src/render/dynamic.rs",
+    "src/render/generic/forma/composition.rs",
+    "src/render/generic/forma/context.rs",
+    "src/render/generic/forma/image.rs",
+    "src/render/generic/forma/mod.rs",
+    "src/render/generic/forma/path.rs",
+    "src/render/generic/forma/raster.rs",
+    "src/render/generic/mod.rs",
+    "src/render/mod.rs",
+    "src/render/rive.rs",
+    "src/render/shed.rs",
+    "src/scene/facets.rs",
+    "src/scene/group.rs",
+    "src/scene/layout.rs",
+    "src/scene/mod.rs",
+    "src/scene/scene.rs",
+    "src/view.rs",
+    "src/view/strategies.rs",
+    "src/view/strategies/base.rs",
+    "src/view/strategies/display_direct.rs",
+    "src/view/strategies/flatland.rs",
+  ]
+  edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
+  visibility = [
+    ":*",
+    "//src/bringup/bin/virtcon:*",
+    "//src/lib/ui/*",
+    "//src/recovery/lib/recovery-ui:*",
+    "//src/recovery/progress-ui:*",
+    "//src/recovery/system/*",
+    "//src/ui/bin/devscreen:*",
+    "//src/ui/bin/terminal:*",
+    "//src/ui/tests/integration_graphics_tests/carnelian-pixel-tests/carnelian_pixel_client:*",
+  ]
+  deps = [
+    "//sdk/fidl/fuchsia.element:fuchsia.element_rust",
+    "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_rust",
+    "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_rust",
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+    "//sdk/fidl/fuchsia.input:fuchsia.input_rust",
+    "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_rust",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+    "//sdk/fidl/fuchsia.scenic.scheduling:fuchsia.scenic.scheduling_rust",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
+    "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_rust",
+    "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_rust",
+    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_rust",
+    "//sdk/rust/zx",
+    "//src/graphics/display/lib/rust/display-utils",
+    "//src/graphics/lib/compute/forma",
+    "//src/graphics/lib/compute/rive-rs",
+    "//src/lib/async-utils",
+    "//src/lib/diagnostics/inspect/runtime/rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fdio/rust:fdio",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
+    "//src/lib/mapped-vmo",
+    "//src/lib/trace/rust:trace",
+    "//src/lib/ui/fuchsia-framebuffer",
+    "//src/lib/ui/fuchsia-scenic",
+    "//src/lib/ui/keymaps",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:png",
+    "//third_party/rust_crates:serde",
+    "//third_party/rust_crates:smallvec",
+    "//third_party/rust_crates:static_assertions",
+    "//third_party/rust_crates:toml",
+    "//third_party/rust_crates:ttf-parser",
+  ]
+  configs += [ ":carnelian-performance" ]
+}
+
+rustc_binary("button") {
+  sources = [ "examples/button.rs" ]
+  source_root = "examples/button.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:argh",
+    "//third_party/rust_crates:euclid",
+  ]
+}
+
+rustc_binary("clockface") {
+  sources = [ "examples/clockface.rs" ]
+  source_root = "examples/clockface.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:chrono",
+    "//third_party/rust_crates:euclid",
+  ]
+}
+
+rustc_binary("font_metrics") {
+  sources = [ "examples/font_metrics.rs" ]
+  source_root = "examples/font_metrics.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+  ]
+}
+
+rustc_binary("shapes") {
+  sources = [ "examples/shapes.rs" ]
+  source_root = "examples/shapes.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+    "//third_party/rust_crates:rand",
+  ]
+}
+
+rustc_binary("designer") {
+  sources = [ "examples/designer.rs" ]
+  source_root = "examples/designer.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+  ]
+}
+
+rustc_binary("gamma") {
+  sources = [ "examples/gamma.rs" ]
+  source_root = "examples/gamma.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+  ]
+}
+
+rustc_binary("layout_gallery") {
+  sources = [ "examples/layout_gallery.rs" ]
+  source_root = "examples/layout_gallery.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+    "//third_party/rust_crates:rand",
+    "//third_party/rust_crates:serde",
+    "//third_party/rust_crates:toml",
+  ]
+}
+
+rustc_test("layout_gallery_test") {
+  sources = [ "examples/layout_gallery.rs" ]
+  source_root = "examples/layout_gallery.rs"
+  edition = "2024"
+  deps = [
+           ":carnelian",
+           "//src/lib/trace/rust:trace-provider",
+           "//third_party/rust_crates:anyhow",
+           "//third_party/rust_crates:euclid",
+           "//third_party/rust_crates:rand",
+           "//third_party/rust_crates:serde",
+           "//third_party/rust_crates:toml",
+         ] + [ "//third_party/rust_crates:itertools" ]
+}
+
+fuchsia_unittest_package("carnelian-layout-tests") {
+  package_name = "carnelian-layout-tests-gn"
+  component_name = "carnelian-layout-tests"
+  deps = [ ":layout_gallery_test" ]
+}
+
+rustc_binary("png") {
+  sources = [ "examples/png.rs" ]
+  source_root = "examples/png.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:argh",
+    "//third_party/rust_crates:euclid",
+    "//third_party/rust_crates:png",
+  ]
+}
+
+rustc_binary("svg") {
+  sources = [ "examples/svg.rs" ]
+  source_root = "examples/svg.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:euclid",
+  ]
+}
+
+rustc_binary("rive") {
+  sources = [ "examples/rive.rs" ]
+  source_root = "examples/rive.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/graphics/lib/compute/rive-rs",
+    "//src/lib/trace/rust:trace",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:argh",
+  ]
+}
+
+rustc_binary("textgrid") {
+  sources = [ "examples/textgrid.rs" ]
+  source_root = "examples/textgrid.rs"
+  edition = "2024"
+  deps = [
+    ":carnelian",
+    "//sdk/rust/zx",
+    "//src/lib/trace/rust:trace",
+    "//src/lib/trace/rust:trace-provider",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:argh",
+    "//third_party/rust_crates:rustc-hash",
+  ]
+}
+
+rustc_test("carnelian_lib_test") {
+  sources = [
+    "src/app.rs",
+    "src/app/strategies.rs",
+    "src/app/strategies/base.rs",
+    "src/app/strategies/flatland.rs",
+    "src/app/strategies/framebuffer.rs",
+    "src/color.rs",
+    "src/drawing.rs",
+    "src/geometry.rs",
+    "src/input.rs",
+    "src/input/flatland.rs",
+    "src/input/key3.rs",
+    "src/input/report.rs",
+    "src/input/tests.rs",
+    "src/input_ext.rs",
+    "src/lib.rs",
+    "src/message.rs",
+    "src/render/dynamic.rs",
+    "src/render/generic/forma/composition.rs",
+    "src/render/generic/forma/context.rs",
+    "src/render/generic/forma/image.rs",
+    "src/render/generic/forma/mod.rs",
+    "src/render/generic/forma/path.rs",
+    "src/render/generic/forma/raster.rs",
+    "src/render/generic/mod.rs",
+    "src/render/mod.rs",
+    "src/render/rive.rs",
+    "src/render/shed.rs",
+    "src/scene/facets.rs",
+    "src/scene/group.rs",
+    "src/scene/layout.rs",
+    "src/scene/mod.rs",
+    "src/scene/scene.rs",
+    "src/view.rs",
+    "src/view/strategies.rs",
+    "src/view/strategies/base.rs",
+    "src/view/strategies/display_direct.rs",
+    "src/view/strategies/flatland.rs",
+  ]
+  edition = "2024"
+  proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
+  deps = [
+           "//sdk/fidl/fuchsia.element:fuchsia.element_rust",
+           "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_rust",
+           "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_rust",
+           "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+           "//sdk/fidl/fuchsia.input:fuchsia.input_rust",
+           "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_rust",
+           "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+           "//sdk/fidl/fuchsia.scenic.scheduling:fuchsia.scenic.scheduling_rust",
+           "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+           "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
+           "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_rust",
+           "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_rust",
+           "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_rust",
+           "//sdk/rust/zx",
+           "//src/graphics/display/lib/rust/display-utils",
+           "//src/graphics/lib/compute/forma",
+           "//src/graphics/lib/compute/rive-rs",
+           "//src/lib/async-utils",
+           "//src/lib/diagnostics/inspect/runtime/rust",
+           "//src/lib/diagnostics/inspect/rust",
+           "//src/lib/fdio/rust:fdio",
+           "//src/lib/fidl/rust/fidl",
+           "//src/lib/fuchsia-async",
+           "//src/lib/fuchsia-component",
+           "//src/lib/fuchsia-runtime",
+           "//src/lib/mapped-vmo",
+           "//src/lib/trace/rust:trace",
+           "//src/lib/ui/fuchsia-framebuffer",
+           "//src/lib/ui/fuchsia-scenic",
+           "//src/lib/ui/keymaps",
+           "//third_party/rust_crates:anyhow",
+           "//third_party/rust_crates:euclid",
+           "//third_party/rust_crates:futures",
+           "//third_party/rust_crates:png",
+           "//third_party/rust_crates:serde",
+           "//third_party/rust_crates:smallvec",
+           "//third_party/rust_crates:static_assertions",
+           "//third_party/rust_crates:toml",
+           "//third_party/rust_crates:ttf-parser",
+         ] + [ "//third_party/rust_crates:itertools" ]
+  inputs = [ "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf" ]
+  configs += [ ":carnelian-performance" ]
+}
+
+fuchsia_component_manifest("carnelian-render-tests-manifest") {
+  testonly = true
+  component_name = "carnelian-render-tests"
+  manifest = "meta/carnelian_lib_test.cml"
+}
+
+fuchsia_test_component("carnelian-render-tests-component") {
+  cm_label = ":carnelian-render-tests-manifest"
+  deps = [ ":carnelian_lib_test" ]
+  test_type = "system"
+}
+
+fuchsia_test_package("carnelian-render-tests-package") {
+  package_name = "carnelian-render-tests-gn"
+  test_components = [ ":carnelian-render-tests-component" ]
+}
+
+fuchsia_component_manifest("carnelian-tests-manifest") {
+  testonly = true
+  component_name = "carnelian-tests"
+  manifest = "meta/carnelian_lib_test.cml"
+}
+
+fuchsia_test_component("carnelian-tests-component") {
+  cm_label = ":carnelian-tests-manifest"
+  deps = [ ":carnelian_lib_test" ]
+  test_type = "system"
+}
+
+fuchsia_test_package("carnelian-tests-package") {
+  package_name = "carnelian-tests-gn"
+  test_components = [ ":carnelian-tests-component" ]
+}

@@ -1,0 +1,689 @@
+#!/usr/bin/env fuchsia-vendored-python
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Orchestrates feature-enabling wrappers around Fuchsia build commands.
+
+Can be executed directly as a standalone CLI tool or imported as a library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import functools
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Mapping, Sequence, TextIO
+
+from build.profile import profile_wrap
+from build.rbe import reproxy_wrap
+from build.resultstore import rsproxy_wrap
+from build.scripts import python_subprocess
+from build.scripts.python_forkserver import forkserver_wrap
+from build.tui import build_tui_wrap
+
+_SCRIPT: pathlib.Path = pathlib.Path(__file__)
+_SOURCE_DIR: pathlib.Path = _SCRIPT.resolve().parent.parent.parent
+
+_PROFILE_WRAPPER: pathlib.Path = pathlib.Path("build/profile/profile_wrap.py")
+_HARDWARE_PROFILER: pathlib.Path = pathlib.Path(
+    "build/profile/hardware_profiler.py"
+)
+_REPROXY_WRAPPER: pathlib.Path = reproxy_wrap.REPROXY_WRAP
+_RSPROXY_WRAPPER: pathlib.Path = pathlib.Path(
+    "build/resultstore/rsproxy_wrap.py"
+)
+_PYTHON_FORKSERVER_WRAPPER: pathlib.Path = pathlib.Path(
+    "build/scripts/python_forkserver/forkserver_wrap.py"
+)
+
+_BUILD_LOGS_DIR: str = "_build_logs"
+_TUI_LOGS_DIR: str = "tui_logs"
+_UNSUCCESSFUL_ACTIONS_JSON: str = "unsuccessful_actions.json"
+_FAILURE_SUMMARY_TXT: str = "failure_summary.txt"
+
+# Public relative path to the unsuccessful actions report within the build log directory.
+UNSUCCESSFUL_ACTIONS_REPORT_RELPATH: pathlib.Path = (
+    pathlib.Path(_TUI_LOGS_DIR) / _UNSUCCESSFUL_ACTIONS_JSON
+)
+
+# Public relative path to the human-readable failure summary text.
+FAILURE_SUMMARY_RELPATH: pathlib.Path = (
+    pathlib.Path(_TUI_LOGS_DIR) / _FAILURE_SUMMARY_TXT
+)
+
+_BUILD_PROFILE_DIR: str = profile_wrap.LOGS_SUBDIR
+_SYSTEM_PROFILE_JSON: str = profile_wrap.SYSTEM_PROFILE_JSON_NAME
+_HARDWARE_PROFILE_JSON: str = profile_wrap.HARDWARE_PROFILE_JSON_NAME
+_HARDWARE_PROFILE_CACHE_JSON: str = (
+    profile_wrap.HARDWARE_PROFILE_CACHE_JSON_NAME
+)
+
+_REPROXY_LOGS_DIR: str = reproxy_wrap.LOGS_SUBDIR
+_REPROXY_TMPDIRS_DIR: str = reproxy_wrap.TMPDIRS_SUBDIR
+_RBE_METRICS_TXT: str = reproxy_wrap.METRICS_TXT_NAME
+_REPROXY_RRPL: str = reproxy_wrap.RRPL_NAME
+
+_RSPROXY_LOGS_DIR: str = rsproxy_wrap.LOGS_SUBDIR
+_PYTHON_FORKSERVER_LOGS_DIR: str = forkserver_wrap.LOGS_SUBDIR
+
+
+def msg(text: str, file: TextIO = sys.stderr) -> None:
+    """Print a message prefixed with the script's basename."""
+    print(f"[{_SCRIPT.name}]: {text}", file=file)
+
+
+def ts_msg(text: str, file: TextIO = sys.stderr) -> None:
+    """Print a message with a timestamp prefixed with the script's basename."""
+    print(f"[@{time.time():.6f}] [{_SCRIPT.name}]: {text}", file=file)
+
+
+@dataclasses.dataclass
+class Config:
+    """Configuration for top-level build wrapper orchestration."""
+
+    build_dir: pathlib.Path
+    log_dir: pathlib.Path | None = None
+    rbe_auth_type: str | None = None
+    resultstore_auth_type: str | None = None
+    use_machine_credentials: bool = False
+    collect_system_profile: bool = False
+    needs_reproxy_rbe: bool = False
+    reproxy_cfgs: list[pathlib.Path] = dataclasses.field(default_factory=list)
+    python_forkserver: bool = False
+    enable_resultstore: bool = False
+    pre_build_uploads: list[pathlib.Path] = dataclasses.field(
+        default_factory=list
+    )
+    post_build_uploads: list[pathlib.Path] = dataclasses.field(
+        default_factory=list
+    )
+    tui: bool = False
+    summarize_failures: bool = False
+    verbose: bool = False
+    dry_run: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class FeatureLayer:
+    """An orchestrated wrapper layer, its storage, and its generated artifacts.
+
+    Attributes:
+        name: Short identifier for the feature layer (e.g. "tui", "rbe").
+        prefix: Command prefix tokens to prepend to the wrapped command.
+        log_dir: Directory where the layer stores its logs and temporary files.
+        env: Environment additions and updates to merge into the final command
+            environment. Values defined here override base environment entries.
+        artifacts: Named paths to generated artifact files.
+        post_build_uploads: List of file paths to upload after the build completes.
+    """
+
+    name: str
+    prefix: list[str]
+    log_dir: pathlib.Path
+    env: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    artifacts: Mapping[str, pathlib.Path] = dataclasses.field(
+        default_factory=dict
+    )
+    post_build_uploads: list[pathlib.Path] = dataclasses.field(
+        default_factory=list
+    )
+
+
+class WrapContext:
+    """Execution context for build wrapper orchestration."""
+
+    def __init__(
+        self,
+        config: Config,
+        environ: Mapping[str, str],
+        source_dir: pathlib.Path = _SOURCE_DIR,
+    ) -> None:
+        self.config = config
+        self.environ = environ
+        self.source_dir = source_dir
+        self.log_dir = resolve_log_dir(config, source_dir)
+
+    @property
+    def active_layers(self) -> list[FeatureLayer]:
+        """Returns all active feature layers in canonical nesting order (outer to inner).
+
+        Layer Nesting Order Rationale, from outer to inner:
+        1. tui (buildminder): Starts the local Buildminder server, which binds
+           and listens on a local UNIX domain socket (JOBSTATUS_ADDR).
+           Must wrap resultstore so JOBSTATUS_ADDR is exported and ready before
+           rsproxy initializes its gRPC client channel.
+        2. resultstore (rsproxy): Connects to JOBSTATUS_ADDR (if active) to stream
+           JobStatus events, and handles cloud metadata uploads. Must wrap profile,
+           rbe, and python_forkserver so their logs and artifacts can be collected
+           for post-build uploads.
+        3. profile: Wraps rbe and build actions to collect system-wide resource
+           usage and telemetry.
+        4. rbe (reproxy): Starts the local reproxy daemon to serve remote
+           execution requests directly from Ninja and Bazel build actions.
+        5. python_forkserver: Starts the per-build Python forkserver that
+           Ninja's Python actions hand their scripts to.
+        """
+        layers = [
+            self.tui,
+            self.resultstore,
+            self.profile,
+            self.rbe,
+            self.python_forkserver,
+        ]
+        return [layer for layer in layers if layer is not None]
+
+    def execution_env(self) -> dict[str, str]:
+        """Accumulates the execution environment across all active feature layers.
+
+        Because active layers are iterated in outer-to-inner order, inner layers
+        override environment variables set by outer layers in the event of a conflict,
+        consistent with nested lexical scoping.
+        """
+        env = dict(self.environ)
+        for layer in self.active_layers:
+            env.update(layer.env)
+        return env
+
+    def setup(self) -> None:
+        """Performs filesystem and preflight setup for active wrappers."""
+        if self.config.dry_run:
+            return
+
+        if self.config.collect_system_profile:
+            profile_log_dir = self.log_dir / _BUILD_PROFILE_DIR
+            profile_log_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = self.config.build_dir / _HARDWARE_PROFILE_CACHE_JSON
+            if not cache_file.exists():
+                if self.config.verbose:
+                    msg(
+                        "Host hardware profile cache missing. Scanning host topology..."
+                    )
+                try:
+                    python_subprocess.run(
+                        [
+                            str(self.source_dir / _HARDWARE_PROFILER),
+                            "--output",
+                            str(cache_file),
+                        ],
+                        source_dir=self.source_dir,
+                        check=True,
+                    )
+                except (subprocess.CalledProcessError, OSError) as e:
+                    if self.config.verbose:
+                        msg(f"Warning: hardware profiler failed: {e}")
+
+            hardware_profile_log = profile_log_dir / _HARDWARE_PROFILE_JSON
+            if cache_file.exists():
+                shutil.copyfile(cache_file, hardware_profile_log)
+
+        if self.config.needs_reproxy_rbe:
+            reproxy_log_dir = self.log_dir / _REPROXY_LOGS_DIR
+            reproxy_log_dir.mkdir(parents=True, exist_ok=True)
+            reproxy_tmpdir = (
+                self.config.build_dir / _REPROXY_TMPDIRS_DIR / self.log_dir.name
+            )
+            reproxy_tmpdir.mkdir(parents=True, exist_ok=True)
+
+    @functools.cached_property
+    def tui(self) -> FeatureLayer | None:
+        """Composes the TUI / buildminder wrapper feature layer."""
+        if not (self.config.tui or self.config.summarize_failures):
+            return None
+
+        tui_log_dir = self.log_dir / _TUI_LOGS_DIR
+        bm_options = ["--print_failed_actions"]
+        # When failure summarization is requested without the interactive TUI,
+        # run buildminder headlessly so it monitors JobStatus events in the background
+        # without rendering a terminal curses UI.
+        if not self.config.tui:
+            bm_options.append("--headless")
+
+        artifacts: dict[str, pathlib.Path] = {"log_dir": tui_log_dir}
+        if self.config.summarize_failures:
+            report_path = self.log_dir / UNSUCCESSFUL_ACTIONS_REPORT_RELPATH
+            summary_path = self.log_dir / FAILURE_SUMMARY_RELPATH
+            bm_options.extend(
+                [
+                    "--unsuccessful_actions_report",
+                    str(report_path),
+                    "--write_failed_actions",
+                    str(summary_path),
+                ]
+            )
+            artifacts["unsuccessful_actions"] = report_path
+            artifacts["failure_summary"] = summary_path
+
+        prefix = list(
+            build_tui_wrap.generate_buildminder_prefix(
+                fuchsia_dir=self.source_dir,
+                log_dir=tui_log_dir,
+                buildminder_options=bm_options,
+                verbose=self.config.verbose,
+            )
+        )
+        tui_env = build_tui_wrap.buildminder_env(
+            base_env=self.environ,
+            fuchsia_dir=self.source_dir,
+            python_dir=pathlib.Path(sys.executable).parent,
+        )
+        return FeatureLayer(
+            name="tui",
+            prefix=prefix,
+            log_dir=tui_log_dir,
+            env=tui_env,
+            artifacts=artifacts,
+        )
+
+    @functools.cached_property
+    def profile(self) -> FeatureLayer | None:
+        """Composes the system profiler wrapper feature layer."""
+        if not self.config.collect_system_profile:
+            return None
+
+        profile_log_dir = self.log_dir / _BUILD_PROFILE_DIR
+        system_profile_log = profile_log_dir / _SYSTEM_PROFILE_JSON
+        hardware_profile_log = profile_log_dir / _HARDWARE_PROFILE_JSON
+
+        cmd = python_subprocess.cmd(
+            self.source_dir,
+            self.source_dir / _PROFILE_WRAPPER,
+            "--system-log",
+            str(system_profile_log),
+        )
+        if self.config.verbose:
+            cmd.append("--verbose")
+        cmd.append("--")
+
+        uploads = [system_profile_log, hardware_profile_log]
+        return FeatureLayer(
+            name="profile",
+            prefix=cmd,
+            log_dir=profile_log_dir,
+            artifacts=profile_wrap.profile_artifacts(profile_log_dir),
+            post_build_uploads=uploads,
+        )
+
+    @functools.cached_property
+    def rbe(self) -> FeatureLayer | None:
+        """Composes the RBE reproxy wrapper feature layer."""
+        if not self.config.needs_reproxy_rbe:
+            return None
+
+        reproxy_log_dir = self.log_dir / _REPROXY_LOGS_DIR
+        reproxy_tmpdir = (
+            self.config.build_dir / _REPROXY_TMPDIRS_DIR / self.log_dir.name
+        )
+
+        cmd = python_subprocess.cmd(
+            self.source_dir,
+            self.source_dir / _REPROXY_WRAPPER,
+            "--logdir",
+            str(reproxy_log_dir),
+            "--tmpdir",
+            str(reproxy_tmpdir),
+        )
+        if self.config.rbe_auth_type:
+            cmd.extend(["--auth-type", self.config.rbe_auth_type])
+        if self.config.use_machine_credentials:
+            cmd.append("--use-machine-credentials")
+        if self.config.verbose:
+            cmd.append("--verbose")
+        for cfg in self.config.reproxy_cfgs:
+            cmd.extend(["--cfg", str(cfg)])
+        if not self.config.enable_resultstore:
+            cmd.append("--async_reproxy_termination")
+        cmd.append("--")
+
+        metrics_file = reproxy_log_dir / _RBE_METRICS_TXT
+        rrpl_file = reproxy_log_dir / _REPROXY_RRPL
+        uploads = [metrics_file, rrpl_file]
+        return FeatureLayer(
+            name="rbe",
+            prefix=cmd,
+            log_dir=reproxy_log_dir,
+            artifacts=reproxy_wrap.reproxy_artifacts(reproxy_log_dir),
+            post_build_uploads=uploads,
+        )
+
+    @functools.cached_property
+    def python_forkserver(self) -> FeatureLayer | None:
+        """Composes the Python build-action forkserver feature layer."""
+        if not self.config.python_forkserver:
+            return None
+
+        log_dir = self.log_dir / _PYTHON_FORKSERVER_LOGS_DIR
+        cmd = python_subprocess.cmd(
+            self.source_dir,
+            self.source_dir / _PYTHON_FORKSERVER_WRAPPER,
+            "--build-dir",
+            str(self.config.build_dir),
+            "--logdir",
+            str(log_dir),
+        )
+        if self.config.verbose:
+            cmd.append("--verbose")
+        cmd.append("--")
+        artifacts = forkserver_wrap.forkserver_artifacts(log_dir)
+        uploads = [artifacts["log"], artifacts["stats"]]
+        return FeatureLayer(
+            name="python_forkserver",
+            prefix=cmd,
+            log_dir=log_dir,
+            artifacts=artifacts,
+            post_build_uploads=uploads,
+        )
+
+    @functools.cached_property
+    def resultstore(self) -> FeatureLayer | None:
+        """Composes the ResultStore rsproxy wrapper feature layer."""
+        # The ResultStore proxy (rsproxy) is required in two scenarios:
+        # 1. Cloud metadata and log uploads are enabled (enable_resultstore=True).
+        # 2. Buildminder is active (via interactive TUI or failure summarization),
+        #    where rsproxy acts as the local event bridge translating ResultStore/Ninja
+        #    events into JobStatus gRPC updates. In this mode, if cloud uploads are
+        #    not requested, we pass --auth-type none to run rsproxy purely locally.
+        if not (
+            self.config.enable_resultstore
+            or self.config.tui
+            or self.config.summarize_failures
+        ):
+            return None
+
+        rsproxy_log_dir = self.log_dir / _RSPROXY_LOGS_DIR
+        cmd = python_subprocess.cmd(
+            self.source_dir, self.source_dir / _RSPROXY_WRAPPER
+        )
+        if self.config.enable_resultstore:
+            if self.config.resultstore_auth_type:
+                cmd.extend(["--auth-type", self.config.resultstore_auth_type])
+        else:
+            cmd.extend(["--auth-type", "none"])
+
+        if self.config.use_machine_credentials:
+            cmd.append("--use-machine-credentials")
+        if self.config.verbose:
+            cmd.append("--verbose")
+        cmd.extend(["--log-dir", str(rsproxy_log_dir)])
+
+        all_post_build_uploads = list(self.config.post_build_uploads)
+        if self.profile:
+            all_post_build_uploads.extend(self.profile.post_build_uploads)
+        if self.rbe:
+            all_post_build_uploads.extend(self.rbe.post_build_uploads)
+        if self.python_forkserver:
+            all_post_build_uploads.extend(
+                self.python_forkserver.post_build_uploads
+            )
+
+        if self.config.enable_resultstore:
+            for f in self.config.pre_build_uploads:
+                cmd.extend(["--pre_build_uploads", str(f)])
+            for f in all_post_build_uploads:
+                cmd.extend(["--post_build_uploads", str(f)])
+        cmd.append("--")
+
+        return FeatureLayer(
+            name="resultstore",
+            prefix=cmd,
+            log_dir=rsproxy_log_dir,
+            artifacts=rsproxy_wrap.rsproxy_artifacts(rsproxy_log_dir),
+            post_build_uploads=all_post_build_uploads,
+        )
+
+    def command_prefix(self) -> list[str]:
+        """Composes the combined wrapper command prefix in canonical order."""
+        self.setup()
+        prefix: list[str] = []
+        for layer in self.active_layers:
+            prefix.extend(layer.prefix)
+        return prefix
+
+
+def resolve_log_dir(
+    config: Config,
+    source_dir: pathlib.Path,
+) -> pathlib.Path:
+    """Resolves the build log directory, creating one under out/_build_logs if unset."""
+    if config.log_dir is not None:
+        return config.log_dir
+
+    out_dir_root = source_dir / "out"
+    build_logs_root = out_dir_root / _BUILD_LOGS_DIR
+    log_dir_base = build_logs_root / config.build_dir.name
+    log_dir_base.mkdir(parents=True, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    return pathlib.Path(
+        tempfile.mkdtemp(prefix=f"build.{timestamp}.", dir=str(log_dir_base))
+    )
+
+
+def _str_to_bool(val: str) -> bool:
+    """Type-converter for boolean CLI flags."""
+    lower = val.lower()
+    if lower in ("1", "true", "yes"):
+        return True
+    if lower in ("0", "false", "no", ""):
+        return False
+    raise argparse.ArgumentTypeError(f"Boolean value expected, got {val!r}")
+
+
+def _parse_resultstore_mode(val: str) -> bool:
+    """Type-converter for the --resultstore CLI option.
+
+    ResultStore uploads can be enabled for all build tools ('all'), specific
+    build systems ('ninja', 'bazel'), or booleans ('true', '1', 'yes').
+    At the wrapper orchestrator level, any of these active modes enables
+    the ResultStore proxy daemon (rsproxy), while 'none', 'false', '0',
+    or 'no' disables it.
+    """
+    lower = val.lower()
+    if lower in ("all", "ninja", "bazel", "1", "true", "yes"):
+        return True
+    if lower in ("none", "0", "false", "no", ""):
+        return False
+    raise argparse.ArgumentTypeError(
+        f"Invalid resultstore mode: {val!r} (expected all, ninja, bazel, none, or boolean)"
+    )
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Top-level build wrapper orchestrator",
+        add_help=False,
+        exit_on_error=False,
+    )
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Run verbosely and print debug messages.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the final command instead of running it.",
+    )
+    parser.add_argument(
+        "--build-dir",
+        type=pathlib.Path,
+        help="Build output dir (e.g. out/default).",
+    )
+    parser.add_argument(
+        "--log-dir",
+        type=pathlib.Path,
+        help="Where to produce logs for various build tools.",
+    )
+    parser.add_argument(
+        "--rbe-auth-type",
+        help="Authentication type for RBE (e.g. machine, none, auto, loas, oauth).",
+    )
+    parser.add_argument(
+        "--resultstore-auth-type",
+        help="Authentication type for ResultStore (e.g. machine, none, auto, loas, oauth).",
+    )
+    parser.add_argument(
+        "--use-machine-credentials",
+        action="store_true",
+        help="Use GCE machine credentials (bypasses LOAS/OAuth checks).",
+    )
+    parser.add_argument(
+        "--profile",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Enable system profiling during build.",
+    )
+    parser.add_argument(
+        "--rbe",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Enable Remote Build Execution using reproxy.",
+    )
+    parser.add_argument(
+        "--python-forkserver",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Run Python build actions through a per-build forkserver.",
+    )
+    parser.add_argument(
+        "--reproxy-cfg",
+        action="append",
+        type=pathlib.Path,
+        help="Additional reproxy configs to merge and use (can be repeated).",
+    )
+    parser.add_argument(
+        "--resultstore",
+        type=_parse_resultstore_mode,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Enable uploading build metadata and results to ResultStore.",
+    )
+    parser.add_argument(
+        "--pre-build-uploads",
+        action="append",
+        type=pathlib.Path,
+        help="Configure-time invocation artifacts to upload to ResultStore (can be repeated).",
+    )
+    parser.add_argument(
+        "--post-build-uploads",
+        action="append",
+        type=pathlib.Path,
+        help="End-of-build invocation artifacts to upload to ResultStore (can be repeated).",
+    )
+    parser.add_argument(
+        "--tui",
+        type=_str_to_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Enable terminal UI for monitoring build.",
+    )
+    parser.add_argument(
+        "--summarize-failures",
+        action="store_true",
+        default=False,
+        help=(
+            "Generate a structured report and failure summary upon build completion "
+            f"under the build log directory ({FAILURE_SUMMARY_RELPATH})."
+        ),
+    )
+    parser.add_argument(
+        "--no-summarize-failures",
+        action="store_false",
+        dest="summarize_failures",
+        help="Disable failure summarization.",
+    )
+    return parser
+
+
+def parse_args(argv: Sequence[str]) -> tuple[Config | None, list[str]]:
+    """Parses CLI arguments into (Config, command), or (None, []) if help was requested."""
+    args_list = list(argv)
+    wrapped_command: list[str]
+    if "--" in args_list:
+        sep_idx = args_list.index("--")
+        opt_args = args_list[:sep_idx]
+        wrapped_command = args_list[sep_idx + 1 :]
+    else:
+        opt_args = args_list
+        wrapped_command = []
+
+    parser = _build_arg_parser()
+    args, unknown = parser.parse_known_args(opt_args)
+
+    if args.help:
+        parser.print_help()
+        return None, []
+
+    if unknown and args.verbose:
+        msg(f"Warning: Unrecognized arguments before --: {' '.join(unknown)}")
+
+    if not args.build_dir:
+        raise ValueError("Missing required --build-dir option.")
+
+    if not wrapped_command:
+        raise ValueError("Missing wrapped command after --.")
+
+    config = Config(
+        build_dir=args.build_dir,
+        log_dir=args.log_dir,
+        rbe_auth_type=args.rbe_auth_type,
+        resultstore_auth_type=args.resultstore_auth_type,
+        use_machine_credentials=args.use_machine_credentials,
+        collect_system_profile=args.profile,
+        needs_reproxy_rbe=args.rbe,
+        reproxy_cfgs=args.reproxy_cfg or [],
+        python_forkserver=args.python_forkserver,
+        enable_resultstore=args.resultstore,
+        pre_build_uploads=args.pre_build_uploads or [],
+        post_build_uploads=args.post_build_uploads or [],
+        tui=args.tui,
+        summarize_failures=args.summarize_failures,
+        verbose=args.verbose,
+        dry_run=args.dry_run,
+    )
+    return config, wrapped_command
+
+
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    try:
+        config, command = parse_args(argv)
+    except (ValueError, argparse.ArgumentError) as e:
+        msg(f"Error: {e}")
+        return 1
+
+    if config is None:
+        return 0
+
+    context = WrapContext(config, environ=env)
+    full_cmd = context.command_prefix() + command
+    exec_env = context.execution_env()
+
+    if config.verbose:
+        ts_msg("Starting build wrapper orchestration")
+        msg(f"full command: {' '.join(full_cmd)}")
+
+    if config.dry_run:
+        print(" ".join(full_cmd))
+        return 0
+
+    os.execvpe(full_cmd[0], full_cmd, exec_env)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], os.environ))

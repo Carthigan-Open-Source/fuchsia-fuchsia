@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange
+# TODO(https://fxbug.dev/376105715): Promote to "partner" with devicetree.
+# Uses fx_cc_library because idk_cc_source_library only supports
+# category = "partner". In Bazel, `aspect_hints` enforces the manifest shard
+# instead of GN's non_sdk_public_deps on //sdk/lib/driver_test_realm; Bazel
+# packages must include the driver_test_realm components (or subpackage)
+# explicitly.
+fx_cc_library(
+    name = "cpp",
+    srcs = ["builder.cc"],
+    hdrs = ["builder.h"],
+    aspect_hints = ["//sdk/lib/driver_test_realm/realm_builder:client_includes"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+    includes = ["../../../.."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/async-loop",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver_test_realm:internal_server_cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp_library",
+    ],
+    alwayslink = True,
+)
+# LINT.ThenChange(BUILD.gn)

@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_directory")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The Linux sysroot used for non-host Linux (Starnix) toolchains.
+cipd_prebuilt_directory(
+    name = "linux_target_sysroot",
+    path = "//prebuilt/third_party/sysroot/ubuntu20.04",
+    visibility = [
+        "//build/bazel/toolchains:__pkg__",
+        "@prebuilt_clang//:__pkg__",
+    ],
+)

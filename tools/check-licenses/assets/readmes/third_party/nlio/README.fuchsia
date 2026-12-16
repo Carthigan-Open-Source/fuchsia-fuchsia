@@ -1,0 +1,10 @@
+Name: nlio
+URL: https://fuchsia.googlesource.com/third_party/nlio
+Revision: 12c8b4f2dfb255f3dc83e39d52e8481b7e307a9b
+Security Critical: yes
+
+License: Apache-2.0
+License File: LICENSE
+
+Description:
+  Nest Labs byte I/O utilities library.

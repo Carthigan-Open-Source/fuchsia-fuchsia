@@ -1,0 +1,862 @@
+{
+  "name": "test.protocolpayloads",
+  "lib_declarations": [
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+      "data": "test.protocolpayloads",
+      "start_offset": 8,
+      "end_offset": 29
+    }
+  ],
+  "using_declarations": [
+    {
+      "library_name": "test.protocolpayloads.imported",
+      "referenced_at": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+        "data": "test.protocolpayloads.imported",
+        "start_offset": 38,
+        "end_offset": 68
+      }
+    }
+  ],
+  "dependencies": [
+    {
+      "library_name": "test.protocolpayloads.imported",
+      "library_location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+        "data": "test.protocolpayloads.imported",
+        "start_offset": 8,
+        "end_offset": 38
+      }
+    }
+  ],
+  "dependency_identifiers": [
+    {
+      "identifier": "test.protocolpayloads.imported/ImportStructPayload",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+        "data": "ImportStructPayload",
+        "start_offset": 46,
+        "end_offset": 65
+      }
+    },
+    {
+      "identifier": "test.protocolpayloads.imported/ComposedProtocol",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+        "data": "ComposedProtocol",
+        "start_offset": 110,
+        "end_offset": 126
+      }
+    },
+    {
+      "identifier": "test.protocolpayloads.imported/ComposedProtocol_TwoWayComposedWithError_Result",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+        "data": "(ImportStructPayload)",
+        "start_offset": 309,
+        "end_offset": 330
+      }
+    }
+  ],
+  "consts": [],
+  "enums": [],
+  "unions": [
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayloadAlias",
+              "start_offset": 663,
+              "end_offset": 686
+            }
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "imp.ImportStructPayload",
+              "start_offset": 996,
+              "end_offset": 1019
+            }
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayload",
+              "start_offset": 568,
+              "end_offset": 586
+            }
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    }
+  ],
+  "tables": [],
+  "structs": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.protocolpayloads/LocalStructPayload",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+        "data": "LocalStructPayload",
+        "start_offset": 83,
+        "end_offset": 101
+      },
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "a",
+            "start_offset": 117,
+            "end_offset": 118
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "b",
+            "start_offset": 131,
+            "end_offset": 132
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocolpayloads/MainProtocolOnAnonRequest",
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "a",
+            "start_offset": 1595,
+            "end_offset": 1596
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "b",
+            "start_offset": 1613,
+            "end_offset": 1614
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocolpayloads/MainProtocolOneWayAnonRequest",
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "a",
+            "start_offset": 1237,
+            "end_offset": 1238
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "b",
+            "start_offset": 1255,
+            "end_offset": 1256
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocolpayloads/MainProtocolTwoWayAnonRequest",
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "a",
+            "start_offset": 1312,
+            "end_offset": 1313
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "b",
+            "start_offset": 1330,
+            "end_offset": 1331
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocolpayloads/MainProtocolTwoWayAnonResponse",
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "a",
+            "start_offset": 1368,
+            "end_offset": 1369
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "b",
+            "start_offset": 1386,
+            "end_offset": 1387
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocolpayloads/MainProtocolTwoWayAnonWithErrorRequest",
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "a",
+            "start_offset": 1452,
+            "end_offset": 1453
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "b",
+            "start_offset": 1470,
+            "end_offset": 1471
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocolpayloads/MainProtocol_TwoWayAnonWithError_Response",
+      "members": [
+        {
+          "name": "a",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "a",
+            "start_offset": 1508,
+            "end_offset": 1509
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        },
+        {
+          "name": "b",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "b",
+            "start_offset": 1526,
+            "end_offset": 1527
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    }
+  ],
+  "protocols": [
+    {
+      "identifier": "test.protocolpayloads/MainProtocol",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+        "data": "MainProtocol",
+        "start_offset": 214,
+        "end_offset": 226
+      },
+      "methods": [
+        {
+          "identifier": "OneWayComposed",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+            "data": "OneWayComposed",
+            "start_offset": 140,
+            "end_offset": 154
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+              "data": "ImportStructPayload",
+              "start_offset": 155,
+              "end_offset": 174
+            }
+          }
+        },
+        {
+          "identifier": "TwoWayComposed",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+            "data": "TwoWayComposed",
+            "start_offset": 188,
+            "end_offset": 202
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+              "data": "ImportStructPayload",
+              "start_offset": 203,
+              "end_offset": 222
+            }
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+              "data": "ImportStructPayload",
+              "start_offset": 228,
+              "end_offset": 247
+            }
+          }
+        },
+        {
+          "identifier": "TwoWayComposedWithError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+            "data": "TwoWayComposedWithError",
+            "start_offset": 261,
+            "end_offset": 284
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+              "data": "ImportStructPayload",
+              "start_offset": 285,
+              "end_offset": 304
+            }
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "OnComposed",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+            "data": "OnComposed",
+            "start_offset": 359,
+            "end_offset": 369
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/imported.test.fidl",
+              "data": "ImportStructPayload",
+              "start_offset": 370,
+              "end_offset": 389
+            }
+          }
+        },
+        {
+          "identifier": "OneWayLocal",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "OneWayLocal",
+            "start_offset": 411,
+            "end_offset": 422
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayload",
+              "start_offset": 423,
+              "end_offset": 441
+            }
+          }
+        },
+        {
+          "identifier": "TwoWayLocal",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "TwoWayLocal",
+            "start_offset": 455,
+            "end_offset": 466
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayload",
+              "start_offset": 467,
+              "end_offset": 485
+            }
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayload",
+              "start_offset": 491,
+              "end_offset": 509
+            }
+          }
+        },
+        {
+          "identifier": "TwoWayLocalWithError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "TwoWayLocalWithError",
+            "start_offset": 523,
+            "end_offset": 543
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayload",
+              "start_offset": 544,
+              "end_offset": 562
+            }
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "TwoWayAliasWithError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "TwoWayAliasWithError",
+            "start_offset": 613,
+            "end_offset": 633
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayloadAlias",
+              "start_offset": 634,
+              "end_offset": 657
+            }
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "OnLocal",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "OnLocal",
+            "start_offset": 716,
+            "end_offset": 723
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads/LocalStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "LocalStructPayload",
+              "start_offset": 724,
+              "end_offset": 742
+            }
+          }
+        },
+        {
+          "identifier": "OneWayImport",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "OneWayImport",
+            "start_offset": 816,
+            "end_offset": 828
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "imp.ImportStructPayload",
+              "start_offset": 829,
+              "end_offset": 852
+            }
+          }
+        },
+        {
+          "identifier": "TwoWayImport",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "TwoWayImport",
+            "start_offset": 866,
+            "end_offset": 878
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "imp.ImportStructPayload",
+              "start_offset": 879,
+              "end_offset": 902
+            }
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "imp.ImportStructPayload",
+              "start_offset": 908,
+              "end_offset": 931
+            }
+          }
+        },
+        {
+          "identifier": "TwoWayImportWithError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "TwoWayImportWithError",
+            "start_offset": 945,
+            "end_offset": 966
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "imp.ImportStructPayload",
+              "start_offset": 967,
+              "end_offset": 990
+            }
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "OnImport",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "OnImport",
+            "start_offset": 1049,
+            "end_offset": 1057
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocolpayloads.imported/ImportStructPayload",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+              "data": "imp.ImportStructPayload",
+              "start_offset": 1058,
+              "end_offset": 1081
+            }
+          }
+        },
+        {
+          "identifier": "OneWayAnon",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "OneWayAnon",
+            "start_offset": 1209,
+            "end_offset": 1219
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "TwoWayAnon",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "TwoWayAnon",
+            "start_offset": 1284,
+            "end_offset": 1294
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "TwoWayAnonWithError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "TwoWayAnonWithError",
+            "start_offset": 1415,
+            "end_offset": 1434
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "OnAnon",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "OnAnon",
+            "start_offset": 1571,
+            "end_offset": 1577
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ],
+      "composed_protocols": [
+        {
+          "identifier": "test.protocolpayloads.imported/ComposedProtocol",
+          "referenced_at": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocol_payloads/example.test.fidl",
+            "data": "imp.ComposedProtocol",
+            "start_offset": 332,
+            "end_offset": 352
+          }
+        }
+      ]
+    }
+  ]
+}

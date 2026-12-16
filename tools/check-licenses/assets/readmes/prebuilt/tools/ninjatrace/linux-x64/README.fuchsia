@@ -1,0 +1,8 @@
+Name: ninjatrace
+URL: https://fuchsia.googlesource.com/fuchsia
+Version: 1.0
+Revision: git_revision:05bbc38fc8fcdec5ec01cbbef31a50ae41865aa9
+Security Critical: no
+
+License: BSD-2-Clause
+License File: LICENSE

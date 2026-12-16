@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["test_settings_unittest.cc"],
+    visibility = ["//src/lib/fxl:__pkg__"],
+)
+
+cc_library(
+    name = "test_settings",
+    srcs = ["test_settings.cc"],
+    hdrs = ["test_settings.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl:cli",
+    ],
+    alwayslink = True,
+)
+
+cc_library(
+    name = "gtest_main_no_testonly",
+    srcs = ["run_all_unittests.cc"],
+    implementation_deps = [
+        ":test_settings",
+        "//src/lib/fxl:cli",
+    ],
+    visibility = [
+        "//src/power/testing/system-integration/dispatcher-power:__pkg__",
+        "//src/power/testing/system-integration/example:__pkg__",
+        "//src/power/testing/system-integration/util:__pkg__",
+        "//src/tests/fidl/dynsuite/client_suite/harness:__pkg__",
+        "//src/tests/fidl/dynsuite/server_suite/harness:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest_no_testonly
+    ],
+    alwayslink = True,
+)
+
+# Generic main entry point target for GTest executables.
+cc_library(
+    name = "gtest_main",
+    testonly = True,
+    visibility = ["//:__subpackages__"],
+    deps = [":gtest_main_no_testonly"],
+)

@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_bindgen.bzl", "rustc_bindgen_golden")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Rust bindings for <lib/android_bootloader_message/android_bootloader_message.h>.
+rustc_library(
+    name = "rust",
+    srcs = [
+        "src/bindings.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "android_bootloader_message",
+    edition = "2024",
+    validations = [":android_bootloader_message_bindgen_golden"],
+    visibility = [
+        "//src/firmware:__subpackages__",
+        "//src/recovery:__subpackages__",
+    ],
+    deps = ["//third_party/rust_crates/vendor:zerocopy"],
+)
+
+rustc_bindgen_golden(
+    name = "android_bootloader_message_bindgen_golden",
+    additional_bindgen_flags = [
+        "--with-derive-custom-struct=android_bootloader_message.*_t=FromBytes,Immutable,IntoBytes,KnownLayout,Unaligned",
+    ],
+    checked_in_source = "src/bindings.rs",
+    headers = ["//src/firmware/lib/android_bootloader_message/include/lib/android_bootloader_message/android_bootloader_message.h"],
+    layout_tests = True,
+    notice_year = 2026,
+    raw_lines = ["use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};"],
+    type_allowlist = ["android_bootloader_message.*_t"],
+    var_allowlist = ["ANDROID_BOOTLOADER_MESSAGE_.*"],
+    deps = ["//src/firmware/lib/android_bootloader_message"],
+)
+
+host_rustc_test(
+    name = "android_bootloader_message_test",
+    crate = ":rust",
+    edition = "2024",
+)

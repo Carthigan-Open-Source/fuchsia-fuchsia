@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_test_data_files(
+    name = "test_data",
+    testonly = True,
+    srcs = [
+        "test_data/another.json",
+        "test_data/main.json",
+    ],
+    dest_dir = "test_data",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx/plugins/debug/symbol-index:__pkg__"],
+)
+
+# "symbol-index is used cross toolchain with
+#  //sdk.
+# @bazel2gn:raw_attribute:deps += [ ":symbol_index_json($default_toolchain)" ]
+rustc_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "symbol_index",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/developer/debug/ffx_zxdb:__pkg__",
+        "//src/developer/ffx:__subpackages__",
+    ],
+    deps = [
+        "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/errors:lib",
+        "//third_party/rust_crates/vendor:glob",
+        "//third_party/rust_crates/vendor:schemars",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+# bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
+# @bazel2gn:skip
+host_rustc_test(
+    name = "symbol_index_lib_test",
+    crate = ":lib",
+    test_data = [":test_data"],
+    deps = ["//third_party/rust_crates/vendor:tempfile"],
+)

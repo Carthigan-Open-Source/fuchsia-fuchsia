@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library(
+    name = "cpp",
+    srcs = ["fake-reset.cc"],
+    hdrs = ["fake-reset.h"],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "driver_fake_reset_cpp",
+    include_base = "//sdk",
+    stable = False,
+    # fake-reset.h has unguarded Fuchsia-only FIDL wire_test_base.h and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp_testing",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    ],
+)

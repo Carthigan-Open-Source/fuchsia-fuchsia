@@ -1,0 +1,134 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("@rules_rust//rust:defs.bzl", "rust_static_library")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/debug.shard.cml"],
+    visibility = ["//visibility:public"],
+)
+
+rustc_library(
+    name = "core",
+    srcs = [
+        "src/access_policy.rs",
+        "src/audit_ring.rs",
+        "src/config.rs",
+        "src/core.rs",
+        "src/digest.rs",
+        "src/executor.rs",
+        "src/hardware_backend.rs",
+        "src/interrupt.rs",
+        "src/protocol_resource_adapter.rs",
+        "src/provider.rs",
+        "src/session.rs",
+        "src/state_bank.rs",
+        "src/target_policy.rs",
+    ],
+    crate_name = "lab_proxy_core",
+    crate_root = "src/core.rs",
+    edition = "2024",
+    deps = [
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:sha2",
+    ],
+)
+
+rustc_library(
+    name = "driver_lab_rust",
+    srcs = [
+        "src/driver_lab_lib.rs",
+        "src/embedded.rs",
+        "src/fuchsia_backends.rs",
+        "src/platform_provider.rs",
+        "src/server.rs",
+        "src/trace.rs",
+    ],
+    crate_features = ["driver_lab_enabled"],
+    crate_name = "driver_lab_rust",
+    crate_root = "src/driver_lab_lib.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
+    deps = [
+        ":core",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_rust",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_rust",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_rust",
+        "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_rust",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_rust",
+        "//sdk/fidl/fuchsia.hardware.spi:fuchsia.hardware.spi_rust",
+        "//sdk/rust/zx",
+        "//src/devices/driver-lab/fidl:fuchsia.driver.lab_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/trace/rust:trace",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rust_static_library(
+    name = "driver_lab_c",
+    srcs = ["src/c_api.rs"],
+    crate_name = "driver_lab_c",
+    crate_root = "src/c_api.rs",
+    edition = "2024",
+    rustc_flags = ["-Cpanic=abort"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":core",
+        ":driver_lab_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+cc_library(
+    name = "driver_lab_cpp",
+    srcs = ["cpp/driver_lab.cc"],
+    hdrs = [
+        "cpp/include/lib/driver_lab/driver_lab.h",
+        "cpp/include/lib/driver_lab/driver_lab_c.h",
+    ],
+    includes = ["cpp/include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
+    deps = [
+        ":driver_lab_c",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//src/devices/driver-lab/fidl:fuchsia.driver.lab_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fuchsia_prebuilt_package(
+    name = "lab_proxy",
+    archive = "@gn_targets//src/devices/driver-lab:pkg",
+    drivers = [
+        "meta/lab_proxy.cm",
+    ],
+    visibility = [
+        "//boards:__subpackages__",
+        "//bundles/assembly:__subpackages__",
+        "//products:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
+)

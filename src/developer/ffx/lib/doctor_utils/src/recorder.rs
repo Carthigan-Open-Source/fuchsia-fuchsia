@@ -1,0 +1,223 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use chrono::prelude::*;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write, copy};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use zip::CompressionMethod;
+use zip::write::{SimpleFileOptions as FileOptions, ZipWriter};
+
+const FILE_MAX_BYTES: i64 = 4_000_000; // 4MB
+
+pub trait Recorder {
+    fn add_sources(&mut self, source_files: Vec<PathBuf>);
+
+    fn add_content(&mut self, file_name: &str, content: String);
+
+    fn generate(&self, output_dir: PathBuf) -> Result<PathBuf, crate::DoctorUtilsError>;
+}
+pub struct DoctorRecorder {
+    resource: HashMap<String, String>,
+    source_files: Vec<PathBuf>,
+}
+
+impl DoctorRecorder {
+    pub fn new() -> Self {
+        Self { resource: HashMap::new(), source_files: vec![] }
+    }
+
+    #[allow(clippy::unused_io_amount)]
+    fn copy_file(
+        &self,
+        source: &PathBuf,
+        zip: &mut ZipWriter<File>,
+    ) -> Result<(), crate::DoctorUtilsError> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Paths may have been swapped since they were collected: never follow
+        // a symlink, and only archive regular files.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW);
+        let mut f = options.open(source)?;
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file").into());
+        }
+        let source_name = source.file_name().unwrap().to_string_lossy();
+        zip.start_file(
+            source_name,
+            FileOptions::default().compression_method(CompressionMethod::Stored),
+        )?;
+
+        if meta.len() > FILE_MAX_BYTES as u64 {
+            f.seek(SeekFrom::End(-FILE_MAX_BYTES))?;
+            zip.write(b"<doctor: truncated for size>")?;
+        }
+
+        copy(&mut f, zip).map(|_| {})?;
+        Ok(())
+    }
+}
+
+impl Recorder for DoctorRecorder {
+    fn add_sources(&mut self, source_files: Vec<PathBuf>) {
+        self.source_files.extend(source_files.into_iter());
+    }
+
+    fn add_content(&mut self, file_name: &str, content: String) {
+        let _ = self
+            .resource
+            .entry(file_name.to_string())
+            .and_modify(|e| e.push_str(&content))
+            .or_insert(content);
+    }
+
+    fn generate(&self, output_dir: PathBuf) -> Result<PathBuf, crate::DoctorUtilsError> {
+        let fname = format!("ffx-record-{}.zip", Local::now().format("%Y%m%d-%H%M%S"));
+        let mut output_path = output_dir;
+        output_path.push(fname);
+        let file = File::create(output_path.clone())?;
+
+        let mut zip = ZipWriter::new(file);
+        for source in self.source_files.iter() {
+            match self.copy_file(&source, &mut zip) {
+                Ok(()) => {}
+                Err(e) => {
+                    log::warn!(
+                        "unable to add '{}' to report zip: {:?}",
+                        source.file_name().and_then(std::ffi::OsStr::to_str).unwrap(),
+                        e
+                    );
+                    continue;
+                }
+            }
+        }
+
+        for (file_name, resource) in self.resource.iter() {
+            zip.start_file(
+                file_name,
+                FileOptions::default().compression_method(CompressionMethod::Stored),
+            )?;
+            zip.write(resource.as_bytes()).map(|_| {})?;
+        }
+
+        zip.finish()?;
+
+        Ok(output_path)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use anyhow::Result;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use tempfile::tempdir;
+    use zip::read::ZipArchive;
+
+    const FAKE_OUTPUT: &str = "doctor doctor";
+    const DOCTOR_OUTPUT_NAME: &str = "doctor_output.txt";
+    const FILE_CONTENTS: &[u8] = b"fake log file";
+    const FILE_NAME: &str = "log.txt";
+    const NON_EXISTENT_FILE_NAME: &str = "does_not_exist.txt";
+
+    #[fuchsia::test]
+    fn test() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().to_path_buf();
+
+        let mut f1path = root.clone();
+        f1path.push(FILE_NAME);
+        let mut f1 = File::create(f1path.clone())?;
+        f1.write_all(FILE_CONTENTS)?;
+
+        // This file won't actually exist on the filesystem. We'll
+        // pass it to `add_sources` below to verify that `generate` still
+        // succeeds.
+        let mut f2path = root.clone();
+        f2path.push(NON_EXISTENT_FILE_NAME);
+
+        let mut rec = DoctorRecorder::new();
+        rec.add_sources(vec![f1path, f2path]);
+        rec.add_content(DOCTOR_OUTPUT_NAME, FAKE_OUTPUT.to_string());
+
+        let path = rec.generate(root)?;
+        let mut zip = ZipArchive::new(File::open(path)?)?;
+
+        let actual_names: HashSet<String> =
+            zip.file_names().map(|name| name.map(|n| n.into_owned())).collect::<Result<_, _>>()?;
+        let expected_names: HashSet<String> =
+            [DOCTOR_OUTPUT_NAME.to_string(), FILE_NAME.to_string()].into();
+        assert_eq!(actual_names, expected_names);
+
+        {
+            let mut f1 = zip.by_name(FILE_NAME)?;
+            let mut buf = String::new();
+            f1.read_to_string(&mut buf)?;
+            assert_eq!(buf.into_bytes(), FILE_CONTENTS);
+        }
+
+        let mut output = zip.by_name(DOCTOR_OUTPUT_NAME)?;
+        let mut buf = String::new();
+        output.read_to_string(&mut buf)?;
+        assert_eq!(buf, FAKE_OUTPUT.to_string());
+
+        Ok(())
+    }
+
+    /// Archives `sources` and returns the entry names in the resulting zip.
+    #[cfg(unix)]
+    fn generate_entry_names(root: PathBuf, sources: Vec<PathBuf>) -> Result<HashSet<String>> {
+        let mut rec = DoctorRecorder::new();
+        rec.add_sources(sources);
+        let zip = ZipArchive::new(File::open(rec.generate(root)?)?)?;
+        Ok(zip.file_names().map(|name| name.map(|n| n.into_owned())).collect::<Result<_, _>>()?)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_generate_skips_symlinks() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().to_path_buf();
+
+        let regular = root.join(FILE_NAME);
+        fs::write(&regular, FILE_CONTENTS)?;
+        let secret = root.join("secret.txt");
+        fs::write(&secret, b"secret")?;
+        let link = root.join("link.log");
+        symlink(&secret, &link)?;
+
+        let names = generate_entry_names(root, vec![regular, link])?;
+        assert_eq!(names, [FILE_NAME.to_string()].into());
+        Ok(())
+    }
+
+    // The test keeps the FIFO open O_RDWR so the read-only open in `copy_file`
+    // returns immediately; the `is_file` check is what must reject it.
+    #[cfg(unix)]
+    #[test]
+    fn test_generate_skips_fifos() -> Result<()> {
+        let temp = tempdir()?;
+        let root = temp.path().to_path_buf();
+
+        let regular = root.join(FILE_NAME);
+        fs::write(&regular, FILE_CONTENTS)?;
+        let fifo = root.join("fifo.log");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success(), "mkfifo failed");
+        let _writer = OpenOptions::new().read(true).write(true).open(&fifo)?;
+
+        let names = generate_entry_names(root, vec![regular, fifo])?;
+        assert_eq!(names, [FILE_NAME.to_string()].into());
+        Ok(())
+    }
+}

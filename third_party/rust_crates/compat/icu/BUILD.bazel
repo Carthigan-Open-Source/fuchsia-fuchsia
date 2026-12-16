@@ -1,0 +1,51 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Version-agnostic aliases for `rust_icu_*` crates across ICU flavors."""
+
+load("@fuchsia_icu_config//:constants.bzl", "icu_flavors")
+load("//build/bazel/rules/icu:icu_names.bzl", "icu_flavored_name")
+
+package(default_applicable_licenses = ["//:license"])
+
+_RUST_ICU_CRATES = [
+    "common",
+    "sys",
+    "ucal",
+    "udata",
+    "uenum",
+    "uloc",
+]
+
+_RUST_ICU_VERSION = "5.8.0"
+
+[
+    (
+        alias(
+            name = _crate,
+            actual = "//third_party/rust_crates/vendor/rust_icu_%s-%s:rust_icu_%s" % (
+                _crate,
+                _RUST_ICU_VERSION,
+                _crate,
+            ),
+            visibility = ["//:__subpackages__"],
+        ),
+        [
+            alias(
+                name = icu_flavored_name(_crate, _flavor),
+                actual = "//third_party/rust_crates/vendor/rust_icu_%s-%s:%s" % (
+                    _crate,
+                    _RUST_ICU_VERSION,
+                    icu_flavored_name(
+                        "rust_icu_%s" % _crate,
+                        _flavor,
+                    ),
+                ),
+                visibility = ["//:__subpackages__"],
+            )
+            for _flavor in icu_flavors
+        ],
+    )
+    for _crate in _RUST_ICU_CRATES
+]

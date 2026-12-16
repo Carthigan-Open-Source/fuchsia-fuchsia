@@ -1,0 +1,88 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "dispatcher",
+    hdrs = [
+        "dispatcher.h",
+        "dispatcher-factory.h",
+    ],
+    deps = [
+        "//sdk/lib/fidl/cpp/wire",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "loop-backed-dispatcher",
+    srcs = [
+        "loop-backed-dispatcher.cc",
+        "loop-backed-dispatcher-factory.cc",
+    ],
+    hdrs = [
+        "loop-backed-dispatcher.h",
+        "loop-backed-dispatcher-factory.h",
+    ],
+    deps = [
+        ":dispatcher",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "loop-backed-dispatcher-tests-bin",
+    srcs = ["loop-backed-dispatcher-test.cc"],
+    gn_output_name = "loop-backed-dispatcher-tests",
+    deps = [
+        ":loop-backed-dispatcher",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "loop-backed-dispatcher-tests",
+    unit_tests = [":loop-backed-dispatcher-tests-bin"],
+)
+
+fx_cc_library(
+    name = "driver-runtime-backed-dispatcher",
+    srcs = [
+        "driver-runtime-backed-dispatcher.cc",
+        "driver-runtime-backed-dispatcher-factory.cc",
+    ],
+    hdrs = [
+        "driver-runtime-backed-dispatcher.h",
+        "driver-runtime-backed-dispatcher-factory.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//zircon/system/public",
+    ],
+    visibility = ["//src/graphics/display/lib/driver-framework-migration-utils/dispatcher/testing:__pkg__"],
+    deps = [
+        ":dispatcher",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

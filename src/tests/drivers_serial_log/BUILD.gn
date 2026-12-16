@@ -1,0 +1,16 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+# Only reached from //src/bringup/tests:emulator_tests, so that the test only
+# runs on bringup builders.
+group("bringup_tests") {
+  testonly = true
+  deps = [ ":bazel_tests" ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/tests/drivers_serial_log/..." ]
+}

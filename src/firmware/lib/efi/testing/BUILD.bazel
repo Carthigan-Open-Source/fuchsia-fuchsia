@@ -1,0 +1,75 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# EFI test utilities.
+# Contains stubs/fakes/mocks that wrap EFI function tables so that unittests
+# can control the system behavior to test against.
+fx_cc_library(
+    name = "testing",
+    testonly = True,
+    srcs = [
+        "fake_disk_io_protocol.cc",
+        "fake_network_protocol.cc",
+        "stdio_file_protocol.cc",
+        "stub_boot_services.cc",
+        "stub_runtime_services.cc",
+    ],
+    hdrs = [
+        "include/lib/efi/testing/fake_disk_io_protocol.h",
+        "include/lib/efi/testing/fake_network_protocol.h",
+        "include/lib/efi/testing/mock_file.h",
+        "include/lib/efi/testing/mock_protocol_base.h",
+        "include/lib/efi/testing/mock_serial_io.h",
+        "include/lib/efi/testing/mock_service_binding.h",
+        "include/lib/efi/testing/mock_simple_text_input.h",
+        "include/lib/efi/testing/mock_simple_text_output.h",
+        "include/lib/efi/testing/mock_tcp6.h",
+        "include/lib/efi/testing/stdio_file_protocol.h",
+        "include/lib/efi/testing/stub_boot_services.h",
+        "include/lib/efi/testing/stub_runtime_services.h",
+    ],
+    includes = ["include"],
+    public_configs = [":testing_config"],
+    visibility = [
+        "//src/firmware/gigaboot/cpp/tests:__pkg__",
+        "//src/firmware/gigaboot/src:__pkg__",
+        "//src/lib/zbitl/tests:__pkg__",
+    ],
+    deps = [
+        "//src/firmware/lib/efi/variable",
+        "//zircon/kernel/lib/efi",
+        "//zircon/system/ulib/fbl",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+# Tests to make sure our utilities are working as expected.
+fx_cc_test_binary(
+    name = "efi_testing_test",
+    srcs = [
+        "efi_guid_test.cc",
+        "fake_disk_io_protocol_test.cc",
+        "protocol_abi_test.cc",
+        "stub_boot_services_test.cc",
+        "stub_runtime_services_test.cc",
+    ],
+    deps = [
+        ":testing",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+host_test(
+    name = "efi_testing_test_host_test",
+    binary = ":efi_testing_test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

@@ -1,0 +1,96 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_library(
+    name = "procfs",
+    srcs = ["procfs.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+)
+
+py_library(
+    name = "procfs_test_utils",
+    srcs = ["procfs_test_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+)
+
+py_library(
+    name = "system_profiler",
+    srcs = ["system_profiler.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":procfs"],
+)
+
+py_library(
+    name = "hardware_profiler",
+    srcs = ["hardware_profiler.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [":procfs"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "profile_wrap",
+    srcs = ["profile_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/scripts:__pkg__"],
+    deps = [
+        ":system_profiler",
+        "//build/scripts:signal_utils",
+    ],
+)
+
+# The tests below import the module under test from their own directory,
+# hence `imports = ["."]`.
+host_py_test(
+    name = "procfs_test",
+    srcs = ["procfs_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":procfs",
+        ":procfs_test_utils",
+    ],
+)
+
+host_py_test(
+    name = "system_profiler_test",
+    srcs = ["system_profiler_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":procfs",
+        ":system_profiler",
+    ],
+)
+
+host_py_test(
+    name = "hardware_profiler_test",
+    srcs = ["hardware_profiler_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":hardware_profiler",
+        ":procfs",
+    ],
+)
+
+host_py_test(
+    name = "profile_wrap_test",
+    srcs = ["profile_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":profile_wrap",
+        "//build/scripts:signal_utils",
+    ],
+)

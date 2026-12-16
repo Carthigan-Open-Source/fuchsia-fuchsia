@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "cpp",
+    testonly = True,
+    srcs = ["fuzz_input.cc"],
+    hdrs = ["fuzz_input.h"],
+    includes = ["../../.."],
+    public_configs = ["//sdk/config"],  # For bazel2gn.
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "traits",
+    testonly = True,
+    hdrs = ["traits.h"],
+    includes = ["../../.."],
+    public_configs = ["//sdk/config"],  # For bazel2gn.
+    deps = [
+        ":cpp",
+        "//sdk/lib/fidl/hlcpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "fuzzing_traits_unittests",
+    srcs = ["traits_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    deps = [
+        ":traits",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "fuzzing_traits_tests",
+    unit_tests = [":fuzzing_traits_unittests"],
+)
+
+fx_cc_test_binary(
+    name = "fuzz_input_unittests",
+    srcs = ["fuzz_input_unittest.cc"],
+    deps = [
+        ":cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+host_test(
+    name = "fuzz_input_unittests_host_test",
+    binary = ":fuzz_input_unittests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

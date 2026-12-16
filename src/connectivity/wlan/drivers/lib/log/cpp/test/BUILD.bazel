@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "log_overrides",
+    testonly = True,
+    srcs = ["mock_logging_calls.cc"],
+    hdrs = ["include/wlan/drivers/test/log_overrides.h"],
+    implementation_deps = [
+        "//src/lib/ddk",
+        "//zircon/system/ulib/zx",
+    ],
+    includes = ["include"],
+    tags = ["manual"],
+    deps = [
+        "//src/connectivity/wlan/drivers/lib/log/cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "wlan_drivers_log_test",
+    srcs = [
+        "basic_log_test.cc",
+        "fmt_test.cc",
+        "hexdump_log_test.cc",
+        "throttle_counter_test.cc",
+        "throttle_log_test.cc",
+        "zx_ticks_override.cc",
+        "zx_ticks_override.h",
+    ],
+    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+    copts = ["-Wno-vla-cxx-extension"],
+    tags = ["manual"],
+    deps = [
+        ":log_overrides",
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_hlcpp",
+        "//src/connectivity/wlan/drivers/lib/log/cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "wlan-drivers-log-tests",
+    unit_tests = [":wlan_drivers_log_test"],
+)

@@ -1,0 +1,7 @@
+Name: rsclient linux-x64
+URL: https://fuchsia.googlesource.com/rsclient
+Revision: 97eb166454953dfc60c81210604ccb5e755affe2
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE

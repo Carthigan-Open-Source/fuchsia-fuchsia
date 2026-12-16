@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/python/python_host_test.gni")
+
+# TODO(https://fxbug.dev/570694755): Remove this hand-written GN copy once
+# bazel2gn supports host_py_test() or
+# //src/testing/end_to_end/honeydew:unit_tests drops this test.
+# LINT.IfChange(cpu_load_unit_tests)
+if (is_host) {
+  python_host_test("cpu_load_test") {
+    main_source = "cpu_load_test.py"
+    libraries = [ "//src/testing/end_to_end/honeydew" ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+}
+
+# LINT.ThenChange(BUILD.bazel:cpu_load_unit_tests)
+
+group("tests") {
+  testonly = true
+  public_deps = [ ":cpu_load_test($host_toolchain)" ]
+}

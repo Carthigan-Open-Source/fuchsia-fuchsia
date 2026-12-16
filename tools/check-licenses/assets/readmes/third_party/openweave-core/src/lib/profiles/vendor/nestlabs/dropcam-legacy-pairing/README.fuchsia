@@ -1,0 +1,10 @@
+Name: openweave-core src lib profiles vendor nestlabs dropcam-legacy-pairing
+URL: https://fuchsia.googlesource.com/third_party/openweave-core
+Revision: ac451ed21f59d285b19f55c67ed65a3846fb1913
+Security Critical: yes
+
+License: Apache-2.0
+Generated Notice File: NOTICE.fuchsia
+
+Description:
+  OpenWeave Nest Labs Dropcam legacy pairing profile.

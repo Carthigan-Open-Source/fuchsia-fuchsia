@@ -1,0 +1,51 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+import("//build/test.gni")
+
+group("emulator_tests") {
+  testonly = true
+  deps = [
+    "//src/bringup/bin/console-launcher/qemu-tests:tests",
+    "//src/tests/drivers_serial_log:bringup_tests",
+    "//src/tests/reboot/power_reboot_bringup_test:tests",
+  ]
+}
+
+# Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in
+# builds whose product includes the bringup BootFS test files package, which is
+# where the tests are installed (see `_BOOTFS_TESTS` in BUILD.bazel).
+# `//src/bringup:bazel_tests` excludes them for that reason.
+bazel_test_suite("bazel_bootfs_tests") {
+  tests = [ "//src/bringup/tests/bootfs_test:running-on-bootfs-test" ]
+}
+
+group("bootfs-tests") {
+  testonly = true
+
+  deps = [
+    ":bazel_bootfs_tests",
+    "//sdk:bazel_bootfs_tests",
+    "//sdk/lib/c:bootfs-tests",
+    "//src/bringup:bazel_bootfs_tests",
+    "//src/bringup/bin/critical-services/crashsvc:crashsvc-test-bootfs-test",
+    "//src/bringup/bin/sysinfo:sysinfo-bootfs-test",
+    "//src/devices:bazel_bootfs_tests",
+    "//src/lib/elf-search/test:elf-search-bootfs-test",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v1",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v2",
+    "//src/zircon:bazel_bootfs_tests",
+    "//src/zircon/tests/job-policy:policy-bootfs-test",
+    "//src/zircon/tests/kcounter:kcounter-bootfs-test",
+    "//zircon/system/ulib:bazel_bootfs_tests",
+    "//zircon/system/utest:bazel_bootfs_tests",
+    "//zircon/system/utest/channel-fatal:channel-fatal-bootfs-test",
+    "//zircon/system/utest/core:bootfs-tests",
+    "//zircon/system/utest/device-enumeration:device-enumeration-bootfs-test",
+    "//zircon/system/utest/dlfcn:dlfcn-bootfs-test",
+    "//zircon/system/utest/runtests-utils:runtests-utils-bootfs-test",
+    "//zircon/system/utest/trace:trace-bootfs-test",
+  ]
+}

@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "ihda",
+    srcs = [
+        "codec_state.h",
+        "ihda.cc",
+        "intel_hda_codec.cc",
+        "intel_hda_codec.h",
+        "intel_hda_controller.cc",
+        "intel_hda_controller.h",
+        "intel_hda_device.cc",
+        "intel_hda_device.h",
+        "print_codec_state.cc",
+        "zircon_device.cc",
+        "zircon_device.h",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.intel.hda:fuchsia.hardware.intel.hda_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/media/audio/drivers/lib/intel-hda",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "ihda_packaged",
+    binary = ":ihda",
+    binary_name = "ihda",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "intel_hda.bootfs_files_package",
+    resources = [":ihda_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

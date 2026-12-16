@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "clock_debug",
+    srcs = ["clock_debug.cc"],
+    hdrs = ["clock_debug.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/component/incoming/cpp",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_binary(
+    name = "clock",
+    srcs = ["clock.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/files",
+        "//src/zircon/lib/zircon",
+    ],
+)
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "clkctl",
+    srcs = ["clkctl.cc"],
+    deps = [
+        ":clock_debug",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock.measure:fuchsia.hardware.clock.measure_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/files",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "clkctl-test-bin",
+    srcs = ["clock_debug_test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":clock_debug",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "clkctl-test",
+    unit_tests = [":clkctl-test-bin"],
+)
+
+fx_packaged_binary(
+    name = "clock_packaged",
+    binary = ":clock",
+    binary_name = "clock",
+)
+
+fx_packaged_binary(
+    name = "clkctl_packaged",
+    binary = ":clkctl",
+    binary_name = "clkctl",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "clock_development_tools.bootfs_files_package",
+    resources = [
+        ":clkctl_packaged",
+        ":clock_packaged",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

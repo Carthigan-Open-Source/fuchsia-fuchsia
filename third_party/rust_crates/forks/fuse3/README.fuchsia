@@ -1,0 +1,36 @@
+Name: fuse3
+URL: https://github.com/Sherlock-Holo/fuse3
+Version: 0.10.0
+Revision: 29957ef0b22b056d882f9d795cbaefd676288926
+Security Critical: no
+
+License: MIT
+License File: LICENSE
+
+Description:
+  * What is this crate used for?
+
+  Host-side fxfs FUSE tooling (//src/storage/fxfs/tools).
+
+  * Are there any use restrictions? i.e. only for development hosts
+
+  This will only be host-side and likely only used by the local storage team.
+
+  * What differs from upstream? Include a changelog if feasible.
+
+  Updated to upstream 0.10.0 (dropped nix 0.29 compatibility patch now that
+  Fuchsia uses nix 0.31). Carries Fuchsia patches in Cargo.toml (commented-out
+  tokio features per https://fxbug.dev/106164) and src/raw/abi.rs
+  (FUSE_CACHE_SYMLINKS = 0 << 23 per https://fxbug.dev/42068673 and
+  FUSE_WRITE_CACHE = 1 << 1 per https://fxbug.dev/42057474).
+
+  https://fxbug.dev/42072186 tracks the pull request we need to land before we can
+  remove this fork.
+
+  * Are there any restrictions to how it should be rolled?
+
+  No.
+
+  * Is there anything else which makes this dependency "special"?
+
+  No.

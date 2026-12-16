@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource_group")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "http_server_bin",
+    srcs = [
+        "http_server.cc",
+        # GN does not list this header from the parent directory (GN does not
+        # sandbox compiles), but the Bazel sandbox needs it as an input.
+        # @bazel2gn:skip
+        "//src/ui:tests/integration_graphics_tests/web-pixel-tests/constants.h",
+    ],
+    data = [":http_server_data"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+resource_group(
+    name = "http_server_data",
+    files = [
+        {
+            "source": "data/static.html",
+            "dest": "data/static.html",
+        },
+        {
+            "source": "data/dynamic.html",
+            "dest": "data/dynamic.html",
+        },
+        {
+            "source": "data/video.html",
+            "dest": "data/video.html",
+        },
+        {
+            "source": "data/four-colors.webm",
+            "dest": "data/four-colors.webm",
+        },
+    ],
+)
+
+fx_packaged_binary(
+    name = "http_server_bin_packaged",
+    binary = ":http_server_bin",
+    binary_name = "http_server_bin",
+)
+
+fx_component_manifest(
+    name = "http_server_manifest",
+    testonly = True,
+    component_name = "http_server",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/http_server.cml",
+)
+
+fx_component(
+    name = "http_server_component",
+    testonly = True,
+    compiled_manifest = ":http_server_manifest",
+    visibility = ["//src/ui/tests/integration_graphics_tests/web-pixel-tests:__pkg__"],
+    deps = [
+        ":http_server_bin_packaged",
+        ":http_server_data",
+    ],
+)
+
+fx_package(
+    name = "http_server_package",
+    package_name = "http_server",
+    testonly = True,
+    components = [":http_server_component"],
+)

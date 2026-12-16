@@ -1,0 +1,30 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    children: [
+        {
+            name: "power-controller",
+            url: "fuchsia-pkg://fuchsia.com/aml-meson-power#meta/aml-meson-power.cm",
+            compatible: "amlogic,power",
+        },
+    ],
+    offer: [
+        {
+            // Must match the regulator's `vreg_name`, which aml-pwm-regulator uses to look up its
+            // global ID.
+            name: "vreg-pwm-big",
+            service: "fuchsia.hardware.vreg.Service",
+            from: "#pwm_a-regulator",
+            to: "#power-controller",
+        },
+        {
+            // Must match the regulator's `vreg_name`, which aml-pwm-regulator uses to look up its
+            // global ID.
+            name: "vreg-pwm-little",
+            service: "fuchsia.hardware.vreg.Service",
+            from: "#pwm_a0_d-regulator",
+            to: "#power-controller",
+        },
+    ],
+}

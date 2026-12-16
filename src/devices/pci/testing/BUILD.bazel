@@ -1,0 +1,106 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Includes headers from visibility-restricted internal targets or transitive
+# public_deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false and
+# check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library_headers(
+    name = "pci-protocol-fake-headers",
+    testonly = True,
+    hdrs = [
+        "pci_protocol_fake.h",
+        "protocol/internal.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//src/devices/pci/lib/cpp:headers",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp_testing",
+            "//sdk/lib/async:async-cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/async-loop:async-loop-default",
+            "//sdk/lib/driver/fake-bti/cpp",
+            "//sdk/lib/driver/fake-resource/cpp",
+            "//sdk/lib/driver/pci/cpp",
+            "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/sync",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp_testing",
+            "@fuchsia_sdk//pkg/async-cpp",
+            "@fuchsia_sdk//pkg/async-loop-cpp",
+            "@fuchsia_sdk//pkg/async-loop-default",
+            "@fuchsia_sdk//pkg/driver_fake_bti_cpp",
+            "@fuchsia_sdk//pkg/driver_fake_resource_cpp",
+            "@fuchsia_sdk//pkg/driver_pci_cpp",
+            "@fuchsia_sdk//pkg/fbl_deprecated",
+            "@fuchsia_sdk//pkg/sync",
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_library(
+    name = "pci-protocol-fake",
+    testonly = True,
+    srcs = [
+        "protocol/fidl.cc",
+        "protocol/internal.cc",
+    ],
+    implementation_deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/lib/stdcompat",
+            "//zircon/system/public",
+            "//zircon/system/ulib/sync",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//pkg/stdcompat",
+            "@fuchsia_sdk//pkg/sync",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = ["//:__subpackages__"],
+    deps = [":pci-protocol-fake-headers"],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "pci-protocol-fake-test",
+    srcs = ["pci_protocol_fake_tests.cc"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings.
+    copts = ["-Wno-conversion"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":pci-protocol-fake",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//sdk/lib/fit",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "pci-protocol-fake-test-package",
+    package_name = "pci-protocol-fake-test",
+    unit_tests = [":pci-protocol-fake-test"],
+)

@@ -1,0 +1,176 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fail-to-start-dml",
+    dml = "meta/fail-to-start.dml",
+    driver_name = "fail-to-start",
+)
+
+dml_outputs(
+    name = "fail-to-start-replacement-dml",
+    dml = "meta/fail-to-start-replacement.dml",
+    driver_name = "fail-to-start-replacement",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "failer.bindbc",
+    dml = ":fail-to-start-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+driver_bind_bytecode(
+    name = "replacement-bind",
+    bind_output = "failer-replacement.bindbc",
+    dml = ":fail-to-start-replacement-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["driver.cc"],
+    output_name = "fail-to-start-driver",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+cc_driver(
+    name = "replacement-driver",
+    testonly = True,
+    srcs = ["replacement-driver.cc"],
+    output_name = "fail-to-start-replacement-driver",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":fail-to-start-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+driver_component(
+    name = "replacement-component",
+    testonly = True,
+    dml = ":fail-to-start-replacement-dml",
+    deps = [
+        ":replacement-bind",
+        ":replacement-driver",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    crate_name = "replacefaileddriver_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+        "//sdk/fidl/fuchsia.driver.registrar:fuchsia.driver.registrar_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "replacefaileddriver_test_component",
+    binary = ":bin",
+    component_name = "replacefaileddriver_test",
+)
+
+fx_package(
+    name = "replacefaileddriver_test",
+    testonly = True,
+    components = [
+        ":component",
+        ":replacement-component",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":replacefaileddriver_test_component"],
+)
+
+fx_test(
+    name = "replacefaileddriver_test.test",
+    max_log_severity = "ERROR",
+    package = ":replacefaileddriver_test",
+)
+
+fx_unittest_component(
+    name = "replacefaileddriver_test-rust_component",
+    binary = ":bin",
+    component_name = "replacefaileddriver_test-rustdm",
+)
+
+fx_package(
+    name = "replacefaileddriver_test-rust",
+    package_name = "replacefaileddriver_test-rustdm",
+    testonly = True,
+    components = [
+        ":component",
+        ":replacement-component",
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":replacefaileddriver_test-rust_component"],
+)
+
+fx_test(
+    name = "replacefaileddriver_test-rust.test",
+    max_log_severity = "ERROR",
+    package = ":replacefaileddriver_test-rust",
+)

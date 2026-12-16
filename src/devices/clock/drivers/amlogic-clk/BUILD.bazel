@@ -1,0 +1,177 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "amlogic-clk-dml",
+    dml = "meta/amlogic-clk.dml",
+    driver_name = "amlogic-clk",
+)
+
+driver_bind_bytecode(
+    name = "aml-clk-bind",
+    bind_output = "amlogic-clk.bindbc",
+    dml = ":amlogic-clk-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "amlogic-clk-driver-source",
+    srcs = [
+        "aml-clk.cc",
+        "aml-fclk-rates.cc",
+        "meson-cpu-clock.cc",
+        "meson-pll-clock.cc",
+    ],
+    hdrs = [
+        "aml-a1-blocks.h",
+        "aml-a5-blocks.h",
+        "aml-axg-blocks.h",
+        "aml-clk.h",
+        "aml-clk-blocks.h",
+        "aml-fclk.h",
+        "aml-g12a-blocks.h",
+        "aml-g12b-blocks.h",
+        "aml-gxl-blocks.h",
+        "aml-sm1-blocks.h",
+        "meson-cpu-clock.h",
+        "meson-pll-clock.h",
+        "meson-rate-clock.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//zircon/system/ulib/sync",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock.measure:fuchsia.hardware.clock.measure_cpp",
+        "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "amlogic-clk-driver",
+    output_name = "amlogic-clk",
+    deps = [
+        ":amlogic-clk-driver-source",
+    ],
+)
+
+driver_component(
+    name = "amlogic-clk-component",
+    component_name = "amlogic-clk",
+    dml = ":amlogic-clk-dml",
+    deps = [
+        ":aml-clk-bind",
+        ":amlogic-clk-driver",
+    ],
+)
+
+# Prebuilt GN package wrapper for board_input_bundles; GN defines
+# fuchsia_driver_package("package") above the sentinel.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "amlogic-clk",
+    archive = "@gn_targets//src/devices/clock/drivers/amlogic-clk:package",
+    drivers = [
+        "meta/amlogic-clk.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "amlogic-clk-test-bin",
+    srcs = ["aml-clk-test.cc"],
+    gn_output_name = "amlogic-clk-test",
+    deps = [
+        ":amlogic-clk-driver-source",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/mmio-ptr",
+    ],
+)
+
+fx_packaged_binary(
+    name = "amlogic-clk-test-bin-packaged",
+    testonly = True,
+    binary = ":amlogic-clk-test-bin",
+    binary_name = "amlogic-clk-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "amlogic-clk-test-manifest",
+    testonly = True,
+    component_name = "amlogic-clk-test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/syslog:use.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/amlogic-clk-test.cml",
+)
+
+fx_test_component(
+    name = "amlogic-clk-test-component",
+    compiled_manifest = ":amlogic-clk-test-manifest",
+    deps = [":amlogic-clk-test-bin-packaged"],
+)
+
+fx_package(
+    name = "amlogic-clk-test-pkg",
+    package_name = "amlogic-clk-test",
+    testonly = True,
+    test_components = [":amlogic-clk-test-component"],
+)
+
+fx_test(
+    name = "amlogic-clk-test",
+    max_log_severity = "ERROR",
+    package = ":amlogic-clk-test-pkg",
+)

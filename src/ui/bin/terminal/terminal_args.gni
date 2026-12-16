@@ -1,0 +1,58 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+declare_args() {
+  # Path to file to use for font. If empty, the default RobotoMono Regular CIPD
+  # prebuilt is used.
+  terminal_font_path = ""
+
+  # Path to file to use for bold font. If empty, the default RobotoMono Bold
+  # CIPD prebuilt is used.
+  terminal_bold_font_path = ""
+
+  # Path to file to use for italic font. If empty, the default RobotoMono
+  # Italic CIPD prebuilt is used.
+  terminal_italic_font_path = ""
+
+  # Path to file to use for bold italic font. If empty, the default RobotoMono
+  # BoldItalic CIPD prebuilt is used.
+  terminal_bold_italic_font_path = ""
+
+  # Paths to files to use for fallback fonts
+  terminal_fallback_font_paths = []
+}
+
+if (terminal_font_path == "") {
+  terminal_font_path = "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf"
+  terminal_font_deps =
+      [ "//build/prebuilt/third_party/fonts:robotomono_regular" ]
+} else {
+  terminal_font_deps = []
+}
+
+if (terminal_bold_font_path == "") {
+  terminal_bold_font_path = "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Bold.ttf"
+  terminal_bold_font_deps =
+      [ "//build/prebuilt/third_party/fonts:robotomono_bold" ]
+} else {
+  terminal_bold_font_deps = []
+}
+
+if (terminal_italic_font_path == "") {
+  terminal_italic_font_path = "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Italic.ttf"
+  terminal_italic_font_deps =
+      [ "//build/prebuilt/third_party/fonts:robotomono_italic" ]
+} else {
+  terminal_italic_font_deps = []
+}
+
+if (terminal_bold_italic_font_path == "") {
+  terminal_bold_italic_font_path = "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-BoldItalic.ttf"
+  terminal_bold_italic_font_deps =
+      [ "//build/prebuilt/third_party/fonts:robotomono_bold_italic" ]
+} else {
+  terminal_bold_italic_font_deps = []
+}

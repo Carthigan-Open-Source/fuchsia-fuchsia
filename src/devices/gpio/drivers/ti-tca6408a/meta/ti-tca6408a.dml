@@ -1,0 +1,40 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ti-tca6408a",
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.pinimpl.Service" },
+        { service: "fuchsia.hardware.pinimpl.Metadata" },
+        { service: "fuchsia.scheduler.RoleName" },
+    ],
+    use: [
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "pdev",
+            bind: { compat: "ti,tca6408a" },
+        },
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.pinimpl.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.pinimpl.Metadata",
+            from: "self",
+        },
+        {
+            service: "fuchsia.scheduler.RoleName",
+            from: "self",
+        },
+    ],
+}

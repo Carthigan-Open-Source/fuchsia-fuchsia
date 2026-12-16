@@ -1,0 +1,26 @@
+Name: tuf
+URL: https://github.com/theupdateframework/rust-tuf
+Version: 0.3.0-beta14
+Revision: 8e60df7e6adc95cffe4b4bc9a913b924dc82d860
+Security Critical: yes
+
+License: Apache-2.0, MIT
+License File: LICENSE-APACHE
+License File: LICENSE-MIT
+
+Description:
+  # What is this crate used for?
+
+  Library for The Update Framework (TUF).
+
+  # Are there any use restrictions? i.e. only for development hosts
+
+  No.
+
+  # What differs from upstream?
+
+  Forked in Fuchsia to support Hyper 1.0 upgrade and Fuchsia-specific HTTP integration.
+
+  # Are there any restrictions to how it should be rolled?
+
+  No.

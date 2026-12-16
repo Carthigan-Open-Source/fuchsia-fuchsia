@@ -1,0 +1,33 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ftdi_function_bind",
+    include: [ "driver/dml/usb.constants.dml" ],
+    constants: { TEST_FTDI_PROTOCOL: 0x01 },
+    program: {
+        binary: "driver/ftdi-fake-usb.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "usb.SUBCLASS.VENDOR_SPECIFIC",
+                protocol: "TEST_FTDI_PROTOCOL",
+            },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.i2cimpl.Service" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.i2cimpl.Service",
+            from: "self",
+        },
+    ],
+}

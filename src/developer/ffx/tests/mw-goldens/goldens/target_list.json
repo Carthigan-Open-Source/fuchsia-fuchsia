@@ -1,0 +1,136 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Array_of_JsonTarget",
+    "type": "array",
+    "items": {
+        "$ref": "#/definitions/JsonTarget"
+    },
+    "definitions": {
+        "JsonTarget": {
+            "type": "object",
+            "properties": {
+                "nodename": {
+                    "type": "string"
+                },
+                "rcs_state": {
+                    "type": "string"
+                },
+                "serial": {
+                    "type": "string"
+                },
+                "target_type": {
+                    "type": "string"
+                },
+                "target_state": {
+                    "type": "string"
+                },
+                "addresses": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/JsonTargetAddress"
+                    }
+                },
+                "is_default": {
+                    "type": "boolean"
+                },
+                "is_manual": {
+                    "type": "boolean"
+                }
+            },
+            "required": [
+                "nodename",
+                "rcs_state",
+                "serial",
+                "target_type",
+                "target_state",
+                "addresses",
+                "is_default",
+                "is_manual"
+            ]
+        },
+        "JsonTargetAddress": {
+            "description": "Represents a target connection address in structured, machine-readable JSON output.",
+            "oneOf": [
+                {
+                    "description": "An IPv4 or IPv6 network address with an associated SSH port.",
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "const": "Ip"
+                        },
+                        "ip": {
+                            "type": "string"
+                        },
+                        "ssh_port": {
+                            "type": "integer",
+                            "format": "uint16",
+                            "minimum": 0,
+                            "maximum": 65535
+                        }
+                    },
+                    "required": [
+                        "type",
+                        "ip",
+                        "ssh_port"
+                    ]
+                },
+                {
+                    "description": "A virtual socket (VSock) context ID.",
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "const": "VSock"
+                        },
+                        "cid": {
+                            "type": "integer",
+                            "format": "uint32",
+                            "minimum": 0
+                        }
+                    },
+                    "required": [
+                        "type",
+                        "cid"
+                    ]
+                },
+                {
+                    "description": "A USB device context ID.",
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "const": "Usb"
+                        },
+                        "cid": {
+                            "type": "integer",
+                            "format": "uint32",
+                            "minimum": 0
+                        }
+                    },
+                    "required": [
+                        "type",
+                        "cid"
+                    ]
+                },
+                {
+                    "description": "A physical or virtual UART serial device endpoint.",
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "const": "Uart"
+                        },
+                        "endpoint": {
+                            "type": "string"
+                        }
+                    },
+                    "required": [
+                        "type",
+                        "endpoint"
+                    ]
+                }
+            ]
+        }
+    }
+}

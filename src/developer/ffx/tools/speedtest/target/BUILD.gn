@@ -1,0 +1,22 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Kept in GN because unmigrated GN callers (`//bundles/tools:host_tools`,
+# `//src/developer/ffx/tests/e2e/python:stress_e2e_test`, and
+# `//src/tests/end_to_end/perf:ffx_speedtest_benchmark`) still depend on
+# `:speedtest`. `//bundles/tools:host_tools` expands this target in
+# `$host_toolchain`, where `bazel_action()` defines no target.
+if (current_toolchain == default_toolchain) {
+  bazel_fuchsia_package("speedtest") {
+    bazel_config = "fuchsia_platform"
+    package_name = "speedtest"
+  }
+} else {
+  # Intentionally empty: matches `fuchsia_package()` no-op behavior in
+  # non-default toolchains expanded by `//bundles/tools:host_tools`.
+  group("speedtest") {
+  }
+}

@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "realtek-8111-dml",
+    dml = "meta/realtek-8111.dml",
+    driver_name = "realtek-8111",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "realtek_rtl8111_bind",
+    bind_output = "realtek-8111.bindbc",
+    dml = ":realtek-8111-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "realtek-8111-driver",
+    srcs = [
+        "rtl8111.cc",
+        "rtl8111.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "realtek-8111",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "realtek-8111",
+    dml = ":realtek-8111-dml",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/connectivity/ethernet:__pkg__",
+    ],
+    deps = [
+        ":realtek-8111-driver",
+        ":realtek_rtl8111_bind",
+    ],
+)

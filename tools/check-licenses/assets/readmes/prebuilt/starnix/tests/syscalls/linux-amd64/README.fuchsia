@@ -1,0 +1,4 @@
+Name: starnix tests syscalls linux-amd64
+URL: https://fuchsia.googlesource.com/fuchsia
+Revision: fuchsia_starnix_tests_20261112_01_RC00
+Security Critical: no

@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "leaf",
+    program: {
+        binary: "driver/runtime-dispatcher-leaf.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { compat: "fuchsia,test-leaf" },
+    },
+    use: [
+        { protocol: "fuchsia.runtime.test.Waiter" },
+        { service: "fuchsia.runtime.test.Service" },
+    ],
+}

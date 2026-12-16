@@ -1,0 +1,4 @@
+fuchsia.BIND_PROTOCOL = fuchsia.usb.BIND_PROTOCOL.DEVICE
+fuchsia.usb.VID = fuchsia.usb.VID.REALTEK
+fuchsia.usb.CLASS = fuchsia.usb.CLASS.VIDEO
+fuchsia.usb.SUBCLASS = fuchsia.usb.video.SUBCLASS.VIDEO_CONTROL

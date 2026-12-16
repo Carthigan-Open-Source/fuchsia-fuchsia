@@ -1,0 +1,11 @@
+# WLAN drivers team maintains ethernet drivers as well.
+file: /src/connectivity/wlan/drivers/third_party/OWNERS
+
+# For network-device changes.
+brunodalbo@google.com
+
+# Driver Framework Team for refactoring.
+include /src/devices/driver_framework/OWNERS
+
+# USB team for USB API migration
+include /src/devices/usb/OWNERS

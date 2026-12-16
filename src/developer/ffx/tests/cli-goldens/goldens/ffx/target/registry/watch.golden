@@ -1,0 +1,35 @@
+{
+  "name": "watch",
+  "description": "Keep the registry current for the targets that match the queries",
+  "examples": [
+    "To keep two devices registered while a test reboots them:\n\n    $ ffx --strict -c shared_data=/tmp/session ... target registry watch \\\n        id:0123456789 id:ABCDEF0123"
+  ],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    }
+  ],
+  "notes": [
+    "Runs until it is stopped. Each time discovery sees a target that matches\none of the queries, its entry in the registry is added or updated with the\naddress it was seen at. Entries are never removed, so a target that is\nrebooting keeps its last address until it is seen again.\n\nDiscovery runs without a timeout, using the configured transports. A target is\nrecorded only while it is running Fuchsia; seeing it in the bootloader leaves\nits entry unchanged.\n\nThe command prints one line when it starts watching and one line each time it\nchanges the registry. With `--machine json`, each line is a JSON object.\n\nQueries are serial numbers (`id:<serial>`) or nodenames. An address can't change\nwhile it identifies the target, so register addresses with\n`ffx target registry set` instead."
+  ],
+  "commands": [],
+  "positionals": [
+    {
+      "name": "queries",
+      "description": "targets to keep registered: serial numbers (`id:<serial>`) or nodenames",
+      "optionality": "repeating",
+      "hidden": false
+    }
+  ],
+  "error_codes": [
+    {
+      "code": 1,
+      "description": "A query is an address, or discovery stopped."
+    }
+  ]
+}

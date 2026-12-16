@@ -1,0 +1,104 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
+
+package(default_applicable_licenses = ["//:license"])
+
+go_library(
+    name = "readme_fuchsia_lib",
+    srcs = [
+        "fields.go",
+        "formatter.go",
+        "parser.go",
+        "types.go",
+        "validate.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/readme_fuchsia",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//tools/check-licenses:__pkg__",
+    ],
+)
+
+go_library(
+    name = "main",
+    srcs = [
+        "cmd/fields_cmd.go",
+        "cmd/format_cmd.go",
+        "cmd/main.go",
+        "cmd/validate_cmd.go",
+    ],
+    importpath = "go.fuchsia.dev/fuchsia/tools/readme_fuchsia/cmd",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":readme_fuchsia_lib",
+    ],
+)
+
+go_binary_host_tool(
+    name = "readme_fuchsia_bin",
+    embed = [":main"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_go_test(
+    name = "readme_fuchsia_test",
+    srcs = [
+        "fields_test.go",
+        "formatter_test.go",
+        "parser_test.go",
+        "validate_test.go",
+    ],
+    embed = [":readme_fuchsia_lib"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_go_test(
+    name = "main_test",
+    srcs = ["cmd/main_test.go"],
+    embed = [":main"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":readme_fuchsia_lib",
+    ],
+)
+
+host_test_data_map(
+    name = "docs_contract_test_data",
+    testonly = True,
+    files_map = {
+        "docs_contract_test_data/" + f: f
+        for f in [
+            "AGENTS.md",
+            "README.fuchsia.template",
+            "README.md",
+            "cmd/README.md",
+            "docs/architecture.md",
+            "docs/designs/0000_prd.md",
+            "docs/designs/README.md",
+            "docs/ontology.md",
+            "docs/users/cli.md",
+            "docs/users/overview.md",
+        ]
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_go_test(
+    name = "docs_contract_test",
+    srcs = ["cmd/docs_contract_test.go"],
+    embed = [":main"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_data = [
+        ":docs_contract_test_data",
+    ],
+    deps = [
+        ":readme_fuchsia_lib",
+    ],
+)

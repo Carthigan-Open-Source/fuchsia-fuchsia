@@ -1,0 +1,13 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# //src/zircon/bin/role_manager/tests/integration:role_manager-test still
+# subpackages this package from GN.
+bazel_fuchsia_package("realm-factory") {
+  bazel_config = "fuchsia_platform"
+  package_name = "role_manager-realm-factory"
+  testonly = true
+}

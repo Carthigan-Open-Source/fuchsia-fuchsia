@@ -1,0 +1,468 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "codec_adapter_sbc_encoder.h"
+
+#include <fidl/fuchsia.media/cpp/fidl.h>
+#include <lib/media/codec_impl/codec_buffer.h>
+#include <lib/trace/event.h>
+
+#include <limits>
+
+#include "codec_adapter_sw.h"
+#include "lib/media/codec_impl/codec_port.h"
+
+namespace {
+
+// A client using the min shouldn't necessarily expect performance to be
+// acceptable when running higher bit-rates.
+constexpr uint32_t kInputPerPacketBufferBytesMin = SBC_MAX_PCM_BUFFER_SIZE;
+// This is an arbitrary cap for now.
+constexpr uint32_t kInputPerPacketBufferBytesMax = 4 * 1024 * 1024;
+
+constexpr char kSbcMimeType[] = "audio/sbc";
+constexpr char kMsbcMimeType[] = "audio/msbc";
+
+constexpr uint32_t kMsbcFramesPerSecond = 16000;
+constexpr size_t kMsbcReservedByte1Offset = 1;
+constexpr size_t kMsbcReservedByte2Offset = 2;
+
+// Parameters used for MSBC (WBS HFP) encoding.
+constexpr SBC_ENC_PARAMS kMsbcEncodingParams = {
+    .s16SamplingFreq = SBC_sf16000,
+    .s16ChannelMode = SBC_MONO,
+    .s16NumOfSubBands = 8,
+    .s16NumOfChannels = 1,
+    .s16NumOfBlocks = 15,
+    .s16AllocationMethod = SBC_LOUDNESS,
+    .s16BitPool = 26,
+    .Format = SBC_FORMAT_MSBC,
+};
+
+}  // namespace
+
+CodecAdapterSbcEncoder::CodecAdapterSbcEncoder(std::mutex& lock,
+                                               CodecAdapterEvents* codec_adapter_events)
+    : CodecAdapterSW(lock, codec_adapter_events) {}
+
+CodecAdapterSbcEncoder::~CodecAdapterSbcEncoder() = default;
+
+void CodecAdapterSbcEncoder::ProcessInputLoop() {
+  std::optional<CodecInputItem> maybe_input_item;
+  while ((maybe_input_item = input_queue_.WaitForElement())) {
+    CodecInputItem input_item = std::move(maybe_input_item.value());
+
+    auto return_packet = fit::defer([this, &input_item] {
+      if (input_item.is_packet()) {
+        events_->onCoreCodecInputPacketDone(input_item.packet());
+      }
+    });
+
+    const bool is_active = WaitForOutputReconfigToComplete();
+    if (!is_active) {
+      return;
+    }
+
+    if (input_item.is_format_details()) {
+      if (context_) {
+        events_->onCoreCodecFailCodec("Midstream input format change is not supported.");
+        return;
+      }
+
+      if (CreateContext(input_item.format_details2()) != kOk) {
+        // Creation failed; a failure was reported through `events_`.
+        return;
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(lock_);
+        if (!IsStreamActiveLocked()) {
+          return;
+        }
+        SetOutputReconfigPendingLocked();
+      }
+
+      events_->onCoreCodecMidStreamOutputConstraintsChange(
+          /*output_re_config_required=*/true);
+    } else if (input_item.is_end_of_stream()) {
+      if (context_) {
+        if (EncodeInput(nullptr) == kShouldTerminate) {
+          // A failure was reported through `events_` or the stream was stopped.
+          return;
+        }
+      }
+      events_->onCoreCodecOutputEndOfStream(/*error_detected_before=*/false);
+    } else if (input_item.is_packet()) {
+      ZX_DEBUG_ASSERT(context_);
+
+      if (EncodeInput(input_item.packet()) == kShouldTerminate) {
+        // A failure was reported through `events_` or the stream was stopped.
+        return;
+      }
+    }
+  }
+}
+
+void CodecAdapterSbcEncoder::CleanUpAfterStream() {
+  if (output_buffer_) {
+    auto base = output_buffer_->base();
+    output_buffer_pool_.FreeBuffer(base);
+    output_buffer_ = nullptr;
+  }
+  if (output_packet_) {
+    free_output_packets_.Push(output_packet_);
+    output_packet_ = nullptr;
+  }
+  output_offset_ = 0;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    context_ = std::nullopt;
+  }
+  chunk_input_stream_.reset();
+
+  // SBC_Encoder_Init resets internal filter state (EncMaxShiftCounter, ShiftCounter,
+  // and s16X via SbcAnalysisInit) so stale audio samples don't linger in .bss memory.
+  SBC_ENC_PARAMS dummy_params = kMsbcEncodingParams;
+  SBC_Encoder_Init(&dummy_params);
+}
+
+std::pair<fuchsia_media::FormatDetails, size_t> CodecAdapterSbcEncoder::OutputFormatDetails() {
+  std::lock_guard<std::mutex> lock(lock_);
+  FX_DCHECK(context_);
+
+  fuchsia_media::FormatDetails format_details;
+  if (context_->is_msbc) {
+    format_details.mime_type() = kMsbcMimeType;
+  } else {
+    format_details.mime_type() = kSbcMimeType;
+  }
+
+  return {std::move(format_details), context_->sbc_frame_length()};
+}
+
+std::optional<CodecAdapter::CoreCodecGetBufferCollectionConstraints3Result>
+CodecAdapterSbcEncoder::CoreCodecGetBufferCollectionConstraints3(CodecPort port) {
+  std::lock_guard<std::mutex> lock(lock_);
+
+  fuchsia_sysmem2::BufferCollectionConstraints result;
+
+  // TODO(https://fxbug.dev/42084949): plumb/permit range of buffer count from further down,
+  // instead of single number frame_count, and set this to the actual
+  // stream-required # of reference frames + # that can concurrently decode.
+  // Packets and buffers are not the same thing, and we should permit the # of
+  // packets to be >= the # of buffers.  We shouldn't be
+  // allocating buffers on behalf of the client here, but until we plumb the
+  // range of frame_count and are more flexible on # of allocated buffers, we
+  // have to make sure there are at least as many buffers as packets.  We
+  // categorize the buffers as for camping and for slack.  This should change to
+  // be just the buffers needed for camping and maybe 1 for shared slack.  If
+  // the client wants more buffers the client can demand buffers in its own
+  // fuchsia::sysmem::BufferCollection::SetConstraints().
+  if (port == kOutputPort) {
+    result.min_buffer_count_for_camping() = kMinOutputBufferCountForCamping;
+  } else {
+    result.min_buffer_count_for_camping() = kMinInputBufferCountForCamping;
+  }
+  ZX_DEBUG_ASSERT(!result.min_buffer_count_for_dedicated_slack().has_value());
+  ZX_DEBUG_ASSERT(!result.min_buffer_count_for_shared_slack().has_value());
+
+  uint32_t per_packet_buffer_bytes_min;
+  uint32_t per_packet_buffer_bytes_max;
+  if (port == kInputPort) {
+    per_packet_buffer_bytes_min = kInputPerPacketBufferBytesMin;
+    per_packet_buffer_bytes_max = kInputPerPacketBufferBytesMax;
+  } else {
+    ZX_ASSERT(min_output_buffer_size_.has_value());
+    ZX_DEBUG_ASSERT(port == kOutputPort);
+
+    per_packet_buffer_bytes_min = *min_output_buffer_size_;
+    // At least for now, don't cap the per-packet buffer size for output.
+    per_packet_buffer_bytes_max = 0xFFFFFFFF;
+  }
+
+  auto& bmc = result.buffer_memory_constraints().emplace();
+  bmc.min_size_bytes() = per_packet_buffer_bytes_min;
+  bmc.max_size_bytes() = per_packet_buffer_bytes_max;
+
+  // These are all false because SW encode.
+  bmc.physically_contiguous_required() = false;
+  bmc.secure_required() = false;
+
+  ZX_DEBUG_ASSERT(!result.image_format_constraints().has_value());
+
+  // We don't have to fill out usage - CodecImpl takes care of that.
+  ZX_DEBUG_ASSERT(!result.usage().has_value());
+
+  return CoreCodecGetBufferCollectionConstraints3Result{
+      .constraints = std::move(result),
+  };
+}
+
+CodecAdapterSbcEncoder::InputLoopStatus CodecAdapterSbcEncoder::CreateContext(
+    const fuchsia_media::FormatDetails& format_details) {
+  if (!format_details.pcm_format().has_value()) {
+    events_->onCoreCodecFailCodec(
+        "SBC Encoder received input that was not uncompressed pcm audio.");
+    return kShouldTerminate;
+  }
+  const auto& input_format = *format_details.pcm_format();
+
+  if (!input_format.pcm_mode().has_value() || !input_format.bits_per_sample().has_value() ||
+      !input_format.frames_per_second().has_value() || !input_format.channel_map().has_value()) {
+    events_->onCoreCodecFailCodec("SBC Encoder received incomplete PcmFormat2.");
+    return kShouldTerminate;
+  }
+
+  if (*input_format.bits_per_sample() != 16 ||
+      (input_format.bytes_per_sample().has_value() &&
+       *input_format.bytes_per_sample() != sizeof(int16_t)) ||
+      *input_format.pcm_mode() != fuchsia_media::AudioPcmMode2::kLinear) {
+    events_->onCoreCodecFailCodec(
+        "SBC Encoder only encodes audio with signed 16 bit little endian "
+        "linear samples.");
+    return kShouldTerminate;
+  }
+
+  if (!format_details.encoder_settings().has_value() ||
+      (format_details.encoder_settings()->Which() != fuchsia_media::EncoderSettings::Tag::kSbc &&
+       format_details.encoder_settings()->Which() != fuchsia_media::EncoderSettings::Tag::kMsbc)) {
+    events_->onCoreCodecFailCodec("SBC Encoder received input without encoder settings.");
+    return kShouldTerminate;
+  }
+
+  fuchsia_media::SbcChannelMode channel_mode;
+  SBC_ENC_PARAMS params = {};
+  bool is_msbc = false;
+
+  if (format_details.encoder_settings()->Which() == fuchsia_media::EncoderSettings::Tag::kMsbc) {
+    if (*input_format.frames_per_second() != kMsbcFramesPerSecond) {
+      events_->onCoreCodecFailCodec(
+          "SBC Encoder received mSBC request with unsupported frequency (requires 16000 Hz).");
+      return kShouldTerminate;
+    }
+    is_msbc = true;
+    params = kMsbcEncodingParams;
+    // mSBC specification mandates mono audio.
+    channel_mode = fuchsia_media::SbcChannelMode::kMono;
+  } else {
+    int16_t sampling_freq;
+    switch (*input_format.frames_per_second()) {
+      case 48000:
+        sampling_freq = SBC_sf48000;
+        break;
+      case 44100:
+        sampling_freq = SBC_sf44100;
+        break;
+      case 32000:
+        sampling_freq = SBC_sf32000;
+        break;
+      case 16000:
+        sampling_freq = SBC_sf16000;
+        break;
+      default:
+        events_->onCoreCodecFailCodec("SBC Encoder received input with unsupported frequency.");
+        return kShouldTerminate;
+    }
+
+    const fuchsia_media::SbcEncoderSettings& settings =
+        format_details.encoder_settings()->sbc().value();
+    if (settings.bit_pool() > 255) {
+      events_->onCoreCodecFailCodec("SBC Encoder received invalid bit_pool (must be <= 255).");
+      return kShouldTerminate;
+    }
+
+    channel_mode = settings.channel_mode();
+
+    params.s16SamplingFreq = sampling_freq;
+    params.s16ChannelMode = static_cast<int16_t>(settings.channel_mode());
+    params.s16NumOfSubBands = static_cast<int16_t>(settings.sub_bands());
+    params.s16NumOfBlocks = static_cast<int16_t>(settings.block_count());
+    params.s16AllocationMethod = static_cast<int16_t>(settings.allocation());
+    params.s16BitPool = static_cast<int16_t>(settings.bit_pool());
+  }
+
+  // SBC_Encoder_Init resets internal filter state (EncMaxShiftCounter, ShiftCounter,
+  // s16X) and computes frame headers. However, SBC_Encoder_Init attempts to derive
+  // s16BitPool from u16BitRate. Because u16BitRate is 0 here (the client or mSBC
+  // specification explicitly dictates the target bitpool), SBC_Encoder_Init calculates
+  // a non-positive value and clamps s16BitPool to 0. We therefore preserve the configured
+  // target bitpool and restore it immediately after initialization.
+  const int16_t target_bit_pool = params.s16BitPool;
+  SBC_Encoder_Init(&params);
+  params.s16BitPool = target_bit_pool;
+
+  if (channel_mode == fuchsia_media::SbcChannelMode::kMono &&
+      input_format.channel_map()->size() != 1) {
+    events_->onCoreCodecFailCodec(
+        "SBC Encoder received request for MONO encoding, but input does "
+        "not have exactly 1 channel.");
+    return kShouldTerminate;
+  }
+
+  if (channel_mode != fuchsia_media::SbcChannelMode::kMono &&
+      input_format.channel_map()->size() != 2) {
+    events_->onCoreCodecFailCodec(
+        "SBC Encoder received request for DUAL, STEREO, or JOINT_STEREO "
+        "encoding, but input does not have exactly 2 channels.");
+    return kShouldTerminate;
+  }
+
+  const uint64_t bytes_per_second =
+      *input_format.frames_per_second() * sizeof(uint16_t) * input_format.channel_map()->size();
+  const size_t sbc_frame_length = Context::ComputeSbcFrameLength(channel_mode, params);
+  ZX_ASSERT(sbc_frame_length <= std::numeric_limits<uint32_t>::max());
+  Context context{
+      .channel_mode = channel_mode,
+      .bits_per_sample = *input_format.bits_per_sample(),
+      .is_msbc = is_msbc,
+      .params = params,
+      .precomputed_sbc_frame_length = sbc_frame_length,
+  };
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    context_.emplace(std::move(context));
+    min_output_buffer_size_ = static_cast<uint32_t>(sbc_frame_length);
+  }
+  chunk_input_stream_.emplace(
+      context_->pcm_batch_size(),
+      format_details.timebase().has_value()
+          ? TimestampExtrapolator(*format_details.timebase(), bytes_per_second)
+          : TimestampExtrapolator(),
+      [this](const ChunkInputStream::InputBlock input_block) {
+        if (input_block.non_padding_len == 0) {
+          if (input_block.is_end_of_stream) {
+            SendPendingOutputPacket();
+          }
+          return ChunkInputStream::kContinue;
+        }
+
+        if (output_packet_ == nullptr) {
+          std::optional<CodecPacket*> maybe_output_packet = free_output_packets_.WaitForElement();
+          if (!maybe_output_packet) {
+            // Can't allocate an output packet, end the stream.
+            return ChunkInputStream::kTerminate;
+          }
+          FX_DCHECK(*maybe_output_packet != nullptr);
+
+          output_packet_ = *maybe_output_packet;
+          if (input_block.timestamp_ish) {
+            output_packet_->SetTimstampIsh(*input_block.timestamp_ish);
+          }
+        }
+
+        uint8_t* output = NextOutputBlock();
+        if (output == nullptr) {
+          // Can't allocate an output block, end the stream.
+          return ChunkInputStream::kTerminate;
+        }
+        FX_DCHECK(output_buffer_);
+
+        if (context_->is_msbc) {
+          // EncPacking skips writing reserved bytes 1 and 2 for mSBC before CRC
+          // calculation, so explicitly zero them to avoid dirty memory in the CRC.
+          output[kMsbcReservedByte1Offset] = 0;
+          output[kMsbcReservedByte2Offset] = 0;
+        }
+
+        SBC_Encode(&context_->params,
+                   reinterpret_cast<int16_t*>(const_cast<uint8_t*>(input_block.data)), output);
+
+        if (output_offset_ + context_->sbc_frame_length() > output_buffer_->size() ||
+            input_block.is_end_of_stream) {
+          SendPendingOutputPacket();
+        }
+
+        return ChunkInputStream::kContinue;
+      });
+
+  return kOk;
+}
+
+// TODO(turnage): Store progress on an output buffer so it can be used across
+//                multiple input packets if we're behind.
+CodecAdapterSbcEncoder::InputLoopStatus CodecAdapterSbcEncoder::EncodeInput(
+    const CodecPacket* input_packet) {
+  FX_DCHECK(context_);
+  FX_DCHECK(chunk_input_stream_);
+
+  ChunkInputStream::Status status;
+  if (input_packet == nullptr) {
+    status = chunk_input_stream_->Flush();
+  } else {
+    status = chunk_input_stream_->ProcessInputPacket(input_packet);
+  }
+
+  switch (status) {
+    case ChunkInputStream::kExtrapolationFailedWithoutTimebase:
+      events_->onCoreCodecFailCodec(
+          "Extrapolation was required for a timestamp because the input "
+          "was unaligned, but no timebase is set.");
+      __FALLTHROUGH;
+    case ChunkInputStream::kUserTerminated:
+      return kShouldTerminate;
+    default:
+      return kOk;
+  };
+}
+
+void CodecAdapterSbcEncoder::SendPendingOutputPacket() {
+  if (output_offset_ == 0) {
+    return;
+  }
+  FX_DCHECK(output_packet_ != nullptr);
+
+  output_packet_->SetBuffer(output_buffer_);
+  output_packet_->SetValidLengthBytes(static_cast<uint32_t>(output_offset_));
+  output_packet_->SetStartOffset(0);
+
+  SendOutputPacket(output_packet_);
+  output_packet_ = nullptr;
+  output_buffer_ = nullptr;
+  output_offset_ = 0;
+}
+
+void CodecAdapterSbcEncoder::SendOutputPacket(CodecPacket* output_packet) {
+  {
+    TRACE_INSTANT("codec_runner", "Media:PacketSent", TRACE_SCOPE_THREAD);
+
+    fit::closure free_buffer = [this, base = output_packet->buffer()->base()] {
+      output_buffer_pool_.FreeBuffer(base);
+    };
+    std::lock_guard<std::mutex> lock(lock_);
+    in_use_by_client_[output_packet] = fit::defer(std::move(free_buffer));
+  }
+
+  events_->onCoreCodecOutputPacket(output_packet,
+                                   /*error_detected_before=*/false,
+                                   /*error_detected_during=*/false);
+}
+
+uint8_t* CodecAdapterSbcEncoder::NextOutputBlock() {
+  if (!output_buffer_) {
+    output_buffer_ = output_buffer_pool_.AllocateBuffer();
+    output_offset_ = 0;
+  }
+
+  if (!output_buffer_) {
+    return nullptr;
+  }
+
+  // We assume sysmem has enforced our minimum requested buffer size of at
+  // least one sbc frame length.
+  FX_DCHECK(output_buffer_->size() >= context_->sbc_frame_length());
+
+  // Caller must set `output_buffer` to `nullptr` when space is insufficient.
+  uint8_t* output = output_buffer_->base() + output_offset_;
+  output_offset_ += context_->sbc_frame_length();
+  return output;
+}
+
+void CodecAdapterSbcEncoder::CoreCodecSetBufferCollectionInfo(
+    CodecPort port, const fuchsia_sysmem2::BufferCollectionInfo& buffer_collection_info) {
+  if (port == kInputPort) {
+    ZX_DEBUG_ASSERT(buffer_collection_info.buffers()->size() >= kMinInputBufferCountForCamping);
+  } else {
+    ZX_DEBUG_ASSERT(buffer_collection_info.buffers()->size() >= kMinOutputBufferCountForCamping);
+  }
+}

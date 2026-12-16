@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "fsverity-merkle",
+    srcs = [
+        "src/builder.rs",
+        "src/lib.rs",
+        "src/tree.rs",
+        "src/util.rs",
+        "src/verifier.rs",
+    ],
+    edition = "2024",
+    visibility = [
+        "//sdk/lib/zxio/tests:__pkg__",
+        "//src/storage/f2fs_reader:__pkg__",
+        "//src/storage/fxfs:__subpackages__",
+        "//src/storage/lib/dm_verity:__pkg__",
+        "//src/storage/lib/mapping:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
+        "//sdk/rust/zx-status",
+        "//src/storage/lib/ptr_slice",
+        "//src/storage/lib/ptr_slice:sha",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "fsverity-merkle_test",
+    crate = ":fsverity-merkle",
+    tags = ["manual"],
+    deps = [
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "fsverity-merkle_host_test",
+    binary_name = "fsverity-merkle_test",
+)
+
+fx_unittest_package(
+    name = "fsverity-merkle-tests",
+    unit_tests = [":fsverity-merkle_test"],
+)

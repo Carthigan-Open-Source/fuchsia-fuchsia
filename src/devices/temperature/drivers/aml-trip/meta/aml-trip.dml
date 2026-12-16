@@ -1,0 +1,39 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-trip",
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        host_restart_on_crash: "true",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.temperature.Service" },
+        {
+            driver_config: "fuchsia.hardware.trippoint.TripDeviceMetadata",
+            properties: {
+                critical_temp_celsius: { type: "uint32" },
+            },
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,g12a-thermal" },
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.platform.bus.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.temperature.Service",
+            from: "self",
+        },
+    ],
+}

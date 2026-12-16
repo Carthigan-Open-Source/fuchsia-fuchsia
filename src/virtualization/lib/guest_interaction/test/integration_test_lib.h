@@ -1,0 +1,42 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef SRC_VIRTUALIZATION_LIB_GUEST_INTERACTION_TEST_INTEGRATION_TEST_LIB_H_
+#define SRC_VIRTUALIZATION_LIB_GUEST_INTERACTION_TEST_INTEGRATION_TEST_LIB_H_
+
+#include <fidl/fuchsia.virtualization/cpp/fidl.h>
+#include <lib/zx/socket.h>
+
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/virtualization/tests/lib/fake_netstack.h"
+
+// The host will copy kTestScriptSource to kGuestScriptDestination on the
+// guest.  The host will then ask the guest to exec kGuestScriptDestination
+// and feed kTestScriptInput to the guest process's stdin.  The script will
+// will echo kTestStdout to stdout, kTestStderr to stderr, and kTestScriptInput
+// to  kGuestFileOutputLocation.  The host will
+// download the file to kHostOuputCopyLocation.
+static constexpr char kTestScriptSource[] = "/pkg/data/test_script.sh";
+static constexpr char kGuestScriptDestination[] = "/root/input/test_script.sh";
+static constexpr char kTestStdout[] = "stdout";
+static constexpr char kTestStderr[] = "stderr";
+static constexpr char kTestScriptInput[] = "hello world\n";
+static constexpr char kGuestFileOutputLocation[] = "/root/output/script_output.txt";
+static constexpr char kHostOuputCopyLocation[] = "/tmp/copy";
+
+class GuestInteractionTest : public gtest::RealLoopFixture {
+ protected:
+  void SetUp() override;
+  void TearDown() override;
+
+  zx::socket TakeVsockSocket() { return std::move(vsock_socket_); }
+
+ private:
+  std::optional<component_testing::RealmRoot> realm_root_;
+  fidl::SyncClient<fuchsia_virtualization::DebianGuestManager> guest_manager_;
+  zx::socket vsock_socket_;
+  FakeNetstack fake_netstack_;
+};
+
+#endif  // SRC_VIRTUALIZATION_LIB_GUEST_INTERACTION_TEST_INTEGRATION_TEST_LIB_H_

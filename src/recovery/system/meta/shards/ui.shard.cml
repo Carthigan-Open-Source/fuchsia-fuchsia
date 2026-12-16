@@ -1,0 +1,18 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// This shard provides UI support for recovering devices with screens.
+{
+    use: [
+        { service: "fuchsia.hardware.display.Service" },
+        { service: "fuchsia.input.report.Service" },
+        {
+            config: "fuchsia.recovery.DisplayRotation",
+            key: "display_rotation",
+            availability: "optional",
+            type: "uint16",
+            default: 0,
+        },
+    ],
+}

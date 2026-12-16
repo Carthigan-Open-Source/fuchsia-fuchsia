@@ -1,0 +1,116 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "http_sse",
+    srcs = [
+        "src/client.rs",
+        "src/client_server_tests.rs",
+        "src/event.rs",
+        "src/lib.rs",
+        "src/linealyzer.rs",
+        "src/server.rs",
+        "src/source.rs",
+    ],
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:derivative",
+    ],
+    visibility = [
+        "//src/sys/pkg/bin/pkg-resolver:__pkg__",
+        "//src/sys/pkg/lib/fuchsia-pkg-testing:__pkg__",
+        "//src/sys/pkg/lib/fuchsia-repo:__pkg__",
+    ],
+    deps = [
+        "//src/lib/fuchsia-hyper",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:http-body-util",
+        "//third_party/rust_crates/vendor:hyper",
+        "//third_party/rust_crates/vendor:hyper-util",
+        "//third_party/rust_crates/vendor:thiserror",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_rust",
+            "//src/lib/fidl/rust/fidl",
+            "//src/lib/fuchsia-async",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+rustc_test(
+    name = "http_sse_test",
+    crate = ":http_sse",
+    # Matches the binary path in meta/http-sse-lib-test.cml.
+    crate_name = "http_sse_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:proptest",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_packaged_binary(
+    name = "http_sse_test_packaged",
+    testonly = True,
+    binary = ":http_sse_test",
+    binary_name = "http_sse_lib_test",
+)
+
+fx_component_manifest(
+    name = "rust-http-sse-tests_manifest",
+    testonly = True,
+    component_name = "rust-http-sse-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network:meta/isolated-network.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/http-sse-lib-test.cml",
+)
+
+fx_test_component(
+    name = "rust-http-sse-tests_component",
+    compiled_manifest = ":rust-http-sse-tests_manifest",
+    deps = [":http_sse_test_packaged"],
+)
+
+fx_package(
+    name = "rust-http-sse-tests_package",
+    package_name = "rust-http-sse-tests",
+    resources = ["//src/sys/pkg/testing:fake-ssl-certs"],
+    subpackages = [
+        "//src/connectivity/network/dns:package",
+        "//src/connectivity/network/netstack3:package-for-tests",
+        "//src/connectivity/policy/http-client:package",
+    ],
+    test_components = [":rust-http-sse-tests_component"],
+)
+
+fx_test(
+    name = "rust-http-sse-tests",
+    package = ":rust-http-sse-tests_package",
+)

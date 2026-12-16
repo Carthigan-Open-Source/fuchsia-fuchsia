@@ -1,0 +1,5 @@
+Name: tools buildbucket
+URL: https://chrome-infra-packages.appspot.com/p/infra/tools/bb
+Version: git_revision:3148350dc86c56ab2462d33db18785a730402858
+Revision: 3148350dc86c56ab2462d33db18785a730402858
+Security Critical: no

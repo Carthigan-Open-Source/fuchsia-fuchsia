@@ -1,0 +1,67 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.hardware.usb.policy;
+
+using fuchsia.hardware.usb.connector;
+using zx;
+
+/// Maximum byte length of a port identifier string.
+const MAX_PORT_ID_LENGTH uint32 = 256;
+
+/// A snapshot of the active USB data role applied by a USB driver (such as a PHY).
+type RoleUpdate = table {
+    /// The active USB data role applied by the hardware driver.
+    ///
+    /// Always set by the server.
+    1: data_role fuchsia.hardware.usb.connector.DataRole;
+    /// Optional stable identifier for the physical or logical USB port reported by this
+    /// watcher (for example, `"usb-c"` or `"usb-a"`).
+    ///
+    /// Omitted by single-port drivers that do not distinguish multiple ports. When set, the
+    /// identifier should remain constant for the lifetime of the `RoleWatcher` connection.
+    2: port_id string:MAX_PORT_ID_LENGTH;
+    /// Whether this port's data role is statically configured (for example, a fixed USB Type-A
+    /// host-only port with no physical cable-attach detection).
+    ///
+    /// Defaults to `false` when omitted, meaning `data_role` reflects detected physical cable
+    /// attachment (such as Type-C CC pins or an OTG ID pin). When `true`, consumers must not
+    /// infer physical cable presence from `data_role` alone.
+    3: fixed_role bool;
+};
+
+/// Interface for watching the active USB data role applied by a USB driver (such as a PHY).
+///
+/// Unlike `fuchsia.hardware.usb.connector/Connector`, which delivers requested connector state
+/// with suspend wake leases to downstream drivers, this protocol is passive telemetry reporting
+/// the role the PHY/controller stack has actually reconciled.
+@discoverable
+open protocol RoleWatcher {
+    /// Hanging get for the active USB data role.
+    ///
+    /// The first call on a connection returns immediately with the driver's
+    /// current active role (`NONE` if disconnected, tearing down during a role
+    /// switch, or not yet reconciled). Subsequent calls hang until the active
+    /// role changes since the last returned value. Unlike
+    /// `fuchsia.hardware.usb.connector/Connector`, intermediate transitions
+    /// occurring while no `WatchRole` call is pending may be coalesced to the
+    /// latest active role.
+    ///
+    /// Returns:
+    ///   - `ZX_ERR_BAD_STATE`: A `WatchRole` call is already pending on this
+    ///     channel; the existing pending call remains intact.
+    ///   - `ZX_ERR_NOT_SUPPORTED`: Role reporting is not supported on this
+    ///     driver instance.
+    flexible WatchRole() -> (RoleUpdate) error zx.Status;
+};
+
+/// Service exposed by a USB driver (such as a PHY) that reports its active USB
+/// data role.
+///
+/// Servers may bound concurrent `RoleWatcher` connections and close excess
+/// channels with a `ZX_ERR_NO_RESOURCES` epitaph; clients should treat
+/// `ZX_ERR_NO_RESOURCES` as retryable rather than permanent.
+service RoleService {
+    /// A client end to watch active USB data role transitions.
+    watcher client_end:RoleWatcher;
+};

@@ -1,0 +1,134 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "skip-block-dml",
+    dml = "meta/skip-block.dml",
+    driver_name = "skip-block",
+)
+
+driver_bind_bytecode(
+    name = "skip-block-bind",
+    bind_output = "skip-block.bindbc",
+    dml = ":skip-block-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.nand",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "logical-to-physical-map.cc",
+        "skip-block.cc",
+    ],
+    hdrs = [
+        "logical-to-physical-map.h",
+        "skip-block.h",
+    ],
+    implementation_deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/lib/zbi-format",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/lib/dev-operation",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "driver",
+    output_name = "skip-block",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component",
+    component_name = "skip-block",
+    dml = ":skip-block-dml",
+    # Preserve unrestricted visibility for cross-area GN test callers
+    # (//src/firmware/paver/test, //zircon/system/ulib/sysconfig-client/test,
+    # and downstream vendor tests).
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":driver",
+        ":skip-block-bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in boards/* and vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "skip-block",
+    archive = "@gn_targets//src/devices/nand/drivers/skip-block:skip-block",
+    drivers = [
+        "meta/skip-block.cm",
+    ],
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "skip-block-test-bin",
+    srcs = [
+        "test/logical-to-physical-map-test.cc",
+        "test/skip-block-test.cc",
+    ],
+    gn_output_name = "skip-block-test",
+    includes = ["."],
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
+        "//sdk/fidl/fuchsia.hardware.skipblock:fuchsia.hardware.skipblock_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "skip-block-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":skip-block-test-bin"],
+)

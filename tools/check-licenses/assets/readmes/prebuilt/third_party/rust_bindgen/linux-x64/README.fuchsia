@@ -1,0 +1,4 @@
+Name: third_party rust_bindgen linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/rust_bindgen/linux-amd64
+Revision: git_revisions:6bbde80a916cd0591f452b1a061ed8f12281f277,5e63f2ce42db2c42f1d0012a3b5fa9c6113f750a-patch
+Security Critical: no

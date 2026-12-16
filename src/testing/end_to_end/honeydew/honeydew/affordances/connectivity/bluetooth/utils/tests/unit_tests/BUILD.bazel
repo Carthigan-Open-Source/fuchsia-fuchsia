@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "bluetooth_fidl_servers_fc_test",
+    srcs = ["bluetooth_fidl_servers_test.py"],
+    main = "bluetooth_fidl_servers_test.py",
+    test_args = ["-v"],
+    deps = [
+        "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_python",
+        "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_python",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/testing/end_to_end/honeydew",
+    ],
+)

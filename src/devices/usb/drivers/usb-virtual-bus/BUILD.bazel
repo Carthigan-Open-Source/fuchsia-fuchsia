@@ -1,0 +1,90 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-virtual-bus-dml",
+    dml = "meta/usb-virtual-bus.dml",
+    driver_name = "usb-virtual-bus",
+)
+
+driver_bind_bytecode(
+    name = "usb-virtual-bus-bind",
+    bind_output = "usb-virtual-bus.bindbc",
+    dml = ":usb-virtual-bus-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "usb-virtual-bus.cc",
+        "usb-virtual-device.cc",
+        "usb-virtual-endpoint.cc",
+        "usb-virtual-host.cc",
+    ],
+    hdrs = [
+        "usb-virtual-bus.h",
+        "usb-virtual-device.h",
+        "usb-virtual-endpoint.h",
+        "usb-virtual-host.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = ["//src/devices/usb/lib/usb-endpoint:vmo-validation"],
+    visibility = ["//src/devices/usb/drivers/usb-virtual-bus/tests:__pkg__"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb.bus:fuchsia.hardware.usb.bus_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb.hci:fuchsia.hardware.usb.hci_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.dci:fuchsia.hardware.usb.dci_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.hci:fuchsia.hardware.usb.hci_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:usb-fidl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "usb-virtual-bus-driver",
+    output_name = "usb-virtual-bus",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "usb-virtual-bus",
+    component_name = "usb-virtual-bus",
+    dml = ":usb-virtual-bus-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/camera:__subpackages__",
+        "//src/connectivity:__subpackages__",
+        "//src/developer:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/media:__subpackages__",
+        "//src/starnix:__subpackages__",
+        "//src/ui:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":usb-virtual-bus-bind",
+        ":usb-virtual-bus-driver",
+    ],
+)

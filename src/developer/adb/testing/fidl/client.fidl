@@ -1,0 +1,53 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library fuchsia.testing.adb;
+
+using zx;
+
+const MAX_COMMAND_LENGTH uint32 = 2048;
+
+@discoverable
+open protocol Client {
+    /// Discovers and connects to the USB endpoints.
+    ///
+    /// Returns `ZX_ERR_NOT_FOUND` if no compatible USB endpoints are discovered.
+    flexible Setup() -> () error zx.Status;
+
+    /// Sends a `CNXN` handshake on the USB bus and waits for response.
+    ///
+    /// Returns the connection banner from the device's `CNXN` response, formatted as
+    /// `<systemtype>:<serialno>:<banner>` (e.g. `sideload::ro.product.name=...;`).
+    ///
+    /// Must be called after successful `Setup()`.
+    /// Returns `ZX_ERR_BAD_STATE` if USB is not yet connected, `ZX_ERR_IO_DATA_INTEGRITY` if the
+    /// banner is not valid UTF-8, or `ZX_ERR_BUFFER_TOO_SMALL` if the banner exceeds the FIDL
+    /// reply limit.
+    flexible Connect() -> (struct {
+        banner string:MAX;
+    }) error zx.Status;
+
+    /// Executes a shell command and returns the `WRTE` payload output.
+    ///
+    /// Returns `ZX_ERR_IO_DATA_INTEGRITY` if the output is not valid UTF-8 (use `RunService` for
+    /// binary output) or `ZX_ERR_BUFFER_TOO_SMALL` if the output exceeds the FIDL reply limit.
+    flexible ExecuteCommand(struct {
+        command string:MAX_COMMAND_LENGTH;
+    }) -> (struct {
+        output string:MAX;
+    }) error zx.Status;
+
+    /// Opens an ADB stream to `service` (for example `reboot:` or `sync:`), writes `input` to the
+    /// stream, and returns everything the device writes back until it closes the stream. Both
+    /// `input` and `output` are bounded by the 64 KiB FIDL channel message limit.
+    ///
+    /// Returns `ZX_ERR_NOT_SUPPORTED` if the device rejects the stream or
+    /// `ZX_ERR_BUFFER_TOO_SMALL` if the output exceeds the FIDL reply limit.
+    flexible RunService(struct {
+        service string:MAX_COMMAND_LENGTH;
+        input vector<uint8>:MAX;
+    }) -> (struct {
+        output vector<uint8>:MAX;
+    }) error zx.Status;
+};

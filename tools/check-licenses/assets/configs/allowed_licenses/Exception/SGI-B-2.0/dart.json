@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "SGI-B-2.0": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved SGI-B-2.0 license usage for dart projects",
+                "paths": [
+                    "prebuilt/third_party/dart/linux-x64"
+                ]
+            }
+        ]
+    }
+}

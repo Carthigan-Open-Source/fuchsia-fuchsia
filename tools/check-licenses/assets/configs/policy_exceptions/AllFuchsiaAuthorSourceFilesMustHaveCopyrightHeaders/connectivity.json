@@ -1,0 +1,16 @@
+{
+    "policy_exceptions": {
+        "AllFuchsiaAuthorSourceFilesMustHaveCopyrightHeaders": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "src/connectivity/wlan/lib/common/cpp/bitfield_test.cc",
+                    "src/connectivity/wlan/lib/common/cpp/include/wlan/common/mcs_rate_lookup.h",
+                    "src/connectivity/wlan/lib/common/cpp/mcs_rate_lookup.cc",
+                    "src/connectivity/wlan/lib/common/cpp/mcs_rate_lookup_test.cc"
+                ]
+            }
+        ]
+    }
+}

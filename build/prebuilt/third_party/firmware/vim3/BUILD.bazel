@@ -1,0 +1,13 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_file(
+    name = "u_boot",
+    path = "//prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned",
+    visibility = ["//boards/partitions/vim3:__pkg__"],
+)

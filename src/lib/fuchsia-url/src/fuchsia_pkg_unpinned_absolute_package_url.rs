@@ -1,0 +1,304 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use crate::errors::ParseError;
+use crate::parse::{PackageName, PackageVariant};
+use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl, UrlParts};
+
+/// A URL locating a Fuchsia package. Cannot have a hash.
+/// Has the form "fuchsia-pkg://<repository>/<name>[/variant]" where:
+///   * "repository" is a valid hostname
+///   * "name" is a valid package name
+///   * "variant" is an optional valid package variant
+/// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    repo: RepositoryUrl,
+    name: PackageName,
+    // TODO(https://fxbug.dev/335388895): Remove variant concept
+    variant: Option<PackageVariant>,
+}
+
+impl FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    /// Create an FuchsiaPkgUnpinnedAbsolutePackageUrl from its component parts.
+    pub fn new(repo: RepositoryUrl, name: PackageName, variant: Option<PackageVariant>) -> Self {
+        Self { repo, name, variant }
+    }
+
+    /// Create an FuchsiaPkgUnpinnedAbsolutePackageUrl from a RepositoryUrl and a &str `path` that
+    /// will be validated.
+    pub fn new_with_path(repo: RepositoryUrl, path: &str) -> Result<Self, ParseError> {
+        let (name, variant) = crate::parse_path_to_name_and_variant(path)?;
+        Ok(Self::new(repo, name, variant))
+    }
+
+    /// Parse a "fuchsia-pkg://" URL that locates an unpinned (no hash query parameter) package.
+    pub fn parse(url: &str) -> Result<Self, ParseError> {
+        let mut parts = UrlParts::parse(url)?;
+        // Check for a hash before a resource to keep a consistent error order.
+        let resource = parts.resource.take();
+        let unpinned = match FuchsiaPkgAbsolutePackageUrl::from_parts(parts)? {
+            FuchsiaPkgAbsolutePackageUrl::Unpinned(unpinned) => unpinned,
+            FuchsiaPkgAbsolutePackageUrl::Pinned(_) => return Err(ParseError::CannotContainHash),
+        };
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
+        }
+        Ok(unpinned)
+    }
+
+    /// The Repository URL behind this URL (this URL without the path).
+    pub fn repository(&self) -> &RepositoryUrl {
+        &self.repo
+    }
+
+    /// The package name.
+    pub fn name(&self) -> &PackageName {
+        &self.name
+    }
+
+    /// The optional package variant.
+    pub fn variant(&self) -> Option<&PackageVariant> {
+        self.variant.as_ref()
+    }
+
+    /// The path ("name[/variant]").
+    pub fn path(&self) -> String {
+        match &self.variant {
+            Some(variant) => format!("{}/{}", self.name, variant),
+            None => self.name.to_string(),
+        }
+    }
+
+    /// Change the repository to `repository`.
+    pub fn set_repository(&mut self, repository: RepositoryUrl) -> &mut Self {
+        self.repo = repository;
+        self
+    }
+
+    /// Clear the variant if there is one.
+    pub fn clear_variant(&mut self) -> &mut Self {
+        self.variant = None;
+        self
+    }
+
+    /// The bytes of this URL's `Display` form, which determine its order.
+    pub(crate) fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let variant =
+            self.variant.iter().flat_map(|variant| [b"/".as_slice(), variant.as_ref().as_bytes()]);
+        [
+            crate::repository_url::SCHEME.as_bytes(),
+            b"://".as_slice(),
+            self.repo.host().as_bytes(),
+            b"/".as_slice(),
+            self.name.as_ref().as_bytes(),
+        ]
+        .into_iter()
+        .chain(variant)
+        .flatten()
+        .copied()
+    }
+}
+
+/// Orders URLs by the bytes of their `Display` form.
+impl Ord for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+impl PartialOrd for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+// FuchsiaPkgUnpinnedAbsolutePackageUrl does not maintain any invariants on its `repo` field in
+// addition to those already maintained by RepositoryUrl so this is safe.
+impl std::ops::Deref for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    type Target = RepositoryUrl;
+
+    fn deref(&self) -> &Self::Target {
+        &self.repo
+    }
+}
+
+impl std::str::FromStr for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    type Err = ParseError;
+
+    fn from_str(url: &str) -> Result<Self, Self::Err> {
+        Self::parse(url)
+    }
+}
+
+impl std::convert::TryFrom<&str> for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    type Error = ParseError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl std::fmt::Display for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let () = write!(f, "{}/{}", self.repo, self.name)?;
+        if let Some(variant) = &self.variant {
+            let () = write!(f, "/{}", variant)?;
+        }
+        Ok(())
+    }
+}
+
+impl serde::Serialize for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        self.to_string().serialize(ser)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn deserialize<D>(de: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let url = String::deserialize(de)?;
+        Ok(Self::parse(&url).map_err(|err| serde::de::Error::custom(err))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::PackagePathSegmentError;
+    use crate::test::assert_parse_err;
+    use std::assert_matches;
+    use std::convert::TryFrom as _;
+
+    #[test]
+    fn new_with_path_err() {
+        let repo = "fuchsia-pkg://example.org".parse::<RepositoryUrl>().unwrap();
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(repo.clone(), "".into()),
+            Err(ParseError::MissingName)
+        );
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(repo.clone(), "/".into()),
+            Err(ParseError::InvalidName(PackagePathSegmentError::Empty))
+        );
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(repo, "name/variant/other".into()),
+            Err(ParseError::ExtraPathSegments)
+        );
+    }
+
+    #[test]
+    fn new_with_path_ok() {
+        let repo = "fuchsia-pkg://example.org".parse::<RepositoryUrl>().unwrap();
+        let url = FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(repo.clone(), "name".into())
+            .unwrap();
+        assert_eq!(url.name().as_ref(), "name");
+        assert_eq!(url.variant(), None);
+
+        let url = FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(
+            repo.clone(),
+            "name/variant".into(),
+        )
+        .unwrap();
+        assert_eq!(url.name().as_ref(), "name");
+        assert_eq!(url.variant().map(|v| v.as_ref()), Some("variant"));
+    }
+
+    #[test]
+    fn parse_err() {
+        assert_parse_err!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl,
+            [
+                ("fuchsia-boot://example.org/name", ParseError::InvalidScheme),
+                ("fuchsia-pkg://", ParseError::MissingHost),
+                ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://example.org/", ParseError::MissingName),
+                (
+                    "fuchsia-pkg://example.org//",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
+                ),
+                ("fuchsia-pkg://example.org/name/variant/extra", ParseError::ExtraPathSegments),
+                ("fuchsia-pkg://example.org/name#resource", ParseError::CannotContainResource),
+                (
+                    "fuchsia-pkg://example.org/name?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::CannotContainHash,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_ok() {
+        for (url, host, name, variant, path) in [
+            ("fuchsia-pkg://example.org/name", "example.org", "name", None, "name"),
+            (
+                "fuchsia-pkg://example.org/name/variant",
+                "example.org",
+                "name",
+                Some("variant"),
+                "name/variant",
+            ),
+        ] {
+            let json_url = format!("\"{url}\"");
+
+            // Creation
+            let name = name.parse::<crate::PackageName>().unwrap();
+            let variant = variant.map(|v| v.parse::<crate::PackageVariant>().unwrap());
+            let validate = |parsed: &FuchsiaPkgUnpinnedAbsolutePackageUrl| {
+                assert_eq!(parsed.host(), host);
+                assert_eq!(parsed.name(), &name);
+                assert_eq!(parsed.variant(), variant.as_ref());
+                assert_eq!(parsed.path(), path);
+            };
+            validate(&FuchsiaPkgUnpinnedAbsolutePackageUrl::parse(url).unwrap());
+            validate(&url.parse::<FuchsiaPkgUnpinnedAbsolutePackageUrl>().unwrap());
+            validate(&FuchsiaPkgUnpinnedAbsolutePackageUrl::try_from(url).unwrap());
+            validate(
+                &serde_json::from_str::<FuchsiaPkgUnpinnedAbsolutePackageUrl>(&json_url).unwrap(),
+            );
+
+            // Stringification
+            assert_eq!(
+                FuchsiaPkgUnpinnedAbsolutePackageUrl::parse(url).unwrap().to_string(),
+                url,
+                "the url {:?}",
+                url
+            );
+            assert_eq!(
+                serde_json::to_string(&FuchsiaPkgUnpinnedAbsolutePackageUrl::parse(url).unwrap())
+                    .unwrap(),
+                json_url,
+                "the url {:?}",
+                url
+            );
+        }
+    }
+
+    #[test]
+    fn set_repository() {
+        let mut url =
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::parse("fuchsia-pkg://example.org/name").unwrap();
+
+        url.set_repository("fuchsia-pkg://example.com".parse().unwrap());
+
+        assert_eq!(url.host(), "example.com");
+    }
+
+    #[test]
+    fn clear_variant() {
+        let mut url =
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::parse("fuchsia-pkg://example.org/name/variant")
+                .unwrap();
+        url.clear_variant();
+        assert_eq!(url.variant(), None);
+
+        let mut url =
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::parse("fuchsia-pkg://example.org/name").unwrap();
+        url.clear_variant();
+        assert_eq!(url.variant(), None);
+    }
+}

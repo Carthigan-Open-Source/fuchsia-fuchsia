@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin_bin",
+    srcs = ["hello_debian.rs"],
+    crate_name = "hello_debian_rust",
+    crate_root = "hello_debian.rs",
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    tags = ["manual"],
+)
+
+linux_resource(
+    name = "bin",
+    src = ":bin_bin",
+    dest = "data/tests/hello_debian_rust",
+)
+
+fx_component_manifest(
+    name = "hello_debian_rust_manifest",
+    component_name = "hello_debian_rust",
+    manifest = "meta/hello_debian_rust.cml",
+)
+
+fx_component(
+    name = "hello_debian_rust",
+    compiled_manifest = ":hello_debian_rust_manifest",
+    deps = [":bin"],
+)

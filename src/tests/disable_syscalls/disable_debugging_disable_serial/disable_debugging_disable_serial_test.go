@@ -1,0 +1,47 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+package main
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"go.fuchsia.dev/fuchsia/tools/emulator"
+	"go.fuchsia.dev/fuchsia/tools/emulator/emulatortest"
+)
+
+func TestDisableDebuggingDisableSerialSyscalls(t *testing.T) {
+	testDataDir := emulatortest.TestDataDir(t)
+	distro := emulatortest.UnpackFrom(t, testDataDir, emulator.DistributionParams{
+		Emulator: emulator.Qemu,
+	})
+	arch := distro.TargetCPU()
+	device := emulator.DefaultVirtualDevice(string(arch))
+	device.KernelArgs = append(device.KernelArgs, "kernel.enable-debugging-syscalls=false", "kernel.enable-serial-syscalls=false")
+
+	stdout, stderr := distro.RunNonInteractive(
+		"/boot/bin/syscall-check",
+		filepath.Join(testDataDir, "tools", "extract-logs"),
+		filepath.Join(testDataDir, "tools", "zbi"),
+		device,
+	)
+	ensureContains(t, stdout, "zx_debug_read: disabled")
+	ensureContains(t, stdout, "zx_debug_write: disabled")
+
+	ensureContains(t, stdout, "zx_debug_send_command: disabled")
+	ensureContains(t, stdout, "zx_process_write_memory: disabled")
+	ensureContains(t, stdout, "zx_thread_write_state(ZX_THREAD_STATE_DEBUG_REGS): disabled")
+	ensureContains(t, stdout, "zx_thread_write_state(ZX_THREAD_STATE_SINGLE_STEP): enabled")
+	if stderr != "" {
+		t.Fatal(stderr)
+	}
+}
+
+func ensureContains(t *testing.T, output string, lookFor string) {
+	if !strings.Contains(output, lookFor) {
+		t.Fatalf("output did not contain '%s'", lookFor)
+	}
+}

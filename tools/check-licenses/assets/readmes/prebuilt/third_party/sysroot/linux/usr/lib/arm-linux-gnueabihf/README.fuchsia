@@ -1,0 +1,8 @@
+Name: third_party sysroot linux usr lib arm-linux-gnueabihf
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/sysroot/linux
+Version: git_revision:1d35e3be9be587ed0de81ea4208be7cc01a7748c
+Revision: 1d35e3be9be587ed0de81ea4208be7cc01a7748c
+Security Critical: no
+
+Description:
+  Linux sysroot usr/lib/arm-linux-gnueabihf libraries.

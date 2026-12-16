@@ -1,0 +1,5 @@
+Name: Fuchsia Compatibility Test Suite
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/cts/linux-amd64
+Revision: git_revision:517b57997a89c0598eeb1f60bbc38aa5202c4fc3
+Security Critical: no
+First Party: yes

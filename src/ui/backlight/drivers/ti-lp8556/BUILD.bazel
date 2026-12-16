@@ -1,0 +1,115 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ti-lp8556-dml",
+    dml = "meta/ti-lp8556.dml",
+    driver_name = "ti-lp8556",
+)
+
+driver_bind_bytecode(
+    name = "ti-lp8556-bind",
+    bind_output = "ti-lp8556.bindbc",
+    dml = ":ti-lp8556-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["ti-lp8556.cc"],
+    hdrs = ["ti-lp8556.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.backlight:fuchsia.hardware.backlight_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.sensor:fuchsia.hardware.power.sensor_cpp",
+        "//sdk/fidl/fuchsia.hardware.ti.metadata:fuchsia.hardware.ti.metadata_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/i2c/lib/i2c-channel",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/graphics/display/lib/device-protocol-display",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ti-lp8556-driver",
+    output_name = "ti-lp8556",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "ti-lp8556-component",
+    component_name = "ti-lp8556",
+    dml = ":ti-lp8556-dml",
+    deps = [
+        ":ti-lp8556-bind",
+        ":ti-lp8556-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "ti-lp8556",
+    archive = "@gn_targets//src/ui/backlight/drivers/ti-lp8556:package",
+    drivers = [
+        "meta/ti-lp8556.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "ti-lp8556-test-bin",
+    srcs = ["ti-lp8556-test.cc"],
+    gn_output_name = "ti-lp8556-test",
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mock-mmio/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
+        "//src/devices/testing/mock-mmio-reg",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/ddk-platform-defs",
+    ],
+)
+
+fx_unittest_package(
+    name = "ti-lp8556-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ti-lp8556-test-bin"],
+)

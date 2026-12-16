@@ -1,0 +1,79 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_static_library_zx(
+    name = "usb-virtual-bus-launcher",
+    testonly = True,
+    srcs = ["usb-virtual-bus-launcher.cc"],
+    hdrs = ["include/lib/usb-virtual-bus-launcher/usb-virtual-bus-launcher.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//src/devices/usb/lib/usb",
+        "//src/lib/ddk",
+        "//src/zircon/lib/zircon",
+    ],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_static_library_zx(
+    name = "usb-virtual-bus-launcher-dfv2-compat-logging",
+    testonly = True,
+    srcs = ["usb-virtual-bus-launcher.cc"],
+    hdrs = ["include/lib/usb-virtual-bus-launcher/usb-virtual-bus-launcher.h"],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable_dfv2_compat_logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/lib/ddk",
+        "//src/zircon/lib/zircon",
+    ],
+    includes = ["include"],
+    public_configs = [":enable_dfv2_compat_logging"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/camera:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/media:__subpackages__",
+        "//src/ui:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)

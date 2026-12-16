@@ -1,0 +1,35 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "aml-rawnand-unittest-bin",
+    srcs = ["aml-rawnand-test.cc"],
+    gn_output_name = "aml-rawnand-unittest",
+    deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/devices/lib/amlogic",
+        "//src/devices/nand/drivers/aml-rawnand:common",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/mock-ddk",
+        "//src/devices/testing/mock-mmio-reg:mock-mmio-reg-zxtest",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-rawnand-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-rawnand-unittest-bin"],
+)

@@ -1,0 +1,154 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/puppet.shard",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    shard = "meta/puppet.shard.cml",
+    visibility = ["//src/diagnostics/validator/logs/encoding/puppet/rust:__pkg__"],
+)
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    crate_name = "encoding_validator",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_rust",
+        "//sdk/rust/zx",
+        "//src/diagnostics/validator/logs/fidl:fuchsia.validate.logs_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "bin_test",
+    crate = ":bin",
+    # Preserves the GN test binary name from `rustc_binary(output_name = "encoding_validator", with_unit_tests = true)`.
+    crate_name = "encoding_validator_bin_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    # Fuchsia-only: `bin` depends on `//sdk/rust/zx` and FIDL bindings.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "encoding-validator-tests",
+    unit_tests = [":bin_test"],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "encoding_validator",
+)
+
+fx_component_manifest(
+    name = "validator-manifest",
+    testonly = True,
+    component_name = "validator",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/validator.cml",
+)
+
+fx_component(
+    name = "validator-component",
+    testonly = True,
+    compiled_manifest = ":validator-manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "validator",
+    package_name = "log-encoding-validator",
+    testonly = True,
+    components = [":validator-component"],
+)
+
+rustc_test(
+    name = "test_bin",
+    srcs = ["src/test.rs"],
+    crate_name = "log_encoding_validator_test",
+    crate_root = "src/test.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    # Fuchsia-only: depends on Fuchsia FIDL and component client libraries.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/diagnostics/validator/logs/fidl:fuchsia.validate.logs_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "test_bin_packaged",
+    testonly = True,
+    binary = ":test_bin",
+    binary_name = "log_encoding_validator_test",
+)
+
+fx_component_manifest(
+    name = "component-manifest",
+    testonly = True,
+    component_name = "validator_test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":component-manifest",
+    deps = [":test_bin_packaged"],
+)
+
+fx_package(
+    name = "log-encoding-validator-rust",
+    renamed_subpackages = {
+        "puppet": "//src/diagnostics/validator/logs/encoding/puppet/rust",
+    },
+    subpackages = [":validator"],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "log-encoding-validator-rust_test",
+    package = ":log-encoding-validator-rust",
+)

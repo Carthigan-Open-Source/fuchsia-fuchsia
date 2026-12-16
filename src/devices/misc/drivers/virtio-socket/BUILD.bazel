@@ -1,0 +1,108 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtio_socket-dml",
+    component_name = "virtio_socket",
+    dml = "meta/virtio-socket.dml",
+    driver_name = "virtio-socket",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "virtio_socket_bind",
+    dml = ":virtio_socket-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+# Includes headers from //zircon/system/ulib/virtio:virtio, which is not
+# visible to this target.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "common",
+    srcs = ["socket.cc"],
+    hdrs = ["socket.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.vsock:fuchsia.hardware.vsock_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "virtio_socket-driver",
+    srcs = ["socket_driver.cc"],
+    output_name = "virtio_socket",
+    deps = [
+        ":common",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bus/lib/virtio",
+    ],
+)
+
+driver_component(
+    name = "virtio_socket",
+    dml = ":virtio_socket-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/devices/misc:__pkg__",
+    ],
+    deps = [
+        ":virtio_socket-driver",
+        ":virtio_socket_bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by //boards/pkvm.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "package",
+    archive = "@gn_targets//src/devices/misc/drivers/virtio-socket:package",
+    drivers = [
+        "meta/virtio_socket.cm",
+    ],
+    visibility = ["//boards/pkvm:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    gn_output_name = "virtio-socket-test",
+    deps = [
+        ":common",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/testing/fake-bti",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "test_package",
+    package_name = "virtio-socket-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":test"],
+)

@@ -1,0 +1,329 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/assembly/product_bundle.gni")
+import("//build/assembly/product_bundle_test_group.gni")
+import("//build/testing/device_types.gni")
+import("//build/testing/environments.gni")
+import("//bundles/buildbot/target_tests.gni")
+
+declare_args() {
+  # True if we are running in postsubmit, false if we are running in presubmit.
+  # Some tests are only run in postsubmit, but are always built in presubmit.
+  # Some hardware platforms are skipped in presubmit, but always run in
+  # postsubmit
+  is_postsubmit = false
+}
+
+_is_gce = allowed_test_device_types == [ device_types.gce ]
+not_needed([ "_is_gce" ])
+
+group("fuchsia") {
+  testonly = true
+  deps = [
+    # For now, run the Bazel rules and macros tests only on these bots.
+    # The test targets currently build some migrated targets as well, so we do
+    # not want to run them on bots that take longer than this one.
+    "//build/bazel/rules/tests:all",
+
+    # Contains additional targets to be built that are NOT tests, but need
+    # to be built.
+    # This allows bots to ensure buildable targets do not regress even if they
+    # are not being run by another bot (i.e., during bringup of a new CPU
+    # architecture).
+    ":additional_build_targets",
+
+    # All the host tests
+    "//bundles/buildbot/host($host_toolchain)",
+  ]
+  if (target_cpu == "arm64") {
+    deps += [
+      ":core.arm64",
+      ":minimal.arm64",
+      ":minimal.arm64-hermetic_examples",
+    ]
+
+    # Lacewing tests are only run with the balanced compilation mode.
+    if (is_balanced) {
+      deps += [ ":workbench_eng.vim3-lacewing" ]
+    }
+  }
+  if (target_cpu == "x64") {
+    deps += [
+      ":core.x64",
+      ":minimal.x64",
+      ":minimal.x64-ui_tests",
+      ":workbench_eng.x64",
+    ]
+
+    if (is_debug) {
+      # Lacewing tests only run in the debug compilation mode.
+      deps += [ ":core.x64-lacewing" ]
+
+      # Terminal tests are only built by this builder for debug.
+      deps += [ ":terminal.x64" ]
+    }
+
+    # Lacewing tests only run with the balanced compilation mode.
+    if (is_balanced) {
+      deps += [ ":workbench_eng.x64-lacewing" ]
+    }
+
+    # Only run tests on minfs in release
+    if (is_release) {
+      deps += [ ":core_with_minfs.x64" ]
+    }
+  }
+  if (target_cpu == "riscv64") {
+    deps += [ ":minimal.riscv64" ]
+  }
+}
+
+# Contains additional targets to be built that are not needed for tests.
+# This allows bots to ensure buildable targets do not regress even if they are
+# not being run by another bot (i.e., during bringup of a new CPU architecture).
+group("additional_build_targets") {
+  testonly = true
+  metadata = {
+    # This group needs to not be included in test metadata as this builder
+    # doesn't have a default product bundle defined, and so cannot run any
+    # non-host tests that aren't explicitly listed in a
+    # product_bundle_test_group().
+    tests_barrier = []
+  }
+  deps = core_examples_targets
+}
+
+########
+# Tests to build or run on minimal.
+
+if (target_cpu == "arm64") {
+  product_bundle_test_group("minimal.arm64") {
+    product_bundle_name = "minimal.arm64"
+
+    if (is_postsubmit) {
+      allowed_environments = [ c4a_env ]
+    } else {
+      build_only = true
+    }
+
+    target_tests = minimal_target_tests + minimal_ui_target_tests
+  }
+
+  # Included so that there are _some_ tests to run on
+  product_bundle_test_group("minimal.arm64-hermetic_examples") {
+    product_bundle_name = "minimal.arm64"
+    if (_is_gce) {
+      build_only = true
+    } else {
+      environments = [ c4a_env ]
+    }
+    target_tests = [ "//examples:hermetic_tests" ]
+  }
+}
+if (target_cpu == "x64") {
+  product_bundle_test_group("minimal.x64") {
+    product_bundle_name = "minimal.x64"
+
+    if (is_postsubmit) {
+      allowed_environments = [ aemu_env ]
+    } else {
+      build_only = true
+    }
+
+    target_tests = minimal_target_tests
+  }
+
+  product_bundle_test_group("minimal.x64-ui_tests") {
+    product_bundle_name = "minimal.x64"
+
+    # The integration tests that require WebEngine fail when run. See
+    # https://fxbug.dev/42083237. Since they are only run on x64 (the test spec
+    # requires AEMU), disable them only for that architecture
+    build_only = true
+    target_tests = minimal_ui_target_tests
+  }
+
+  if (is_debug) {
+    product_bundle_test_group("core.x64-lacewing") {
+      product_bundle_name = "core.x64"
+
+      if (_is_gce) {
+        build_only = true
+      } else {
+        allowed_environments = [ aemu_env ]
+
+        if (is_postsubmit) {
+          # Only run tests on nuc11 in post-submit to reduce load on the nuc11s
+          allowed_environments += [ nuc11_env ]
+        }
+      }
+
+      host_tests = [ "//src/testing/end_to_end:core_x64_stable_tests" ]
+    }
+  }
+}
+if (target_cpu == "riscv64") {
+  product_bundle_test_group("minimal.riscv64") {
+    product_bundle_name = "minimal.riscv64"
+
+    if (is_postsubmit) {
+      allowed_environments = [ qemu_env ]
+    } else {
+      build_only = true
+    }
+
+    target_tests = minimal_target_tests + minimal_ui_target_tests
+  }
+}
+
+########
+# Core
+
+if (target_cpu == "arm64") {
+  product_bundle_test_group("core.arm64") {
+    product_bundle_name = "core.arm64"
+
+    if (_is_gce) {
+      allowed_environments = [ gce_env ]
+    } else if (is_postsubmit || is_release) {
+      allowed_environments = [ c4a_env ]
+    } else {
+      build_only = true
+    }
+
+    target_tests = core_target_tests + fxfs_required_target_tests
+
+    # Don't re-run tests on core that are already run on minimal in the same
+    # environment.
+    dedupe_against = [
+      ":minimal.arm64",
+      ":minimal.arm64-hermetic_examples",
+    ]
+  }
+}
+
+if (target_cpu == "x64") {
+  # All the core tests.
+  product_bundle_test_group("core.x64") {
+    product_bundle_name = "core.x64"
+
+    # Presubmit only runs tests in release mode, under the assumption
+    # that if the tests pass in release mode, they will likely
+    # pass in the others.
+    if (_is_gce) {
+      allowed_environments = [ gce_env ]
+    } else if (is_postsubmit || is_release) {
+      allowed_environments = [
+        aemu_env,
+        qemu_env,
+        nuc11_env,
+      ]
+      default_environments = [ aemu_env ]
+
+      if (is_postsubmit && is_release) {
+        # Add nuc11 to the set of hardware environments used by default
+        # for tests in post-submit in release mode.
+        default_environments += [ nuc11_env ]
+      }
+    } else {
+      build_only = true
+    }
+
+    target_tests = core_target_tests + fxfs_required_target_tests
+
+    # Don't re-run tests on core that are already run on minimal in the same
+    # environment.
+    dedupe_against = [
+      ":minimal.x64",
+      ":minimal.x64-ui_tests",
+    ]
+  }
+
+  # Only run tests on minfs in release
+  if (is_release) {
+    product_bundle_test_group("core_with_minfs.x64") {
+      product_bundle_name = "core_with_minfs.x64"
+
+      # presubmit only allows running on aemu.
+      allowed_environments = [ aemu_env ]
+
+      # The default is always just aemu, even if we add nuc11 to allowed for
+      # postsubmit.
+      default_environments = [ aemu_env ]
+
+      if (is_postsubmit) {
+        # Add nuc11 to the set of hardware environments allowed by tests
+        # in post-submit.
+        allowed_environments += [ nuc11_env ]
+      }
+
+      target_tests = core_target_tests
+    }
+  }
+}
+
+########
+#  Terminal
+if (target_cpu == "x64") {
+  if (is_debug) {
+    product_bundle_test_group("terminal.x64") {
+      product_bundle_name = "terminal.x64"
+      build_only = true
+      target_tests = terminal_target_tests
+    }
+  }
+}
+
+########
+# Workbench.
+
+if (target_cpu == "arm64") {
+  # Lacewing tests are only run with the balanced compilation mode.
+  if (is_balanced) {
+    product_bundle_test_group("workbench_eng.vim3-lacewing") {
+      product_bundle_name = "workbench_eng.vim3"
+
+      # TODO(https://fxbug.dev/513339198): Move back to running once fixed.
+      build_only = true
+      host_tests = [
+        "//src/testing/end_to_end:workbench_vim3_stable_tests",
+        "//src/tests/end_to_end:workbench_vim3_stable_tests",
+      ]
+    }
+  }
+}
+
+if (target_cpu == "x64") {
+  product_bundle_test_group("workbench_eng.x64") {
+    product_bundle_name = "workbench_eng.x64"
+
+    if (is_postsubmit) {
+      allowed_environments = [ aemu_env ]
+    } else {
+      build_only = true
+    }
+
+    # No tests run on Workbench, but we want to always build the product bundle.
+    target_tests = []
+  }
+
+  # Lacewing tests are only run with the balanced compilation mode.
+  if (is_balanced) {
+    product_bundle_test_group("workbench_eng.x64-lacewing") {
+      product_bundle_name = "workbench_eng.x64"
+
+      allowed_environments = [ aemu_env ]
+      if (is_postsubmit) {
+        # Only run tests on nuc11 in post-submit to reduce load on the nuc11s
+        allowed_environments += [ nuc11_env ]
+      }
+
+      host_tests = [
+        "//src/testing/end_to_end:workbench_x64_stable_tests",
+        "//src/tests/end_to_end:workbench_x64_stable_tests",
+      ]
+    }
+  }
+}

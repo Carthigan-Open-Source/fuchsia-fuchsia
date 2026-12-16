@@ -1,0 +1,94 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+"""Unit tests for honeydew.affordances.ui.screenshot.screenshot."""
+
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import png
+from honeydew.affordances.ui.screenshot import screenshot
+from honeydew.transports.ffx import ffx as ffx_transport
+from honeydew.utils import screenshot as screenshot_utils
+
+
+class ScreenshotTests(unittest.TestCase):
+    """Unit tests for honeydew.affordances.ui.screenshot.screenshot."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mock_ffx = mock.MagicMock(spec=ffx_transport.FFX)
+        self.screenshot_obj = screenshot.Screenshot(ffx=self.mock_ffx)
+
+    def test_verify_supported(self) -> None:
+        """Test if verify_supported works."""
+
+    def test_take_screenshot(self) -> None:
+        # An image with a single pixel:
+        expected_img_bytes = [100, 50, 255, 255]
+
+        def mock_run(cmd: list[str], timeout: float | None = None) -> str:
+            expected_cmd = ["target", "screenshot", "--format", "png", "-d"]
+            self.assertEqual(expected_cmd, cmd[0:-1])
+            self.assertIsNone(timeout)
+            output_dir = Path(cmd[-1])
+            fake_output_file = output_dir / "screenshot.png"
+            png.from_array([expected_img_bytes], mode="RGBA").save(
+                fake_output_file
+            )
+            return f"output: {fake_output_file}"
+
+        self.mock_ffx.run = mock.MagicMock(side_effect=mock_run)
+
+        img = self.screenshot_obj.take()
+
+        self.mock_ffx.run.assert_called_once()
+        self.assertEqual(img.size.width, 1.0)
+        self.assertEqual(img.size.height, 1.0)
+        self.assertEqual(img.data, bytes(expected_img_bytes))
+
+    def test_take_screenshot_with_timeout(self) -> None:
+        """Verifies take(timeout=...) forwards timeout to ffx.run()."""
+        expected_img_bytes = [100, 50, 255, 255]
+
+        def mock_run(cmd: list[str], timeout: float | None = None) -> str:
+            self.assertEqual(timeout, 12.5)
+            output_dir = Path(cmd[-1])
+            fake_output_file = output_dir / "screenshot.png"
+            png.from_array([expected_img_bytes], mode="RGBA").save(
+                fake_output_file
+            )
+            return f"output: {fake_output_file}"
+
+        self.mock_ffx.run = mock.MagicMock(side_effect=mock_run)
+
+        img = self.screenshot_obj.take(timeout=12.5)
+
+        self.mock_ffx.run.assert_called_once()
+        self.assertEqual(img.data, bytes(expected_img_bytes))
+
+    def test_take_screenshot_standardized(self) -> None:
+        """Verifies take(standardize=True) standardizes the screenshot."""
+        expected_img_bytes = [100, 50, 255, 255]
+
+        def mock_run(cmd: list[str], timeout: float | None = None) -> str:
+            output_dir = Path(cmd[-1])
+            fake_output_file = output_dir / "screenshot.png"
+            png.from_array([expected_img_bytes], mode="RGBA").save(
+                fake_output_file
+            )
+            return f"output: {fake_output_file}"
+
+        self.mock_ffx.run = mock.MagicMock(side_effect=mock_run)
+        with mock.patch.object(
+            screenshot_utils,
+            "standardize_screenshot",
+            autospec=True,
+        ) as mock_standardize:
+            self.screenshot_obj.take(standardize=False)
+            mock_standardize.assert_not_called()
+
+            img = self.screenshot_obj.take(standardize=True)
+            mock_standardize.assert_called_once()
+            self.assertEqual(img, mock_standardize.return_value)

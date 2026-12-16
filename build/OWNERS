@@ -1,0 +1,3 @@
+file:/build/BUILD_OWNERS
+
+per-file fuzz.gni = file://src/sys/fuzzing/OWNERS

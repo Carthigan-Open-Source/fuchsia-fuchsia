@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/ui.core_shard.cml",
+        "meta/ui_routes_base.shard.cml",
+        "meta/ui_with_synthetic_device_support.core_shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# The web-pixel-tests directory has no BUILD.bazel yet, so this package owns
+# its shared header.
+exports_files(
+    ["tests/integration_graphics_tests/web-pixel-tests/constants.h"],
+    visibility = ["//src/ui/tests/integration_graphics_tests/web-pixel-tests/http_server:__pkg__"],
+)

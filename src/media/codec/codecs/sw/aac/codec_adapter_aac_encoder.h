@@ -1,0 +1,149 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef SRC_MEDIA_CODEC_CODECS_SW_AAC_CODEC_ADAPTER_AAC_ENCODER_H_
+#define SRC_MEDIA_CODEC_CODECS_SW_AAC_CODEC_ADAPTER_AAC_ENCODER_H_
+
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
+#include <lib/fpromise/result.h>
+#include <lib/media/codec_impl/codec_adapter.h>
+#include <lib/zx/bti.h>
+
+#include <atomic>
+#include <condition_variable>
+#include <variant>
+
+#include "chunk_input_stream.h"
+#include "output_sink.h"
+#include "src/lib/containers/cpp/mpsc_queue.h"
+#include "src/lib/fxl/macros.h"
+#include "src/lib/fxl/synchronization/thread_annotations.h"
+#include "third_party/android/platform/external/aac/src/libAACenc/include/aacenc_lib.h"
+
+class CodecAdapterAacEncoder : public CodecAdapter {
+ public:
+  explicit CodecAdapterAacEncoder(std::mutex& lock, CodecAdapterEvents* codec_adapter_events);
+  ~CodecAdapterAacEncoder();
+
+  bool IsCoreCodecRequiringOutputConfigForFormatDetection() override;
+  bool IsCoreCodecMappedBufferUseful(CodecPort port) override;
+  bool IsCoreCodecHwBased(CodecPort port) override;
+
+  void CoreCodecInit(
+      std::shared_ptr<const fuchsia_media::FormatDetails> initial_input_format_details) override;
+  void CoreCodecStartStream() override;
+  void CoreCodecStopStream() override;
+
+  void CoreCodecQueueInputFormatDetails(std::shared_ptr<const fuchsia_media::FormatDetails>
+                                            per_stream_override_format_details) override;
+  void CoreCodecQueueInputPacket(const CodecPacket* packet) override;
+  void CoreCodecQueueInputEndOfStream() override;
+
+  void CoreCodecAddBuffer(CodecPort port, const CodecBuffer* buffer) override;
+  void CoreCodecConfigureBuffers(CodecPort port,
+                                 const std::vector<std::unique_ptr<CodecPacket>>& packets) override;
+  void CoreCodecRecycleOutputPacket(CodecPacket* packet) override;
+  void CoreCodecEnsureBuffersNotConfigured(CodecPort port) override;
+  std::optional<CoreCodecGetBufferCollectionConstraints3Result>
+  CoreCodecGetBufferCollectionConstraints3(CodecPort port) override;
+  void CoreCodecSetBufferCollectionInfo(
+      CodecPort port, const fuchsia_sysmem2::BufferCollectionInfo& buffer_collection_info) override;
+  fuchsia_media::StreamOutputFormat CoreCodecGetOutputFormat2(
+      uint64_t stream_lifetime_ordinal,
+      uint64_t new_output_format_details_version_ordinal) override;
+  void CoreCodecMidStreamOutputBufferReConfigPrepare() override;
+  void CoreCodecMidStreamOutputBufferReConfigFinish() override;
+
+ private:
+  using Encoder = std::unique_ptr<AACENCODER, fit::function<void(AACENCODER*)>>;
+
+  enum InputError {
+    kNotPcm,
+    kNot16Bit,
+    kNotLinear,
+    kChannelCountMismatch,
+  };
+
+  enum SettingsError {
+    kSettingsMissing,
+    kUnsupportedObjectType,
+    kUnsupportedChannelMode,
+    kUnsupportedTransport,
+  };
+
+  using Error = std::variant<AACENC_ERROR, InputError, SettingsError>;
+
+  struct FormatConfiguration {
+    std::vector<uint8_t> oob_bytes;
+    size_t recommended_output_buffer_size;
+  };
+
+  struct EncodeResult {
+    size_t bytes_written;
+    bool is_end_of_stream;
+  };
+
+  // This struct contains data who live the lifetime of a stream.
+  struct Stream {
+    Stream(size_t chunk_size, TimestampExtrapolator&& timestamp_extrapolator,
+           ChunkInputStream::InputBlockProcessor&& input_block_processor, Encoder in_encoder,
+           std::shared_ptr<const fuchsia_media::FormatDetails> in_format_details,
+           size_t in_output_buffer_size)
+        : encoder(std::move(in_encoder)),
+          chunk_input_stream(chunk_size, std::move(timestamp_extrapolator),
+                             std::move(input_block_processor)),
+          format_details(std::move(in_format_details)),
+          output_buffer_size(in_output_buffer_size) {}
+
+    Encoder encoder;
+    ChunkInputStream chunk_input_stream;
+    std::shared_ptr<const fuchsia_media::FormatDetails> format_details;
+    size_t output_buffer_size;
+  };
+
+  void ProcessInput(CodecInputItem input_item);
+
+  fpromise::result<void, CodecAdapterAacEncoder::Error> BuildStreamFromFormatDetails(
+      std::shared_ptr<const fuchsia_media::FormatDetails> format_details);
+
+  fpromise::result<void, InputError> ValidateInputFormat(
+      const fuchsia_media::FormatDetails& format_details);
+
+  fpromise::result<Encoder, Error> CreateEncoder(
+      const fuchsia_media::PcmFormat2& pcm_format,
+      const fuchsia_media::AacEncoderSettings& encoder_settings);
+
+  ChunkInputStream::ControlFlow ProcessInputBlock(ChunkInputStream::InputBlock input_block);
+
+  fpromise::result<EncodeResult, AACENC_ERROR> Encode(ChunkInputStream::InputBlock input_block,
+                                                      OutputSink::OutputBlock output_block);
+
+  fpromise::result<EncodeResult, AACENC_ERROR> Flush(OutputSink::OutputBlock output_block);
+
+  fpromise::result<EncodeResult, AACENC_ERROR> CallEncoder(AACENC_InArgs* in_args,
+                                                           AACENC_BufDesc* in_buffer,
+                                                           OutputSink::OutputBlock output_block);
+
+  void ReportError(Error error);
+
+  void ReportOutputSinkError(OutputSink::Status status);
+
+  std::optional<OutputSink> output_sink_;
+  std::optional<Stream> stream_;
+
+  // Should only be changed atomically.
+  bool stream_active_ FXL_GUARDED_BY(lock_) = false;
+  bool output_reconfig_pending_ FXL_GUARDED_BY(lock_) = false;
+  std::condition_variable reconfig_cond_;
+  std::optional<FormatConfiguration> format_configuration_ FXL_GUARDED_BY(lock_);
+
+  // Buffers the user is in the process of adding.
+  // TODO(turnage): Remove when manual buffer additions are removed in favor
+  // of sysmem.
+  containers::MpscQueue<const CodecBuffer*> staged_buffers_;
+  async::Loop input_processing_loop_;
+};
+
+#endif  // SRC_MEDIA_CODEC_CODECS_SW_AAC_CODEC_ADAPTER_AAC_ENCODER_H_

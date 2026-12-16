@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!--
+  Prebuilt firmware images for open-source boards.
+  -->
+  <packages>
+     <!-- Firmware prebuilts for vim3 -->
+    <package name="fuchsia/prebuilt/third_party/firmware/vim3"
+             path="prebuilt/third_party/firmware/vim3"
+             version="u-boot:348f57507b9da9e38f426978e800624b0182dc06"/>
+  </packages>
+</manifest>

@@ -1,0 +1,162 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# DML for the DFv1 driver, which also generates the shared bind rules.
+dml_outputs(
+    name = "dml-dfv1",
+    component_name = "da7219",
+    dml = "meta/da7219-dfv1.dml",
+    driver_name = "da7219-dfv1",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "da7219.bindbc",
+    dml = ":dml-dfv1",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+fx_cc_library(
+    name = "common-dfv1",
+    srcs = [
+        "da7219-dfv1.cc",
+        "da7219-regs.h",
+        "da7219-server.cc",
+    ],
+    hdrs = [
+        "da7219-dfv1.h",
+        "da7219-logging-dfv1.h",
+        "da7219-server.h",
+    ],
+    defines = ['LOGGING_PATH=\\"da7219-logging-dfv1.h\\"'],
+    implementation_deps = [
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/i2c/lib/hwreg-i2c",
+        "//src/devices/lib/acpi",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver",
+    output_name = "da7219",
+    deps = [":common-dfv1"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component",
+    component_name = "da7219",
+    dml = ":dml-dfv1",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "da7219",
+    components = [":component"],
+)
+
+fx_cc_test_binary(
+    name = "da7219-unit-tests",
+    srcs = ["unit-tests.cc"],
+    deps = [
+        ":common-dfv1",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "da7219-tests",
+    parallel = 4,
+    unit_tests = [":da7219-unit-tests"],
+)
+
+fx_cc_library(
+    name = "common-dfv2",
+    srcs = [
+        "da7219-dfv2.cc",
+        "da7219-dfv2.h",
+        "da7219-logging-dfv2.h",
+        "da7219-regs.h",
+        "da7219-server.cc",
+        "da7219-server.h",
+    ],
+    defines = ['LOGGING_PATH=\\"da7219-logging-dfv2.h\\"'],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_cpp",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/i2c/lib/hwreg-i2c",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "driver-dfv2",
+    output_name = "da7219-dfv2",
+    deps = [":common-dfv2"],
+)
+
+dml_outputs(
+    name = "dml-dfv2",
+    disable_autobind = True,
+    dml = "meta/da7219-dfv2.dml",
+    driver_name = "da7219-dfv2",
+)
+
+driver_component(
+    name = "component-dfv2",
+    dml = ":dml-dfv2",
+    deps = [
+        ":bind",
+        ":driver-dfv2",
+    ],
+)
+
+fx_package(
+    name = "pkg-dfv2",
+    package_name = "da7219-dfv2",
+    components = [":component-dfv2"],
+)

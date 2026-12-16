@@ -1,0 +1,199 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+        "a311d-pwm.constants.dml",
+    ],
+    children: [
+        {
+            name: "pwm-init",
+            url: "fuchsia-pkg://fuchsia.com/aml-pwm-init#meta/aml-pwm-init.cm",
+        },
+        {
+            name: "pwm-ffd1b000",
+            url: "fuchsia-pkg://fuchsia.com/aml-pwm#meta/aml-pwm.cm",
+            compatible: "amlogic,meson-g12a-ee-pwm",
+        },
+        {
+            name: "pwm_a-regulator",
+            url: "fuchsia-pkg://fuchsia.com/aml-pwm-regulator#meta/aml-pwm-regulator.cm",
+            compatible: "amlogic,pwm-regulator",
+        },
+        {
+            name: "pwm_a0_d-regulator",
+            url: "fuchsia-pkg://fuchsia.com/aml-pwm-regulator#meta/aml-pwm-regulator.cm",
+            compatible: "amlogic,pwm-regulator",
+        },
+    ],
+    offer: [
+        {
+            name: "pwm",
+            service: "fuchsia.hardware.pwm.Service",
+            from: "#pwm-ffd1b000",
+            to: "#pwm-init",
+            constraints: {
+                channel: "a311d_pwm.E",
+                period_ns: 0,
+            },
+        },
+        {
+            name: "gpio-bt",
+            service: "fuchsia.hardware.gpio.Service",
+            from: "#gpio-controller-ff634400",
+            to: "#pwm-init",
+            constraints: {
+                pin: "a311d_gpio.GPIOX_17",
+                name: "gpio-bt",
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#pwm-ffd1b000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "pwm_ab",
+                        address: "a311d_hw.PWM_AB_BASE",
+                        size: "a311d_hw.PWM_LENGTH",
+                    },
+                    {
+                        name: "pwm_cd",
+                        address: "a311d_hw.PWM_CD_BASE",
+                        size: "a311d_hw.PWM_LENGTH",
+                    },
+                    {
+                        name: "pwm_ef",
+                        address: "a311d_hw.PWM_EF_BASE",
+                        size: "a311d_hw.PWM_LENGTH",
+                    },
+                    {
+                        name: "ao_pwm_ab",
+                        address: "a311d_hw.AO_PWM_AB_BASE",
+                        size: "a311d_hw.AO_PWM_LENGTH",
+                    },
+                    {
+                        name: "ao_pwm_cd",
+                        address: "a311d_hw.AO_PWM_CD_BASE",
+                        size: "a311d_hw.AO_PWM_LENGTH",
+                    },
+                ],
+            },
+        },
+        {
+            name: "pwm",
+            service: "fuchsia.hardware.pwm.Service",
+            from: "#pwm-ffd1b000",
+            to: "#pwm_a-regulator",
+            constraints: {
+                channel: "a311d_pwm.A",
+                period_ns: 1250,
+            },
+        },
+        {
+            name: "vreg-pwm-big",
+            from: "#self",
+            to: "#pwm_a-regulator",
+            driver_config: "fuchsia.hardware.vreg.VregMetadata",
+            vreg_name: "vreg-pwm-big",
+            min_voltage_uv: 690000,
+            voltage_step_uv: 1000,
+            num_steps: 361,
+        },
+        {
+            name: "pwm",
+            service: "fuchsia.hardware.pwm.Service",
+            from: "#pwm-ffd1b000",
+            to: "#pwm_a0_d-regulator",
+            constraints: {
+                channel: "a311d_pwm.AO_D",
+                period_ns: 1250,
+            },
+        },
+        {
+            name: "vreg-pwm-little",
+            from: "#self",
+            to: "#pwm_a0_d-regulator",
+            driver_config: "fuchsia.hardware.vreg.VregMetadata",
+            vreg_name: "vreg-pwm-little",
+            min_voltage_uv: 690000,
+            voltage_step_uv: 1000,
+            num_steps: 361,
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#pwm-init",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOX_16",
+                                call: {
+                                    pin_config: { function: 1 },
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#pwm_a-regulator",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOE_2",
+                                call: {
+                                    pin_config: { function: "a311d_gpio.GPIOE_2_PWM_D_FN" },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOE_2",
+                                call: { buffer_mode: "OutputLow" },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#pwm_a0_d-regulator",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOE_1",
+                                call: {
+                                    pin_config: { function: "a311d_gpio.GPIOE_1_PWM_D_FN" },
+                                },
+                            },
+                            {
+                                pin: "a311d_gpio.GPIOE_1",
+                                call: { buffer_mode: "OutputLow" },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    ],
+}

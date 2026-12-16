@@ -1,0 +1,19 @@
+# proto-file: tools/metadata/proto/metadata.proto
+# proto-message: Metadata
+# https://fuchsia.dev/fuchsia-src/development/source_code/metadata
+
+name: "build_licenses"
+description: "GN build-time license declaration templates and Python SPDX collector."
+url: "https://fuchsia.googlesource.com/fuchsia/+/HEAD/build/licenses/README.md"
+
+last_reviewed_date: {
+  year: 2026
+  month: 12
+  day: 8
+}
+
+trackers: {
+  issue_tracker: {
+    component_id: 1478402
+  }
+}

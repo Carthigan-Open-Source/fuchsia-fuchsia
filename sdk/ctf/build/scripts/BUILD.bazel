@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_library(
+    name = "fidl_api_compatibility_test_lib",
+    srcs = [
+        "fidl_api_compatibility_test.py",
+        "plasa_differ.py",
+    ],
+    imports = ["."],
+    visibility = ["//visibility:private"],
+)
+
+py_binary(
+    name = "fidl_api_compatibility_test",
+    srcs = ["fidl_api_compatibility_test.py"],
+    imports = ["."],
+    legacy_create_init = False,
+    main = "fidl_api_compatibility_test.py",
+    visibility = ["//visibility:public"],
+    deps = [":fidl_api_compatibility_test_lib"],
+)
+
+host_py_test(
+    name = "fidl_api_compatibility_test_test",
+    srcs = ["fidl_api_compatibility_test_test.py"],
+    imports = ["."],
+    main = "fidl_api_compatibility_test_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":fidl_api_compatibility_test_lib"],
+)

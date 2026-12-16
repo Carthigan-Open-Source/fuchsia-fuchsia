@@ -1,0 +1,108 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-adb-function-dml",
+    dml = "meta/usb-adb-function.dml",
+    driver_name = "usb-adb-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "usb_adb_bind",
+    bind_output = "usb-adb-function.bindbc",
+    dml = ":usb-adb-function-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+fx_cc_library(
+    name = "usb-adb-common",
+    srcs = ["adb-function.cc"],
+    hdrs = ["adb-function.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-inspect",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "usb-adb-function-driver",
+    output_name = "usb-adb-function",
+    deps = [":usb-adb-common"],
+)
+
+driver_component(
+    name = "usb-adb-function",
+    component_name = "usb-adb-function",
+    dml = ":usb-adb-function-dml",
+    visibility = [
+        "//src/developer/adb:__subpackages__",
+        "//src/devices/usb/testing/usb-function-fidl-test:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":usb-adb-function-driver",
+        ":usb_adb_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "usb-adb-function",
+    components = [":usb-adb-function"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# Includes headers from visibility-restricted //sdk/lib/driver/outgoing/cpp
+# transitively.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_test_binary(
+    name = "usb-adb-test",
+    srcs = ["adb-function-test.cc"],
+    deps = [
+        ":usb-adb-common",
+        "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-adb-unittest",
+    unit_tests = [":usb-adb-test"],
+)

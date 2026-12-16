@@ -1,0 +1,86 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/// Internal protocols for bounded on-device zxdump collection.
+@available(added=HEAD)
+library fuchsia.debugger.internal;
+
+using zx;
+
+/// Resolves the single running `/core/starnix_runner/kernels:*` instance.
+type StarnixTarget = table {};
+
+/// Target job or subsystem to capture in a zxdump collection.
+type DumpTarget = flexible union {
+    /// Collects processes within the running Starnix kernel job.
+    1: starnix StarnixTarget;
+};
+
+/// Memory and metadata selection mode for a zxdump collection.
+type DumpMode = flexible enum : uint8 {
+    /// Captures thread registers, SP-containing stacks,
+    /// `restricted_state_vmo:<tid>`, and non-fxfs-file ELF build IDs without
+    /// heap or RELRO mappings.
+    STACKS_ONLY = 1;
+};
+
+/// Optional capture mode and bounds for a collection request.
+type CollectOptions = table {
+    /// Capture mode. Defaults to `STACKS_ONLY` when unset.
+    1: mode DumpMode;
+    /// Maximum duration that target threads may remain suspended (frozen)
+    /// while collecting the dump and stack traces. Defaults to 4s when unset;
+    /// non-positive values fail with `CollectError.INVALID_ARGS`. Clamped to
+    /// the component's configured ceiling and to the effective `total_timeout`.
+    2: max_freeze_duration zx.Duration;
+    /// Maximum end-to-end collection duration. Defaults to 15s when unset;
+    /// non-positive values fail with `CollectError.INVALID_ARGS`. Clamped to
+    /// the component's configured ceiling.
+    3: total_timeout zx.Duration;
+    /// Maximum compressed archive size in bytes. Defaults to the component's
+    /// configured output ceiling when unset; zero fails with
+    /// `CollectError.INVALID_ARGS`. Clamped to the configured ceiling.
+    4: max_output_bytes uint64;
+};
+
+/// Errors returned by `ZxdumpCollector.Collect`.
+type CollectError = flexible enum : uint32 {
+    /// Request target or options were missing or invalid.
+    INVALID_ARGS = 1;
+    /// No running target matched the requested `DumpTarget`.
+    TARGET_NOT_FOUND = 2;
+    /// Another collection is already in progress.
+    BUSY = 3;
+    /// Collection timed out during target resolution or exceeded its
+    /// configured or requested `max_freeze_duration` or `total_timeout`.
+    TIMEOUT = 4;
+    /// Collection was canceled by the server, such as during server shutdown.
+    /// Closing the FIDL channel cancels active server work without returning
+    /// `CANCELED`.
+    CANCELED = 5;
+    /// Compressed archive exceeded `max_output_bytes`.
+    OUTPUT_LIMIT_EXCEEDED = 6;
+    /// An unexpected failure prevented collection.
+    INTERNAL_ERROR = 7;
+};
+
+/// Collects bounded, zstd-compressed zircon dump archives on demand.
+@discoverable
+open protocol ZxdumpCollector {
+    /// Resolves `target` and captures a bounded zstd-compressed dump archive
+    /// into a read-only VMO sized via `ZX_PROP_VMO_CONTENT_SIZE`. Closing
+    /// the FIDL channel cancels active server work without returning
+    /// `CollectError.CANCELED`.
+    flexible Collect(table {
+        /// Target job or subsystem to collect. Required; omitting `target` fails
+        /// with `CollectError.INVALID_ARGS`.
+        1: target DumpTarget;
+        /// Optional capture mode and collection limits.
+        2: options CollectOptions;
+    }) -> (resource table {
+        /// Zstd-compressed zxdump archive in a read-only VMO sized via
+        /// `ZX_PROP_VMO_CONTENT_SIZE`.
+        1: dump zx.Handle:<VMO, zx.RIGHTS_BASIC | zx.Rights.READ | zx.Rights.MAP | zx.Rights.GET_PROPERTY>;
+    }) error CollectError;
+};

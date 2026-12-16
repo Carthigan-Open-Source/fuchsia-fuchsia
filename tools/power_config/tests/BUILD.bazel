@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//tools/power_config/build:power_config.bzl", "power_config")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "power_config_test_bin",
+    srcs = ["test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//tools/power_config/lib/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+power_config(
+    name = "example_power",
+    testonly = True,
+    src = "power_config.json5",
+)
+
+fx_unittest_package(
+    name = "power_config_test",
+    resources = [":example_power"],
+    unit_tests = [":power_config_test_bin"],
+)

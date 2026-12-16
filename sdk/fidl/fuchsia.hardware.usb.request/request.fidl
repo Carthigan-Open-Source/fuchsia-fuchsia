@@ -1,0 +1,77 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+@available(added=HEAD)
+library fuchsia.hardware.usb.request;
+
+using fuchsia.hardware.usb.descriptor;
+
+alias VmoId = uint64;
+
+/// Buffer region containing data.
+type BufferRegion = table {
+    /// The ID of a VMO that was previously registered via RegisterVmos.
+    ///
+    /// Required for non-empty regions.
+    1: vmo_id VmoId;
+    /// Offset in bytes from the start of the registered VMO to start reading or writing.
+    ///
+    /// Interpreted as 0 if absent.
+    2: offset uint64;
+    /// Number of bytes to read or write in this buffer region.
+    3: size uint64;
+};
+
+/// Control Request Information
+type ControlRequestInfo = table {
+    /// Control Transfer required Setup packet
+    1: setup fuchsia.hardware.usb.descriptor.UsbSetup;
+};
+
+/// Bulk Request Information
+type BulkRequestInfo = table {};
+
+/// Isochronous Request Information.
+type IsochronousRequestInfo = table {
+    /// Frame ID
+    1: frame_id uint64;
+};
+
+/// Interrupt Request Information
+type InterruptRequestInfo = table {};
+
+/// Extra information needed for different types of Requests.
+type RequestInfo = flexible union {
+    /// Control Request Information
+    1: control ControlRequestInfo;
+    /// Bulk Request Information
+    2: bulk BulkRequestInfo;
+    /// Isochronous Request Information
+    3: isochronous IsochronousRequestInfo;
+    /// Interrupt Request Information
+    4: interrupt InterruptRequestInfo;
+};
+
+/// Requests passed over fuchsia.hardware.usb.endpoint.Endpoint.
+/// See fuchsia.hardware.usb.endpoint.Endpoint::QueueRequests for more details.
+type Request = table {
+    /// Data. This array is consumed in-order, and allows for scatter/gather semantics across
+    /// physically non-contiguous regions of a large buffer.
+    1: data vector<BufferRegion>:MAX;
+
+    /// Indicates not to complete this Request when done unless it failed.
+    /// All Requests up to the next defer_completion == false are responded to as one unit.
+    ///
+    /// Interpreted as false if absent.
+    2: defer_completion bool;
+
+    /// Extra information needed for Request.
+    3: information RequestInfo;
+
+    /// True if this is a short transfer sending less than what the receiver is
+    /// expecting. Controllers ensure this transfer is terminated by a short
+    /// packet.
+    ///
+    /// Interpreted as false if absent.
+    4: short bool;
+};

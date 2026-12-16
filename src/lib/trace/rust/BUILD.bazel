@@ -1,0 +1,107 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "trace",
+    srcs = ["src/lib.rs"],
+    crate_name = "fuchsia_trace",
+    edition = "2024",
+    link_deps = ["//zircon/system/ulib/trace-engine"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-rcu:fuchsia-rcu-traits",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:pin-project",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+# LINT.IfChange(rust_trace_provider)
+# librust-trace-provider.so, which holds the process-global trace provider state
+# and is included in the packages of Rust components that use `:trace-provider`.
+#
+# Not converted to GN: BUILD.gn defines `bazel_shared_library("rust-trace-provider")`
+# by hand above the sentinel because `bazel2gn` converts `fx_cc_shared_library()`
+# to `shared_library()` rather than `bazel_shared_library()`.
+# @bazel2gn:skip
+fx_cc_shared_library(
+    name = "rust-trace-provider",
+    srcs = ["trace-provider/trace_provider.cc"],
+    allow_use_in_gn = True,
+    implementation_deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//zircon/system/ulib/trace-provider",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+# LINT.ThenChange(BUILD.gn:rust_trace_provider)
+
+rustc_library(
+    name = "trace-provider",
+    srcs = ["trace-provider/src/lib.rs"],
+    crate_name = "fuchsia_trace_provider",
+    crate_root = "trace-provider/src/lib.rs",
+    edition = "2024",
+    link_deps = [
+        # GN links Rust binaries with rustc, which needs the C++ standard
+        # library to be linked dynamically for librust-trace-provider.so; see
+        # group("rust-trace-provider-for-rust") in BUILD.gn.
+        ":rust-trace-provider",  # @bazel2gn:path_overwrite::rust-trace-provider-for-rust
+        "//zircon/system/ulib/trace-engine",
+        "//zircon/system/ulib/trace-provider:trace-provider-so",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/async/rust",
+        "//sdk/lib/async/rust/sys",
+        "//sdk/rust/zx",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_test(
+    name = "trace_provider_test",
+    crate = ":trace-provider",
+    crate_name = "fuchsia_trace_provider_lib_test",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.tracing:fuchsia.tracing_rust",
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+        "//sdk/lib/async/rust/scope_dispatcher",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+    ],
+)
+
+rustc_library(
+    name = "trace-observer",
+    srcs = ["trace-observer/src/lib.rs"],
+    crate_name = "fuchsia_trace_observer",
+    crate_root = "trace-observer/src/lib.rs",
+    edition = "2024",
+    link_deps = ["//zircon/system/ulib/trace"],
+    visibility = [
+        "//src/memory/attribution/monitor:__pkg__",
+        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/perfetto_consumer:__pkg__",
+        "//src/sysmem/server:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":trace",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-async",
+    ],
+)

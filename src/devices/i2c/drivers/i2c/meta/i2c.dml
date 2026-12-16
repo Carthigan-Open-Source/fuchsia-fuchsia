@@ -1,0 +1,62 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "i2c",
+    program: {
+        default_dispatcher_scheduler_role: "fuchsia.devices.i2c.drivers.i2c.bus",
+        bind: { service: "fuchsia.hardware.i2cimpl.Service" },
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        {
+            service: "fuchsia.hardware.i2c.Service",
+            constraints: {
+                address: { type: "uint16" },
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+            },
+            required: [ "address" ],
+        },
+        {
+            driver_config: "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
+            properties: {
+                bus_id: { type: "provider_id" },
+                channels: {
+                    type: "vector",
+                    max_count: "MAX",
+                    element: { ref: "fuchsia.hardware.i2c.Service/constraints" },
+                },
+            },
+            required: [ "channels" ],
+        },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
+        { devfs_class: "i2c" },
+    ],
+    use: [
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "enable_suspend",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
+        { service: "fuchsia.hardware.i2cimpl.Service" },
+        { service: "fuchsia.hardware.power.PowerTokenService" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.i2c.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.power.PowerTokenService",
+            from: "self",
+        },
+    ],
+}

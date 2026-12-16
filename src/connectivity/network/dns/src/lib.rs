@@ -1,0 +1,105 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use async_trait::async_trait;
+use fuchsia_async::{self as fasync, TimeoutExt};
+use futures::Future;
+use futures::future::FutureExt;
+use hickory_net::runtime::{Spawn as HickorySpawn, Time as HickoryTime};
+use std::io;
+use std::time::Duration;
+use trust_dns_proto::{Executor, Time};
+
+pub mod async_resolver;
+pub mod config;
+pub mod metrics_recorder;
+pub mod tcp;
+pub mod test_util;
+pub mod udp;
+
+/// Default DNS server port.
+pub const DEFAULT_PORT: u16 = 53;
+
+/// A Fuchsia LocalExecutor which implements the `trust_dns_proto::Executor` trait.
+pub struct FuchsiaExec(fasync::LocalExecutor);
+
+impl FuchsiaExec {
+    /// Constructs a Fuchsia LocalExecutor.
+    pub fn new() -> Result<Self, zx::Status> {
+        Ok(Self(fasync::LocalExecutorBuilder::new().build()))
+    }
+
+    /// Gets a mutable reference to the internal `fuchsia_async::LocalExecutor`.
+    pub fn get(&mut self) -> &mut fasync::LocalExecutor {
+        &mut self.0
+    }
+}
+
+impl Executor for FuchsiaExec {
+    fn new() -> Self {
+        Self::new().expect("failed to create fuchsia executor")
+    }
+
+    fn block_on<F: Future>(&mut self, future: F) -> F::Output {
+        self.0.run_singlethreaded(future)
+    }
+}
+
+impl HickorySpawn for FuchsiaExec {
+    fn spawn_bg(&mut self, future: impl Future<Output = ()> + Send + 'static) {
+        fasync::Task::spawn(future).detach();
+    }
+}
+
+/// A Fuchsia Time with time-related capabilities which implements the `hickory_net::runtime::Time`
+/// trait.
+pub struct FuchsiaTime;
+
+#[async_trait]
+impl Time for FuchsiaTime {
+    async fn timeout<F: 'static + Future + Send>(
+        duration: Duration,
+        future: F,
+    ) -> Result<F::Output, io::Error> {
+        let nanos = i64::try_from(duration.as_nanos()).expect("failed to cast the input into i64 ");
+        let zx_duration = zx::MonotonicDuration::from_nanos(nanos);
+
+        future
+            .map(|output| Ok(output))
+            .on_timeout(fasync::MonotonicInstant::after(zx_duration), || {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "future timed out"))
+            })
+            .await
+    }
+
+    async fn delay_for(duration: Duration) -> () {
+        let nanos = i64::try_from(duration.as_nanos()).expect("failed to cast the input into i64");
+        let zx_duration = zx::MonotonicDuration::from_nanos(nanos);
+        fasync::Timer::new(fasync::MonotonicInstant::after(zx_duration)).await
+    }
+}
+
+#[async_trait]
+impl HickoryTime for FuchsiaTime {
+    async fn timeout<F: 'static + Future + Send>(
+        duration: Duration,
+        future: F,
+    ) -> Result<F::Output, io::Error> {
+        let nanos = i64::try_from(duration.as_nanos()).expect("failed to cast the input into i64 ");
+        let zx_duration = zx::MonotonicDuration::from_nanos(nanos);
+
+        future
+            .map(|output| Ok(output))
+            .on_timeout(fasync::MonotonicInstant::after(zx_duration), || {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "future timed out"))
+            })
+            .await
+    }
+
+    async fn delay_for(duration: Duration) -> () {
+        let nanos = i64::try_from(duration.as_nanos()).expect("failed to cast the input into i64");
+        let zx_duration = zx::MonotonicDuration::from_nanos(nanos);
+        fasync::Timer::new(fasync::MonotonicInstant::after(zx_duration)).await
+    }
+}

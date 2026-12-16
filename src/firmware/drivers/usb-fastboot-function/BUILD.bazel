@@ -1,0 +1,112 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-fastboot-function-dml",
+    dml = "meta/usb-fastboot-function.dml",
+    driver_name = "usb-fastboot-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "usb-fastboot-function.bindbc",
+    dml = ":usb-fastboot-function-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+fx_cc_library(
+    name = "usb-fastboot-function-common",
+    srcs = ["usb_fastboot_function.cc"],
+    hdrs = ["usb_fastboot_function.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.fastboot:fuchsia.hardware.fastboot_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:peripheral",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-inspect",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "driver",
+    output_name = "usb-fastboot-function",
+    deps = [":usb-fastboot-function-common"],
+)
+
+driver_component(
+    name = "component",
+    dml = ":usb-fastboot-function-dml",
+    visibility = [
+        "//bundles/drivers:__pkg__",
+        "//src/devices/usb/testing/usb-function-fidl-test:__pkg__",
+    ],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "usb-fastboot-function",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "usb-fastboot-function-test-bin",
+    srcs = ["unit-tests.cc"],
+    tags = ["manual"],
+    deps = [
+        ":usb-fastboot-function-common",
+        "//sdk/fidl/fuchsia.hardware.fastboot:fuchsia.hardware.fastboot_cpp_testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+        "//src/devices/usb/lib/usb-inspect",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-fastboot-function-test",
+    # VMO fails to be unregistered during test fixture destruction due to the
+    # error:
+    #
+    #   "Failed to unregister vmo FIDL operation failed due to dispatcher error,
+    #   status: ZX_ERR_CANCELED (-23)".
+    #
+    # Ignore this error for now since it doesn't seem to be the issue of the
+    # driver.
+    max_log_severity = "ERROR",
+    unit_tests = [":usb-fastboot-function-test-bin"],
+)

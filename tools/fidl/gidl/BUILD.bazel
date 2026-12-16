@@ -1,0 +1,116 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:golden_files.bzl", "verify_golden_files")
+load(
+    "//src/tests/fidl/conformance_suite:gidl_conformance_suite.bzl",
+    "CONFORMANCE_SUITE_FIDL_TARGET",
+    "CONFORMANCE_SUITE_GOLDEN_GIDL_FILES",
+)
+load("//tools/fidl/gidl:gidl.bzl", "gidl")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange
+gidl(
+    name = "cpp_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "cpp",
+    output = "cpp_golden.cc",
+    type = "conformance",
+)
+
+gidl(
+    name = "hlcpp_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "hlcpp",
+    output = "hlcpp_golden.cc",
+    type = "conformance",
+)
+
+gidl(
+    name = "cpp_wire_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "cpp_wire",
+    output = "cpp_wire_golden.cc",
+    type = "conformance",
+)
+
+gidl(
+    name = "python_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "python",
+    output = "python_golden.py",
+    type = "conformance",
+)
+
+gidl(
+    name = "rust_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "rust",
+    output = "rust_golden.rs",
+    type = "conformance",
+)
+
+gidl(
+    name = "dynfidl_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "dynfidl",
+    output = "dynfidl_golden.rs",
+    type = "conformance",
+)
+
+gidl(
+    name = "rust_codec_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "rust_codec",
+    output = "rust_codec_golden.rs",
+    type = "conformance",
+)
+
+gidl(
+    name = "rust_next_goldens",
+    fidl = CONFORMANCE_SUITE_FIDL_TARGET,
+    inputs = CONFORMANCE_SUITE_GOLDEN_GIDL_FILES,
+    language = "rust_next",
+    output = "rust_next_golden.rs",
+    type = "conformance",
+)
+
+verify_golden_files(
+    name = "gidl_golden_tests",
+    testonly = True,
+    candidate_files = [
+        ":cpp_goldens",
+        ":hlcpp_goldens",
+        ":cpp_wire_goldens",
+        ":python_goldens",
+        ":rust_goldens",
+        ":dynfidl_goldens",
+        ":rust_codec_goldens",
+        ":rust_next_goldens",
+    ],
+    golden_files = [
+        "goldens/cpp_golden.cc.golden",
+        "goldens/hlcpp_golden.cc.golden",
+        "goldens/cpp_wire_golden.cc.golden",
+        "goldens/python_golden.py.golden",
+        "goldens/rust_golden.rs.golden",
+        "goldens/dynfidl_golden.rs.golden",
+        "goldens/rust_codec_golden.rs.golden",
+        "goldens/rust_next_golden.rs.golden",
+    ],
+    visibility = [
+        "//build/bazel/rules/tests:__pkg__",
+        "//tools/fidl:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

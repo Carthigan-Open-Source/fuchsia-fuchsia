@@ -1,0 +1,82 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/config/fuchsia/platform_version.gni")
+import("//build/config/fuchsia/target_api_level.gni")
+import("//build/config/zircon/standard.gni")
+import("//build/sdk/config.gni")
+import("//build/toolchain/zircon/zircon_toolchain_suite.gni")
+
+if (current_toolchain == default_toolchain) {
+  foreach(cpu, standard_fuchsia_cpus) {
+    _api_levels = []
+    _api_levels = [ "PLATFORM" ]
+    if (idk_buildable_cpus + [ cpu ] - [ cpu ] != idk_buildable_cpus) {
+      _api_levels += idk_buildable_api_levels
+    }
+    if (current_build_target_api_level != "PLATFORM" &&
+        _api_levels + [ current_build_target_api_level ] -
+        [ current_build_target_api_level ] == _api_levels) {
+      _api_levels += [ current_build_target_api_level ]
+    }
+    foreach(level, _api_levels) {
+      if (level == "PLATFORM") {
+        _toolchain_name = "user.basic_$cpu"
+      } else {
+        _toolchain_name = "user.basic_${cpu}_api${level}"
+      }
+
+      zircon_toolchain_suite(_toolchain_name) {
+        cpu = cpu
+        os = "fuchsia"
+        strip = "--strip-sections"
+        environment = "user.basic"
+        toolchain_args = {
+          current_build_target_api_level = level
+        }
+
+        configs = [ "//build/config/zircon:user-link" ]
+        source_deps = [ "//build/config/zircon:user_deps" ]
+
+        executable_configs = [ "//build/config/zircon:user-executable" ]
+
+        tags = [
+          "no-compiler-abi",
+          "no-floating-point",
+          "standalone",
+        ]
+        exclude_variant_tags = [ "needs-compiler-abi" ]
+
+        # LINT.IfChange(sysroot_variants)
+        # Enable variants that do not have
+        # "needs-compiler-abi" and are enabled in //sdk/lib/c:user.libc_$cpu,
+        # since user_basic_redirect() redirects basic_abi targets in
+        # user.libc_$cpu-<variant> to user.basic_$cpu-<variant>-shared. Builds
+        # that select a coverage/profile/ubsan variant may transition user.basic
+        # targets (such as //sdk/lib/c/startup:startfiles) into that variant
+        # toolchain via user_basic_redirect(). Match //sdk/lib/c/BUILD.gn by
+        # always enabling these variants for PLATFORM and gating numbered API
+        # levels on select_variant_canonical.
+        enable_variants = []
+        if (level == "PLATFORM" || select_variant_canonical != []) {
+          enable_variants = [
+            "coverage",
+            "coverage-cts",
+            "coverage-rust",
+            "profile",
+            "profile-rust",
+            "profile-use",
+            "profile-use-rust",
+            "ubsan",
+          ]
+        }
+
+        # LINT.ThenChange(
+        #   //sdk/lib/c/BUILD.gn:sysroot_variants,
+        #   //sdk/lib/c/sysroot_entries.gni:sysroot_variants,
+        # )
+      }
+    }
+  }
+}

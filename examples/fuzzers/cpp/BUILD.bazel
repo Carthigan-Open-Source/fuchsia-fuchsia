@@ -1,0 +1,117 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fuzzing:cc_fuzzer.bzl", "cc_fuzzer")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_fuzzer(
+    name = "crash_fuzzer",
+    srcs = ["crash.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+host_test(
+    name = "crash_fuzzer_test",
+    binary = ":crash_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+cc_fuzzer(
+    name = "overflow_fuzzer",
+    srcs = ["overflow.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+host_test(
+    name = "overflow_fuzzer_test",
+    binary = ":overflow_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+cc_fuzzer(
+    name = "corpus_fuzzer",
+    srcs = ["corpus.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+host_test(
+    name = "corpus_fuzzer_test",
+    binary = ":corpus_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+# Same as `corpus_fuzzer`, but without the seed corpus. This can be used to
+# illustrate the difference providing a seed corpus can make on fuzzer coverage.
+cc_fuzzer(
+    name = "corpus_fuzzer_without_corpus",
+    srcs = ["corpus.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+resource(
+    name = "dictionary_fuzzer-dictionary",
+    srcs = ["example-dictionary"],
+    outputs = ["data/{{source_file_part}}"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+cc_fuzzer(
+    name = "dictionary_fuzzer",
+    srcs = ["dictionary.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+host_test(
+    name = "dictionary_fuzzer_test",
+    binary = ":dictionary_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+# Same as `dictionary_fuzzer`, but without the dictionary. This can be used to
+# illustrate the difference providing a dictionary can make on fuzzer
+# performance.
+cc_fuzzer(
+    name = "dictionary_fuzzer_without_dictionary",
+    srcs = ["corpus.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+cc_fuzzer(
+    name = "fuzzed_data_provider_fuzzer",
+    srcs = ["fuzzed-data-provider.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+host_test(
+    name = "fuzzed_data_provider_fuzzer_test",
+    binary = ":fuzzed_data_provider_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+cc_fuzzer(
+    name = "noop_fuzzer",
+    srcs = ["noop.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+host_test(
+    name = "noop_fuzzer_test",
+    binary = ":noop_fuzzer_bin",
+    test_args = ["-q"],
+)
+
+cc_fuzzer(
+    name = "out_of_memory_fuzzer",
+    srcs = ["oom.cc"],
+    visibility = ["//examples/fuzzers:__pkg__"],
+)
+
+host_test(
+    name = "out_of_memory_fuzzer_test",
+    binary = ":out_of_memory_fuzzer_bin",
+    test_args = ["-q"],
+)

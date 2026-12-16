@@ -1,0 +1,106 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "nonbindable-dml",
+    component_name = "test-nonbindable",
+    dml = "meta/nonbindable.dml",
+    driver_name = "nonbindable",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "nonbindable.bindbc",
+    dml = ":nonbindable-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver",
+    srcs = [
+        "nonbindable.cc",
+        "nonbindable.h",
+    ],
+    output_name = "test-nonbindable",
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component",
+    component_name = "test-nonbindable",
+    dml = ":nonbindable-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "nonbindable-test",
+    srcs = ["test.cc"],
+    aspect_hints = ["//sdk/lib/driver_test_realm:static"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_component(
+    name = "nonbindable-test-component",
+    binary = ":nonbindable-test",
+    component_name = "nonbindable-test",
+)
+
+fx_package(
+    name = "nonbindable-test-pkg",
+    package_name = "nonbindable-test",
+    testonly = True,
+    components = [
+        ":component",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":nonbindable-test-component"],
+)
+
+fx_test(
+    name = "pkg-test",
+    package = ":nonbindable-test-pkg",
+)

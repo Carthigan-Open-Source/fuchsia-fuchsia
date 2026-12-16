@@ -1,0 +1,498 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/devices/usb/drivers/xhci/xhci-transfer-ring.h"
+
+#include <fake-dma-buffer/fake-dma-buffer.h>
+
+#include "src/devices/usb/drivers/xhci/tests/test-env.h"
+#include "src/devices/usb/drivers/xhci/xhci-event-ring.h"
+
+namespace usb_xhci {
+
+class TransferRingHarness : public ::testing::Test {
+ public:
+  void SetUp() override {
+    ASSERT_TRUE(driver_test()
+                    .StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+                      xhci_config::Config fake_config;
+                      fake_config.enable_suspend() = false;
+                      args.config(fake_config.ToVmo());
+                    })
+                    .is_ok());
+    ASSERT_OK(driver_test().driver()->TestInit(this));
+  }
+
+  void TearDown() override { ASSERT_TRUE(driver_test().StopDriver().is_ok()); }
+
+  fdf_testing::ForegroundDriverTest<EmptyTestConfig>& driver_test() { return driver_test_; }
+  TransferRing* ring() { return ring_; }
+  void SetRing(TransferRing* ring) { ring_ = ring; }
+  EventRing& event_ring() { return event_ring_; }
+
+ private:
+  fdf_testing::ForegroundDriverTest<EmptyTestConfig> driver_test_;
+  EventRing event_ring_;
+  TransferRing* ring_;
+};
+
+// UsbXhci Methods
+zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_factory) {
+  buffer_factory_ = std::move(buffer_factory);
+
+  fbl::AllocChecker ac;
+  interrupters_ = fbl::MakeArray<Interrupter>(&ac, 1);
+  if (!ac.check()) {
+    return zx::error(ZX_ERR_NO_MEMORY);
+  }
+  max_slots_ = 32;
+  auto device_states = fbl::MakeArray<fbl::RefPtr<DeviceState>>(&ac, max_slots_);
+  if (!ac.check()) {
+    return zx::error(ZX_ERR_NO_MEMORY);
+  }
+  for (size_t i = 0; i < max_slots_; i++) {
+    device_states[i] = fbl::MakeRefCounted<DeviceState>(static_cast<uint32_t>(i), this);
+    fbl::AutoLock l(&device_states[i]->transaction_lock());
+    for (size_t c = 0; c < max_slots_; c++) {
+      zx_status_t status = device_states[i]->InitEndpoint(
+          static_cast<uint8_t>(c), &GetTestHarness<TransferRingHarness>()->event_ring(), nullptr);
+      if (status != ZX_OK) {
+        return zx::error(status);
+      }
+    }
+  }
+  InitDeviceState(std::move(device_states));
+
+  auto state0 = GetDeviceState(0);
+  fbl::AutoLock l(&state0->transaction_lock());
+  GetTestHarness<TransferRingHarness>()->SetRing(&state0->GetEndpoint(0).transfer_ring());
+  return zx::ok();
+}
+
+void UsbXhci::UsbHciRequestQueue(usb_request_t* usb_request,
+                                 const usb_request_complete_callback_t* complete_cb) {}
+
+uint64_t UsbXhci::UsbHciGetCurrentFrame() { return 0; }
+
+zx_status_t UsbXhci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
+  return ZX_ERR_NOT_SUPPORTED;
+}
+
+// EventRing Methods
+zx_status_t EventRing::AddSegmentIfNone() { return ZX_OK; }
+
+void EventRing::RemovePressure() {}
+
+TEST_F(TransferRingHarness, EmptyShortTransferTest) {
+  auto ring = this->ring();
+  ASSERT_EQ(ring->HandleShortPacket(nullptr, 0, nullptr), ZX_ERR_IO);
+}
+
+TEST_F(TransferRingHarness, CorruptedTransferRingShortTransferTest) {
+  auto ring = this->ring();
+  Normal trb;
+  {
+    auto context = ring->AllocateContext();
+    ASSERT_OK(ring->AddTRB(trb, std::move(context)));
+  }
+  ASSERT_EQ(ring->HandleShortPacket(nullptr, 0, nullptr), ZX_ERR_IO);
+  ring->TakePendingTRBs();
+}
+
+TEST_F(TransferRingHarness, MultiPageShortTransferTest) {
+  constexpr size_t kNumTrbs = 510;
+  constexpr size_t kTrbLength = 20;
+  constexpr size_t kShortLength = 4;
+
+  auto ring = this->ring();
+  TRB* first = nullptr;
+  TRB* last;
+  for (size_t i = 0; i < kNumTrbs; i++) {
+    TRB* ptr;
+    ASSERT_OK(ring->AllocateTRB(&ptr, nullptr));
+    if (first == nullptr) {
+      first = ptr;
+    }
+    Control::FromTRB(ptr).set_Type(Control::Normal).ToTrb(ptr);
+    static_cast<Normal*>(ptr)->set_LENGTH(kTrbLength);
+    last = ptr;
+  }
+
+  auto ctx = ring->AllocateContext();
+  ASSERT_OK(ring->AssignContext(last, ctx, first));
+  EXPECT_EQ(ctx, nullptr);
+
+  TRB* last_trb;
+  ASSERT_OK(ring->HandleShortPacket(last - 1, kShortLength, &last_trb));
+  EXPECT_EQ(last_trb, last);
+
+  std::unique_ptr<TRBContext> context;
+  ASSERT_OK(ring->CompleteTRB(last, &context));
+  EXPECT_EQ(context->short_transfer_len.value(), ((kNumTrbs - 1) * kTrbLength) - kShortLength);
+  EXPECT_EQ(context->first_trb, first);
+  EXPECT_EQ(context->trb, last);
+}
+
+TEST_F(TransferRingHarness, SetStall) {
+  auto ring = this->ring();
+  ASSERT_FALSE(ring->stalled());
+  ring->set_stall(true);
+  ASSERT_TRUE(ring->stalled());
+  ring->set_stall(false);
+  ASSERT_FALSE(ring->stalled());
+}
+
+TEST_F(TransferRingHarness, AllocateContiguousFailsIfNotEnoughContiguousPhysicalMemoryExists) {
+  constexpr auto kOverAllocateAmount = 9001;
+  auto ring = this->ring();
+  ASSERT_EQ(ring->AllocateContiguous(kOverAllocateAmount).error_value(), ZX_ERR_NO_MEMORY);
+}
+
+TEST_F(TransferRingHarness, AllocateContiguousAllocatesContiguousBlocks) {
+  auto ring = this->ring();
+  constexpr size_t kContiguousCount = 42;
+  constexpr size_t kIterationCount = 512;
+  for (size_t i = 0; i < kIterationCount; i++) {
+    auto result = ring->AllocateContiguous(kContiguousCount);
+    ASSERT_TRUE(result.is_ok());
+    ASSERT_EQ(result->trbs.size(), kContiguousCount);
+    auto trb_start = result->trbs.data();
+    for (size_t c = 0; c < kContiguousCount; c++) {
+      ASSERT_NE(Control::FromTRB(trb_start + c).Type(), Control::Link);
+    }
+  }
+}
+
+TEST_F(TransferRingHarness, CanHandleConsecutiveLinks) {
+  auto ring = this->ring();
+  const size_t trb_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  // 1 TRB is the link TRB, and TransferRing::AllocInternal() will allocate if there's not 2
+  // available TRBs.
+  const size_t trb_per_segment_no_alloc = trb_per_segment - 3;
+  std::deque<TRB*> pending_trbs;
+  // Fill up a segment.
+  for (size_t i = 0; i < trb_per_segment_no_alloc; i++) {
+    auto context = ring->AllocateContext();
+    TRBContext* ref = context.get();
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+
+    pending_trbs.emplace_back(ref->trb);
+  }
+
+  // Move the dequeue pointer forward two steps, to TRB 2.
+  for (size_t i = 0; i < 3; i++) {
+    std::unique_ptr<TRBContext> ctx;
+    ring->CompleteTRB(pending_trbs.front(), &ctx);
+    pending_trbs.pop_front();
+  }
+
+  // Finish filling up the segment. This will allocate a new link TRB (TRB 0) and we'll start
+  // filling up a new segment.
+  for (size_t i = 0; i < 4; i++) {
+    auto context = ring->AllocateContext();
+    TRBContext* ref = context.get();
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+
+    pending_trbs.emplace_back(ref->trb);
+  }
+
+  // Move the dequeue pointer forward again - to TRB 3.
+  for (size_t i = 0; i < 1; i++) {
+    std::unique_ptr<TRBContext> ctx;
+    ring->CompleteTRB(pending_trbs.front(), &ctx);
+    pending_trbs.pop_front();
+  }
+
+  // This will allocate a new link TRB at 1.
+  for (size_t i = 0; i < trb_per_segment_no_alloc; i++) {
+    auto context = ring->AllocateContext();
+    TRBContext* ref = context.get();
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+
+    pending_trbs.emplace_back(ref->trb);
+  }
+
+  // At this stage, we have 3 TRB segments.
+  // Segment 0 looks like this:
+  // 0 // link to seg#1,0
+  // 1 // link to seg#2,0
+  // ...
+  // 255 // link to seg#0,0
+  //
+  // Segment 1 looks like this:
+  // 0
+  // ...
+  // 255 // link to seg#0,1
+  //
+  // Segment 2 looks like this:
+  // 0
+  // ...
+  // 255 // link to seg#1,2
+  //
+  // Notice that there are two consecutive links here - one between seg#1,255 -> seg#0,1 and then
+  // seg#0,1 -> seg#2,0.
+
+  // Clean up all the pending TRBs.
+  while (!pending_trbs.empty()) {
+    std::unique_ptr<TRBContext> ctx;
+    ASSERT_OK(ring->CompleteTRB(pending_trbs.front(), &ctx));
+    pending_trbs.pop_front();
+  }
+
+  // Move through, allocating and deallocating TRBs.
+  // This will eventually hit the consecutive links.
+  for (size_t i = 0; i < 3 * trb_per_segment; i++) {
+    auto context = ring->AllocateContext();
+    TRBContext* ref = context.get();
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(context)));
+    std::unique_ptr<TRBContext> ctx;
+    ASSERT_OK(ring->CompleteTRB(ref->trb, &ctx));
+  }
+}
+
+TEST_F(TransferRingHarness, Peek) {
+  auto ring = this->ring();
+  TRB* trb;
+  ring->AllocateTRB(&trb, nullptr);
+  auto result = ring->PeekCommandRingControlRegister(0);
+  ASSERT_EQ(trb + 1, ring->PhysToVirt(result->PTR()));
+  ASSERT_TRUE(result->RCS());
+}
+
+TEST_F(TransferRingHarness, PhysToVirtUnmappedAddressReturnsNullptr) {
+  auto ring = this->ring();
+  EXPECT_EQ(ring->PhysToVirt(0), nullptr);
+  EXPECT_EQ(ring->PhysToVirt(0xdeadbeefdeadbeefULL), nullptr);
+  EXPECT_EQ(ring->PhysToVirt(UINT64_MAX), nullptr);
+}
+
+TEST_F(TransferRingHarness, VirtToPhysUnmappedAddressReturnsZero) {
+  auto ring = this->ring();
+  TRB stack_trb{};
+  EXPECT_EQ(ring->VirtToPhys(nullptr), 0u);
+  EXPECT_EQ(ring->VirtToPhys(&stack_trb), 0u);
+}
+
+TEST_F(TransferRingHarness, CompleteTRBWithUnmappedPhysAddressFails) {
+  auto ring = this->ring();
+  Normal trb;
+  auto context = ring->AllocateContext();
+  ASSERT_OK(ring->AddTRB(trb, std::move(context)));
+
+  TRB* unmapped_trb = ring->PhysToVirt(0xdeadbeefdeadbeefULL);
+  ASSERT_EQ(unmapped_trb, nullptr);
+
+  std::unique_ptr<TRBContext> completed_context;
+  EXPECT_EQ(ring->CompleteTRB(unmapped_trb, &completed_context), ZX_ERR_IO);
+  EXPECT_NE(completed_context, nullptr);
+}
+
+namespace {
+
+TEST_F(TransferRingHarness, CompleteCommandTRBDoesNotPopPendingContextOnMismatch) {
+  auto ring = this->ring();
+  std::unique_ptr<TRBContext> completed_context;
+  EXPECT_EQ(ring->CompleteCommandTRB(nullptr, nullptr), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(ring->CompleteCommandTRB(nullptr, &completed_context), ZX_ERR_CANCELED);
+
+  TRB* cmd1_trb = nullptr;
+  ASSERT_OK(ring->AllocateTRB(&cmd1_trb, nullptr));
+  auto context1 = ring->AllocateContext();
+  const TRBContext* expected_ctx1 = context1.get();
+  ASSERT_OK(ring->AssignContext(cmd1_trb, context1, cmd1_trb));
+
+  TRB* cmd2_trb = nullptr;
+  ASSERT_OK(ring->AllocateTRB(&cmd2_trb, nullptr));
+  auto context2 = ring->AllocateContext();
+  const TRBContext* expected_ctx2 = context2.get();
+  ASSERT_OK(ring->AssignContext(cmd2_trb, context2, cmd2_trb));
+
+  TRB bogus_trb{};
+  EXPECT_EQ(ring->CompleteCommandTRB(nullptr, &completed_context), ZX_ERR_IO);
+  EXPECT_EQ(completed_context, nullptr);
+  EXPECT_EQ(ring->CompleteCommandTRB(&bogus_trb, &completed_context), ZX_ERR_IO);
+  EXPECT_EQ(completed_context, nullptr);
+  EXPECT_EQ(ring->CompleteCommandTRB(cmd2_trb, &completed_context), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(completed_context, nullptr);
+
+  EXPECT_OK(ring->CompleteCommandTRB(cmd1_trb, &completed_context));
+  ASSERT_NE(completed_context, nullptr);
+  EXPECT_EQ(completed_context.get(), expected_ctx1);
+  EXPECT_EQ(completed_context->trb, cmd1_trb);
+  completed_context.reset();
+
+  EXPECT_OK(ring->CompleteCommandTRB(cmd2_trb, &completed_context));
+  ASSERT_NE(completed_context, nullptr);
+  EXPECT_EQ(completed_context.get(), expected_ctx2);
+  EXPECT_EQ(completed_context->trb, cmd2_trb);
+  completed_context.reset();
+
+  // Verify `CompleteCommandTRB()` advances `dequeue_trb_` so cycling past a
+  // segment boundary wraps back to `cmd1_trb` without allocating a segment.
+  bool saw_wrap = false;
+  const size_t trbs_per_page = zx_system_get_page_size() / sizeof(TRB);
+  for (size_t i = 0; i < trbs_per_page; ++i) {
+    TRB* trb = nullptr;
+    ASSERT_OK(ring->AllocateTRB(&trb, nullptr));
+    if (trb == cmd1_trb) {
+      saw_wrap = true;
+    }
+    auto ctx = ring->AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring->AssignContext(trb, ctx, trb));
+    ASSERT_OK(ring->CompleteCommandTRB(trb, &completed_context));
+    completed_context.reset();
+  }
+  EXPECT_TRUE(saw_wrap);
+}
+
+TEST_F(TransferRingHarness, CompleteCommandTRBHandlesAddTRBPathWithNullFirstTrb) {
+  auto ring = this->ring();
+  auto context1 = ring->AllocateContext();
+  ASSERT_NE(context1, nullptr);
+  const TRBContext* expected_ctx1 = context1.get();
+  ASSERT_OK(ring->AddTRB(TRB(), std::move(context1)));
+  TRB* cmd1_trb = expected_ctx1->trb;
+  ASSERT_NE(cmd1_trb, nullptr);
+  EXPECT_EQ(expected_ctx1->first_trb, nullptr);
+  EXPECT_EQ(expected_ctx1->setup_trb, nullptr);
+
+  auto context2 = ring->AllocateContext();
+  ASSERT_NE(context2, nullptr);
+  const TRBContext* expected_ctx2 = context2.get();
+  ASSERT_OK(ring->AddTRB(TRB(), std::move(context2)));
+  TRB* cmd2_trb = expected_ctx2->trb;
+  ASSERT_NE(cmd2_trb, nullptr);
+  EXPECT_EQ(expected_ctx2->first_trb, nullptr);
+  EXPECT_EQ(expected_ctx2->setup_trb, nullptr);
+
+  std::unique_ptr<TRBContext> completed_context;
+  TRB bogus_trb{};
+  EXPECT_EQ(ring->CompleteCommandTRB(&bogus_trb, &completed_context), ZX_ERR_IO);
+  EXPECT_EQ(completed_context, nullptr);
+  EXPECT_EQ(ring->CompleteCommandTRB(cmd2_trb, &completed_context), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(completed_context, nullptr);
+
+  ASSERT_OK(ring->CompleteCommandTRB(cmd1_trb, &completed_context));
+  EXPECT_EQ(completed_context.get(), expected_ctx1);
+  completed_context.reset();
+
+  ASSERT_OK(ring->CompleteCommandTRB(cmd2_trb, &completed_context));
+  EXPECT_EQ(completed_context.get(), expected_ctx2);
+  completed_context.reset();
+
+  EXPECT_EQ(ring->CompleteCommandTRB(cmd1_trb, &completed_context), ZX_ERR_CANCELED);
+}
+
+}  // namespace
+
+TEST_F(TransferRingHarness, First) {
+  ContiguousTRBInfo info;
+  TRB a;
+  TRB b;
+  info.trbs = cpp20::span(&a, 1);
+  ASSERT_EQ(info.first().data(), &a);
+  info.nop = cpp20::span(&b, 1);
+  ASSERT_EQ(info.first().data(), &b);
+}
+
+namespace {
+
+TEST_F(TransferRingHarness, AllocateContiguousAcrossSegmentWrapPreservesLinkTrb) {
+  auto* ring = this->ring();
+  const size_t trbs_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  // Reserve 1 Link TRB + 2 spare TRBs for AllocInternal growth, leaving 3 usable TRBs before
+  // AllocInternal inserts a Link TRB to a newly allocated segment.
+  for (size_t i = 0; i < trbs_per_segment - 6; ++i) {
+    TRB* trb = nullptr;
+    ASSERT_OK(ring->AllocateTRB(&trb, nullptr));
+  }
+
+  // Request 5 contiguous TRBs so the allocation pads the 3 remaining TRBs on segment 0 with NOPs,
+  // inserts/crosses the Link TRB, and allocates 5 contiguous TRBs on the next segment.
+  zx::result<ContiguousTRBInfo> result = ring->AllocateContiguous(5);
+  ASSERT_OK(result);
+  ASSERT_EQ(result->nop.size(), 3u);
+  ASSERT_EQ(result->trbs.size(), 5u);
+
+  for (TRB& nop_trb : result->nop) {
+    EXPECT_EQ(Control::FromTRB(&nop_trb).Type(), Control::Nop);
+  }
+  // Immediately after the NOP span on segment 0 is the Link TRB; it must remain intact.
+  TRB* segment_link_trb = result->nop.data() + result->nop.size();
+  EXPECT_EQ(Control::FromTRB(segment_link_trb).Type(), Control::Link);
+  EXPECT_NE(segment_link_trb->ptr, 0u);
+
+  // None of the contiguous payload TRBs on the new segment should be marked as NOP or Link.
+  for (size_t i = 0; i < result->trbs.size(); ++i) {
+    if (i > 0) {
+      EXPECT_EQ(&result->trbs[i], &result->trbs[i - 1] + 1);
+    }
+    EXPECT_EQ(Control::FromTRB(&result->trbs[i]).Type(), 0u);
+  }
+}
+
+TEST_F(TransferRingHarness, AllocateContiguousOverSegmentSizeLeavesRingUsable) {
+  auto* ring = this->ring();
+  const size_t trbs_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  // Since the last TRB in every segment is a Link TRB, trbs_per_segment cannot fit in any single
+  // segment and must fail upfront without mutating ring state.
+  EXPECT_EQ(ring->AllocateContiguous(trbs_per_segment).error_value(), ZX_ERR_NO_MEMORY);
+  EXPECT_EQ(ring->AllocateContiguous(0).error_value(), ZX_ERR_INVALID_ARGS);
+
+  zx::result<ContiguousTRBInfo> valid = ring->AllocateContiguous(4);
+  ASSERT_OK(valid);
+  EXPECT_TRUE(valid->nop.empty());
+  EXPECT_EQ(valid->trbs.size(), 4u);
+}
+
+TEST_F(TransferRingHarness, NonCoherentSegmentGrowthMaintainsValidLinkChain) {
+  ASSERT_FALSE(driver_test().driver()->HasCoherentState());
+  auto* ring = this->ring();
+  const size_t trbs_per_segment = zx_system_get_page_size() / sizeof(TRB);
+
+  TransferRing::State start_state = ring->SaveState();
+  TRB* first = nullptr;
+  TRB* last = nullptr;
+  for (size_t i = 0; i < trbs_per_segment + 8; ++i) {
+    TRB* current = nullptr;
+    ASSERT_OK(ring->AllocateTRB(&current, nullptr));
+    if (!first) {
+      first = current;
+    }
+    bool pcs = current->status;
+    Control::FromTRB(current).set_Type(Control::Normal).set_Cycle(pcs).ToTrb(current);
+    current->status = 0;
+    last = current;
+  }
+  auto ctx = ring->AllocateContext();
+  ASSERT_OK(ring->AssignContext(last, ctx, first));
+  EXPECT_EQ(ctx, nullptr);
+  ring->CommitTransaction(start_state);
+
+  std::unique_ptr<TRBContext> completed;
+  ASSERT_OK(ring->CompleteTRB(last, &completed));
+}
+
+TEST_F(TransferRingHarness, AssignContextPreservesContextOnTokenMismatch) {
+  auto ring = this->ring();
+  TRB* trb = nullptr;
+  ASSERT_OK(ring->AllocateTRB(&trb, nullptr));
+  auto ctx = ring->AllocateContext();
+  ASSERT_NE(ctx, nullptr);
+  const TRBContext* raw_ctx = ctx.get();
+  const uint64_t initial_token = ring->token();
+  ctx->token = initial_token + 1;
+
+  EXPECT_STATUS(ring->AssignContext(trb, ctx, trb), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(ctx.get(), raw_ctx);
+
+  std::unique_ptr<TRBContext> null_ctx;
+  EXPECT_STATUS(ring->AssignContext(trb, null_ctx, trb), ZX_ERR_INVALID_ARGS);
+  EXPECT_TRUE(ring->TakePendingTRBs().is_empty());
+}
+
+}  // namespace
+
+}  // namespace usb_xhci

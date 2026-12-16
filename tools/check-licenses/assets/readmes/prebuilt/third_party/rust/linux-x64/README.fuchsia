@@ -1,0 +1,31 @@
+Name: Rust
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/rust/host/linux-amd64
+Revision: git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547
+Security Critical: yes
+
+License: Apache-2.0, Apache-2.0-with-LLVM-Exception, BSD-2-Clause, BSD-3-Clause, GPL-2.0, LGPL-2.1, MIT, NCSA, OpenSSL, Unlicense, Zlib, curl
+License File: lib/rustlib/src/rust/library/backtrace/LICENSE-APACHE
+License File: lib/rustlib/src/rust/library/backtrace/LICENSE-MIT
+License File: lib/rustlib/src/rust/library/compiler-builtins/LICENSE.txt
+License File: lib/rustlib/src/rust/library/compiler-builtins/libm/LICENSE.txt
+License File: lib/rustlib/src/rust/library/portable-simd/LICENSE-APACHE
+License File: lib/rustlib/src/rust/library/portable-simd/LICENSE-MIT
+License File: lib/rustlib/src/rust/library/portable-simd/crates/core_simd/LICENSE-APACHE
+License File: lib/rustlib/src/rust/library/portable-simd/crates/core_simd/LICENSE-MIT
+License File: lib/rustlib/src/rust/library/stdarch/LICENSE-APACHE
+License File: lib/rustlib/src/rust/library/stdarch/LICENSE-MIT
+License File: lib/rustlib/src/rust/library/stdarch/crates/core_arch/LICENSE-APACHE
+License File: lib/rustlib/src/rust/library/stdarch/crates/core_arch/LICENSE-MIT
+License File: lib/rustlib/src/rust/library/stdarch/crates/intrinsic-test/LICENSE-APACHE
+License File: lib/rustlib/src/rust/library/stdarch/crates/intrinsic-test/LICENSE-MIT
+License File: lib/rustlib/src/rust/src/llvm-project/libunwind/LICENSE.TXT
+License File: share/doc/cargo/LICENSE-APACHE
+License File: share/doc/cargo/LICENSE-MIT
+License File: share/doc/cargo/LICENSE-THIRD-PARTY
+License File: share/doc/clippy/LICENSE-APACHE
+License File: share/doc/clippy/LICENSE-MIT
+License File: share/doc/miri/LICENSE-APACHE
+License File: share/doc/miri/LICENSE-MIT
+License File: share/doc/rustfmt/LICENSE-APACHE
+License File: share/doc/rustfmt/LICENSE-MIT
+Generated Notice File: NOTICE.fuchsia

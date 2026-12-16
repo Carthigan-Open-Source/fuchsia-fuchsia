@@ -1,0 +1,7 @@
+Name: quickjs
+URL: https://fuchsia.googlesource.com/third_party/quickjs
+Revision: a689bff4d5993bfb9f37aa8c43eb7368134d7c7b
+Security Critical: yes
+
+License: MIT
+License File: LICENSE

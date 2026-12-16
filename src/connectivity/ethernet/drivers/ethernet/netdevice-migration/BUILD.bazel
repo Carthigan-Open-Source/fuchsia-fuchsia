@@ -1,0 +1,180 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "netdevice-migration-dml",
+    dml = "meta/netdevice-migration.dml",
+    driver_name = "netdevice-migration",
+)
+
+driver_bind_bytecode(
+    name = "netdevice-migration-bind",
+    bind_output = "netdevice-migration.bindbc",
+    dml = ":netdevice-migration-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "src",
+    srcs = ["netdevice_migration.cc"],
+    hdrs = ["netdevice_migration.h"],
+    copts = [
+        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+        "-Wno-vla-cxx-extension",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/fit",
+        "//src/connectivity/network/drivers/network-device/device:shared_lock",
+        "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+        "//src/lib/ddktl",
+        "//src/lib/vmo_store",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "netdevice-migration-driver",
+    output_name = "netdevice-migration",
+    deps = [
+        ":src",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "netdevice-migration",
+    dml = ":netdevice-migration-dml",
+    visibility = [
+        "//src/connectivity/ethernet:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__",
+    ],
+    deps = [
+        ":netdevice-migration-bind",
+        ":netdevice-migration-driver",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "netdevice-migration",
+    components = [":netdevice-migration"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "fixture",
+    testonly = True,
+    srcs = ["fixture.cc"],
+    hdrs = ["fixture.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.net:fuchsia.net_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl",
+        "//src/lib/testing/predicates",
+    ],
+    deps = [
+        ":src",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "unit-tests",
+    srcs = ["unit-tests.cc"],
+    copts = [
+        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+        "-Wno-vla-cxx-extension",
+    ],
+    gn_output_name = "netdevice-migration-unit-tests",
+    tags = ["manual"],
+    deps = [
+        ":fixture",
+        ":src",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit",
+        "//src/devices/testing/fake-bti",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "netdevice-migration-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":unit-tests"],
+)
+
+fx_cc_test_binary(
+    name = "unplug-log-unit-tests",
+    srcs = ["unplug-log-unit-tests.cc"],
+    gn_output_name = "netdevice-migration-unplug-log-unit-tests",
+    tags = ["manual"],
+    deps = [
+        ":fixture",
+        ":src",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/public",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "netdevice-migration-unplug-log-tests",
+    # Enforce that SetMacParam() emits neither WARN nor ERROR logs on ZX_OK,
+    # ZX_ERR_IO_NOT_PRESENT (unplug), or ZX_ERR_NOT_SUPPORTED.
+    max_log_severity = "INFO",
+    unit_tests = [":unplug-log-unit-tests"],
+)

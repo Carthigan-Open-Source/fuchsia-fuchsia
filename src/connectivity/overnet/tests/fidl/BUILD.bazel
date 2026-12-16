@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "fidl_on_overnet_tests",
+    srcs = [
+        "src/channel.rs",
+        "src/lib.rs",
+        "src/socket.rs",
+    ],
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/connectivity/overnet/lib/circuit",
+        "//src/connectivity/overnet/lib/core",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust/handle_tests:fidl_handle_tests",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_unittest_package(
+    name = "overnet-fidl-tests",
+    unit_tests = [":fidl_on_overnet_tests"],
+)

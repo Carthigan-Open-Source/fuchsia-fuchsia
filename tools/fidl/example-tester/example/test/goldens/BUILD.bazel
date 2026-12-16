@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+resource(
+    name = "test_one_component_client",
+    src = "test_one_component_client.log.golden",
+    dest = "data/goldens/test_one_component_client.log.golden",
+    visibility = ["//tools/fidl/example-tester/example:__subpackages__"],
+)
+
+resource(
+    name = "test_two_component_client",
+    src = "test_two_component_client.log.golden",
+    dest = "data/goldens/test_two_component_client.log.golden",
+    visibility = ["//tools/fidl/example-tester/example:__subpackages__"],
+)
+
+resource(
+    name = "test_two_component_server",
+    src = "test_two_component_server.log.golden",
+    dest = "data/goldens/test_two_component_server.log.golden",
+    visibility = ["//tools/fidl/example-tester/example:__subpackages__"],
+)
+
+resource(
+    name = "test_three_component_client",
+    src = "test_three_component_client.log.golden",
+    dest = "data/goldens/test_three_component_client.log.golden",
+    visibility = ["//tools/fidl/example-tester/example:__subpackages__"],
+)
+
+resource(
+    name = "test_three_component_proxy",
+    src = "test_three_component_proxy.log.golden",
+    dest = "data/goldens/test_three_component_proxy.log.golden",
+    visibility = ["//tools/fidl/example-tester/example:__subpackages__"],
+)
+
+resource(
+    name = "test_three_component_server",
+    src = "test_three_component_server.log.golden",
+    dest = "data/goldens/test_three_component_server.log.golden",
+    visibility = ["//tools/fidl/example-tester/example:__subpackages__"],
+)

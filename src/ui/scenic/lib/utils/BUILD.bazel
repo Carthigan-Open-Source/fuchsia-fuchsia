@@ -1,0 +1,140 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_debug")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(pmr_stack_arena_config)
+# build_flags() definitions are hand-ported rather than synced by bazel2gn.
+# @bazel2gn:skip
+build_flags(
+    name = "pmr_stack_arena_config",
+    cflags_cc = ["-fdeclspec"],
+    visibility = [
+        "//src/ui/scenic:__subpackages__",
+        "//src/virtualization/bin/vmm/device/tests:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:pmr_stack_arena_config)
+
+fx_cc_library(
+    name = "utils",
+    srcs = [
+        "check_is_on_thread.cc",
+        "dispatcher_holder.cc",
+        "escher_provider.cc",
+        "math.cc",
+        "metrics_impl.cc",
+        "object_linker.cc",
+        "shader_warmup.cc",
+        "validate_eventpair.cc",
+    ],
+    hdrs = [
+        "check_is_on_thread.h",
+        "dispatcher_holder.h",
+        "escher_provider.h",
+        "fidl_array_cast.h",
+        "logging.h",
+        "math.h",
+        "metrics.h",
+        "metrics_impl.h",
+        "object_linker.h",
+        "pmr_stack_arena.h",
+        "pmr_stats_resource.h",
+        "range_inclusive.h",
+        "shader_warmup.h",
+        "task_utils.h",
+        "time.h",
+        "validate_eventpair.h",
+    ],
+    build_flags = [":pmr_stack_arena_config"],
+    defines = ["SCENIC_ENABLE_VULKAN_VALIDATION"] if is_debug else [],
+    implementation_deps = [
+        "//sdk/lib/async-default",
+        "//sdk/lib/fdio",
+        "//src/lib/fsl",
+        "//src/ui/scenic/lib/flatland:image_formats",
+    ],
+    # For bazel2gn conversion only; Bazel consumers of pmr_stack_arena.h must
+    # also add "//src/ui/scenic/lib/utils:pmr_stack_arena_config" to build_flags.
+    public_configs = [":pmr_stack_arena_config"],
+    # Unguarded Zircon/FIDL headers and Fuchsia-only deps (:helpers, :pixel,
+    # //src/ui/lib/escher, //sdk/lib/fdio).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic:__subpackages__",
+        "//src/virtualization/bin/vmm/device/tests:__pkg__",
+    ],
+    deps = [
+        ":helpers",
+        ":pixel",
+        "//:glm",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fidl/contrib/connection:service_hub_connector",
+        "//src/lib/fxl",
+        "//src/ui/lib/escher",
+        "//src/ui/scenic/lib/scenic/util",
+        "//src/ui/scenic/lib/scheduling:frame_metrics_registry_cc",
+        "//zircon/system/public",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "pixel",
+    srcs = ["pixel.cc"],
+    hdrs = ["pixel.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "helpers",
+    srcs = ["helpers.cc"],
+    hdrs = ["helpers.h"],
+    implementation_deps = [
+        "//:glm",
+        "//sdk/lib/fdio",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/sysmem-version",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

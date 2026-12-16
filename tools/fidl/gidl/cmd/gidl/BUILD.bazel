@@ -1,0 +1,43 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
+
+package(default_applicable_licenses = ["//:license"])
+
+go_binary_host_tool(
+    name = "gidl",
+    srcs = ["main.go"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
+        "//sdk/lib/fidl/cpp/tests/conformance:__pkg__",
+        "//sdk/lib/fidl/cpp/wire/tests/conformance:__pkg__",
+        "//src/developer/fuchsia-controller:__pkg__",
+        "//src/lib/dynfidl/rust:__pkg__",
+        "//src/lib/fidl/rust:__pkg__",
+        "//src/lib/fidl/rust_next/conformance:__pkg__",
+        "//src/lib/fidl_codec/rust:__pkg__",
+        "//src/tests/benchmarks/fidl:__subpackages__",
+        "//tools/fidl/gidl:__subpackages__",
+        "//tools/fidl/measure-tape/rust-tests:__pkg__",
+    ],
+    deps = [
+        "//tools/fidl/gidl/backend/cpp",
+        "//tools/fidl/gidl/backend/cpp_wire",
+        "//tools/fidl/gidl/backend/driver_cpp",
+        "//tools/fidl/gidl/backend/driver_cpp_wire",
+        "//tools/fidl/gidl/backend/dynfidl",
+        "//tools/fidl/gidl/backend/fuzzer_corpus",
+        "//tools/fidl/gidl/backend/hlcpp",
+        "//tools/fidl/gidl/backend/python",
+        "//tools/fidl/gidl/backend/reference",
+        "//tools/fidl/gidl/backend/rust",
+        "//tools/fidl/gidl/backend/rust_codec",
+        "//tools/fidl/gidl/backend/rust_next",
+        "//tools/fidl/gidl/lib/cli",
+        "//tools/fidl/gidl/lib/ir",
+    ],
+)

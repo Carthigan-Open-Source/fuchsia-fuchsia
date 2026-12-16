@@ -1,0 +1,11 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//src/developer/ffx/build/ffx_tool.gni")
+
+assert(is_host, "bazel_ffx_tool() can only be called in a host toolchain.")
+
+bazel_ffx_tool("ffx_guest_tool") {
+  output_name = "ffx-guest"
+}

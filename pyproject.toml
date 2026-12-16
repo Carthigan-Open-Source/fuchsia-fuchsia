@@ -1,0 +1,139 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+[tool.black]
+# Following the Google Python style guide, we set the maximum line length
+# to 80 characters. See: https://google.github.io/styleguide/pyguide.html#32-line-length
+line-length = 80
+target-version = ['py311']
+include = '\.pyi?$'
+exclude = '''
+# Start regex with a forward slash so that black will only ignore these files
+# if they're in the root of the repo.
+^/(
+  (
+      \.jiri_root
+    | out
+    | third_party
+    | prebuilt
+    | __pycache__
+  )
+)
+'''
+
+
+[tool.isort]
+profile = "black"
+line_length = 80
+default_section="FIRSTPARTY"
+skip_glob = ["**/.venvs/*", "**/third_party/*", "**/*.pyz", "out/*"]
+
+
+# Ruff is used for linting by the `ruff_lint` shac check
+# (//scripts/shac/python.star). Formatting is still done by black, configured
+# above.
+[tool.ruff]
+line-length = 80
+# LINT.IfChange(ruff_target_version)
+target-version = "py314"
+# LINT.ThenChange(//build/config/python_interpreter.gni:python_version)
+# A leading "./" anchors a pattern to this directory; bare names match a
+# directory of that name anywhere in the tree.
+extend-exclude = ["./out", "./prebuilt", "third_party", "*_pb2.py", "*_pb2.pyi"]
+
+[tool.ruff.lint]
+# The rule groups Google recommends for Ruff in Python projects that follow
+# the Google Python Style Guide:
+#   F:   Pyflakes: likely bugs (undefined names, unused imports and
+#        variables, broken format strings)
+#   B:   flake8-bugbear: bug-prone patterns (mutable default arguments,
+#        loop variables captured in closures, `raise` without `from`)
+#   E/W: pycodestyle errors and warnings (imports at the top, `== None`,
+#        bare `except:`, invalid escape sequences)
+#   PLE: Pylint errors: code that fails at run time
+#   UP:  pyupgrade: modern syntax for the target Python version
+# They're listed explicitly, so changes to Ruff's built-in default rules
+# don't affect Fuchsia.
+select = ["F", "B", "E", "W", "PLE", "UP"]
+ignore = [
+    # Line length is left to the formatter for now.
+    "E501",
+    # Tab indentation conflicts with formatters (see
+    # https://docs.astral.sh/ruff/formatter/#conflicting-lint-rules); the
+    # formatter indents with spaces anyway.
+    "W191",
+]
+
+[tool.ruff.lint.pydocstyle]
+# Used by docstring (D) rules, if they are enabled later.
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+# Workflow scripts use top-level await and globals injected by the runner:
+#   F704: yield-outside-function (also covers top-level `await`)
+#   F821: undefined-name
+# (Ruff only accepts rule names instead of codes in preview mode.)
+"**/.agents/workflows/**/*.py" = ["F704", "F821"]
+
+
+[tool.mypy]
+strict = true
+pretty = true
+
+# Mypy 2.4+ enables the Rust-based native parser (which requires the
+# `ast_serialize` native extension) by default. Use the stdlib `ast` parser
+# instead so `ast_serialize` does not need to be vendored.
+native_parser = false
+
+# We need to ignore missing imports since some of our source code dependencies
+# reside in the 'third_party' directory, which may not always be in python path.
+ignore_missing_imports = true
+
+# TODO(b/324270220): Temporarily disable this flag to ease the transition to
+# type checking. Re enable this flag for stricter checking in the future.
+warn_return_any = false
+
+# TODO(b/331504010): Address subclass Type Errors in Tests
+# To handle `error: Class cannot subclass "FuchsiaBaseTest" (has type "Any")  [misc]`
+# More info @ https://github.com/python/mypy/issues/9318
+disallow_subclassing_any = false
+
+# Allow decorators, calls without type annotations since some of our packages
+# don't have type annotations.
+allow_untyped_decorators = true
+allow_untyped_calls = true
+
+# 'yaml' module imports aren't working with the global
+# 'ignore_missing_imports' flag. Overriding using overridesr entry.
+[[tool.mypy.overrides]]
+module = "yaml"
+ignore_missing_imports = true
+
+
+# Pyrefly is being rolled out to replace mypy; see https://fxbug.dev/575968075.
+[tool.pyrefly]
+# Hermeticity: don't query a host Python interpreter; type check against the
+# vendored Python (//prebuilt/third_party/python3) on Linux.
+skip-interpreter-query = true
+# LINT.IfChange(pyrefly_python_version)
+python-version = "3.14"
+# LINT.ThenChange(//build/config/python_interpreter.gni:python_version)
+python-platform = "linux"
+
+# Do not treat mypy-specific `# type: ignore[<code>]` tags as blanket ignores.
+type-ignore-unknown-tag-behavior = "no-effect"
+
+[tool.pyrefly.errors]
+implicit-any = "error"
+unused-ignore = "error"
+unused-type-ignore = "error"
+redundant-cast = "error"
+incompatible-comparison = "error"
+no-any-return = "error"
+implicit-import = "error"
+unreachable = "error"
+invalid-cast = "error"
+missing-attribute-patch-target = "error"
+division-by-zero = "error"
+unreachable-match-case = "error"

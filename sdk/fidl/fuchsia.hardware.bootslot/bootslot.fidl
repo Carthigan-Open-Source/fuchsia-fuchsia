@@ -1,0 +1,99 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/// Hardware boot-slot selection for storage devices with dedicated boot logical units or
+/// partitions.
+///
+/// Examples of hardware backends include:
+/// * UFS: `bBootEnable` and `bBootLunEn` (JEDEC JESD220F Section 13.1, Table 14.4, and
+///   Table 14.28).
+/// * eMMC: `EXT_CSD[179]` `PARTITION_CONFIG` `BOOT_PARTITION_ENABLE` (JEDEC JESD84-B51).
+@available(added=HEAD)
+library fuchsia.hardware.bootslot;
+
+using zx;
+
+/// Hardware boot slot selected by the SoC BootROM.
+///
+/// This identifies the early-bootloader firmware bank on storage hardware, such as UFS Boot LU A /
+/// B or eMMC Boot Partition 1 / 2. It is distinct from OS-level A/B/R `RECOVERY` selection
+/// performed by the bootloader.
+///
+/// This enum intentionally omits a "none" or "disabled" sentinel. Absence of a selected boot slot
+/// is represented by omitting `active_slot` in [`Device.GetActiveSlot`], while
+/// [`Device.SetActiveSlot`] requires a concrete slot.
+type Slot = flexible enum : uint8 {
+    A = 1;
+    B = 2;
+};
+
+/// Controls the active hardware boot slot on storage controllers with dedicated boot logical units
+/// or partitions, such as UFS or eMMC.
+///
+/// Storage controller drivers publish [`Service`] only when hardware boot-slot selection is
+/// supported and enabled on the device (for example, UFS `bBootEnable == 0x01`). This protocol is
+/// also `@discoverable` so platform components such as `fshost` may re-expose a single mediated
+/// instance as a standalone protocol.
+///
+/// This protocol has no method to disable boot-slot selection. [`GetActiveSlot`] returns a table
+/// so `active_slot` can be absent when no dedicated A/B slot is selected and future response
+/// fields can be added. [`SetActiveSlot`] takes a required `slot` in a struct to select a
+/// dedicated A/B hardware boot slot. It overwrites any disabled or reserved hardware value when a
+/// matching enabled boot unit exists. Concurrent [`SetActiveSlot`] calls across clients are
+/// last-writer-wins.
+@discoverable
+open protocol Device {
+    /// Returns the currently selected hardware boot slot, if any.
+    ///
+    /// `active_slot` can be absent if no dedicated slot was previously selected.
+    ///
+    /// * error `ZX_ERR_UNAVAILABLE` if the controller is temporarily suspended; clients may retry
+    ///   once resumed.
+    /// * error `ZX_ERR_BAD_STATE` if the controller is shutting down or stopping.
+    /// * error `ZX_ERR_IO` if reading the boot-slot configuration from the device fails, such as a
+    ///   non-zero UFS Query Response or bus I/O error.
+    /// * error `ZX_ERR_TIMED_OUT` if the device or controller does not complete the query before
+    ///   the driver's command timeout.
+    ///
+    /// Other `zx.Status` errors may be returned on backend or transport failure.
+    flexible GetActiveSlot() -> (table {
+        /// Currently enabled dedicated hardware boot slot.
+        ///
+        /// Absent if no dedicated A/B hardware boot slot is selected, for example:
+        /// * UFS: `bBootLunEn` is disabled (`0x00`) or holds a reserved value.
+        /// * eMMC: `BOOT_PARTITION_ENABLE` is disabled or set to User Area.
+        1: active_slot Slot;
+    }) error zx.Status;
+
+    /// Sets the active hardware boot slot for subsequent boots.
+    ///
+    /// Returning `OK` means the device accepted the write to its persistent hardware boot-slot
+    /// configuration (such as UFS Boot LUN enable or eMMC `EXT_CSD`), or the configuration already
+    /// matched `slot`. If the device currently holds a disabled or reserved boot-slot value, this
+    /// method overwrites it when an enabled boot unit matches `slot`.
+    ///
+    /// * error `ZX_ERR_INVALID_ARGS` if `slot` is unknown.
+    /// * error `ZX_ERR_NOT_FOUND` if no enabled boot unit on the device matches `slot`, such as no
+    ///   UFS logical unit with `bLUEnable == 0x01` and matching `bBootLunID`.
+    /// * error `ZX_ERR_UNAVAILABLE` if the controller is temporarily suspended; clients may retry
+    ///   once resumed.
+    /// * error `ZX_ERR_BAD_STATE` if the controller is shutting down or stopping.
+    /// * error `ZX_ERR_IO` if updating the boot-slot configuration on the device fails, such as a
+    ///   non-zero UFS Query Response or bus I/O error.
+    /// * error `ZX_ERR_TIMED_OUT` if the device or controller does not complete the update before
+    ///   the driver's command timeout.
+    ///
+    /// Other `zx.Status` errors may be returned on backend or transport failure.
+    flexible SetActiveSlot(struct {
+        /// Dedicated hardware boot slot to select for subsequent boots.
+        slot Slot;
+    }) -> () error zx.Status;
+};
+
+/// Service published by storage controller drivers when hardware boot-slot selection is supported
+/// and enabled on the device.
+service Service {
+    /// Hardware boot-slot selection protocol for the storage controller.
+    device client_end:Device;
+};

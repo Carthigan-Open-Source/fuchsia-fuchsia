@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(headers)
+# `zx_library("devicetree")` defines `group("headers")` in Zircon toolchains,
+# while `BUILD.gn` keeps a manual `library_headers("headers")` guarded by
+# `if (zircon_toolchain == false)` above the sentinel because `bazel2gn` cannot
+# emit that toolchain guard. GN callers (`//zircon/system/ulib/uart` and
+# `//zircon/kernel/phys/linuxboot-runtime`) are still unmigrated phys/kernel
+# GN targets, so visibility remains default-private until they migrate to Bazel.
+# TODO(https://fxbug.dev/456186319): Remove `@bazel2gn:skip` once Zircon
+# toolchains and `zircon_toolchain` conditionals are supported in Bazel.
+# @bazel2gn:skip
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = [
+        "include/lib/devicetree/devicetree.h",
+        "include/lib/devicetree/internal/devicetree.h",
+        "include/lib/devicetree/internal/matcher.h",
+        "include/lib/devicetree/matcher.h",
+    ],
+    deps = ["//zircon/system/ulib/fbl"],
+)
+# LINT.ThenChange(BUILD.gn:headers)
+
+# `zx_library("devicetree")` in GN also links `//zircon/system/ulib/fbl` in `deps`
+# for Zircon toolchains; Bazel gets `fbl` via `deps` (GN `public_deps`), and
+# Bazel forbids listing the same label in both `deps` and `implementation_deps`.
+# TODO(https://fxbug.dev/456186319): Kernel builds are not yet supported in Bazel.
+# TODO(https://fxbug.dev/376105715): Promote devicetree to "partner" or remove internal SDK usage.
+# @bazel2gn:raw_attribute:deps += [ "//zircon/system/ulib/fbl" ]
+# @bazel2gn:raw_attribute:if (is_kernel) { public_deps += [ "//zircon/kernel/lib/ktl", "//zircon/kernel/lib/libc:headers" ] }
+# @bazel2gn:raw_attribute:sdk_publishable = "internal"
+fx_cc_static_library_zx(
+    name = "devicetree",
+    srcs = [
+        "alias-matcher.cc",
+        "devicetree.cc",
+        "devicetree-node-path.cc",
+    ],
+    hdrs = [
+        "include/lib/devicetree/devicetree.h",
+        "include/lib/devicetree/internal/devicetree.h",
+        "include/lib/devicetree/internal/matcher.h",
+        "include/lib/devicetree/matcher.h",
+    ],
+    implementation_deps = ["//zircon/system/ulib/zircon-internal:headers"],
+    # `zx_library()` in GN always adds `"include"` to `include_dirs`, and its
+    # `zircon_toolchain != false` branch rejects `includes` as unused.
+    # TODO(https://fxbug.dev/456186319): Remove once `zx_library.gni` handles
+    # `includes` in `zircon_toolchain != false`.
+    # @bazel2gn:skip
+    includes = ["include"],
+    visibility = ["//:__subpackages__"],
+    deps = ["//zircon/system/ulib/fbl:headers"],
+)

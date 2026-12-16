@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.storage.mapping",
+    srcs = [
+        "mapping.fidl",
+    ],
+    visibility = [
+        "//src/recovery/system/android:__pkg__",
+        "//src/starnix/modules/erofs:__pkg__",
+        "//src/storage:__subpackages__",
+        "//src/sys/pkg/bin/pkg-cache:__pkg__",
+        "//src/sys/pkg/lib/isolated-swd:__pkg__",
+        "//src/sys/pkg/testing/blobfs-ramdisk:__pkg__",
+        "//src/sys/pkg/tests/pkg-cache:__pkg__",
+        "//src/sys/pkg/tests/pkg-cache-as-base-resolver/using-realm-builder:__pkg__",
+        "//src/sys/pkg/tests/pkg-resolver:__pkg__",
+    ],
+    deps = [
+        "//zircon/vdso/zx",
+    ],
+)

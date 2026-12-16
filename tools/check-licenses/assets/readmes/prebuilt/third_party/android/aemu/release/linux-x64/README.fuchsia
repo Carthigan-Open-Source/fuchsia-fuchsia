@@ -1,0 +1,10 @@
+Name: AEMU
+URL: https://android.googlesource.com/platform/external/qemu
+Revision: 12929531
+Security Critical: no
+
+License: APSL-2.0, Apache-2.0, Apache-2.0-with-LLVM-Exception, Artistic-1.0-Perl, BSD-2-Clause, BSD-2-Clause-NetBSD, BSD-3-Clause, BSD-4-Clause-UC, CC-BY-4.0, GPL-2.0-with-autoconf-exception, GPL-3.0-with-autoconf-exception, HPND, IJG, ISC, LGPL-2.1, LGPL-3.0, Libpng, MIT, MIT-Khronos-old, OpenSSL, curl, libselinux-1.0
+License File: LICENSE
+License File: NOTICE.txt
+Non-License File: NOTICE.csv
+Non-License File: netsim-ui/js/license-info.js

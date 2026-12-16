@@ -1,0 +1,9 @@
+Name: Cobalt: Telemetry with built-in privacy
+URL: https://fuchsia.googlesource.com/cobalt
+Version: git
+Revision: 9564db1fa64f22024dc485d5ef8c71f0dacb14ed
+Security Critical: yes
+
+License: Apache-2.0, BSD-3-Clause
+License File: LICENSE
+License File: src/public/lib/statusor/LICENSE

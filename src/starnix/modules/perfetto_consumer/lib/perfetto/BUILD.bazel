@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//tools/protobuf:rust_proto_library.bzl", "rust_proto_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "perfetto",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/modules/perfetto_consumer:__pkg__"],
+    deps = [
+        ":perfetto_protos",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:prost",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rust_proto_library(
+    name = "perfetto_protos",
+    srcs = [
+        "//third_party/perfetto:src/protos/perfetto/ipc/consumer_port.proto",
+        "//third_party/perfetto:src/protos/perfetto/ipc/producer_port.proto",
+        "//third_party/perfetto:src/protos/perfetto/ipc/wire_protocol.proto",
+    ],
+    include_dirs = ["//third_party/perfetto/src"],
+    packages = ["perfetto.protos"],
+    proto_deps = ["//third_party/perfetto:ipc_proto_deps"],
+    visibility = [
+        "//src/starnix/modules/perfetto_consumer:__pkg__",
+        "//src/starnix/modules/perfetto_consumer/lib/perfetto/trace_decoder:__pkg__",
+    ],
+)
+
+# FrameTimelineEvent was moved from perfetto_trace.proto into
+# frameworks_native_trace_packet.proto as an out-of-tree extension.
+# Since Rust prost does not support proto2 extensions
+# natively, it treats them as unknown fields and discards them on serialization.
+# We resolve proto extensions at build time to merge the extension back into the
+# main TracePacket statically to allow Starnix to rewrite frame timelines
+# without losing the events. If the type is already present, then the proto
+# definition is unchanged.
+# TODO(https://fxbug.dev/533158938): Investigate other ways to handle extension fields in Rust.
+# @bazel2gn:raw_attribute:script = "merge_extension.py"
+# @bazel2gn:raw_attribute:args = [ "--input-proto", rebase_path("//third_party/perfetto/src/protos/perfetto/trace/perfetto_trace.proto", root_build_dir), "--input-extensions", rebase_path("//third_party/perfetto/src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto", root_build_dir), "--output-proto", rebase_path(outputs[0], root_build_dir), "--merge-field-id", "76", "--merge-message-type", "FrameTimelineEvent", "--merge-field-name", "frame_timeline_event" ]
+genrule(
+    name = "merge_perfetto_trace_extensions",
+    srcs = [
+        "//third_party/perfetto:src/protos/perfetto/trace/perfetto_trace.proto",
+        "//third_party/perfetto:src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto",
+    ],
+    outs = [
+        "perfetto_trace_modified.proto",  # @bazel2gn:path_overwrite:$target_gen_dir/perfetto_trace_modified.proto
+    ],
+    # Bazel runs the script with the hermetic prebuilt Python; GN uses
+    # `script` and `args` (set via raw_attribute above) instead of `cmd`.
+    # @bazel2gn:skip
+    cmd = "$(execpath @prebuilt_python//:python3) $(execpath :merge_extension.py) --input-proto $(execpath //third_party/perfetto:src/protos/perfetto/trace/perfetto_trace.proto) --input-extensions $(execpath //third_party/perfetto:src/protos/third_party/android/frameworks/native/tracing/frameworks_native_trace_packet.proto) --output-proto $@ --merge-field-id 76 --merge-message-type FrameTimelineEvent --merge-field-name frame_timeline_event",
+    tools = [
+        ":merge_extension.py",
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+
+# @bazel2gn:raw_attribute:deps = [ ":merge_perfetto_trace_extensions" ]
+rust_proto_library(
+    name = "perfetto_trace_protos",
+    srcs = [
+        ":perfetto_trace_modified.proto",  # @bazel2gn:path_overwrite:$target_gen_dir/perfetto_trace_modified.proto
+    ],
+    packages = ["perfetto.protos"],
+    visibility = [
+        "//src/starnix/modules/perfetto_consumer:__pkg__",
+        "//src/starnix/modules/perfetto_consumer/lib/perfetto/trace_decoder:__pkg__",
+    ],
+)
+
+# @bazel2gn:skip
+host_py_test(
+    name = "merge_extension_test",
+    srcs = [
+        "merge_extension.py",
+        "merge_extension_test.py",
+    ],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

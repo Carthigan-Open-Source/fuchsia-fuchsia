@@ -1,0 +1,141 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Structured Rust AST `async_client` (`AsyncProxy`) codegen facet."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/vx:lean_binary.bzl", "lean_binary")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "AsyncClient.lean",
+        "AsyncClientTest.lean",
+        "BUILD.bazel",
+        "Plan.lean",
+    ],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+_SHARED_RUST_DEPS = [
+    "//sdk/vx/tcb/fidl:schema",
+    "//tools/fidl/fidlgen_curry/codegen/rust:ast",
+    "//tools/fidl/fidlgen_curry/codegen/rust:builders",
+    "//tools/fidl/fidlgen_curry/codegen/rust:ir_analysis",
+    "//tools/fidl/fidlgen_curry/codegen/rust:names",
+    "//tools/fidl/fidlgen_curry/codegen/rust:sdk_paths",
+]
+
+lean_library(
+    name = "plan",
+    src = "Plan.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_library(
+    name = "async_client",
+    src = "AsyncClient.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = _SHARED_RUST_DEPS + [
+        ":plan",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)
+
+lean_binary(
+    name = "async_client_test_bin",
+    testonly = True,
+    src = "AsyncClientTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = _SHARED_RUST_DEPS + [
+        ":async_client",
+        ":plan",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/rust:imports",
+        "//tools/fidl/fidlgen_curry/codegen/rust:print",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+host_test(
+    name = "async_client_test",
+    size = "small",
+    binary = ":async_client_test_bin",
+    data = [
+        "//examples/components/routing/fidl:echo",
+        "//sdk/fidl/fuchsia.io",
+        "//sdk/fidl/fuchsia.unknown",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "$(rootpath //examples/components/routing/fidl:echo)",
+        "$(rootpath //sdk/fidl/fuchsia.io)",
+        "$(rootpath //sdk/fidl/fuchsia.unknown)",
+    ],
+)
+
+genrule(
+    name = "async_client_host_compile_test_src",
+    testonly = True,
+    srcs = [
+        "//examples/components/routing/fidl:echo",
+        "//sdk/fidl/fuchsia.io",
+        "//sdk/fidl/fuchsia.unknown",
+    ],
+    outs = ["async_client_host_compile_test.rs"],
+    cmd = " ".join([
+        "$(execpath :async_client_test_bin)",
+        "--render-host-test-with-unk",
+        "$(execpath //examples/components/routing/fidl:echo)",
+        "$(execpath //sdk/fidl/fuchsia.io)",
+        "$(execpath //sdk/fidl/fuchsia.unknown)",
+        "$@.tmp",
+        "&& { printf '#![deny(warnings)]\\n'; cat $@.tmp; } > $@",
+        "&& rm -f $@.tmp",
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":async_client_test_bin"],
+)
+
+rustc_test(
+    name = "async_client_host_compile_test_bin",
+    srcs = [":async_client_host_compile_test_src"],
+    crate_root = ":async_client_host_compile_test_src",
+    edition = "2024",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/vx/vx_fidl",
+        "//sdk/vx/vx_fidl:vx_fidl_async_client",
+        "//sdk/vx/vx_fidl:vx_fidl_codec",
+        "//sdk/vx/vx_fidl_wire",
+        "//sdk/vx/vx_types",
+        "//sdk/vx/vx_zx",
+    ],
+)
+
+host_test(
+    name = "async_client_host_compile_test",
+    binary = ":async_client_host_compile_test_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

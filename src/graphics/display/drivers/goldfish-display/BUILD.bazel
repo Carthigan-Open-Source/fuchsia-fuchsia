@@ -1,0 +1,118 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "goldfish-display-dml",
+    dml = "meta/goldfish-display.dml",
+    driver_name = "goldfish-display",
+)
+
+driver_bind_bytecode(
+    name = "goldfish-display-bind",
+    bind_output = "goldfish-display.bindbc",
+    dml = ":goldfish-display-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "goldfish-display-driver",
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    output_name = "goldfish-display",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/graphics/display/lib/driver-framework-migration-utils/logging:logging-dfv2",
+    ],
+)
+
+driver_component(
+    name = "goldfish-display",
+    dml = ":goldfish-display-dml",
+    visibility = ["//src/graphics/display:__pkg__"],
+    deps = [
+        ":goldfish-display-bind",
+        ":goldfish-display-driver",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "display-driver.cc",
+        "display-engine.cc",
+        "render_control.cc",
+    ],
+    hdrs = [
+        "display-driver.h",
+        "display-engine.h",
+        "render_control.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.display.engine:fuchsia.hardware.display.engine_cpp",
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
+        "//sdk/fidl/fuchsia.hardware.goldfish.pipe:fuchsia.hardware.goldfish.pipe_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/lib/goldfish/pipe_headers",
+        "//src/devices/lib/goldfish/pipe_io",
+        "//src/graphics/display/lib/api-protocols/cpp",
+        "//src/graphics/display/lib/api-types/cpp",
+        "//src/sysmem/bind/fuchsia.goldfish.platform.sysmem.heap:fuchsia.goldfish.platform.sysmem.heap_cpp",
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "goldfish-unittests",
+    srcs = ["display-engine-test.cc"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp_testing",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fdio",
+        "//src/graphics/display/lib/driver-framework-migration-utils/logging:logging-dfv2",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "goldfish-unittests-package",
+    package_name = "goldfish-unittests",
+    max_log_severity = "ERROR",
+    unit_tests = [":goldfish-unittests"],
+)

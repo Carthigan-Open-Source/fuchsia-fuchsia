@@ -1,0 +1,248 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "compilation_mode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# LTO OOMs out on RBE default workers, so use bigger workers.
+# Preserve GN's conditional concurrent_jobs.link_highmem because bazel2gn
+# rejects select() on exec_properties; rustc_library does not link, linux_x64
+# runs rustc on large workers, and the decomposed rustc_test uses large workers for LTO.
+# @bazel2gn:raw_attribute:if (is_lto_variant || optimize == "size_lto" || optimize == "size_thinlto") { _concurrent_jobs = concurrent_jobs.link_highmem configs += _concurrent_jobs.configs forward_variables_from(_concurrent_jobs.vars, "*") }
+rustc_library(
+    name = "starnix_kernel_runner",
+    srcs = [
+        "src/component_runner.rs",
+        "src/container.rs",
+        "src/features.rs",
+        "src/lib.rs",
+        "src/memory_attribution.rs",
+        "src/mounts.rs",
+        "src/serve_protocols.rs",
+    ],
+    # Enable moderate level of optimization for better performance. In GN, this
+    # came with //src/starnix/build:kernel_library_config.
+    build_flags = ["//build/config:optimize_moderate"] if compilation_mode == "release" else [],
+    edition = "2024",
+    lint_config = "//src/starnix/config:starnix_clippy_lints",
+    visibility = ["//src/starnix/kernel:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
+        "//sdk/fidl/fuchsia.element:fuchsia.element_rust",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/fidl/fuchsia.input.injection:fuchsia.input.injection_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
+        "//sdk/fidl/fuchsia.posix:fuchsia.posix_rust",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
+        "//sdk/fidl/fuchsia.starnix.binder:fuchsia.starnix.binder_rust",
+        "//sdk/fidl/fuchsia.starnix.container:fuchsia.starnix.container_rust",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_rust",
+        "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
+        "//sdk/rust/zbi",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-rcu",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/trace/rust:trace",
+        "//src/memory/attribution/server",
+        "//src/starnix/kernel:starnix_container_structured_config",
+        "//src/starnix/kernel/core",
+        "//src/starnix/kernel/syscall_loop:starnix_syscall_loop",
+        "//src/starnix/lib/bootreason",
+        "//src/starnix/lib/devicetree",
+        "//src/starnix/lib/features:starnix_features",
+        "//src/starnix/lib/fs_args",
+        "//src/starnix/lib/role_overrides",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_task_command",
+        "//src/starnix/lib/starnix_types",
+        "//src/starnix/lib/starnix_uapi",
+        "//src/starnix/modules",
+        "//src/sys/lib/runner",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:serde",
+    ],
+)
+
+# LTO OOMs out on RBE default workers, so use bigger workers.
+# Preserve GN's conditional concurrent_jobs.link_highmem because bazel2gn
+# rejects select() on exec_properties and Bazel rustc_test applies
+# RBE_USE_LARGE_WORKER for LTO links automatically.
+# @bazel2gn:raw_attribute:if (is_lto_variant || optimize == "size_lto" || optimize == "size_thinlto") { _concurrent_jobs = concurrent_jobs.link_highmem configs += _concurrent_jobs.configs forward_variables_from(_concurrent_jobs.vars, "*") }
+rustc_test(
+    name = "starnix_kernel_runner_test",
+    # Not inherited from `crate`.
+    build_flags = ["//build/config:optimize_moderate"] if compilation_mode == "release" else [],
+    crate = ":starnix_kernel_runner",
+    # Matches program.binary in meta/starnix_kernel_runner_tests.cml for the GN copy.
+    crate_name = "starnix_kernel_runner_lib_test",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.data:fuchsia.data_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//src/lib/fuchsia",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+fx_packaged_binary(
+    name = "starnix_kernel_runner_test_packaged_bin",
+    testonly = True,
+    binary = ":starnix_kernel_runner_test",
+    binary_name = "starnix_kernel_runner_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix_kernel_runner-tests-manifest",
+    testonly = True,
+    component_name = "starnix_kernel_runner-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_kernel_runner_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix_kernel_runner-tests-component",
+    compiled_manifest = ":starnix_kernel_runner-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":starnix_kernel_runner_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+    ],
+)
+
+fx_package(
+    name = "starnix_kernel_runner-tests-package",
+    package_name = "starnix_kernel_runner-tests",
+    test_components = [":starnix_kernel_runner-tests-component"],
+)
+
+fx_test(
+    name = "starnix_kernel_runner-tests",
+    # Tests exercise failure cases, so ERROR logs are expected.
+    max_log_severity = "ERROR",
+    package = ":starnix_kernel_runner-tests-package",
+)
+
+# LTO OOMs out on RBE default workers, so use bigger workers.
+# Preserve GN's conditional concurrent_jobs.link_highmem because bazel2gn
+# rejects select() on exec_properties; rustc_library does not link, linux_x64
+# runs rustc on large workers, and the decomposed rustc_test uses large workers for LTO.
+# @bazel2gn:raw_attribute:if (is_lto_variant || optimize == "size_lto" || optimize == "size_thinlto") { _concurrent_jobs = concurrent_jobs.link_highmem configs += _concurrent_jobs.configs forward_variables_from(_concurrent_jobs.vars, "*") }
+rustc_library(
+    name = "starnix_role_overrides_expectations",
+    testonly = True,
+    srcs = ["src/role_overrides_expectations.rs"],
+    crate_root = "src/role_overrides_expectations.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/config:starnix_clippy_lints",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":starnix_kernel_runner",
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/role_overrides",
+        "//src/sys/lib/runner",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json5",
+    ],
+)
+
+# LTO OOMs out on RBE default workers, so use bigger workers.
+# Preserve GN's conditional concurrent_jobs.link_highmem because bazel2gn
+# rejects select() on exec_properties and Bazel rustc_test applies
+# RBE_USE_LARGE_WORKER for LTO links automatically.
+# @bazel2gn:raw_attribute:if (is_lto_variant || optimize == "size_lto" || optimize == "size_thinlto") { _concurrent_jobs = concurrent_jobs.link_highmem configs += _concurrent_jobs.configs forward_variables_from(_concurrent_jobs.vars, "*") }
+rustc_test(
+    name = "starnix_role_overrides_expectations_test",
+    crate = ":starnix_role_overrides_expectations",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_lib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "starnix_role_overrides_expectations-tests",
+    unit_tests = [":starnix_role_overrides_expectations_test"],
+)
+
+# LTO OOMs out on RBE default workers, so use bigger workers.
+# Preserve GN's conditional concurrent_jobs.link_highmem because bazel2gn
+# rejects select() on exec_properties and Bazel rustc_test applies
+# RBE_USE_LARGE_WORKER for LTO links automatically.
+# @bazel2gn:raw_attribute:if (is_lto_variant || optimize == "size_lto" || optimize == "size_thinlto") { _concurrent_jobs = concurrent_jobs.link_highmem configs += _concurrent_jobs.configs forward_variables_from(_concurrent_jobs.vars, "*") }
+rustc_test(
+    name = "role_overrides_expectations_test_bin",
+    srcs = ["src/role_overrides_expectations_test.rs"],
+    crate_root = "src/role_overrides_expectations_test.rs",
+    edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints",
+    # Fuchsia-only: depends on Zircon/FIDL via starnix_role_overrides_expectations.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":starnix_role_overrides_expectations",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)

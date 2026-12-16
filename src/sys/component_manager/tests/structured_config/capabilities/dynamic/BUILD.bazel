@@ -1,0 +1,136 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["test.cc"],
+    # Depends on Fuchsia-only structured config library `:config_lib` and
+    # `//sdk/lib/sys/component/cpp/testing:cpp`.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":config_lib",
+        ":test.config_cpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "sc_capabilities_dynamic",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    testonly = True,
+    component_name = "sc_capabilities_dynamic",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "sc_capabilities_dynamic",
+    compiled_manifest = ":manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_cc_binary(
+    name = "child_bin",
+    testonly = True,
+    srcs = ["child.cc"],
+    deps = [
+        ":test.config_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "child_bin_packaged",
+    testonly = True,
+    binary = ":child_bin",
+    binary_name = "sc_capabilities_dynamic_child",
+)
+
+fx_component_manifest(
+    name = "child_manifest",
+    testonly = True,
+    component_name = "child",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/child.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "config_lib",
+    testonly = True,
+    cm_label = ":child_manifest",
+    namespace = "config",
+)
+
+fx_component(
+    name = "child",
+    testonly = True,
+    compiled_manifest = ":child_manifest",
+    deps = [":child_bin_packaged"],
+)
+
+fidl_library(
+    name = "test.config",
+    testonly = True,
+    srcs = ["config.test.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+fx_package(
+    name = "sc_capabilites_dynamic",
+    components = [
+        ":child",
+        # Pulled in transitively via //sdk/lib/sys/component/cpp/testing:cpp in GN.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":sc_capabilities_dynamic"],
+)
+
+fx_test(
+    name = "sc_capabilites_dynamic_test",
+    package = ":sc_capabilites_dynamic",
+)

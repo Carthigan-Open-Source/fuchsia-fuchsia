@@ -1,0 +1,36 @@
+{
+  "name": "data",
+  "description": "Dump a human readable view of the trace",
+  "examples": [
+    "ffx trace dump data trace.fxt --strict"
+  ],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    },
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--strict",
+      "short": null,
+      "description": "if set, report the first invalid record as an error instead of a warning.",
+      "hidden": false
+    }
+  ],
+  "notes": [],
+  "commands": [],
+  "positionals": [
+    {
+      "name": "input",
+      "description": "trace file to dump.",
+      "optionality": "required",
+      "hidden": false
+    }
+  ],
+  "error_codes": []
+}

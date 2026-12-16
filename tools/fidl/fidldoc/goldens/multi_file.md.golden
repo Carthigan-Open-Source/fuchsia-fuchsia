@@ -1,0 +1,67 @@
+<link rel="stylesheet" href="../style.css" />
+
+[TOC]
+# test.multifile
+
+<p>Multi-file library overview comment.</p>
+
+
+
+## **STRUCTS**
+
+### StructA  {#StructA data-text="StructA"}
+*Defined in [test.multifile/a.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/multi_file/a.test.fidl;l=9)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="StructA.id">
+            <td><code>id</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="StructA.b">
+            <td><code>b</code></td>
+            <td>
+                <code><a class='link' href='#StructB'>StructB</a>?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### StructB  {#StructB data-text="StructB"}
+*Defined in [test.multifile/b.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/multi_file/b.test.fidl;l=7)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="StructB.items">
+            <td><code>items</code></td>
+            <td>
+                <code>vector&lt;<a class='link' href='#StructA'>StructA</a>&gt;:4</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+
+
+
+
+
+## **CONSTANTS**
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Type</th><th>Description</th></tr>
+        <tr id="MAX_ITEMS">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/multi_file/a.test.fidl;l=7">MAX_ITEMS</a></td>
+                <td>
+                    <code>4</code>
+                </td>
+                <td><code>uint32</code></td>
+            <td></td>
+        </tr>
+</table>

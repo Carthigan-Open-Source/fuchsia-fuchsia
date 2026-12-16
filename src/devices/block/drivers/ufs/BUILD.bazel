@@ -1,0 +1,534 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ufs-pci-dml",
+    dml = "meta/ufs-pci.dml",
+    driver_name = "ufs-pci",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "ufs-pci-bind",
+    dml = ":ufs-pci-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+dml_outputs(
+    name = "ufs-pdev-dml",
+    dml = "meta/ufs-pdev.dml",
+    driver_name = "ufs-pdev",
+)
+
+driver_bind_bytecode(
+    name = "ufs-pdev-bind",
+    dml = ":ufs-pdev-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "ufs-common",
+    srcs = [
+        "device_manager.cc",
+        "hibernate_stats.cc",
+        "power_stats_server.cc",
+        "request_list.cc",
+        "request_processor.cc",
+        "rpmb.cc",
+        "server.cc",
+        "task_management_request_processor.cc",
+        "transfer_request_processor.cc",
+        "ufs.cc",
+        "uic/uic_commands.cc",
+    ],
+    hdrs = [
+        "device_manager.h",
+        "hibernate_stats.h",
+        "power_stats_server.h",
+        "registers.h",
+        "request_list.h",
+        "request_processor.h",
+        "rpmb.h",
+        "server.h",
+        "task_management_request_descriptor.h",
+        "task_management_request_processor.h",
+        "transfer_command_descriptor.h",
+        "transfer_request_descriptor.h",
+        "transfer_request_processor.h",
+        "ufs.h",
+        "uic/uic_commands.h",
+        "upiu/attributes.h",
+        "upiu/descriptors.h",
+        "upiu/flags.h",
+        "upiu/query_request.h",
+        "upiu/scsi_commands.h",
+        "upiu/upiu_transactions.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+    deps = [
+        ":ufs-config",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_cpp",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_cpp",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.hardware.scsi:fuchsia.hardware.scsi_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/driver/power/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/block/lib/common",
+        "//src/devices/block/lib/scsi",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/kernel/lib/arch:headers",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    alwayslink = True,
+)
+
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "ufs-pci-driver",
+    srcs = [
+        "ufs_pci.cc",
+        "ufs_pci.h",
+        "ufs_pci_export.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    output_name = "ufs-pci",
+    deps = [
+        ":ufs-common",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+    ],
+)
+
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "ufs-pdev-driver",
+    srcs = [
+        "ufs_pdev.cc",
+        "ufs_pdev.h",
+        "ufs_pdev_export.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    output_name = "ufs-pdev",
+    deps = [
+        ":ufs-common",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "ufs-pci",
+    dml = ":ufs-pci-dml",
+    deps = [
+        ":ufs-pci-bind",
+        ":ufs-pci-driver",
+    ],
+)
+
+driver_component(
+    name = "ufs-pdev",
+    dml = ":ufs-pdev-dml",
+    deps = [
+        ":ufs-pdev-bind",
+        ":ufs-pdev-driver",
+    ],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "ufs-config",
+    cm_label = ":ufs-pci-dml_manifest",
+)
+
+# Uses the bind rules generated from `ufs-pci-dml`.
+dml_outputs(
+    name = "ufs-rust-pci-dml",
+    disable_autobind = True,
+    dml = "meta/ufs-rust-pci.dml",
+    driver_name = "ufs-rust-pci",
+    includes = ["meta/ufs-rust.shard.cml"],
+)
+
+driver_component(
+    name = "ufs-rust-pci",
+    dml = ":ufs-rust-pci-dml",
+    deps = [
+        ":ufs-pci-bind",
+        ":ufs_rust",
+    ],
+)
+
+# Uses the bind rules generated from `ufs-pdev-dml`.
+dml_outputs(
+    name = "ufs-rust-pdev-dml",
+    disable_autobind = True,
+    dml = "meta/ufs-rust-pdev.dml",
+    driver_name = "ufs-rust-pdev",
+    includes = ["meta/ufs-rust.shard.cml"],
+)
+
+dml_parser_rust_library(
+    name = "ufs_rust_pdev_metadata",
+    dml = ":ufs-rust-pdev-dml",
+)
+
+driver_component(
+    name = "ufs-rust-pdev",
+    dml = ":ufs-rust-pdev-dml",
+    deps = [
+        ":ufs-pdev-bind",
+        ":ufs_rust",
+    ],
+)
+
+# Both `ufs-rust-pdev` and `ufs-rust-pci` include `meta/ufs-rust.shard.cml`,
+# so they share this structured config library.
+fuchsia_structured_config_rust_lib(
+    name = "ufs_rust_config",
+    cm_label = ":ufs-rust-pdev-dml_manifest",
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles; GN builds the package.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "ufs_pdev_driver_package",
+    archive = "@gn_targets//src/devices/block/drivers/ufs:ufs-pdev-package",
+    drivers = [
+        "meta/ufs-pdev.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_package(
+    name = "ufs-rust-pci-package",
+    package_name = "ufs-rust-pci",
+    components = [":ufs-rust-pci"],
+    package_repository_name = "fuchsia.com",
+)
+
+fx_package(
+    name = "ufs-rust-pdev-package",
+    package_name = "ufs-rust-pdev",
+    components = [":ufs-rust-pdev"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Transitional prebuilt package wrapper backed by GN
+# fuchsia_driver_package("ufs-rust-pdev-package") (export_to_bazel = true) to
+# preserve third-party Rust crate SPDX licenses until downstream board input
+# bundles consume :ufs-rust-pdev-package directly via
+# board_input_bundle_from_fuchsia_platform().
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "ufs_rust_pdev_package",
+    archive = "@gn_targets//src/devices/block/drivers/ufs:ufs-rust-pdev-package",
+    drivers = [
+        "meta/ufs-rust-pdev.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "ufs-unit-tests-bin",
+    srcs = [
+        "test/block-op-test.cc",
+        "test/hibernate-stats-test.cc",
+        "test/init-test.cc",
+        "test/mock-device/fake-dma-handler.cc",
+        "test/mock-device/fake-dma-handler.h",
+        "test/mock-device/handler.h",
+        "test/mock-device/query-request-processor.cc",
+        "test/mock-device/query-request-processor.h",
+        "test/mock-device/register-mmio-processor.cc",
+        "test/mock-device/register-mmio-processor.h",
+        "test/mock-device/scsi-command-processor.cc",
+        "test/mock-device/scsi-command-processor.h",
+        "test/mock-device/task-management-request-processor.cc",
+        "test/mock-device/task-management-request-processor.h",
+        "test/mock-device/transfer-request-processor.cc",
+        "test/mock-device/transfer-request-processor.h",
+        "test/mock-device/ufs-mock-device.cc",
+        "test/mock-device/ufs-mock-device.h",
+        "test/mock-device/uiccmd-processor.cc",
+        "test/mock-device/uiccmd-processor.h",
+        "test/power-test.cc",
+        "test/query-request-test.cc",
+        "test/register-test.cc",
+        "test/request-processor-test.cc",
+        "test/rpmb-test.cc",
+        "test/scsi-command-test.cc",
+        "test/server-test.cc",
+        "test/task-management-request-processor-test.cc",
+        "test/timeout-test.cc",
+        "test/uic-test.cc",
+        "test/unit-lib.cc",
+        "test/unit-lib.h",
+        "ufs_pci.cc",
+        "ufs_pci.h",
+        "ufs_pdev.cc",
+        "ufs_pdev.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    gn_output_name = "ufs-unit-tests",
+    tags = ["manual"],
+    deps = [
+        ":ufs-common",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
+        "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_cpp",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/driver/power/cpp/testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/stdcompat",
+        "//src/devices/block/lib/common",
+        "//src/devices/block/lib/scsi",
+        "//src/devices/pci/testing:pci-protocol-fake",
+        "//src/devices/testing/fake-mmio-reg",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/json_parser",
+        "//src/lib/testing/predicates",
+        "//src/storage/lib/block_client/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/mmio-ptr",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+fx_packaged_binary(
+    name = "ufs-unit-tests-packaged-bin",
+    testonly = True,
+    binary = ":ufs-unit-tests-bin",
+    binary_name = "ufs-unit-tests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "ufs-unit-tests-manifest",
+    testonly = True,
+    component_name = "ufs-unit-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "test/meta/unit_tests.cml",
+)
+
+fx_test_component(
+    name = "ufs-unit-tests-component",
+    compiled_manifest = ":ufs-unit-tests-manifest",
+    deps = [":ufs-unit-tests-packaged-bin"],
+)
+
+fx_package(
+    name = "ufs-tests-pkg",
+    package_name = "ufs-tests",
+    testonly = True,
+    test_components = [":ufs-unit-tests-component"],
+)
+
+fx_test(
+    name = "ufs-tests",
+    environments = [
+        "//build/testing/environments:emu_env",
+        "//build/testing/environments:iris_env",
+    ],
+    max_log_severity = "FATAL",
+    package = ":ufs-tests-pkg",
+)
+
+# The default test binary name (`${output_name}_test`) collides with the
+# `ufs_rust_test` target alias that `with_unit_tests` generates.
+# In Bazel, this is preserved as `crate_name = "ufs_rust_lib_test"` on `:ufs_rust_test`.
+rust_driver(
+    name = "ufs_rust",
+    srcs = [
+        "src/block_device.rs",
+        "src/bootslot.rs",
+        "src/constants.rs",
+        "src/controller.rs",
+        "src/descriptors.rs",
+        "src/device_manager.rs",
+        "src/dma_buffer.rs",
+        "src/inline_crypto.rs",
+        "src/inspect.rs",
+        "src/lib.rs",
+        "src/power.rs",
+        "src/power_stats.rs",
+        "src/power_worker.rs",
+        "src/query.rs",
+        "src/quirks.rs",
+        "src/registers.rs",
+        "src/request_list.rs",
+        "src/rpmb.rs",
+        "src/scsi.rs",
+        "src/server.rs",
+        "src/testing.rs",
+        "src/testing/fake_ufs.rs",
+        "src/transfer.rs",
+        "src/transfer_request_processor.rs",
+        "src/uic.rs",
+        "src/upiu.rs",
+    ],
+    edition = "2024",
+    deps = [
+        ":ufs_rust_config",
+        ":ufs_rust_pdev_metadata",
+        "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+        "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
+        "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_rust",
+        "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
+        "//sdk/fidl/fuchsia.hardware.power.stats:fuchsia.hardware.power.stats_rust",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_rust",
+        "//sdk/fidl/fuchsia.hardware.scsi:fuchsia.hardware.scsi_rust",
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_rust",
+        "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_rust",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/driver/power/rust",
+        "//sdk/lib/scheduler/rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/storage/lib/block_protocol",
+        "//src/storage/lib/block_server",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:static_assertions",
+        "//third_party/rust_crates/vendor:thiserror",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "ufs_rust_test",
+    crate = ":ufs_rust_cdylib",
+    # Preserves GN test_output_name (`ufs_rust_lib_test`) for component manifest parity.
+    crate_name = "ufs_rust_lib_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//sdk/lib/driver/fake-bti/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/storage/lib/mapping",
+        "//src/storage/lib/vmo-fifo",
+    ],
+)
+
+fx_unittest_package(
+    name = "ufs_rust_tests",
+    package_name = "ufs_rust_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ufs_rust_test"],
+)

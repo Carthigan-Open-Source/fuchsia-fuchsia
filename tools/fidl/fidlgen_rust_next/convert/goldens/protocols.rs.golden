@@ -1,0 +1,114 @@
+#![allow(non_snake_case)]
+
+use fidl_next_test_protocols as _;
+use fidl_test_protocols as _;
+
+pub fn custom_error_enum_from_rust_next(
+    value: fidl_next_test_protocols::CustomErrorEnum,
+) -> fidl_test_protocols::CustomErrorEnum {
+    match value {
+        fidl_next_test_protocols::CustomErrorEnum::ErrFoo => {
+            fidl_test_protocols::CustomErrorEnum::ErrFoo
+        }
+
+        fidl_next_test_protocols::CustomErrorEnum::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_protocols::CustomErrorEnum::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn custom_error_enum_into_rust_next(
+    value: fidl_test_protocols::CustomErrorEnum,
+) -> fidl_next_test_protocols::CustomErrorEnum {
+    match value {
+        fidl_test_protocols::CustomErrorEnum::ErrFoo => {
+            fidl_next_test_protocols::CustomErrorEnum::ErrFoo
+        }
+
+        fidl_test_protocols::CustomErrorEnum::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_protocols::CustomErrorEnum::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn error_enum_from_rust_next(
+    value: fidl_next_test_protocols::ErrorEnum,
+) -> fidl_test_protocols::ErrorEnum {
+    match value {
+        fidl_next_test_protocols::ErrorEnum::ErrFoo => fidl_test_protocols::ErrorEnum::ErrFoo,
+
+        fidl_next_test_protocols::ErrorEnum::ErrBar => fidl_test_protocols::ErrorEnum::ErrBar,
+    }
+}
+
+pub fn error_enum_into_rust_next(
+    value: fidl_test_protocols::ErrorEnum,
+) -> fidl_next_test_protocols::ErrorEnum {
+    match value {
+        fidl_test_protocols::ErrorEnum::ErrFoo => fidl_next_test_protocols::ErrorEnum::ErrFoo,
+
+        fidl_test_protocols::ErrorEnum::ErrBar => fidl_next_test_protocols::ErrorEnum::ErrBar,
+    }
+}
+
+pub fn flexible_error_enum_from_rust_next(
+    value: fidl_next_test_protocols::FlexibleErrorEnum,
+) -> fidl_test_protocols::FlexibleErrorEnum {
+    match value {
+        fidl_next_test_protocols::FlexibleErrorEnum::ErrFoo => {
+            fidl_test_protocols::FlexibleErrorEnum::ErrFoo
+        }
+
+        fidl_next_test_protocols::FlexibleErrorEnum::ErrBar => {
+            fidl_test_protocols::FlexibleErrorEnum::ErrBar
+        }
+
+        fidl_next_test_protocols::FlexibleErrorEnum::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_protocols::FlexibleErrorEnum::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn flexible_error_enum_into_rust_next(
+    value: fidl_test_protocols::FlexibleErrorEnum,
+) -> fidl_next_test_protocols::FlexibleErrorEnum {
+    match value {
+        fidl_test_protocols::FlexibleErrorEnum::ErrFoo => {
+            fidl_next_test_protocols::FlexibleErrorEnum::ErrFoo
+        }
+
+        fidl_test_protocols::FlexibleErrorEnum::ErrBar => {
+            fidl_next_test_protocols::FlexibleErrorEnum::ErrBar
+        }
+
+        fidl_test_protocols::FlexibleErrorEnum::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_protocols::FlexibleErrorEnum::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn with_error_syntax_error_as_empty_flexible_enum_error_from_rust_next(
+    value: fidl_next_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+) -> fidl_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+    match value {
+        fidl_next_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError::UnknownOrdinal_(
+            unknown_ordinal,
+        ) => fidl_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError::__SourceBreaking {
+            unknown_ordinal,
+        },
+    }
+}
+
+pub fn with_error_syntax_error_as_empty_flexible_enum_error_into_rust_next(
+    value: fidl_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+) -> fidl_next_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+    match value {
+        fidl_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError::__SourceBreaking {
+            unknown_ordinal,
+        } => {
+            fidl_next_test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError::UnknownOrdinal_(
+                unknown_ordinal,
+            )
+        }
+    }
+}

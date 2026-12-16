@@ -1,0 +1,16 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+test_suite(
+    name = "tests",
+    tests = [
+        "//src/lib/fidl/rust_next/fidl_next_bind:fidl_next_bind_internal_test",
+        "//src/lib/fidl/rust_next/fidl_next_codec:fidl_next_codec_internal_test",
+        "//src/lib/fidl/rust_next/fidl_next_protocol:fidl_next_protocol_internal_test",
+        "//src/lib/fidl/rust_next/fidl_next_util:fidl_next_util_internal_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

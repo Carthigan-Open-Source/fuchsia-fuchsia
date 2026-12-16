@@ -1,0 +1,131 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "nvme-dml",
+    dml = "meta/nvme.dml",
+    driver_name = "nvme",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "nvme_bind",
+    dml = ":nvme-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+rust_driver(
+    name = "nvme-driver",
+    srcs = [
+        "src/commands.rs",
+        "src/controller.rs",
+        "src/driver.rs",
+        "src/inspect.rs",
+        "src/io_processor.rs",
+        "src/lib.rs",
+        "src/namespace.rs",
+        "src/queue.rs",
+        "src/queue_pair.rs",
+        "src/registers.rs",
+        "src/testing.rs",
+        "src/testing/fake_controller.rs",
+    ],
+    build_flags = [
+        "//build/config/rust:bootfs",
+        "//build/config/rust:one_codegen_unit",
+    ],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    output_name = "nvme",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_rust",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/lib/scheduler/rust",
+        "//sdk/rust/zx",
+        "//src/devices/lib/dma-buffer/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/storage/lib/block_server",
+        "//src/storage/lib/mapping",
+        "//src/storage/lib/storage_device",
+        "//src/storage/lib/units",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+driver_component(
+    name = "nvme",
+    dml = ":nvme-dml",
+    deps = [
+        ":nvme-driver",
+        ":nvme_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "nvme",
+    components = [":nvme"],
+    visibility = [
+        "//boards/arm64:__pkg__",
+        "//boards/x64:__pkg__",
+    ],
+)
+
+rustc_test(
+    name = "nvme-driver_test",
+    build_flags = [
+        "//build/config/rust:bootfs",
+        "//build/config/rust:one_codegen_unit",
+    ],
+    crate = ":nvme-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/driver/fake-bti/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/storage/lib/block_client/rust:block-client",
+        "//src/storage/lib/vmo-fifo",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+fx_unittest_package(
+    name = "nvme-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":nvme-driver_test"],
+)

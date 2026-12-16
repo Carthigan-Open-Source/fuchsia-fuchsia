@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "usb-endpoint-test",
+    srcs = [
+        "usb-endpoint-client-test.cc",
+        "usb-endpoint-server-test.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-testing",
+        "//sdk/lib/fit",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/no_ddk",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server-zxtest",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "usb-endpoint-client-syslog-test",
+    srcs = ["usb-endpoint-client-syslog-test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server-zxtest",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-syslog",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "usb-endpoint-server-sdk-test",
+    srcs = ["usb-endpoint-server-sdk-test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fit",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server-sdk",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-endpoint-tests",
+    unit_tests = [
+        ":usb-endpoint-client-syslog-test",
+        ":usb-endpoint-server-sdk-test",
+        ":usb-endpoint-test",
+    ],
+)

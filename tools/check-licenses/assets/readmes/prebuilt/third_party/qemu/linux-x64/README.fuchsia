@@ -1,0 +1,7 @@
+Name: qemu linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/qemu/linux-amd64
+Revision: git_revision:e545d8bb9d63e9dd61542b88463183314cff9482
+Security Critical: no
+
+License: BSD-2-Clause, BSD-2-Clause-Patent, BSD-3-Clause, MIT, OpenSSL
+License File: share/qemu/edk2-licenses.txt

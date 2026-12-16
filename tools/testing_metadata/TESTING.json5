@@ -1,0 +1,38 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    presubmit: {
+        team: "testing",
+        tests: [
+            {
+                // Run this package's Bazel tests when its sources, schemas, or
+                // build rules change.
+                targets: [
+                    "...",
+                ],
+                paths: [
+                    "src/**/*.rs",
+                    "*.schema.json",
+                    "BUILD.bazel",
+                ],
+            },
+            {
+                // Run the test-category host test when this tool or
+                // test-category changes, excluding the standalone viewer.
+                targets: [
+                    "//tools/devshell/python/test-category:tests",
+                ],
+                external_paths: [
+                    "//tools/devshell/python/test-category/**",
+                ],
+                exclude_paths: [
+                    "**/*.md",
+                    "**/OWNERS",
+                    "**/TESTING.json5",
+                    "//tools/testing_metadata/visualization/**",
+                ],
+            },
+        ],
+    },
+}

@@ -1,0 +1,110 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+@available(added=HEAD)
+library fuchsia.storage.mapping;
+
+using zx;
+
+/// Maximum number of extents per child VMO in [`FileSession.CreateVmo`].
+const MAX_FILE_EXTENTS uint32 = 64;
+
+/// A block-aligned byte range `[offset, offset + length)` in a backing file.
+type BlockExtent = struct {
+    offset uint64;
+    length uint64;
+};
+
+/// Backing data source for a contiguous logical range of a mapped child file.
+///
+/// Extents passed to [`FileSession.CreateVmo`] are logically contiguous starting at child offset 0,
+/// and all logical lengths must be non-zero multiples of 4096 bytes.
+type FileExtent = flexible union {
+    /// Zero-filled sparse range of `sparse_length` bytes (non-zero multiple of 4096).
+    1: sparse_length uint64;
+
+    /// 4096-byte-aligned byte range `[offset, offset + length)` in the backing file.
+    2: block BlockExtent;
+
+    /// Single 4096-byte logical tail block whose valid prefix starts at `inline_tail_offset`
+    /// (which may be sub-block aligned) in the backing file.
+    3: inline_tail_offset uint64;
+};
+
+@discoverable
+open protocol FileMapper {
+    /// Opens a [`FileSession`] backed by the file identified by `file_token`
+    /// (obtained from `fuchsia.io/Node.GetToken`).
+    flexible OpenSession(resource struct {
+        file_token zx.Handle:EVENT;
+        session server_end:FileSession;
+    }) -> () error zx.Status;
+};
+
+/// Session for creating read-only pager-backed child VMOs mapped over slices of a backing file.
+///
+/// Keeping the session open retains the backing file in the pager cache. Closing or dropping the
+/// session unregisters all child VMOs created through it.
+open protocol FileSession {
+    /// Creates a read-only pager-backed VMO of `size` bytes mapped over `extents` in the session's
+    /// backing file, returning its session `key` and VMO handle. `extents` must cover at least
+    /// `size` logical bytes within the backing file's bounds.
+    flexible CreateVmo(struct {
+        size uint64;
+        extents vector<FileExtent>:MAX_FILE_EXTENTS;
+    }) -> (resource struct {
+        key uint64;
+        vmo zx.Handle:VMO;
+    }) error zx.Status;
+
+    /// Unregisters the pager-backed VMO associated with `key`.
+    flexible CloseVmo(struct {
+        key uint64;
+    });
+};
+
+@discoverable
+open protocol MappingProvider {
+    /// Establishes a new mapping session, returning the mapping VMO.
+    flexible OpenSession(resource struct {
+        session server_end:MappingSession;
+    }) -> (resource struct {
+        mapping_vmo zx.Handle:VMO;
+    }) error zx.Status;
+};
+
+open protocol MappingSession {
+    /// Registers a node's extents in the mapping session, returning its uncompressed size in bytes.
+    ///
+    /// The filesystem resolves the `identifier` to locate the node on disk and transmits its
+    /// extent mappings to the block driver associated with `key`.
+    flexible Open(struct {
+        /// Session-unique numeric handle allocated by the client. The filesystem associates
+        /// the node's disk extents with this key when communicating with the block driver.
+        key uint64;
+        /// Content identifier for the node (e.g. 32-byte blob Merkle root hash) used by the
+        /// filesystem to look up its extents on disk.
+        identifier vector<uint8>:MAX;
+    }) -> (struct {
+        size uint64;
+    }) error zx.Status;
+
+    /// Unregisters a node's extents from the session by its session-unique key.
+    flexible Close(struct {
+        key uint64;
+    }) -> () error zx.Status;
+
+    /// Reads the named profile from the volume into a VMO, or returns `ZX_ERR_NOT_FOUND` if the
+    /// profile does not exist.
+    flexible GetProfile(struct {
+        name string:MAX;
+    }) -> (resource struct {
+        profile_vmo zx.Handle:VMO;
+    }) error zx.Status;
+
+    /// Writes `profile_vmo` as the named profile on the volume.
+    flexible WriteProfile(resource struct {
+        name string:MAX;
+        profile_vmo zx.Handle:VMO;
+    }) -> () error zx.Status;
+};

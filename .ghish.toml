@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Project configuration for Pigweed ghish (`fx gh`).
+# Commit this file so all contributors and agents share project defaults.
+# Personal preferences (such as auth.mode) live in ~/.config/ghish/config.toml.
+
+[ci]
+buildbucket_project = "fuchsia"
+local_presubmit_hint = "fx lint"
+
+[issue]
+host = "issues.fuchsia.dev"
+default_component = 1360843
+trailer_format = "Bug: {id}"
+
+[worktree]
+enabled = false
+disabled_hint = "Use 'fx worktree' instead."

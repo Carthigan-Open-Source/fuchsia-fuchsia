@@ -1,0 +1,78 @@
+#!/bin/bash
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### Test expected usage of fx shell and target validation
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
+BT_FILE_DEPS=(
+  "scripts/fx"
+  "tools/devshell/lib/fx-cmd-locator.sh"
+  "tools/devshell/lib/fx-optional-features.sh"
+  "tools/devshell/lib/generate-ssh-config.sh"
+  "tools/devshell/lib/vars.sh"
+  "tools/devshell/lib/is_invoked_by_agent.sh"
+  "tools/devshell/lib/agent_session_ids.txt"
+  "tools/devshell/lib/agents.txt"
+  "tools/devshell/lib/platform.sh"
+  "tools/devshell/set-device"
+  "tools/devshell/shell"
+)
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
+
+declare fx ffx
+
+BT_SET_UP() {
+  source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
+  fx="$(btf::setup_fx)"
+  ffx="$(btf::make_installed_hosttools_mock ffx)"
+}
+
+# ensure that "fx -t ipv4:port shell" delegates to ffx target shell
+TEST_ssh_ipv4_port() {
+  BT_EXPECT ${fx} -t "127.0.0.1:8022" shell
+  btf::expect-mock-args "${ffx}.mock_state" "target" "shell"
+}
+
+# ensure that "fx -t [ipv6]:port shell" delegates to ffx target shell
+TEST_ssh_ipv6_port() {
+  BT_EXPECT ${fx} -t "[fe80::7:8%eth0]:222" shell
+  btf::expect-mock-args "${ffx}.mock_state" "target" "shell"
+}
+
+# ensure that "fx -t usb:cid:N shell" delegates to ffx target shell
+TEST_shell_usb_target() {
+  BT_EXPECT ${fx} -t "usb:cid:42" shell
+  btf::expect-mock-args "${ffx}.mock_state" "target" "shell"
+}
+
+# ensure that fx shell fails because hostname has invalid character (_)
+TEST_ssh_invalid_hostname_port() {
+  BT_EXPECT_FAIL ${fx} -t "invalid_hostname" shell 2> /dev/null
+  BT_EXPECT_FAIL ${fx} -t "invalid_hostname:22" shell 2> /dev/null
+}
+
+# ensure that "fx -t ipv6:port shell" fails because of invalid formats
+TEST_ssh_invalid_ipv6_port() {
+  # no brackets
+  BT_EXPECT_FAIL ${fx} -t "fe80::7:8%eth0:222" shell 2> /dev/null
+  # more than 7 colons
+  BT_EXPECT_FAIL ${fx} -t "[2001:db8:aaaa:bbbb:cccc:dddd:0:1:0]" shell 2> /dev/null
+  BT_EXPECT_FAIL ${fx} -t "[2001:db8:aaaa:bbbb:cccc:dddd:0:1:44f%enx44070ba0044e]" shell 2> /dev/null
+}
+
+# ensure that "fx -t addr shell" delegates to ffx target shell
+TEST_ssh_addr() {
+  BT_EXPECT ${fx} -t "127.0.0.1" shell
+  btf::expect-mock-args "${ffx}.mock_state" "target" "shell"
+}
+
+# ensure that "fx shell <command>" forwards arguments to ffx target shell
+TEST_shell_forwards_args() {
+  BT_EXPECT ${fx} shell echo hello world
+  btf::expect-mock-args "${ffx}.mock_state" "target" "shell" "echo" "hello" "world"
+}
+
+BT_RUN_TESTS "$@"

@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "devfs_fidl",
+    srcs = ["device_server.cc"],
+    hdrs = ["device_server.h"],
+    implementation_deps = ["//src/lib/ddktl"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/misc/drivers/compat:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/lib/ddk",
+    ],
+    alwayslink = True,
+)

@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(fidlgen_python_tests)
+host_py_test(
+    name = "fidlgen_python_external_library_test",
+    testonly = True,
+    srcs = ["test_external_library.py"],
+    # Disable stub __init__.py generation so tools/fidl/fidlgen_python/tests/fidl/
+    # in runfiles does not shadow the `fidl` runtime package.
+    legacy_create_init = False,
+    main = "test_external_library.py",
+    deps = ["//tools/fidl/fidlgen_python/tests/fidl:test.python.struct_python"],
+)
+
+host_py_test(
+    name = "fidlgen_python_const_test",
+    testonly = True,
+    srcs = ["test_const.py"],
+    main = "test_const.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+    # test_const.py (mypy-specific type: ignore comments) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    deps = ["//tools/fidl/fidlc/testdata:test.constants_python"],
+)
+
+host_py_test(
+    name = "fidlgen_python_client_test",
+    srcs = ["test_client.py"],
+    main = "test_client.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+    # test_client.py (override param names, implicit-any, mypy type: ignore) and
+    # remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    deps = [
+        "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+    ],
+)
+
+host_py_test(
+    name = "fidlgen_python_server_and_event_handler_test",
+    testonly = True,
+    srcs = ["test_server_and_event_handler.py"],
+    main = "test_server_and_event_handler.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+    # test_server_and_event_handler.py (bad-instantiation, bad-override-param-name,
+    # mypy type: ignore) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_python",
+        "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/developer/fuchsia-controller/fidl:fuchsia.controller.othertest_python",
+        "//src/developer/fuchsia-controller/fidl:fuchsia.controller.test_python",
+    ],
+)
+
+host_py_test(
+    name = "fidlgen_python_union_test",
+    testonly = True,
+    srcs = ["test_union.py"],
+    # Disable stub __init__.py generation so tools/fidl/fidlgen_python/tests/fidl/
+    # in runfiles does not shadow the `fidl` runtime package.
+    legacy_create_init = False,
+    main = "test_union.py",
+    deps = [
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller/fidl:fuchsia.controller.test_python",
+        "//tools/fidl/fidlgen_python/tests/fidl:test.python.protocol_python",
+    ],
+)
+
+host_py_test(
+    name = "fidlgen_python_reserved_names_test",
+    testonly = True,
+    srcs = ["test_reserved_names.py"],
+    # Disable stub __init__.py generation so tools/fidl/fidlgen_python/tests/fidl/
+    # in runfiles does not shadow the `fidl` runtime package.
+    legacy_create_init = False,
+    main = "test_reserved_names.py",
+    deps = ["//tools/fidl/fidlgen_python/tests/fidl:test.python.reserved_python"],
+)
+# LINT.ThenChange(BUILD.gn:fidlgen_python_tests)

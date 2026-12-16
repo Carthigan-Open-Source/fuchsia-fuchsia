@@ -1,0 +1,14 @@
+{
+    "allowed_licenses": {
+        "Python-2.0": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved Python-2.0 license usage for pylibs projects",
+                "paths": [
+                    "third_party/pylibs/mypy",
+                    "third_party/pylibs/typing_extensions"
+                ]
+            }
+        ]
+    }
+}

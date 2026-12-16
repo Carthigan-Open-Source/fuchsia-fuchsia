@@ -1,0 +1,33 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "usb-fastboot-function",
+    include: [ "driver/dml/usb.constants.dml" ],
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.VENDOR_SPECIFIC",
+                subclass: "usb.GOOGLE_SUBCLASS.FASTBOOT",
+                protocol: "usb.GOOGLE_PROTOCOL.FASTBOOT",
+            },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.fastboot.Service" },
+    ],
+    use: [
+        { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+        { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.fastboot.Service",
+            from: "self",
+        },
+    ],
+}

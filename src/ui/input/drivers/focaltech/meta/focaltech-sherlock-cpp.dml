@@ -1,0 +1,59 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "focaltech",
+    composite_name: "focaltech_touch",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/focaltech-sherlock-cpp.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        default_dispatcher_scheduler_role: "fuchsia.ui.input.drivers.focaltech.device",
+    },
+    capabilities: [
+        { service: "fuchsia.input.report.Service" },
+    ],
+    use: [
+        {
+            name: "gpio-int",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "gpio-reset",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "pdev",
+            bind: {
+                compat: [
+                    "focaltech,ft3x27",
+                    "focaltech,ft6336",
+                    "focaltech,ft5726",
+                    "focaltech,ft5336",
+                ],
+            },
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.input.report.Service",
+            from: "self",
+        },
+    ],
+}

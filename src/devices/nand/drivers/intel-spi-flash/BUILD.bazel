@@ -1,0 +1,130 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "intel-spi-flash-dml",
+    dml = "meta/intel-spi-flash.dml",
+    driver_name = "intel-spi-flash",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "intel_spi_flash_bind",
+    dml = ":intel-spi-flash-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+# Includes headers from visibility-restricted fuchsia.hardware.nandinfo_banjo_c.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "fuchsia_driver",
+    srcs = [
+        "flash-chips.h",
+        "intel-spi-flash.cc",
+        "intel-spi-flash.h",
+        "registers.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings.
+    # //build/config:Wno-conversion is not in Bazel; keep the GN config via raw_overwrite.
+    copts = [
+        "-Wno-conversion",
+    ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-conversion" ]
+    output_name = "intel-spi-flash",
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/pci/lib/pci",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "driver",
+    dml = ":intel-spi-flash-dml",
+    visibility = ["//src/devices/nand:__pkg__"],
+    deps = [
+        ":fuchsia_driver",
+        ":intel_spi_flash_bind",
+    ],
+)
+
+# Binaries do not export public headers in GN.
+# Includes headers from visibility-restricted fuchsia.hardware.nandinfo_banjo_c.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "intel-spi-flash-test-bin",
+    srcs = [
+        "flash-chips.h",
+        "intel-spi-flash.cc",
+        "intel-spi-flash.h",
+        "intel-spi-flash-test.cc",
+        "registers.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings.
+    # //build/config:Wno-conversion is not in Bazel; keep the GN config via raw_overwrite.
+    copts = [
+        "-Wno-conversion",
+    ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-conversion" ]
+    gn_output_name = "intel-spi-flash-test",
+    tags = ["manual"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/pci/lib/pci",
+        "//src/devices/testing/fake-mmio-reg",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/mock-function",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+fx_unittest_package(
+    name = "intel-spi-flash-test",
+    unit_tests = [":intel-spi-flash-test-bin"],
+)

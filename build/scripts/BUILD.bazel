@@ -1,0 +1,301 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["luci.py"],
+    visibility = ["//build/bazel/rules:__pkg__"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "lock_utils",
+    srcs = ["lock_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/rbe:__pkg__",
+        "//tools/devshell:__subpackages__",
+    ],
+    deps = ["//build/profile:procfs"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "luci",
+    srcs = ["luci.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/auth:__pkg__",
+        "//build/bazel/scripts:__pkg__",
+        "//build/resultstore:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "python_subprocess",
+    srcs = ["python_subprocess.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/rbe:__pkg__"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "managed_process",
+    srcs = ["managed_process.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "properties",
+    srcs = ["properties.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__pkg__"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "service_profile",
+    srcs = ["service_profile.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/rbe:__pkg__",
+        "//build/resultstore:__pkg__",
+    ],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "signal_utils",
+    srcs = ["signal_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/profile:__pkg__",
+        "//build/rbe:__pkg__",
+        "//build/scripts/python_forkserver:__pkg__",
+        "//tools/integration/fint:__pkg__",
+    ],
+    deps = [":managed_process"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "pstree",
+    srcs = ["pstree.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/profile:procfs"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "graceful_timeout",
+    srcs = ["graceful_timeout.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":managed_process",
+        ":signal_utils",
+        "//build/python/modules/serialization",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "build_timeout",
+    srcs = ["build_timeout.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/integration/fint:__pkg__"],
+    deps = [
+        ":graceful_timeout",
+        ":managed_process",
+        ":pstree",
+        "//build/python/modules/serialization",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "top_build_wrap",
+    srcs = ["top_build_wrap.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":python_subprocess",
+        "//build/profile:hardware_profiler",
+        "//build/profile:profile_wrap",
+        "//build/rbe:reproxy_wrap",
+        "//build/resultstore:rsproxy_wrap",
+        "//build/scripts/python_forkserver:forkserver_wrap",
+        "//build/tui:build_tui_wrap",
+    ],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "ninjatrace2json",
+    srcs = ["ninjatrace2json.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "main_build",
+    srcs = ["main_build.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/devshell:__pkg__"],
+    deps = [
+        ":build_timeout",
+        ":lock_utils",
+        ":luci",
+        ":properties",
+        ":pstree",
+        ":python_subprocess",
+        ":service_profile",
+        ":signal_utils",
+        ":top_build_wrap",
+        "//build/api:debug_symbols",
+        "//build/auth:auth_env",
+        "//build/bazel/scripts:bazel_invocation",
+        "//build/profile:procfs",
+        "//build/rbe:build_summary",
+        "//build/rbe:casfs",
+        "//build/rbe:rbe_profile",
+        "//build/rbe:rbe_settings",
+        "//build/resultstore:rs_profile",
+        "//build/scripts/python_forkserver:setting",
+    ],
+)
+
+host_py_test(
+    name = "lock_utils_test",
+    srcs = ["lock_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":lock_utils",
+        "//build/profile:procfs_test_utils",
+    ],
+)
+
+host_py_test(
+    name = "luci_test",
+    srcs = ["luci_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":luci"],
+)
+
+host_py_test(
+    name = "python_subprocess_test",
+    srcs = ["python_subprocess_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":python_subprocess"],
+)
+
+host_py_test(
+    name = "managed_process_test",
+    srcs = ["managed_process_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":managed_process"],
+)
+
+host_py_test(
+    name = "properties_test",
+    srcs = ["properties_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":properties"],
+)
+
+host_py_test(
+    name = "signal_utils_test",
+    srcs = ["signal_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":managed_process",
+        ":signal_utils",
+    ],
+)
+
+host_py_test(
+    name = "pstree_test",
+    srcs = ["pstree_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":pstree",
+        "//build/profile:procfs",
+    ],
+)
+
+host_py_test(
+    name = "graceful_timeout_test",
+    srcs = ["graceful_timeout_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":graceful_timeout",
+        ":managed_process",
+        ":signal_utils",
+        "//build/python/modules/serialization",
+    ],
+)
+
+host_py_test(
+    name = "build_timeout_test",
+    srcs = ["build_timeout_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":build_timeout",
+        ":graceful_timeout",
+        ":managed_process",
+        ":pstree",
+        "//build/python/modules/serialization",
+    ],
+)
+
+host_py_test(
+    name = "ninjatrace2json_test",
+    srcs = ["ninjatrace2json_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":ninjatrace2json"],
+)
+
+host_py_test(
+    name = "service_profile_test",
+    srcs = ["service_profile_test.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":service_profile"],
+)
+
+host_py_test(
+    name = "top_build_wrap_test",
+    srcs = ["top_build_wrap_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":top_build_wrap",
+        "//build/resultstore:rsclient",
+        "//build/tui:build_tui_wrap",
+    ],
+)
+
+host_py_test(
+    name = "main_build_test",
+    srcs = ["main_build_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":main_build",
+        "//build/auth:auth_env",
+        "//build/auth:gcloud",
+    ],
+)

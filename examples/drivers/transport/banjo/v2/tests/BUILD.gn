@@ -1,0 +1,36 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//build/test.gni")
+
+test("child-driver-test") {
+  output_name = "banjo_transport_example_test"
+  sources = [
+    "//examples/drivers/transport/banjo/v2/child-driver.cc",
+    "child-driver-test.cc",
+  ]
+  deps = [
+    "//examples/drivers/transport/banjo:fuchsia.examples.gizmo_banjo_cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/testing/cpp",
+    "//src/lib/fxl/test:gtest_main",
+  ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
+
+  # Transitively #includes headers from dependencies without declaring direct
+  # dependencies on them.
+  check_includes = false
+}
+
+fuchsia_unittest_package("child-driver-hermetic-test-pkg") {
+  package_name = "banjo_transport_example_test"
+  deps = [ ":child-driver-test" ]
+}

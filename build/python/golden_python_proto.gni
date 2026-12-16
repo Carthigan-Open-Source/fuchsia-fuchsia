@@ -1,0 +1,164 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/compiled_action.gni")
+import("//build/testing/golden_files.gni")
+import("//third_party/protobuf/proto_library.gni")
+
+# Compiles a protocol buffer for Python (runtime bindings and optional .pyi
+# type stubs) and defines them as golden checked-in files in the source tree.
+#
+# Parameters (all others delegate to proto_library):
+#
+#   sources (required)
+#       List of .proto files.
+#
+#   generate_pyi (optional)
+#       If true, also generate and check in *_pb2.pyi type stubs alongside
+#       *_pb2.py. Defaults to false.
+#
+#   import_dirs (optional)
+#       Additional import paths for .proto files.
+#
+#   import_protobuf_full (optional)
+#       Allows .proto files to import well-known protos from
+#       //third_party/protobuf/src/src.
+#
+template("golden_python_proto") {
+  assert(defined(invoker.sources), "sources is a required parameter")
+  _generate_pyi = defined(invoker.generate_pyi) && invoker.generate_pyi
+
+  _proto_name = "${target_name}_proto"
+
+  proto_library(_proto_name) {
+    forward_variables_from(invoker,
+                           "*",
+                           [
+                             "generate_pyi",
+                             "testonly",
+                             "visibility",
+                           ])
+    generate_cc = false
+    generate_go = false
+    generate_python = true
+  }
+
+  _here = rebase_path(".", "//")
+  _py_out_dir = "${root_out_dir}/pyproto/${_here}"
+  if (_generate_pyi) {
+    _pyi_out_dir = "${target_out_dir}/${target_name}_pyi"
+  }
+  _goldens = []
+  _add_copyright_targets = []
+
+  foreach(source, invoker.sources) {
+    _name = get_path_info(source, "name")
+    _dir = rebase_path(get_path_info(source, "dir"), ".")
+
+    _py_golden = "${_dir}/${_name}_pb2.py"
+    _py_candidate = "${_py_out_dir}/${_py_golden}"
+    _py_copyrighted = "${target_out_dir}/${_py_golden}"
+
+    _add_copyright_py_name = "${_name}_py_add_copyright"
+    _golden_name = "${_name}_pb2_py_diff"
+
+    action(_add_copyright_py_name) {
+      script = "//build/python/add_proto_copyright.py"
+      inputs = [
+        _py_candidate,
+        source,
+      ]
+      outputs = [ _py_copyrighted ]
+      args = [
+        rebase_path(_py_candidate, root_build_dir),
+        rebase_path(_py_copyrighted, root_build_dir),
+        rebase_path(source, root_build_dir),
+      ]
+      deps = [ ":${_proto_name}" ]
+    }
+
+    # foreach() reuses the enclosing scope, so clear these per-source lists
+    # before reassigning them (GN rejects replacing a nonempty list).
+    _comparisons = []
+    _comparisons = [
+      {
+        golden = _py_golden
+        candidate = _py_copyrighted
+      },
+    ]
+    _golden_deps = []
+    _golden_deps = [ ":${_add_copyright_py_name}" ]
+    _add_copyright_targets += [ ":${_add_copyright_py_name}" ]
+
+    if (_generate_pyi) {
+      _pyi_golden = "${_dir}/${_name}_pb2.pyi"
+      _pyi_candidate = "${_pyi_out_dir}/${_pyi_golden}"
+      _pyi_copyrighted = "${target_out_dir}/${_pyi_golden}"
+      _pyi_gen_name = "${_name}_pyi_gen"
+      _add_copyright_pyi_name = "${_name}_pyi_add_copyright"
+
+      # protoc supports --pyi_out natively, whereas proto_library() only wraps
+      # --python_out. Invoke protoc directly per source so --dependency_out
+      # records any imported .proto files hermetically, matching
+      # proto_library()'s proto_in_dir (--proto_path=<_dir>).
+      compiled_action(_pyi_gen_name) {
+        tool = "//third_party/protobuf:protoc"
+        sources = [ source ]
+        outputs = [ _pyi_candidate ]
+        depfile = "${target_gen_dir}/${_pyi_gen_name}.d"
+        args = [
+          "--dependency_out=" + rebase_path(depfile, root_build_dir),
+          "--pyi_out=" + rebase_path("${_pyi_out_dir}/${_dir}", root_build_dir),
+          "--proto_path=" + rebase_path(_dir, root_build_dir),
+        ]
+        if (defined(invoker.import_protobuf_full) &&
+            invoker.import_protobuf_full) {
+          args +=
+              [ "--proto_path=" +
+                rebase_path("//third_party/protobuf/src/src", root_build_dir) ]
+        }
+        if (defined(invoker.import_dirs)) {
+          foreach(dir, invoker.import_dirs) {
+            args += [ "--proto_path=" + rebase_path(dir, root_build_dir) ]
+          }
+        }
+        args += [ rebase_path(source, root_build_dir) ]
+      }
+
+      action(_add_copyright_pyi_name) {
+        script = "//build/python/add_proto_copyright.py"
+        inputs = [
+          _pyi_candidate,
+          source,
+        ]
+        outputs = [ _pyi_copyrighted ]
+        args = [
+          rebase_path(_pyi_candidate, root_build_dir),
+          rebase_path(_pyi_copyrighted, root_build_dir),
+          rebase_path(source, root_build_dir),
+        ]
+        deps = [ ":${_pyi_gen_name}" ]
+      }
+
+      _comparisons += [
+        {
+          golden = _pyi_golden
+          candidate = _pyi_copyrighted
+        },
+      ]
+      _golden_deps += [ ":${_add_copyright_pyi_name}" ]
+      _add_copyright_targets += [ ":${_add_copyright_pyi_name}" ]
+    }
+
+    golden_files(_golden_name) {
+      comparisons = _comparisons
+      deps = _golden_deps
+    }
+    _goldens += [ ":${_golden_name}" ]
+  }
+
+  group(target_name) {
+    public_deps = [ ":${_proto_name}" ] + _goldens + _add_copyright_targets
+  }
+}

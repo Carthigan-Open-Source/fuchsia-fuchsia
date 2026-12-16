@@ -1,0 +1,8 @@
+Name: fmtlib
+URL: https://fuchsia.googlesource.com/third_party/github.com/fmtlib/fmt
+Upstream Git: https://github.com/fmtlib/fmt
+Revision: 1f5e7f3856aab685799261f0413d17c5b2f01367
+Security Critical: yes
+
+License: MIT
+License File: src/LICENSE

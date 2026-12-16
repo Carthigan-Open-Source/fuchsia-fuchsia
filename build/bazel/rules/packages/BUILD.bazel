@@ -1,0 +1,15 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(":current_variant_packaging_info.bzl", "current_variant_packaging_info")
+
+package(default_applicable_licenses = ["//:license"])
+
+current_variant_packaging_info(
+    name = "current_variant_packaging_info",
+    visibility = [
+        "//build/bazel/rules:__subpackages__",
+        "//build/vx:__subpackages__",
+    ],
+)

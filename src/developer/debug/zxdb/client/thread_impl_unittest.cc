@@ -1,0 +1,769 @@
+// Copyright 2018 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/developer/debug/zxdb/client/thread_impl.h"
+
+#include <gtest/gtest.h>
+
+#include "src/developer/debug/ipc/protocol.h"
+#include "src/developer/debug/ipc/records.h"
+#include "src/developer/debug/shared/message_loop.h"
+#include "src/developer/debug/zxdb/client/breakpoint.h"
+#include "src/developer/debug/zxdb/client/breakpoint_settings.h"
+#include "src/developer/debug/zxdb/client/frame.h"
+#include "src/developer/debug/zxdb/client/mock_frame.h"
+#include "src/developer/debug/zxdb/client/process.h"
+#include "src/developer/debug/zxdb/client/remote_api_test.h"
+#include "src/developer/debug/zxdb/client/session.h"
+#include "src/developer/debug/zxdb/client/step_thread_controller.h"
+#include "src/developer/debug/zxdb/client/test_thread_observer.h"
+#include "src/developer/debug/zxdb/client/thread_controller.h"
+#include "src/developer/debug/zxdb/common/err.h"
+
+namespace zxdb {
+
+namespace {
+
+class ThreadImplTest : public RemoteAPITest {};
+
+// This ThreadController always responds with "continue".
+class ContinueThreadController : public ThreadController {
+ public:
+  // The parameter is a variable to set when the OnThreadStop() function is called. It must outlive
+  // this class.
+  explicit ContinueThreadController(bool* got_stop) : got_stop_(got_stop) {}
+  ~ContinueThreadController() override = default;
+
+  // ThreadController implementation.
+  void InitWithThread(Thread* thread, fit::callback<void(const Err&)> cb) override {
+    SetThread(thread);
+    cb(Err());
+  }
+  ContinueOp GetContinueOp() override { return ContinueOp::Continue(); }
+  StopOp OnThreadStop(debug_ipc::ExceptionType stop_type,
+                      const std::vector<fxl::WeakPtr<Breakpoint>>& hit_breakpoints) override {
+    *got_stop_ = true;
+    return kContinue;
+  }
+  const char* GetName() const override { return "Continue"; }
+
+ private:
+  bool* got_stop_;
+};
+
+// This ThreadController always reports "kUnexpected" for stops.
+class UnexpectedThreadController : public ThreadController {
+ public:
+  explicit UnexpectedThreadController() = default;
+  ~UnexpectedThreadController() override = default;
+
+  // ThreadController implementation.
+  void InitWithThread(Thread* thread, fit::callback<void(const Err&)> cb) override {
+    SetThread(thread);
+    cb(Err());
+  }
+  ContinueOp GetContinueOp() override { return ContinueOp::Continue(); }
+  StopOp OnThreadStop(debug_ipc::ExceptionType stop_type,
+                      const std::vector<fxl::WeakPtr<Breakpoint>>& hit_breakpoints) override {
+    return kUnexpected;
+  }
+  const char* GetName() const override { return "Unexpected"; }
+};
+
+// This ThreadController responds twice with kFuture and then once with kStop.
+class FutureThreadController : public ThreadController {
+ public:
+  explicit FutureThreadController() = default;
+  ~FutureThreadController() override = default;
+
+  // ThreadController implementation.
+  void InitWithThread(Thread* thread, fit::callback<void(const Err&)> cb) override {
+    SetThread(thread);
+    cb(Err());
+  }
+  ContinueOp GetContinueOp() override { return ContinueOp::Continue(); }
+  StopOp OnThreadStop(debug_ipc::ExceptionType stop_type,
+                      const std::vector<fxl::WeakPtr<Breakpoint>>& hit_breakpoints) override {
+    if (futures_remaining_ == 0)
+      return kStopDone;
+
+    futures_remaining_--;
+    return kFuture;
+  }
+  const char* GetName() const override { return "Future"; }
+
+ private:
+  int futures_remaining_ = 2;
+};
+
+}  // namespace
+
+TEST_F(ThreadImplTest, Frames) {
+  // Make a process and thread for notifying about.
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  // The thread should be in a running state with no frames.
+  EXPECT_TRUE(thread->GetStack().empty());
+  EXPECT_FALSE(thread->GetStack().has_all_frames());
+
+  constexpr uint64_t kAddress1 = 0x12345678;
+  constexpr uint64_t kStack1 = 0x7890;
+  constexpr uint64_t kAddress2 = 0x34567890;
+  constexpr uint64_t kStack2 = 0x7800;
+
+  // Notify of thread stop.
+  debug_ipc::NotifyException break_notification;
+  break_notification.type = debug_ipc::ExceptionType::kSoftwareBreakpoint;
+  break_notification.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  break_notification.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  break_notification.thread.frames.emplace_back(kAddress1, kStack1, kStack2);
+  InjectException(break_notification);
+
+  // There should be one frame with the address of the stop.
+  EXPECT_FALSE(thread->GetStack().has_all_frames());
+  const Stack& stack = thread->GetStack();
+  ASSERT_EQ(1u, stack.size());
+  EXPECT_EQ(kAddress1, stack[0]->GetAddress());
+  EXPECT_EQ(kStack1, stack[0]->GetStackPointer());
+
+  // Construct what the full stack will be returned to the thread. The top element should match the
+  // one already there.
+  debug_ipc::ThreadStatusReply expected_reply;
+  expected_reply.record = break_notification.thread;  // Copies existing frame.
+  expected_reply.record.stack_amount = debug_ipc::ThreadRecord::StackAmount::kFull;
+  expected_reply.record.frames.emplace_back(kAddress2, kStack2, 0);
+  mock_remote_api()->set_thread_status_reply(expected_reply);
+
+  // Asynchronously request the frames.
+  thread->GetStack().SyncFrames({}, [](const Err&) { debug::MessageLoop::Current()->QuitNow(); });
+  loop().Run();
+
+  // The thread should have the new stack we provided.
+  EXPECT_TRUE(thread->GetStack().has_all_frames());
+  ASSERT_EQ(2u, stack.size());
+  EXPECT_EQ(kAddress1, stack[0]->GetAddress());
+  EXPECT_EQ(kStack1, stack[0]->GetStackPointer());
+  EXPECT_EQ(kAddress2, stack[1]->GetAddress());
+  EXPECT_EQ(kStack2, stack[1]->GetStackPointer());
+
+  // Resuming the thread should clear the frames.
+  mock_remote_api()->set_resume_quits_loop(true);
+  thread->Continue(false);
+  EXPECT_EQ(0u, thread->GetStack().size());
+  EXPECT_FALSE(thread->GetStack().has_all_frames());
+  loop().Run();
+
+  // After resuming we don't actually know what state the thread is in so nothing should change. If
+  // we have better thread state notifications in the future, it would be nice if the thread
+  // reported itself as running and the stack was cleared at this point.
+}
+
+TEST_F(ThreadImplTest, CurrentStopInfo) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  debug_ipc::NotifyException exception;
+  exception.type = debug_ipc::ExceptionType::kPageFault;
+  exception.exception.strategy = debug_ipc::ExceptionStrategy::kFirstChance;
+  exception.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  exception.thread.blocked_reason = debug_ipc::ThreadRecord::BlockedReason::kException;
+  exception.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  InjectException(exception);
+
+  ASSERT_TRUE(thread->IsBlockedOnException());
+  ASSERT_EQ(thread->GetBlockedReason(), debug_ipc::ThreadRecord::BlockedReason::kException);
+  ASSERT_EQ(thread->GetState().value(), debug_ipc::ThreadRecord::State::kBlocked);
+  ASSERT_TRUE(thread->CurrentStopInfo());
+
+  auto info = *thread->CurrentStopInfo();
+  EXPECT_EQ(info.exception_type, debug_ipc::ExceptionType::kPageFault);
+  EXPECT_EQ(info.exception_record.strategy, debug_ipc::ExceptionStrategy::kFirstChance);
+}
+
+// Tests that general exceptions still run thread controllers. If the exception is at an address
+// where the thread controller says "stop", that thread controller should be notified so it can be
+// deleted. It doesn't matter what caused the stop if the thread controller thinks its done.
+//
+// For this exception case, the thread should always stop, even if the controllers say "continue."
+TEST_F(ThreadImplTest, ControllersWithGeneralException) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  // Notify of thread stop.
+  constexpr uint64_t kAddress1 = 0x12345678;
+  constexpr uint64_t kStack1 = 0x7890;
+  debug_ipc::NotifyException notification;
+  notification.type = debug_ipc::ExceptionType::kSoftwareBreakpoint;
+  notification.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  notification.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  notification.thread.frames.emplace_back(kAddress1, kStack1);
+  InjectException(notification);
+
+  // Set a controller that always says to continue.
+  bool got_stop = false;
+  thread->ContinueWith(std::make_unique<ContinueThreadController>(&got_stop),
+                       [](const Err& err) {});
+  EXPECT_FALSE(got_stop);  // Should not have been called.
+
+  // Start watching for thread events starting now.
+  TestThreadObserver thread_observer(thread);
+
+  // Notify on thread stop again (this is the same address as above but it doesn't matter).
+  notification.type = debug_ipc::ExceptionType::kGeneral;
+  InjectException(notification);
+
+  // The controller should have been notified and the thread should have issued a stop notification
+  // even though the controller said to continue.
+  EXPECT_TRUE(got_stop);
+  EXPECT_TRUE(thread_observer.got_stopped());
+}
+
+// Tests conditions where thread controllers report unexpected stop types.
+TEST_F(ThreadImplTest, ControllersUnexpected) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  TestThreadObserver thread_observer(thread);
+
+  // Notify of thread stop.
+  constexpr uint64_t kAddress1 = 0x12345678;
+  constexpr uint64_t kStack1 = 0x7890;
+  debug_ipc::NotifyException notification;
+  notification.type = debug_ipc::ExceptionType::kSoftwareBreakpoint;
+  notification.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  notification.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  notification.thread.frames.emplace_back(kAddress1, kStack1);
+  InjectException(notification);
+
+  // No controllers means the thread should report "stopped".
+  EXPECT_TRUE(thread_observer.got_stopped());
+  thread_observer.set_got_stopped(false);
+
+  // Add the controller that always reports unexpected.
+  thread->ContinueWith(std::make_unique<UnexpectedThreadController>(), [](const Err& err) {});
+
+  // Notify on thread stop again (this is the same address as above but it doesn't matter).
+  notification.type = debug_ipc::ExceptionType::kSingleStep;
+  InjectException(notification);
+
+  // When all controllers report unexpected, the thread should stop.
+  EXPECT_TRUE(thread_observer.got_stopped());
+  thread_observer.set_got_stopped(false);
+
+  // Add a continue controller and throw the exception. There should be one controller voting
+  // "continue" and one voting "unexpected" which should continue the thread.
+  bool continue_got_stop = false;
+  thread->ContinueWith(std::make_unique<ContinueThreadController>(&continue_got_stop),
+                       [](const Err& err) {});
+  InjectException(notification);
+  EXPECT_FALSE(thread_observer.got_stopped());
+}
+
+// Sends an exception with no stack. Any thread controllers should get deleted.
+TEST_F(ThreadImplTest, StopNoStack) {
+  constexpr uint64_t kProcessKoid = 1234;
+  constexpr uint64_t kThreadKoid = 5678;
+  InjectProcessWithModule(kProcessKoid);
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  TestThreadObserver thread_observer(thread);
+
+  // Normal thread stop with a location to begin stepping. Then step.
+  std::vector<std::unique_ptr<Frame>> frames;
+  frames.push_back(std::make_unique<MockFrame>(
+      &session(), thread, Location(Location::State::kAddress, 0x7890), 0x1234));
+  InjectExceptionWithStack(kProcessKoid, kThreadKoid, debug_ipc::ExceptionType::kSoftwareBreakpoint,
+                           std::move(frames), false);
+  thread->ContinueWith(std::make_unique<StepThreadController>(StepMode::kInstruction),
+                       [](const Err& err) {});
+
+  ThreadImpl* thread_impl = static_cast<ThreadImpl*>(thread);
+  EXPECT_FALSE(thread_impl->controllers_.empty());
+
+  // Notify on thread stop with no stack.
+  thread_observer.set_got_stopped(false);
+  InjectExceptionWithStack(kProcessKoid, kThreadKoid, debug_ipc::ExceptionType::kSoftwareBreakpoint,
+                           {}, false);
+  thread_observer.set_got_stopped(false);
+
+  // The thread controllers should be gone.
+  EXPECT_TRUE(thread_impl->controllers_.empty());
+}
+
+TEST_F(ThreadImplTest, ContinueOverException) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid, 0x100000);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  // This is a first-chance exception, we should always stop, even test processes.
+  debug_ipc::NotifyException exception;
+  exception.type = debug_ipc::ExceptionType::kPageFault;
+  exception.exception.strategy = debug_ipc::ExceptionStrategy::kFirstChance;
+  exception.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  exception.thread.blocked_reason = debug_ipc::ThreadRecord::BlockedReason::kException;
+  exception.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  InjectException(exception);
+
+  ASSERT_TRUE(thread->IsBlockedOnException());
+  ASSERT_EQ(thread->GetBlockedReason(), debug_ipc::ThreadRecord::BlockedReason::kException);
+  ASSERT_EQ(thread->GetState().value(), debug_ipc::ThreadRecord::State::kBlocked);
+
+  // This is just "continue" (without --forward) in the Console.
+  thread->Continue(false);
+
+  EXPECT_EQ(mock_remote_api()->last_resume().how,
+            debug_ipc::ResumeRequest::How::kForwardAndContinue);
+
+  // Now make it second-chance and re-fire (everything else is the same).
+  exception.exception.strategy = debug_ipc::ExceptionStrategy::kSecondChance;
+  InjectException(exception);
+
+  // We should be stopped again.
+  ASSERT_TRUE(thread->IsBlockedOnException());
+  ASSERT_EQ(thread->GetBlockedReason(), debug_ipc::ThreadRecord::BlockedReason::kException);
+  ASSERT_EQ(thread->GetState().value(), debug_ipc::ThreadRecord::State::kBlocked);
+  ASSERT_TRUE(thread->CurrentStopInfo());
+  EXPECT_EQ(thread->CurrentStopInfo()->exception_record.strategy,
+            debug_ipc::ExceptionStrategy::kSecondChance);
+
+  thread->Continue(false);
+
+  EXPECT_EQ(mock_remote_api()->last_resume().how,
+            debug_ipc::ResumeRequest::How::kForwardAndContinue);
+  ASSERT_FALSE(thread->IsBlockedOnException());
+
+  // Now use a breakpoint, which should always get marked as resolved.
+  constexpr uint64_t kAddress1 = 0x12345678;
+  constexpr uint64_t kStack1 = 0x7890;
+
+  // Create a breakpoint with a fake address.
+  auto bp = session().system().CreateNewBreakpoint();
+  BreakpointSettings settings;
+  settings.stop_mode = BreakpointSettings::StopMode::kAll;
+  settings.locations.emplace_back(kAddress1);
+  bp->SetSettings(settings);
+
+  // Now use a breakpoint, making sure to fill in |hit_breakpoints|.
+  exception.type = debug_ipc::ExceptionType::kSoftwareBreakpoint;
+  exception.exception.strategy = debug_ipc::ExceptionStrategy::kFirstChance;
+  exception.thread.frames.emplace_back(kAddress1, kStack1);
+  // To match the breakpoint above, the details of the breakpoint don't matter, just that it doesn't
+  // get filtered away by the Session.
+  exception.hit_breakpoints.push_back(
+      {.id = static_cast<uint32_t>(mock_remote_api()->last_breakpoint_id()), .hit_count = 1});
+  InjectException(exception);
+
+  // We should be stopped again.
+  ASSERT_TRUE(thread->IsBlockedOnException());
+  ASSERT_EQ(thread->GetBlockedReason(), debug_ipc::ThreadRecord::BlockedReason::kException);
+  ASSERT_EQ(thread->GetState().value(), debug_ipc::ThreadRecord::State::kBlocked);
+
+  thread->Continue(false);
+
+  EXPECT_EQ(mock_remote_api()->last_resume().how,
+            debug_ipc::ResumeRequest::How::kResolveAndContinue);
+}
+
+TEST_F(ThreadImplTest, ContinueWithTestProcess) {
+  constexpr uint64_t kProcessKoid = 1234;
+  Process* process = InjectProcessWithModule(kProcessKoid, 0x100000);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  // The process is opinionated about how to "Continue". If we're in a non-debug exception we should
+  // forward it, instead of resolve it.
+  process->set_kind(Process::Kind::kTest);
+
+  // This is a first-chance exception, we should always stop, even test processes.
+  debug_ipc::NotifyException exception;
+  exception.type = debug_ipc::ExceptionType::kPageFault;
+  exception.exception.strategy = debug_ipc::ExceptionStrategy::kFirstChance;
+  exception.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  exception.thread.blocked_reason = debug_ipc::ThreadRecord::BlockedReason::kException;
+  exception.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  InjectException(exception);
+
+  ASSERT_TRUE(thread->IsBlockedOnException());
+  ASSERT_EQ(thread->GetBlockedReason(), debug_ipc::ThreadRecord::BlockedReason::kException);
+  ASSERT_EQ(thread->GetState().value(), debug_ipc::ThreadRecord::State::kBlocked);
+
+  thread->Continue(false);
+
+  EXPECT_EQ(mock_remote_api()->last_resume().how,
+            debug_ipc::ResumeRequest::How::kForwardAndContinue);
+
+  // Now make it second-chance and re-fire (everything else is the same).
+  exception.exception.strategy = debug_ipc::ExceptionStrategy::kSecondChance;
+  InjectException(exception);
+
+  // Now we shouldn't be stopped again, because test processes automatically skip second-chance
+  // exceptions.
+  ASSERT_FALSE(thread->IsBlockedOnException());
+  ASSERT_EQ(thread->GetBlockedReason(), debug_ipc::ThreadRecord::BlockedReason::kNotBlocked);
+  // We won't have an updated state to query, so leave that check out.
+
+  constexpr uint64_t kAddress1 = 0x12345678;
+  constexpr uint64_t kStack1 = 0x7890;
+
+  // Create a breakpoint with a fake address.
+  auto bp = session().system().CreateNewBreakpoint();
+  BreakpointSettings settings;
+  settings.stop_mode = BreakpointSettings::StopMode::kAll;
+  settings.locations.emplace_back(kAddress1);
+  bp->SetSettings(settings);
+
+  // Now use a breakpoint, making sure to fill in |hit_breakpoints|.
+  exception.type = debug_ipc::ExceptionType::kSoftwareBreakpoint;
+  exception.exception.strategy = debug_ipc::ExceptionStrategy::kFirstChance;
+  exception.thread.frames.emplace_back(kAddress1, kStack1);
+  // To match the breakpoint above, the details of the breakpoint don't matter, just that it doesn't
+  // get filtered away by the Session.
+  exception.hit_breakpoints.push_back(
+      {.id = static_cast<uint32_t>(mock_remote_api()->last_breakpoint_id()), .hit_count = 1});
+  InjectException(exception);
+
+  // We should be stopped again.
+  ASSERT_TRUE(thread->IsBlockedOnException());
+  ASSERT_EQ(thread->GetBlockedReason(), debug_ipc::ThreadRecord::BlockedReason::kException);
+  ASSERT_EQ(thread->GetState().value(), debug_ipc::ThreadRecord::State::kBlocked);
+
+  thread->Continue(false);
+
+  EXPECT_EQ(mock_remote_api()->last_resume().how,
+            debug_ipc::ResumeRequest::How::kResolveAndContinue);
+}
+
+TEST_F(ThreadImplTest, JumpTo) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcess(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  // Notify of thread stop.
+  constexpr uint64_t kAddress1 = 0x12345678;
+  constexpr uint64_t kStack = 0x7890;
+  debug_ipc::NotifyException notification;
+  notification.type = debug_ipc::ExceptionType::kSoftwareBreakpoint;
+  notification.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  notification.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  notification.thread.frames.emplace_back(kAddress1, kStack);
+  InjectException(notification);
+
+  // Canned response for thread status.
+  constexpr uint64_t kDestAddress = 0x7828374510a;
+  debug_ipc::ThreadStatusReply status;
+  status.record = notification.thread;  // Copies existing frame.
+  status.record.stack_amount = debug_ipc::ThreadRecord::StackAmount::kFull;
+  status.record.frames[0].ip = kDestAddress;
+  mock_remote_api()->set_thread_status_reply(status);
+
+  // Do jump.
+  bool called = false;
+  Err out_err;
+  thread->JumpTo(kDestAddress, [&called, &out_err](const Err& err) {
+    called = true;
+    out_err = err;
+    debug::MessageLoop::Current()->QuitNow();
+  });
+  EXPECT_FALSE(called);
+
+  // The command should have sent a request to write to the IP. There should be a single register
+  // with a value of the new address.
+  const auto& written = mock_remote_api()->last_write_registers().registers;
+  ASSERT_EQ(1u, written.size());
+  ASSERT_EQ(sizeof(uint64_t), written[0].data.size());
+  EXPECT_EQ(0, memcmp(&kDestAddress, &written[0].data[0], sizeof(uint64_t)));
+
+  // The callback should be asynchronously received.
+  loop().Run();
+  EXPECT_TRUE(called);
+  EXPECT_FALSE(out_err.has_error());
+
+  // The thread should be in the new location.
+  EXPECT_EQ(kDestAddress, thread->GetStack()[0]->GetAddress());
+}
+
+TEST_F(ThreadImplTest, FutureThreadController) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+
+  TestThreadObserver thread_observer(thread);
+
+  // Notify of thread stop.
+  constexpr uint64_t kAddress1 = 0x12345678;
+  constexpr uint64_t kStack1 = 0x7890;
+  debug_ipc::NotifyException notification;
+  notification.type = debug_ipc::ExceptionType::kSingleStep;
+  notification.thread.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  notification.thread.state = debug_ipc::ThreadRecord::State::kBlocked;
+  notification.thread.frames.emplace_back(kAddress1, kStack1);
+  InjectException(notification);
+
+  thread->ContinueWith(std::make_unique<FutureThreadController>(), [](const Err& err) {});
+  thread_observer.set_got_stopped(false);
+
+  // Notify on thread stop (this is the same address as above but it doesn't matter). The thread
+  // controller should report "future" and not notify.
+  InjectException(notification);
+  EXPECT_FALSE(thread_observer.got_stopped());
+
+  // Declare that future stop as complete. This will return another future.
+  thread->ResumeFromAsyncThreadController(std::nullopt);
+  EXPECT_FALSE(thread_observer.got_stopped());
+
+  // The third time the controller should report stop which should notify.
+  thread->ResumeFromAsyncThreadController(std::nullopt);
+  EXPECT_TRUE(thread_observer.got_stopped());
+}
+
+TEST_F(ThreadImplTest, SyncFramesFromTargetKeepsDeeperHostFrames) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  ThreadImpl* thread = static_cast<ThreadImpl*>(InjectThread(kProcessKoid, kThreadKoid));
+
+  // Case 1: Host frames (2) deeper than target reply (1, kMinimal) -> keep host frames and
+  // promote stack_amount to kFull.
+  debug_ipc::ThreadStatusReply short_reply;
+  short_reply.record.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  short_reply.record.state = debug_ipc::ThreadRecord::State::kBlocked;
+  short_reply.record.stack_amount = debug_ipc::ThreadRecord::StackAmount::kMinimal;
+  short_reply.record.frames.emplace_back(0xAAAA, 0x1000);
+  mock_remote_api()->set_thread_status_reply(short_reply);
+
+  std::vector<debug_ipc::StackFrame> host_frames = {
+      debug_ipc::StackFrame(0x1111, 0x2000),
+      debug_ipc::StackFrame(0x2222, 0x2100),
+  };
+  Err err;
+  thread->SyncFramesFromTarget(
+      {},
+      [&err](const Err& e) {
+        err = e;
+        debug::MessageLoop::Current()->QuitNow();
+      },
+      host_frames);
+  loop().Run();
+
+  EXPECT_FALSE(err.has_error());
+  EXPECT_TRUE(thread->GetStack().has_all_frames());
+  ASSERT_EQ(2u, thread->GetStack().size());
+  EXPECT_EQ(0x1111u, thread->GetStack()[0]->GetAddress());
+  EXPECT_EQ(0x2222u, thread->GetStack()[1]->GetAddress());
+
+  // Case 2: Target reply (3) deeper than host frames (1) -> use target frames.
+  debug_ipc::ThreadStatusReply deep_reply;
+  deep_reply.record.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  deep_reply.record.state = debug_ipc::ThreadRecord::State::kBlocked;
+  deep_reply.record.stack_amount = debug_ipc::ThreadRecord::StackAmount::kFull;
+  deep_reply.record.frames.emplace_back(0x3333, 0x3000);
+  deep_reply.record.frames.emplace_back(0x4444, 0x3100);
+  deep_reply.record.frames.emplace_back(0x5555, 0x3200);
+  mock_remote_api()->set_thread_status_reply(deep_reply);
+
+  thread->SyncFramesFromTarget({},
+                               [&err](const Err& e) {
+                                 err = e;
+                                 debug::MessageLoop::Current()->QuitNow();
+                               },
+                               {debug_ipc::StackFrame(0x1111, 0x2000)});
+  loop().Run();
+
+  EXPECT_FALSE(err.has_error());
+  EXPECT_TRUE(thread->GetStack().has_all_frames());
+  ASSERT_EQ(3u, thread->GetStack().size());
+  EXPECT_EQ(0x3333u, thread->GetStack()[0]->GetAddress());
+  EXPECT_EQ(0x4444u, thread->GetStack()[1]->GetAddress());
+  EXPECT_EQ(0x5555u, thread->GetStack()[2]->GetAddress());
+
+  // Case 3: Running thread (StackAmount::kNone) must not cache stale host frames.
+  debug_ipc::ThreadStatusReply running_reply;
+  running_reply.record.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  running_reply.record.state = debug_ipc::ThreadRecord::State::kRunning;
+  running_reply.record.stack_amount = debug_ipc::ThreadRecord::StackAmount::kNone;
+  mock_remote_api()->set_thread_status_reply(running_reply);
+
+  thread->SyncFramesFromTarget(
+      {},
+      [&err](const Err& e) {
+        err = e;
+        debug::MessageLoop::Current()->QuitNow();
+      },
+      host_frames);
+  loop().Run();
+
+  EXPECT_FALSE(err.has_error());
+  EXPECT_FALSE(thread->GetStack().has_all_frames());
+  EXPECT_EQ(0u, thread->GetStack().size());
+}
+
+namespace {
+
+class ErrorThreadStatusRemoteAPI : public MockRemoteAPI {
+ public:
+  void ThreadStatus(const debug_ipc::ThreadStatusRequest& request,
+                    fit::callback<void(const Err&, debug_ipc::ThreadStatusReply)> cb) override {
+    debug::MessageLoop::Current()->PostTask(
+        FROM_HERE, [cb = std::move(cb)] mutable { cb(Err("status failed"), {}); });
+  }
+};
+
+class ThreadImplErrorFallbackTest : public RemoteAPITest {
+ protected:
+  std::unique_ptr<RemoteAPI> GetRemoteAPIImpl() override {
+    return std::make_unique<ErrorThreadStatusRemoteAPI>();
+  }
+};
+
+}  // namespace
+
+TEST_F(ThreadImplErrorFallbackTest, SyncFramesFromTargetOnError) {
+  constexpr uint64_t kProcessKoid = 1234;
+  InjectProcessWithModule(kProcessKoid);
+  constexpr uint64_t kThreadKoid = 5678;
+  ThreadImpl* thread = static_cast<ThreadImpl*>(InjectThread(kProcessKoid, kThreadKoid));
+
+  // Single kContext frame (host unwinder failed at frame 0) must propagate the ThreadStatus error.
+  Err err;
+  thread->SyncFramesFromTarget({},
+                               [&err](const Err& e) {
+                                 err = e;
+                                 debug::MessageLoop::Current()->QuitNow();
+                               },
+                               {debug_ipc::StackFrame(0x1111, 0x2000)});
+  loop().Run();
+
+  EXPECT_TRUE(err.has_error());
+  EXPECT_FALSE(thread->GetStack().has_all_frames());
+
+  // Unwound host frames (> 1 frame) are preserved when ThreadStatus returns an error.
+  thread->SyncFramesFromTarget(
+      {},
+      [&err](const Err& e) {
+        err = e;
+        debug::MessageLoop::Current()->QuitNow();
+      },
+      {debug_ipc::StackFrame(0x1111, 0x2000), debug_ipc::StackFrame(0x2222, 0x2100)});
+  loop().Run();
+
+  EXPECT_FALSE(err.has_error());
+  EXPECT_TRUE(thread->GetStack().has_all_frames());
+  ASSERT_EQ(2u, thread->GetStack().size());
+  EXPECT_EQ(0x1111u, thread->GetStack()[0]->GetAddress());
+  EXPECT_EQ(0x2222u, thread->GetStack()[1]->GetAddress());
+}
+
+namespace {
+
+class PauseTrackingRemoteAPI : public MockRemoteAPI {
+ public:
+  int pause_count() const { return pause_count_; }
+  int modules_count() const { return modules_count_; }
+
+  void Pause(const debug_ipc::PauseRequest& request,
+             fit::callback<void(const Err&, debug_ipc::PauseReply)> cb) override {
+    pause_count_++;
+    MockRemoteAPI::Pause(request, std::move(cb));
+  }
+
+  void Modules(const debug_ipc::ModulesRequest& request,
+               fit::callback<void(const Err&, debug_ipc::ModulesReply)> cb) override {
+    modules_count_++;
+    debug_ipc::ModulesReply reply;
+    debug_ipc::Module mod;
+    mod.name = "test.so";
+    mod.base = 0x10000;
+    mod.build_id = "deadbeef";
+    reply.modules.push_back(std::move(mod));
+    debug::MessageLoop::Current()->PostTask(
+        FROM_HERE,
+        [cb = std::move(cb), reply = std::move(reply)] mutable { cb(Err(), std::move(reply)); });
+  }
+
+ private:
+  int pause_count_ = 0;
+  int modules_count_ = 0;
+};
+
+class ThreadImplPauseTest : public RemoteAPITest {
+ public:
+  PauseTrackingRemoteAPI& tracking_remote_api() { return *tracking_remote_api_; }
+
+ protected:
+  std::unique_ptr<RemoteAPI> GetRemoteAPIImpl() override {
+    auto api = std::make_unique<PauseTrackingRemoteAPI>();
+    tracking_remote_api_ = api.get();
+    return api;
+  }
+
+ private:
+  PauseTrackingRemoteAPI* tracking_remote_api_ = nullptr;
+};
+
+TEST_F(ThreadImplPauseTest, PauseSyncsModulesWhenSymbolsNotLoaded) {
+  constexpr uint64_t kProcessKoid = 1234;
+  constexpr uint64_t kThreadKoid = 5678;
+  Process* process = InjectProcess(kProcessKoid);
+  Thread* thread = InjectThread(kProcessKoid, kThreadKoid);
+  EXPECT_FALSE(process->HasLoadedSymbols());
+
+  debug_ipc::PauseReply reply;
+  debug_ipc::ThreadRecord record;
+  record.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  record.state = debug_ipc::ThreadRecord::State::kSuspended;
+  record.frames.emplace_back(0x10040, 0x7000);
+  reply.threads.push_back(std::move(record));
+  tracking_remote_api().set_pause_reply(reply);
+
+  bool paused = false;
+  thread->Pause([&paused] { paused = true; });
+  loop().RunUntilNoTasks();
+
+  EXPECT_TRUE(paused);
+  EXPECT_EQ(tracking_remote_api().pause_count(), 1);
+  EXPECT_EQ(tracking_remote_api().modules_count(), 1);
+  EXPECT_TRUE(process->HasLoadedSymbols());
+  EXPECT_EQ(thread->GetState(), debug_ipc::ThreadRecord::State::kSuspended);
+  EXPECT_EQ(thread->GetStack().size(), 1u);
+}
+
+TEST_F(ThreadImplPauseTest, PauseAlreadyStoppedSkipsRemoteAndPreservesFrames) {
+  constexpr uint64_t kProcessKoid = 1234;
+  constexpr uint64_t kThreadKoid = 5678;
+  InjectProcessWithModule(kProcessKoid);
+  debug_ipc::NotifyThreadStarting notify;
+  notify.record.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  notify.record.state = debug_ipc::ThreadRecord::State::kCoreDump;
+  notify.record.frames.emplace_back(0x10040, 0x7000);
+  session().DispatchNotifyThreadStarting(notify);
+
+  Process* process = session().system().ProcessFromKoid(kProcessKoid);
+  ASSERT_NE(process, nullptr);
+  Thread* thread = process->GetThreadFromKoid(kThreadKoid);
+  ASSERT_NE(thread, nullptr);
+  ASSERT_EQ(thread->GetStack().size(), 1u);
+
+  bool paused = false;
+  thread->Pause([&paused] { paused = true; });
+  loop().RunUntilNoTasks();
+
+  EXPECT_TRUE(paused);
+  EXPECT_EQ(tracking_remote_api().pause_count(), 0);
+  EXPECT_EQ(thread->GetStack().size(), 1u);
+}
+
+}  // namespace
+}  // namespace zxdb

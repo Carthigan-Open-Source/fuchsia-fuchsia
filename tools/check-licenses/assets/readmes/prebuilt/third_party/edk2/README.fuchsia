@@ -1,0 +1,7 @@
+Name: third_party edk2
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/edk2
+Revision: git_revision:16779ede2d366bfc6b702e817356ccf43425bcc8,5
+Security Critical: no
+
+License: BSD-2-Clause-Patent
+License File: License.txt

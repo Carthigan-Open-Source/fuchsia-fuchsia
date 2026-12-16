@@ -1,0 +1,94 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "wlan_virtio_hwsim_dml",
+    component_name = "wlan-virtio-hwsim",
+    dml = "meta/wlan_virtio_hwsim.dml",
+    driver_name = "wlan_virtio_hwsim",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "wlan_virtio_hwsim_bind",
+    bind_output = "wlan_virtio_hwsim.bindbc",
+    dml = ":wlan_virtio_hwsim_dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+rust_driver(
+    name = "wlan-virtio-hwsim-driver",
+    srcs = [
+        "src/lib.rs",
+        "src/netlink.rs",
+        "src/netlink/nlas.rs",
+    ],
+    edition = "2024",
+    output_name = "wlan-virtio-hwsim",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_rust_next",
+        "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/wlan/lib/ieee80211",
+        "//src/connectivity/wlan/lib/trace:wlan-trace",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/trace/rust:trace",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "wlan-virtio-hwsim-driver_test",
+    crate = ":wlan-virtio-hwsim-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "wlan-virtio-hwsim-driver-tests",
+    unit_tests = [":wlan-virtio-hwsim-driver_test"],
+)
+
+driver_component(
+    name = "wlan-virtio-hwsim",
+    dml = ":wlan_virtio_hwsim_dml",
+    deps = [
+        ":wlan-virtio-hwsim-driver",
+        ":wlan_virtio_hwsim_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "wlan-virtio-hwsim",
+    components = [":wlan-virtio-hwsim"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

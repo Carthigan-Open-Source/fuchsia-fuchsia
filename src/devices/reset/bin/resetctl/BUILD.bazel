@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "bin",
+    srcs = [
+        "resetctl.cc",
+        "resetctl.h",
+        "resetctl-test.cc",
+    ],
+    gn_output_name = "resetctl-test",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "resetctl-test-package",
+    unit_tests = [":bin"],
+)
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "resetctl",
+    srcs = [
+        "main.cc",
+        "resetctl.cc",
+        "resetctl.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
+    ],
+)

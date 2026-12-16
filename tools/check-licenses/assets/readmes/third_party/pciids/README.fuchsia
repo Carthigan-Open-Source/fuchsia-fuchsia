@@ -1,0 +1,7 @@
+Name: pciids
+URL: https://fuchsia.googlesource.com/third_party/github.com/pciutils/pciids
+Revision: de6301a419ef87cf30964f4b72c73d6d5b37a740
+Security Critical: no
+
+Description:
+  PCI ID Database.

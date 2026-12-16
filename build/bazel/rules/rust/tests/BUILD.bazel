@@ -1,0 +1,154 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_bindgen.bzl", "rustc_bindgen")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(":cdylib_soname_test.bzl", "cdylib_soname_test_suite")
+load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
+load(":clippy_test.bzl", "clippy_test_suite")
+load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
+load(":staticlib_dynamic_libstd_test.bzl", "staticlib_dynamic_libstd_test_suite")
+load(":staticlib_shared_link_deps_test.bzl", "staticlib_shared_link_deps_test_suite")
+load(":transition_test.bzl", "transition_test_suite")
+load(":unit_test_build_flags_test.bzl", "unit_test_build_flags_test_suite")
+
+package(default_applicable_licenses = ["//:license"])
+
+cdylib_soname_test_suite(
+    name = "cdylib_soname_tests",
+)
+
+cdylib_with_hdrs_test_suite(
+    name = "cdylib_with_hdrs_tests",
+)
+
+clippy_test_suite(
+    name = "clippy_tests",
+)
+
+dylib_link_boundary_test_suite(
+    name = "dylib_link_boundary_tests",
+)
+
+staticlib_dynamic_libstd_test_suite(
+    name = "staticlib_dynamic_libstd_tests",
+)
+
+staticlib_shared_link_deps_test_suite(
+    name = "staticlib_shared_link_deps_tests",
+)
+
+transition_test_suite(
+    name = "transition_tests",
+)
+
+unit_test_build_flags_test_suite(
+    name = "unit_test_build_flags_tests",
+)
+
+# Exercises `//build/config/fuchsia:static_cpp_standard_library` `rustflags`
+# when linking a Rust target on Fuchsia.
+rustc_binary(
+    name = "rust_binary_with_static_cpp_standard_library",
+    testonly = True,
+    srcs = ["main.rs"],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_library(
+    name = "test_bindgen_headers",
+    testonly = True,
+    hdrs = ["test_bindgen.h"],
+    includes = ["."],
+)
+
+rustc_bindgen(
+    name = "test_bindgen_gen",
+    testonly = True,
+    additional_bindgen_flags = ["--clang-macro-fallback"],
+    explicit_padding = False,
+    fuchsia_api_level = "HEAD",
+    headers = ["//build/bazel/rules/rust/tests/test_bindgen.h"],
+    include_dirs = ["//build/bazel/rules/rust/tests"],
+    layout_tests = False,
+    notice_year = 2026,
+    output_name = "test_bindgen_defs.rs",
+    raw_lines = ["pub const RAW_LINE_CONST: u64 = 7;"],
+    replacements = {
+        "pub const TEST_BINDGEN_VALUE: u32 =": "pub const TEST_BINDGEN_VALUE: i32 =",
+    },
+    type_allowlist = ["test_bindgen_.*"],
+    use_core = True,
+    var_allowlist = ["TEST_BINDGEN_.*"],
+    deps = [":test_bindgen_headers"],
+)
+
+rustc_library(
+    name = "test_bindgen_defs",
+    testonly = True,
+    srcs = [":test_bindgen_gen"],
+    crate_root = ":test_bindgen_gen",
+    disable_clippy = True,
+    edition = "2024",
+    rustc_flags = [
+        "-A",
+        "non_camel_case_types",
+    ],
+)
+
+rustc_test(
+    name = "test_bindgen_host_test",
+    srcs = ["test_bindgen_user.rs"],
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":test_bindgen_defs"],
+)
+
+# Targets for which building (i.e. linking) successfully on Fuchsia is the test.
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":rust_binary_with_static_cpp_standard_library",
+        ":staticlib_dynamic_libstd_tests",
+        ":test_bindgen_defs",
+        ":test_bindgen_gen",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Targets for which building (i.e. linking) successfully on host is the test.
+filegroup(
+    name = "targets_to_build_in_host_configurations",
+    testonly = True,
+    srcs = [
+        ":shlib_with_rust_staticlib",
+        ":test_bindgen_defs",
+        ":test_bindgen_gen",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":cdylib_soname_tests",
+        ":cdylib_with_hdrs_tests",
+        ":clippy_tests",
+        ":dylib_link_boundary_tests",
+        ":staticlib_shared_link_deps_tests",
+        ":test_bindgen_host_test",
+        ":transition_tests",
+        ":unit_test_build_flags_tests",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

@@ -1,0 +1,73 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "metadata_forwarder_test_driver-dml",
+    testonly = True,
+    component_name = "metadata_forwarder_sdk_test_driver",
+    dml = "meta/metadata_forwarder_test_driver.dml",
+    driver_name = "metadata_forwarder_test_driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    testonly = True,
+    bind_output = "metadata_forwarder_sdk_test_driver.bindbc",
+    dml = ":metadata_forwarder_test_driver-dml",
+    deps = [
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test:fuchsia_driver_metadata_test_bind_library",
+    ],
+)
+
+fx_cc_library(
+    name = "headers",
+    testonly = True,
+    hdrs = ["metadata_forwarder_test_driver.h"],
+    # @bazel2gn:skip
+    include_prefix = "lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_forwarder_test_driver",
+    public_configs = ["//sdk/config"],
+    visibility = ["//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/metadata/cpp/tests/fuchsia.hardware.test:fuchsia.hardware.test_cpp",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "driver",
+    testonly = True,
+    srcs = ["metadata_forwarder_test_driver.cc"],
+    output_name = "metadata_forwarder_sdk_test_driver",
+    deps = [
+        ":headers",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/metadata/cpp/tests/fuchsia.hardware.test:fuchsia.hardware.test_cpp",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test:fuchsia_driver_metadata_test_bind_library_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":metadata_forwarder_test_driver-dml",
+    visibility = ["//sdk/lib/driver/metadata/cpp:__subpackages__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)

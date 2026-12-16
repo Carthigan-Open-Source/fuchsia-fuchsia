@@ -1,0 +1,200 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "current_build_target_api_level")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_library_group.bzl", "rustc_library_group")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Restrict visibility to local targets. Clients looking to use the
+# inspect_runtime library should depend on `:rust` or, in rare circumstances,
+# `:unchecked_includes`.
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/service.rs",
+    ],
+    crate_name = "inspect_runtime",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # Keep intra-package visibility explicit so bazel2gn emits `visibility = [ ":*" ]`.
+    visibility = [":__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component/client",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:pin-project",
+    ] + ([
+        # `thiserror` is only used by `EscrowError`, which is compiled out when
+        # IDK sub-builds target a numbered API level.
+        "//third_party/rust_crates/vendor:thiserror",
+    ] if current_build_target_api_level == "PLATFORM" or current_build_target_api_level == "HEAD" else []),
+)
+
+# Mirrors GN `group("rust")` above the bazel2gn sentinel in BUILD.gn,
+# forwarding `:lib` together with `//sdk/lib/inspect:client_includes`.
+# `visibility = ["//:__subpackages__"]` matches `find_rdeps.sh`
+# `per_target_recommended_visibility` for a globally-used library (107 callers
+# across 21 areas) while satisfying `visibility_audit` (which forbids
+# `"//visibility:public"` outside `//build/bazel_sdk` and top-level area
+# wildcards).
+# @bazel2gn:skip
+rustc_library_group(
+    name = "rust",
+    aspect_hints = ["//sdk/lib/inspect:client_includes"],
+    visibility = ["//:__subpackages__"],
+    deps = [":lib"],
+)
+
+# Exposes `:lib` without `//sdk/lib/inspect:client_includes`, matching
+# `group("unchecked_includes")` above the bazel2gn sentinel in `BUILD.gn`.
+# @bazel2gn:skip
+alias(
+    name = "unchecked_includes",
+    actual = ":lib",
+    visibility = [
+        "//src/connectivity/policy/socket-proxy:__pkg__",
+        "//src/diagnostics/archivist:__pkg__",
+        "//src/sys/component_manager:__pkg__",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Only used by bazel2gn, to keep the GN `output_name` of the test binary.
+    crate_name = "inspect_runtime_lib_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        # TODO(https://fxbug.dev/42161852): Remove this dep during post-migration cleanup.
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+fx_packaged_binary(
+    name = "lib_test_packaged_bin",
+    testonly = True,
+    binary = ":lib_test",
+    binary_name = "inspect_runtime_lib_test",
+)
+
+fx_component_manifest(
+    name = "inspect-runtime-tests-manifest",
+    testonly = True,
+    component_name = "inspect-runtime-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/inspect_runtime_lib_test.cml",
+)
+
+fx_test_component(
+    name = "inspect-runtime-tests-component",
+    compiled_manifest = ":inspect-runtime-tests-manifest",
+    deps = [":lib_test_packaged_bin"],
+)
+
+fx_package(
+    name = "inspect-runtime-tests-package",
+    package_name = "inspect-runtime-tests",
+    components = [
+        ":inspect_test_component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":inspect-runtime-tests-component"],
+)
+
+fx_test(
+    name = "inspect-runtime-tests",
+    package = ":inspect-runtime-tests-package",
+)
+
+fx_component_manifest(
+    name = "inspect_test_component_manifest",
+    component_name = "inspect_test_component",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/inspect_test_component.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "inspect_test_component_config_bindings",
+    cm_label = ":inspect_test_component_manifest",
+)
+
+rustc_binary(
+    name = "inspect_test_component_bin",
+    testonly = True,
+    srcs = ["test/main.rs"],
+    crate_root = "test/main.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        ":inspect_test_component_config_bindings",
+        ":rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "inspect_test_component_bin_packaged",
+    testonly = True,
+    binary = ":inspect_test_component_bin",
+    binary_name = "inspect_test_component_bin",
+)
+
+fx_component(
+    name = "inspect_test_component",
+    testonly = True,
+    compiled_manifest = ":inspect_test_component_manifest",
+    visibility = ["//src/lib/diagnostics/reader/rust:__pkg__"],
+    deps = [":inspect_test_component_bin_packaged"],
+)
+
+alias(
+    name = "inspect_test_component_default",
+    testonly = True,
+    actual = ":inspect_test_component",
+    visibility = ["//src/lib/diagnostics/reader/rust:__pkg__"],
+)

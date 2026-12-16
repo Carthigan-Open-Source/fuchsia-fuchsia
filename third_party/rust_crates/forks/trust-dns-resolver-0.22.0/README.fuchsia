@@ -1,0 +1,22 @@
+Name: trust-dns-resolver
+URL: https://github.com/bluejekyll/trust-dns
+Version: 0.22.0
+Revision: 19b4dc40c046b8d49991bd7b5969333771774f1b
+Security Critical: yes
+
+License: Apache-2.0, MIT
+License File: LICENSE-APACHE
+License File: LICENSE-MIT
+
+Description:
+  trust-dns-resolver is used in the Fuchsia DNS resolver and is what handles the
+  actual DNS part.
+
+  This is trust-dns-resolver 0.22.0 from September 2022. This fork exists to allow
+  us to implement additional functionality without needing to first upgrade the
+  package. It has changed a lot in the meantime, especially its
+  dependencies. Everything we do here will be proposed upstream for when we do
+  eventually upgrade.
+
+  This fork can be removed once upstream has equivalent functionality to
+  b/492137263 (will be filled in more once patch is sent for review upstream).

@@ -1,0 +1,46 @@
+<link rel="stylesheet" href="../style.css" />
+
+[TOC]
+# test.diamonddependencies
+
+
+
+
+## **STRUCTS**
+
+### Top  {#Top data-text="Top"}
+*Defined in [test.diamonddependencies/top.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl;l=11)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="Top.left">
+            <td><code>left</code></td>
+            <td>
+                <code><a class='link' href='../test.diamonddependencies.left/'>test.diamonddependencies.left</a>/<a class='link' href='../test.diamonddependencies.left/#Left'>Left</a></code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="Top.right">
+            <td><code>right</code></td>
+            <td>
+                <code><a class='link' href='../test.diamonddependencies.right/'>test.diamonddependencies.right</a>/<a class='link' href='../test.diamonddependencies.right/#Right'>Right</a></code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="Top.bottom">
+            <td><code>bottom</code></td>
+            <td>
+                <code><a class='link' href='../test.diamonddependencies.bottom/'>test.diamonddependencies.bottom</a>/<a class='link' href='../test.diamonddependencies.bottom/#Bottom'>Bottom</a></code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+
+
+
+
+

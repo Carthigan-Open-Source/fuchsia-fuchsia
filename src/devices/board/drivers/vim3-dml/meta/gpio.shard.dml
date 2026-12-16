@@ -1,0 +1,107 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+    ],
+    children: [
+        {
+            name: "gpio-controller-ff634400",
+            compatible: "amlogic,meson-g12a-gpio",
+        },
+        {
+            name: "gpio-controller-20",
+            url: "fuchsia-pkg://fuchsia.com/ti-tca6408a#meta/ti-tca6408a.cm",
+            compatible: "ti,tca6408a",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#gpio-controller-ff634400",
+            constraints: {
+                mmio: [
+                    {
+                        name: "gpio",
+                        address: "a311d_hw.GPIO_BASE",
+                        size: "a311d_hw.GPIO_LENGTH",
+                    },
+                    {
+                        name: "gpio-ao",
+                        address: "a311d_hw.GPIO_AO_BASE",
+                        size: "a311d_hw.GPIO_AO_LENGTH",
+                    },
+                    {
+                        name: "gpio-interrupt",
+                        address: "a311d_hw.GPIO_INTERRUPT_BASE",
+                        size: "a311d_hw.GPIO_INTERRUPT_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "0",
+                        number: "a311d_hw.GPIO_IRQ_0",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                    {
+                        name: "1",
+                        number: "a311d_hw.GPIO_IRQ_1",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "2",
+                        number: "a311d_hw.GPIO_IRQ_2",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "3",
+                        number: "a311d_hw.GPIO_IRQ_3",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "4",
+                        number: "a311d_hw.GPIO_IRQ_4",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "5",
+                        number: "a311d_hw.GPIO_IRQ_5",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "6",
+                        number: "a311d_hw.GPIO_IRQ_6",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "7",
+                        number: "a311d_hw.GPIO_IRQ_7",
+                        mode: "EdgeHigh",
+                    },
+                ],
+            },
+        },
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            from: "#i2c-5000",
+            to: "#gpio-controller-20",
+            constraints: { address: 0x20 },
+        },
+        {
+            name: "gpio-header-pin-37",
+            service: "fuchsia.hardware.gpio.Service",
+            from: "#gpio-controller-ff634400",
+            to: "parent",
+            constraints: {
+                pin: "a311d_gpio.GPIOH_4",
+                name: "GPIO_HEADER_PIN_37",
+            },
+        },
+    ],
+}

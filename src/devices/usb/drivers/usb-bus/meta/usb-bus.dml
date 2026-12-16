@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "usb-bus",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { protocol: "fuchsia.usb.BIND_PROTOCOL.HCI" },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.usb.UsbService" },
+        { devfs_class: "usb-device" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.usb.hci.UsbHciService" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.usb.UsbService",
+            from: "self",
+        },
+    ],
+}

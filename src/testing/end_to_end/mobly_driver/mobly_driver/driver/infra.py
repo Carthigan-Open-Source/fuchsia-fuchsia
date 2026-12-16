@@ -1,0 +1,258 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+"""Implements BaseDriver for the lab infra execution environment."""
+
+import logging
+import os
+from datetime import timedelta
+from typing import Any, Optional, cast
+
+import yaml
+from mobly import keys
+from mobly_driver.api import api_infra, api_mobly
+from mobly_driver.driver import base, common
+
+_DMC_PATH_ENV_KEY: str = "DMC_PATH"
+_POWER_SWITCH_DMC_IMPL: dict[str, str] = {
+    "module": "honeydew.auxiliary_devices.power_switch.power_switch_using_dmc",
+    "class": "PowerSwitchUsingDmc",
+}
+_USB_POWER_HUB_DMC_IMPL: dict[str, str] = {
+    "module": "honeydew.auxiliary_devices.usb_power_hub.usb_power_hub_using_dmc",
+    "class": "UsbPowerHubUsingDmc",
+}
+
+
+def _populate_dmc_auxiliary_devices(
+    config: api_mobly.MoblyConfigComponent,
+) -> None:
+    """Populates DMC auxiliary device configs on infra testbed controllers."""
+    for testbed in config.get(keys.Config.key_testbed.value, []):
+        controllers = testbed.get(keys.Config.key_testbed_controllers.value, {})
+        for device in controllers.get(api_infra.FUCHSIA_DEVICE, []):
+            device_name = device.get("name")
+            if not device_name:
+                continue
+            honeydew_config = device.setdefault(
+                api_mobly.HONEYDEW_CONFIG_KEY, {}
+            )
+            aux_devices = honeydew_config.setdefault("auxiliary_devices", {})
+            aux_devices.setdefault(
+                "power_switch",
+                {
+                    "hardware": {"device_name": device_name},
+                    "implementation": dict(_POWER_SWITCH_DMC_IMPL),
+                },
+            )
+            aux_devices.setdefault(
+                "usb_power_hub",
+                {
+                    "hardware": {"device_name": device_name},
+                    "implementation": dict(_USB_POWER_HUB_DMC_IMPL),
+                },
+            )
+        for ap in controllers.get(api_infra.ACCESS_POINT, []):
+            nodename = ap.get("nodename")
+            if not nodename:
+                continue
+            aux_devices = ap.setdefault("auxiliary_devices", {})
+            aux_devices.setdefault(
+                "power_switch",
+                {
+                    "hardware": {"device_name": nodename},
+                    "implementation": dict(_POWER_SWITCH_DMC_IMPL),
+                },
+            )
+
+
+class InfraDriver(base.BaseDriver):
+    """Infrastructure Mobly test driver.
+
+    This driver is used when executing Mobly tests in the infra environment.
+    Due to Swarming's dimension-based test allocation system, the testbed used
+    for running a test is not known until at test-run-time (after Swarming bot
+    has been allocated).
+
+    InfraDriver handles this by dynamically generating a Mobly test config file
+    based on the Swarming bot's advertised devices. Besides config generation,
+    InfraDriver also handles the infra-specific integration necessary for that
+    Mobly test results to be plumbed to Fuchsia's result storage backend.
+    """
+
+    _TESTBED_NAME = "InfraTestbed"
+
+    def __init__(
+        self,
+        tb_json_path: str,
+        honeydew_config: dict[str, Any],
+        output_path: Optional[str] = None,
+        params_path: Optional[str] = None,
+        ssh_path: Optional[str] = None,
+    ) -> None:
+        """Initializes the instance.
+
+        Args:
+          tb_json_path: absolute path to the testbed definition JSON file.
+          honeydew_config: Honeydew configuration.
+          output_path: absolute path to directory for storing Mobly test output.
+          params_path: absolute path to the Mobly testbed params file.
+
+        Raises:
+          KeyError if required environment variables not found.
+        """
+        super().__init__(
+            honeydew_config=honeydew_config,
+            output_path=output_path,
+            params_path=params_path,
+        )
+        self._tb_json_path = tb_json_path
+        self._ssh_path = ssh_path
+
+    def generate_test_config(self) -> str:
+        """Returns a Mobly test config in YAML format.
+
+        The Mobly test config is a required input file of any Mobly tests.
+        It includes information on the DUT(s) and specifies test parameters.
+
+        Example output:
+        ---
+        TestBeds:
+        - Name: SomeName
+          Controllers:
+            FuchsiaDevice:
+            - name: fuchsia-1234-5678-90ab
+          TestParams:
+            param_1: "val_1"
+            param_2: "val_2"
+
+        If |params_path| is specified in InfraDriver(), then its content is
+        added to the Mobly test config; otherwise, the Mobly test config will
+        not include any test params.
+
+        Returns:
+          A YAML string that represents a Mobly test config.
+
+        Raises:
+          common.InvalidFormatException if the test params or tb config files
+            are not valid YAML/JSON documents.
+          common.DriverException if any file IO exceptions occur while reading
+            user provided files.
+        """
+        try:
+            tb_config = common.read_json_from_file(self._tb_json_path)
+            for controller in tb_config:
+                if controller.get("type") in (
+                    api_infra.ACCESS_POINT,
+                    api_infra.OPENWRT_AP,
+                ):
+                    controller[api_mobly.ALLOW_REGDB_BYPASS] = True
+
+            test_params: dict[str, Any] = {}
+            if self._params_path:
+                test_params = common.read_yaml_from_file(self._params_path)
+            if "transports" in self._honeydew_config:
+                ffx_config = self._honeydew_config["transports"].get("ffx", {})
+                if "subtools_search_path" in ffx_config:
+                    test_params["ffx-subtools-search-path"] = ffx_config[
+                        "subtools_search_path"
+                    ]
+            botanist_honeydew_translation_map: dict[str, str] = {
+                "nodename": "name",
+            }
+            config = api_mobly.new_testbed_config(
+                testbed_name=self._TESTBED_NAME,
+                output_path=self._output_path,
+                honeydew_config=self._honeydew_config,
+                mobly_controllers=tb_config,
+                test_params_dict=test_params,
+                botanist_honeydew_map=botanist_honeydew_translation_map,
+                ssh_path=self._ssh_path,
+            )
+            if os.environ.get(_DMC_PATH_ENV_KEY):
+                _populate_dmc_auxiliary_devices(config)
+            return cast(str, yaml.dump(config))
+        except (IOError, OSError) as e:
+            raise common.DriverException(f"Failed to open file: {e}")
+        except api_mobly.ApiException as e:
+            raise common.DriverException(
+                f"Infra config generation failed: {e}"
+            ) from e
+
+    def teardown(
+        self,
+        *args: Any,
+        timed_out: bool = False,
+        test_timeout: Optional[timedelta] = None,
+    ) -> None:
+        """Performs any required clean up upon Mobly test completion."""
+        results_path = api_mobly.get_result_path(
+            self._output_path, self._TESTBED_NAME
+        )
+        header_printed = False
+        try:
+            with open(results_path, "r") as f:
+                # Write test result YAML file to stdout so that Mobly output
+                # integrates with with `testparser`.
+                print(api_infra.TESTPARSER_RESULT_HEADER)
+                header_printed = True
+                print(f.read())
+        except OSError:
+            # It's possible for the Mobly result file to not exist (e.g. if the
+            # test crashed). In such cases, don't print anything unless the test
+            # timed out.
+            pass
+
+        if timed_out:
+            if not header_printed:
+                print(api_infra.TESTPARSER_RESULT_HEADER)
+            details = (
+                f"Test timed out after {test_timeout}."
+                if test_timeout is not None
+                else "Test timed out."
+            )
+            print(
+                yaml.dump(
+                    {
+                        "Type": api_infra.TESTPARSER_TIMEOUT_TYPE,
+                        "Details": details,
+                    },
+                    explicit_start=True,
+                    explicit_end=True,
+                )
+            )
+
+        # Remove the symlink named `latest`; otherwise infra recipe's artifact
+        # upload step fails. This is a workaround for a known artifact upload
+        # bug which can be removed once the following pull request is fixed:
+        # https://github.com/bazelbuild/remote-apis-sdks/pull/422
+        symlink_path = api_mobly.get_latest_test_output_dir_symlink_path(
+            self._output_path, self._TESTBED_NAME
+        )
+        timestamp_dir: Optional[str] = None
+        try:
+            timestamp_dir = os.path.join(
+                os.path.dirname(symlink_path), os.readlink(symlink_path)
+            )
+        except (OSError, TypeError):
+            pass
+
+        try:
+            os.remove(symlink_path)
+        except OSError:
+            # No-op if the symlink does not exist (e.g. if the test crashed).
+            pass
+
+        # Rename Mobly's per-run `<timestamp>` subdirectory to `artifacts` so
+        # ResultDB artifact paths are deterministic across runs
+        # (https://fxbug.dev/533398596).
+        if timestamp_dir and os.path.isdir(timestamp_dir):
+            target_dir = os.path.join(
+                os.path.dirname(timestamp_dir), "artifacts"
+            )
+            try:
+                os.rename(timestamp_dir, target_dir)
+            except Exception:
+                logging.exception(
+                    "Failed to rename %s to %s", timestamp_dir, target_dir
+                )

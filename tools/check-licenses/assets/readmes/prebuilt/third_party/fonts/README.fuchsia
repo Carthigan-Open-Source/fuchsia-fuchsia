@@ -1,0 +1,9 @@
+Name: third_party fonts
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/fonts
+Revision: git_revision:53ce919947100ae0e8fbe90dc9c5137246d356d1
+Security Critical: yes
+
+License: Apache-2.0
+License File: arimo/LICENSE.txt
+License File: cousine/LICENSE.txt
+License File: tinos/LICENSE.txt

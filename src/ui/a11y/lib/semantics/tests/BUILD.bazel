@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "semantics_tests",
+    srcs = [
+        "a11y_semantics_event_manager_test.cc",
+        "semantic_tree_parser.cc",
+        "semantic_tree_parser.h",
+        "semantic_tree_parser_test.cc",
+        "semantic_tree_service_unittest.cc",
+        "tree_unittest.cc",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    visibility = ["//src/ui/a11y/lib/screen_reader/tests:__pkg__"],
+    deps = [
+        "//:glm",
+        "//sdk/fidl/fuchsia.accessibility.semantics:fuchsia.accessibility.semantics_hlcpp",
+        "//sdk/fidl/fuchsia.ui.gfx:fuchsia.ui.gfx_hlcpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/json_parser",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/a11y/bin/a11y_manager/tests/util",
+        "//src/ui/a11y/lib/screen_reader/util",
+        "//src/ui/a11y/lib/semantics",
+        "//src/ui/a11y/lib/semantics/tests/mocks",
+        "//third_party/rapidjson",
+        "@com_google_googletest//:gtest",
+    ],
+)

@@ -1,0 +1,5 @@
+Name: third_party black
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/black/linux-amd64
+Version: 23.10.0.1
+Revision: version:2@23.10.0.1
+Security Critical: no

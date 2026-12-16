@@ -1,0 +1,11 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Intentionally empty: all unit tests under this directory have been migrated to
+# Bazel and are only run there, but
+# //build/config/BUILDCONFIG.gn (e2e_lib_unit_tests) and
+# //src/testing/end_to_end/mobly_driver:tests still reference this group.
+group("tests") {
+  testonly = true
+}

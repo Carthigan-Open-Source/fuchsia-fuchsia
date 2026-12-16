@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_library(
+    name = "git_utils",
+    srcs = ["git_utils.py"],
+    imports = ["."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/scripts:__pkg__"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "resolve_git_paths",
+    srcs = ["resolve_git_paths.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":git_utils"],
+)
+
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
+py_library(
+    name = "resolve_git_revisions",
+    srcs = ["resolve_git_revisions.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":git_utils"],
+)
+
+host_py_test(
+    name = "git_utils_test",
+    srcs = ["git_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":git_utils"],
+)
+
+host_py_test(
+    name = "resolve_git_paths_test",
+    srcs = ["resolve_git_paths_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":git_utils",
+        ":resolve_git_paths",
+    ],
+)
+
+host_py_test(
+    name = "resolve_git_revisions_test",
+    srcs = ["resolve_git_revisions_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":git_utils",
+        ":resolve_git_revisions",
+    ],
+)

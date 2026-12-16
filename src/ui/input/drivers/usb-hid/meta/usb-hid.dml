@@ -1,0 +1,31 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "usb-hid",
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+            usb: { class: "usb.CLASS.HID" },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.hidbus.Service" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.usb.UsbService" },
+        { service: "fuchsia.hardware.usb.endpoint.Endpoint" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.hidbus.Service",
+            from: "self",
+        },
+    ],
+}

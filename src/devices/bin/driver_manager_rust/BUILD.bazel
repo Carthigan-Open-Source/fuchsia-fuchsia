@@ -1,0 +1,199 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "driver_manager",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/devices/bin/driver_manager:meta/driver-manager-base.shard",
+    ],
+    manifest = "meta/driver_manager_rust.cml",
+    restricted_features = ["allow_long_names"],
+)
+
+fx_component_manifest(
+    name = "manifest_with_heapdump",
+    component_name = "driver_manager",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/devices/bin/driver_manager:meta/driver-manager-base.shard",
+    ],
+    manifest = "meta/driver_manager_rust_with_heapdump.cml",
+    restricted_features = ["allow_long_names"],
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "driver_manager_config",
+    cm_label = ":manifest",
+)
+
+# Keep GN toolchain_variant.libprefix rustenv in _driver_manager_rustenv; in
+# Bazel the variant subdirectory matches
+# get_variant_dest_select_map("@prebuilt_clang//").
+# @bazel2gn:skip
+_DRIVERHOST_LDSVC_CONFIG_RUSTC_ENV = select({
+    "@prebuilt_clang//:asan_variant": {"DRIVERHOST_LDSVC_CONFIG": "asan"},
+    "@prebuilt_clang//:asan-sancov_variant": {"DRIVERHOST_LDSVC_CONFIG": "asan-sancov"},
+    "@prebuilt_clang//:asan-ubsan_variant": {"DRIVERHOST_LDSVC_CONFIG": "asan-ubsan"},
+    "@prebuilt_clang//:coverage_variant": {"DRIVERHOST_LDSVC_CONFIG": "coverage"},
+    "@prebuilt_clang//:coverage-rust_variant": {"DRIVERHOST_LDSVC_CONFIG": "coverage-rust"},
+    "@prebuilt_clang//:hwasan_variant": {"DRIVERHOST_LDSVC_CONFIG": "hwasan"},
+    "@prebuilt_clang//:hwasan-ubsan_variant": {"DRIVERHOST_LDSVC_CONFIG": "hwasan-ubsan"},
+    "@prebuilt_clang//:profile_variant": {"DRIVERHOST_LDSVC_CONFIG": "profile"},
+    "@prebuilt_clang//:profile-rust_variant": {"DRIVERHOST_LDSVC_CONFIG": "profile-rust"},
+    "@prebuilt_clang//:ubsan_variant": {"DRIVERHOST_LDSVC_CONFIG": "ubsan"},
+    "@prebuilt_clang//:ubsan-sancov_variant": {"DRIVERHOST_LDSVC_CONFIG": "ubsan-sancov"},
+    "//conditions:default": {},
+})
+
+# C++ deps link libc++ automatically via Bazel's C++ toolchain; keep
+# dynamic_cpp_standard_library and GN toolchain_variant.libprefix rustenv
+# for GN builds.
+# @bazel2gn:raw_attribute:configs += [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
+# @bazel2gn:raw_attribute:rustenv = _driver_manager_rustenv
+rustc_binary(
+    name = "driver_manager_rust",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # @bazel2gn:skip
+    rustc_env = _DRIVERHOST_LDSVC_CONFIG_RUSTC_ENV,
+    visibility = [
+        "//sdk/lib/driver_test_realm:__pkg__",
+        "//src/devices/bin:__pkg__",
+    ],
+    deps = [
+        ":driver_manager_config",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
+        "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_rust",
+        "//sdk/rust/zx",
+        "//src/devices/bin/driver_manager_rust/core:driver_manager_core",
+        "//src/devices/bin/driver_manager_rust/development:driver_manager_development",
+        "//src/devices/bin/driver_manager_rust/devfs:driver_manager_devfs",
+        "//src/devices/bin/driver_manager_rust/firmware_crash:driver_manager_firmware_crash",
+        "//src/devices/bin/driver_manager_rust/shutdown:driver_manager_shutdown",
+        "//src/devices/bin/driver_manager_rust/utils:driver_manager_utils",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/memory/lib/scudo:rust",
+        "//src/sys/lib/library_loader",
+        "//src/sys/lib/stdout-to-debuglog/rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+# C++ deps link libc++ automatically via Bazel's C++ toolchain; keep
+# dynamic_cpp_standard_library and GN toolchain_variant.libprefix rustenv
+# for GN builds.
+# @bazel2gn:raw_attribute:configs += [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
+# @bazel2gn:raw_attribute:rustenv = _driver_manager_rustenv
+rustc_binary(
+    name = "driver_manager_rust_with_heapdump",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust:bootfs"],
+    crate_features = ["heapdump"],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # @bazel2gn:skip
+    rustc_env = _DRIVERHOST_LDSVC_CONFIG_RUSTC_ENV,
+    deps = [
+        ":driver_manager_config",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_rust",
+        "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_rust",
+        "//sdk/rust/zx",
+        "//src/devices/bin/driver_manager_rust/core:driver_manager_core",
+        "//src/devices/bin/driver_manager_rust/development:driver_manager_development",
+        "//src/devices/bin/driver_manager_rust/devfs:driver_manager_devfs",
+        "//src/devices/bin/driver_manager_rust/firmware_crash:driver_manager_firmware_crash",
+        "//src/devices/bin/driver_manager_rust/shutdown:driver_manager_shutdown",
+        "//src/devices/bin/driver_manager_rust/utils:driver_manager_utils",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/memory/heapdump/instrumentation:rust",
+        "//src/memory/lib/scudo:rust",
+        "//src/sys/lib/library_loader",
+        "//src/sys/lib/stdout-to-debuglog/rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+# C++ deps link libc++ automatically via Bazel's C++ toolchain; keep
+# dynamic_cpp_standard_library and GN toolchain_variant.libprefix rustenv
+# for GN builds.
+# @bazel2gn:raw_attribute:configs += [ "//build/config/fuchsia:dynamic_cpp_standard_library" ]
+# @bazel2gn:raw_attribute:rustenv = _driver_manager_rustenv
+rustc_test(
+    name = "driver_manager_rust_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":driver_manager_rust",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "driver-manager-rust-unittests",
+    unit_tests = [":driver_manager_rust_test"],
+)
+
+fx_packaged_binary(
+    name = "driver_manager_rust_packaged",
+    binary = ":driver_manager_rust",
+    binary_name = "driver_manager_rust",
+    visibility = ["//sdk/lib/driver_test_realm:__pkg__"],
+)
+
+fx_packaged_binary(
+    name = "driver_manager_rust_with_heapdump_packaged",
+    binary = ":driver_manager_rust_with_heapdump",
+    binary_name = "driver_manager_rust_with_heapdump",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":driver_manager_rust_packaged"],
+)
+
+fx_component(
+    name = "component_with_heapdump",
+    compiled_manifest = ":manifest_with_heapdump",
+    deps = [":driver_manager_rust_with_heapdump_packaged"],
+)

@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+emulator_test_product_bundle(
+    name = "test_product_bundle",
+)
+
+# The test infrastructure has a per-binary timeout. When the target (Fuchsia)
+# is built with asan and ubsan instrumentation, it can take a long time to boot
+# (60s or more). To avoid exceeding the timeout, each test case gets its own
+# binary and therefore own timeout.
+
+emulator_go_test(
+    name = "kill_critical_process_test",
+    srcs = ["kill_critical_process/kill_critical_process_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = ["//src/tests/reboot/reboottest"],
+)
+
+emulator_go_test(
+    name = "power_reboot_bootloader_test",
+    srcs = ["power_reboot_bootloader/power_reboot_bootloader_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = ["//src/tests/reboot/reboottest"],
+)
+
+emulator_go_test(
+    name = "power_reboot_recovery_test",
+    srcs = ["power_reboot_recovery/power_reboot_recovery_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = ["//src/tests/reboot/reboottest"],
+)
+
+emulator_go_test(
+    name = "power_reboot_test",
+    srcs = ["power_reboot/power_reboot_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = ["//src/tests/reboot/reboottest"],
+)

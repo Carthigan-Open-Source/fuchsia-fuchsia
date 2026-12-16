@@ -1,0 +1,125 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "intel-i2c-dml",
+    dml = "meta/intel-i2c.dml",
+    driver_name = "intel-i2c",
+    includes = [
+        "meta/intel-i2c-pci.constants.dml",
+        "//sdk/lib/driver/dml:pci.constants.dml",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "intel_i2c_bind",
+    bind_output = "intel-i2c.bindbc",
+    dml = ":intel-i2c-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+dml_outputs(
+    name = "intel-i2c-dfv2-dml",
+    dml = "meta/intel-i2c-dfv2.dml",
+    driver_name = "intel-i2c-dfv2",
+    includes = [
+        "meta/intel-i2c-pci.constants.dml",
+        "//sdk/lib/driver/dml:pci.constants.dml",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "intel_i2c_bind_dfv2",
+    bind_output = "intel_i2c_dfv2.bindbc",
+    dml = ":intel-i2c-dfv2-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "intel-i2c-driver",
+    srcs = [
+        "binding.h",
+        "intel-i2c-controller.cc",
+        "intel-i2c-controller.h",
+        "intel-i2c-subordinate.cc",
+        "intel-i2c-subordinate.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    output_name = "intel-i2c",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/pci/lib/pci",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "intel-i2c-component",
+    component_name = "intel-i2c",
+    dml = ":intel-i2c-dml",
+    deps = [
+        ":intel-i2c-driver",
+        ":intel_i2c_bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "intel-i2c",
+    archive = "@gn_targets//src/devices/i2c/drivers/intel-i2c:package",
+    drivers = [
+        "meta/intel-i2c.cm",
+    ],
+    visibility = ["//build/images/guest:__pkg__"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "intel-i2c-dfv2",
+    dml = ":intel-i2c-dfv2-dml",
+    deps = [
+        ":intel-i2c-driver",
+        ":intel_i2c_bind_dfv2",
+    ],
+)

@@ -1,0 +1,28 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml_mipicsi",
+    composite_name: "aml_mipi",
+    program: {
+        compat: "driver/aml_mipicsi.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.mipicsi.Service" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,mipi-csi2" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.mipicsi.Service",
+            from: "self",
+        },
+    ],
+}

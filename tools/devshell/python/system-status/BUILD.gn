@@ -1,0 +1,16 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_py_host_tool.gni")
+
+if (is_host) {
+  bazel_py_host_tool("system-status") {
+    bazel_target = ":system-status"
+    host_tool_name = "system-status"
+  }
+}
+
+group("install") {
+  deps = [ ":system-status($host_toolchain)" ]
+}

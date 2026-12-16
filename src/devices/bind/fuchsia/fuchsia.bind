@@ -1,0 +1,24 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library fuchsia;
+
+// Primary protocol of the device.
+uint BIND_PROTOCOL;
+
+// A generic name property.
+string NAME;
+
+// Devicetree compatible property.
+string COMPATIBLE;
+
+// A generic ID property.
+uint ID;
+
+// Property that indicates if it's an automated bind/load.
+uint BIND_AUTOBIND;
+
+// The FIDL service offered to the node.
+string Service;
+

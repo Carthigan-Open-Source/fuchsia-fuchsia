@@ -1,0 +1,19 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "receiver",
+    include: [ "//src/sys/component_manager/tests/structured_config/all_config_types.shard.cml" ],
+    program: {
+        binary: "driver/structured_config_receiver.so",
+    },
+    capabilities: [
+        { service: "test.structuredconfig.receiver.shim.ConfigService" },
+    ],
+    expose: [
+        {
+            service: "test.structuredconfig.receiver.shim.ConfigService",
+            from: "self",
+        },
+    ],
+}

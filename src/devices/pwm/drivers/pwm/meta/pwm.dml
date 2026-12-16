@@ -1,0 +1,51 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "pwm",
+    program: {
+        bind: { service: "fuchsia.hardware.pwmimpl.Service" },
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        {
+            service: "fuchsia.hardware.pwm.Service",
+            constraints: {
+                channel: { type: "uint32" },
+                id: { type: "uint32" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                period_ns: { type: "uint32" },
+            },
+            required: [
+                "channel",
+                "period_ns",
+            ],
+        },
+        {
+            driver_config: "fuchsia.hardware.pwm.PwmChannelsMetadata",
+            properties: {
+                channels: {
+                    type: "vector",
+                    element: { ref: "fuchsia.hardware.pwm.Service/constraints" },
+                    max_count: "MAX",
+                },
+            },
+            required: [ "channels" ],
+        },
+    ],
+    use: [
+        { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.pwm.PwmChannelsMetadata" },
+        { service: "fuchsia.hardware.pwmimpl.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.pwm.Service",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,96 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-rawnand-dml",
+    dml = "meta/aml-rawnand.dml",
+    driver_name = "aml-rawnand",
+)
+
+driver_bind_bytecode(
+    name = "aml-rawnand-bind",
+    bind_output = "aml-rawnand.bindbc",
+    dml = ":aml-rawnand-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+# Includes headers from visibility-restricted fuchsia.hardware.nandinfo_banjo_c.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-rawnand.cc",
+        "onfi.cc",
+    ],
+    hdrs = [
+        "aml-rawnand.h",
+        "onfi.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+    ],
+    visibility = ["//src/devices/nand/drivers/aml-rawnand/tests:__pkg__"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.rawnand:fuchsia.hardware.rawnand_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-rawnand-driver",
+    output_name = "aml-rawnand",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-rawnand-component",
+    component_name = "aml-rawnand",
+    dml = ":aml-rawnand-dml",
+    deps = [
+        ":aml-rawnand-bind",
+        ":aml-rawnand-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-rawnand",
+    archive = "@gn_targets//src/devices/nand/drivers/aml-rawnand:package",
+    drivers = [
+        "meta/aml-rawnand.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)

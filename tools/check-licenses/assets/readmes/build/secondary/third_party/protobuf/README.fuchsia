@@ -1,0 +1,8 @@
+Name: Protocol Buffers GN Build Support
+URL: https://fuchsia.googlesource.com/protobuf-gn
+Revision: 7d409919a199abe7a629a43d0596c69efe589c1b
+Security Critical: yes
+
+License: BSD-2-Clause, BSD-3-Clause
+License File: LICENSE
+Generated Notice File: NOTICE.fuchsia

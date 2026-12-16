@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/570694755): Preserve GN cflags = [ "-Wmissing-prototypes" ]
+# until bazel2gn maps -Wmissing-prototypes in copts.
+# @bazel2gn:raw_attribute:cflags = [ "-Wmissing-prototypes" ]
+fx_cc_library(
+    name = "magma_system",
+    srcs = ["mock_magma_system.cc"],
+    # All functions should be declared in magma.h or magma_sysmem.h, so warn about
+    # unnecessary functions.
+    # TODO(https://fxbug.dev/570694755): bazel2gn maps copts to GN configs += [...];
+    # cflags is emitted via raw_attribute above.
+    # @bazel2gn:skip
+    copts = ["-Wmissing-prototypes"],
+    implementation_deps = [
+        "//sdk/lib/magma_client:magma_headers",
+        "//src/graphics/magma/lib/magma/platform:buffer",
+        "//src/graphics/magma/lib/magma/platform:logger_impl",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-vthread",
+    ],
+    visibility = [
+        "//src/graphics/magma/tests/mock:__pkg__",
+        "//third_party/mesa-migrating/build/src/intel/vulkan/tests:__pkg__",
+    ],
+    alwayslink = True,
+)

@@ -1,0 +1,50 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+_default_gbl_efi_app = ""
+if (target_cpu == "x64") {
+  _default_gbl_efi_app =
+      "//prebuilt/third_party/android/gbl/mainline/gbl_x86_64_dev.efi"
+}
+
+declare_args() {
+  # Specifies the gn target that implements the required backends defined in
+  # `gigaboot/cpp/backends.h`
+  gigaboot_backends = "//src/firmware/gigaboot/cpp:backends_nuc"
+
+  # Permanent attributes file for eng gigaboot
+  gigaboot_eng_permanent_attributes = "//third_party/android/platform/external/avb/test/data/atx_permanent_attributes.bin"
+
+  # Permanent attributes file for userdebug gigaboot. Setting this enables
+  # target
+  # //src/firmware/gigaboot/cpp:userdebug-esp
+  gigaboot_userdebug_permanent_attributes = ""
+
+  # Permanent attributes file for prod-signed gigaboot. Setting this enables
+  # target //src/firmware/gigaboot/cpp:user-esp
+  gigaboot_user_permanent_attributes = ""
+
+  # Path to the GBL EFI application binary (`//...` source-relative or `/...`
+  # system-absolute). Defaults to the in-tree x86_64 GBL prebuilt on `x64` and
+  # `""` on other architectures.
+  #
+  # If non-empty, Gigaboot (`fuchsia` ESP) embeds and chainloads this GBL
+  # binary, and a `gbl-installer` target is enabled for `mkinstaller` to create
+  # a bootable GBL fastboot installer image. Set to `""` to disable GBL and
+  # boot directly from Gigaboot.
+  #
+  # Can be overridden via `fx set --args=gigaboot_gbl_efi_app='"..."'` or in
+  # `args.gn` (for example, `out/default/args.gn`).
+  gigaboot_gbl_efi_app = _default_gbl_efi_app
+
+  # Timeout in seconds to wait for the user to press 'f' to enter fastboot
+  # during normal boot. Keeps a 2-second default so shared boards (such as x64)
+  # retain interactive fastboot entry on physical hardware. Set to 0 for
+  # headless builds (for example, GCE test images) to skip the countdown wait
+  # and perform a single non-blocking key poll.
+  #
+  # Can be overridden via `fx set --args=gigaboot_fastboot_timeout_seconds=0` or
+  # in `args.gn`.
+  gigaboot_fastboot_timeout_seconds = 2
+}

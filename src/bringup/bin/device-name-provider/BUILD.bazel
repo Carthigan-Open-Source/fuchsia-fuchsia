@@ -1,0 +1,47 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/device-name-provider.bootstrap_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "args",
+    srcs = ["args.cc"],
+    hdrs = ["args.h"],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = ["//src/bringup/bin/device-name-provider/tests:__pkg__"],
+    deps = [
+        ":device_name_provider_config",
+    ],
+    alwayslink = True,
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "device-name-provider",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/device-name-provider.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "device_name_provider_config",
+    cm_label = ":manifest",
+    visibility = ["//src/bringup/bin/device-name-provider/tests:__pkg__"],
+)

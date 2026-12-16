@@ -1,0 +1,180 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Unit tests in //src/devices/usb/drivers/xhci/tests compile individual driver
+# translation units directly alongside test-xhci.cc / test-endpoint.cc stubs.
+exports_files(
+    [
+        "usb-xhci.cc",
+        "xhci-device-state.cc",
+        "xhci-endpoint.cc",
+        "xhci-enumeration.cc",
+        "xhci-event-ring.cc",
+        "xhci-interrupter.cc",
+        "xhci-transfer-ring.cc",
+    ],
+    visibility = ["//src/devices/usb/drivers/xhci/tests:__pkg__"],
+)
+
+dml_outputs(
+    name = "xhci-dml",
+    dml = "meta/xhci.dml",
+    driver_name = "xhci",
+    includes = ["meta/xhci-common.shard.cml"],
+)
+
+driver_bind_bytecode(
+    name = "usb_xhci_bind",
+    bind_output = "xhci.bindbc",
+    dml = ":xhci-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+dml_outputs(
+    name = "xhci-pci-dml",
+    dml = "meta/xhci-pci.dml",
+    driver_name = "xhci-pci",
+    includes = [
+        "meta/xhci-common.shard.cml",
+        "//sdk/lib/driver/dml:pci.constants.dml",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "usb_xhci_pci_bind",
+    bind_output = "xhci-pci.bindbc",
+    dml = ":xhci-pci-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    hdrs = [
+        "registers.h",
+        "usb-xhci.h",
+        "xhci-context.h",
+        "xhci-device-state.h",
+        "xhci-endpoint.h",
+        "xhci-enumeration.h",
+        "xhci-event-ring.h",
+        "xhci-hub.h",
+        "xhci-interrupter.h",
+        "xhci-port-state.h",
+        "xhci-transfer-ring.h",
+    ],
+    visibility = ["//src/devices/usb/drivers/xhci/tests:__pkg__"],
+    deps = [
+        ":xhci-config",
+        "//sdk/banjo/fuchsia.hardware.usb.hci:fuchsia.hardware.usb.hci_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.hci:fuchsia.hardware.usb.hci_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.phy:fuchsia.hardware.usb.phy_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/driver/power/cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/lib/synchronous-executor",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-server-dfv2-compat-logging",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "xhci-sources",
+    srcs = [
+        "usb-xhci.cc",
+        "xhci-device-state.cc",
+        "xhci-endpoint.cc",
+        "xhci-enumeration.cc",
+        "xhci-event-ring.cc",
+        "xhci-interrupter.cc",
+        "xhci-transfer-ring.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//zircon/system/public",
+    ],
+    visibility = ["//src/devices/usb/drivers/xhci/tests:__pkg__"],
+    deps = [":common"],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "xhci-driver",
+    output_name = "xhci",
+    deps = [
+        ":xhci-sources",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "xhci",
+    dml = ":xhci-dml",
+    deps = [
+        ":usb_xhci_bind",
+        ":xhci-driver",
+    ],
+)
+
+driver_component(
+    name = "xhci-pci",
+    dml = ":xhci-pci-dml",
+    deps = [
+        ":usb_xhci_pci_bind",
+        ":xhci-driver",
+    ],
+)
+
+# Both `xhci` and `xhci-pci` include `meta/xhci-common.shard.cml`,
+# so they share this structured config library.
+fuchsia_structured_config_cpp_elf_lib(
+    name = "xhci-config",
+    cm_label = ":xhci-dml_manifest",
+)
+
+fx_package(
+    name = "package",
+    package_name = "xhci",
+    components = [
+        ":xhci",
+        ":xhci-pci",
+    ],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

@@ -1,0 +1,37 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "goldfish_address_space",
+    program: {
+        compat: "driver/goldfish_address_space.so",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.goldfish.AddressSpaceService" },
+    ],
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                service: "fuchsia.hardware.pci.Service",
+                pci: {
+                    vid: "0x607D",
+                    did: "0xF153",
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.goldfish.AddressSpaceService",
+            from: "self",
+        },
+    ],
+}

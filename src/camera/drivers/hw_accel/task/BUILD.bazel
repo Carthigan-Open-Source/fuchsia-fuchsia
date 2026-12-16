@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(
+    default_applicable_licenses = ["//:license"],
+)
+
+fx_cc_library(
+    name = "camera-task",
+    srcs = ["task.cc"],
+    hdrs = ["task.h"],
+    copts = [
+        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+        "-Wno-vla-cxx-extension",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/zx",
+    ],
+    visibility = [
+        "//src/camera/drivers/hw_accel/gdc:__pkg__",
+        "//src/camera/drivers/hw_accel/ge2d:__pkg__",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.camerahwaccel:fuchsia.hardware.camerahwaccel_banjo_cpp",
+        "//sdk/banjo/fuchsia.sysmem:fuchsia.sysmem_banjo_c",
+        "//sdk/lib/fit-promise",
+        "//src/camera/lib/vmo_pool_wrapper",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+    ],
+    alwayslink = True,
+)

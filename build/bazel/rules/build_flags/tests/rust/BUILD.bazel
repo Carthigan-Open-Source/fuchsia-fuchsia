@@ -1,0 +1,1023 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "rust_debug_assertions")
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load("@rules_rust//rust:defs.bzl", "rust_lint_config", "rust_shared_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/build_flags/tests:verify_labels.bzl", "verify_build_flags_labels_test")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_cdylib.bzl", "rustc_cdylib")
+load("//build/bazel/rules/rust:rustc_dylib.bzl", "rustc_dylib")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_proc_macro.bzl", "rustc_proc_macro")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    ":host_tests.bzl",
+    "build_flags_rust_binary_host_test",
+    "verify_exec_build_flags_test",
+    "verify_proc_macro_lto_exclusion_test",
+    "verify_rustc_action_argv_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# A test to verify that 'rustflags' and 'rustenv' attributes of build_flags()
+# are correctly passed to the Rust compiler.
+
+build_flags(
+    name = "flags_rust",
+    rustenv = ["RUSTENV_TEST_VAR=hello_world"],
+    rustflags = ["--cfg=rustflags_work"],
+)
+
+build_flags_rust_binary_host_test(
+    name = "check_rustflags_and_rustenv",
+    srcs = ["check_rustflags_and_rustenv.rs"],
+    build_flags = [":flags_rust"],
+    edition = "2024",
+)
+
+# This is the same test, but uses the rustc_binary() wrapper, while
+# build_flags_rustc_binary_host_test() uses rust_binary() directly.
+rustc_binary(
+    name = "check_rustc_binary_with_rustflags_and_rustenv_bin",
+    srcs = ["check_rustflags_and_rustenv.rs"],
+    build_flags = [":flags_rust"],
+    edition = "2024",
+)
+
+host_test(
+    name = "check_rustc_binary_with_rustflags_and_rustenv",
+    binary = ":check_rustc_binary_with_rustflags_and_rustenv_bin",
+)
+
+# Checks for rustc_xxx() wrapper macros.
+
+rustc_library(
+    name = "check_rustc_library_lib",
+    srcs = ["check_rustc_library.rs"],
+    build_flags = [":flags_rust"],
+    edition = "2024",
+)
+
+rustc_proc_macro(
+    name = "check_rustc_proc_macro_lib",
+    srcs = ["check_rustc_proc_macro.rs"],
+    build_flags = [":flags_rust"],
+    edition = "2024",
+)
+
+rustc_proc_macro(
+    name = "check_rustc_proc_macro_fast_path_lto_lib",
+    srcs = ["check_rustc_proc_macro.rs"],
+    edition = "2024",
+    rustc_env = {"RUSTENV_TEST_VAR": "hello_world"},
+    rustc_flags = ["--cfg=rustflags_work"],
+)
+
+rustc_proc_macro(
+    name = "check_rustc_proc_macro_disable_default_opt_lib",
+    srcs = ["check_rustc_proc_macro.rs"],
+    disable_build_flags = ["//build/config:default_optimize"],
+    edition = "2024",
+    rustc_env = {"RUSTENV_TEST_VAR": "hello_world"},
+    rustc_flags = ["--cfg=rustflags_work"],
+)
+
+verify_proc_macro_lto_exclusion_test(
+    name = "verify_proc_macro_size_thinlto_test",
+    expected_present_rustflags = [
+        "-Copt-level=s",
+        "-Clink-arg=-Wl,-O2",
+        "-Clink-arg=-Wl,--bp-compression-sort=function",
+    ],
+    expected_stripped_rustflags = [
+        "-Clink-arg=-Wl,--mllvm=-relocation-model=pic,--mllvm=--enable-tlsdesc",
+        "-Clto",
+        "-Clto=thin",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    proc_macro_targets = [
+        ":check_rustc_proc_macro_fast_path_lto_lib",
+        ":check_rustc_proc_macro_lib",
+    ],
+    test_platform = "@//build/bazel/rules/build_flags/tests/build_flags:host_size_thinlto_platform",
+)
+
+verify_proc_macro_lto_exclusion_test(
+    name = "verify_proc_macro_speed_lto_test",
+    expected_present_rustflags = [
+        "-Copt-level=3",
+        "-Clink-arg=-Wl,-O2",
+    ],
+    expected_stripped_rustflags = [
+        "-Clink-arg=-Wl,--mllvm=-relocation-model=pic,--mllvm=--enable-tlsdesc",
+        "-Clto",
+        "-Clto=thin",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    proc_macro_targets = [
+        ":check_rustc_proc_macro_fast_path_lto_lib",
+        ":check_rustc_proc_macro_lib",
+    ],
+    test_platform = "@//build/bazel/rules/build_flags/tests/build_flags:host_speed_lto_platform",
+)
+
+verify_proc_macro_lto_exclusion_test(
+    name = "verify_proc_macro_size_thinlto_clang_test",
+    expected_present_rustflags = [
+        "-Copt-level=s",
+        "-Clink-arg=-Wl,-O2",
+        "-Clink-arg=-Wl,--bp-compression-sort=function",
+    ],
+    expected_stripped_rustflags = [
+        "-Clink-arg=-Wl,--mllvm=-relocation-model=pic,--mllvm=--enable-tlsdesc",
+    ],
+    proc_macro_targets = [
+        ":check_rustc_proc_macro_fast_path_lto_lib",
+        ":check_rustc_proc_macro_lib",
+    ],
+    test_platform = "@//build/bazel/rules/build_flags/tests/build_flags:host_size_thinlto_clang_platform",
+)
+
+verify_proc_macro_lto_exclusion_test(
+    name = "verify_proc_macro_disable_default_optimize_size_thinlto_test",
+    expect_default_optimize = False,
+    expected_stripped_rustflags = [
+        "-Clto",
+        "-Clto=thin",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    proc_macro_targets = [":check_rustc_proc_macro_disable_default_opt_lib"],
+    test_platform = "@//build/bazel/rules/build_flags/tests/build_flags:host_size_thinlto_platform",
+)
+
+rustc_binary(
+    name = "check_rust_rules_test_bin",
+    srcs = ["check_rust_rules.rs"],
+    edition = "2024",
+    proc_macro_deps = [
+        ":check_rustc_proc_macro_lib",
+    ],
+    deps = [
+        ":check_rustc_library_disable_build_flags_lib",
+        ":check_rustc_library_lib",
+        ":check_slow_path_lint_and_cfgs_lib",
+    ],
+)
+
+host_test(
+    name = "check_rust_rules_test",
+    binary = ":check_rust_rules_test_bin",
+)
+
+host_rustc_test(
+    name = "check_rustc_test_with_rustflags_and_rustenv",
+    srcs = ["check_rustc_test.rs"],
+    build_flags = [":flags_rust"],
+    edition = "2024",
+)
+
+# Verify that the default toolchain flags enable debug assertions exactly when
+# the GN `rust_debug_assertions` build arg is set, i.e. that no hardcoded
+# toolchain flag overrides //build/config/rust:default_debug_assertions.
+host_rustc_test(
+    name = "check_default_debug_assertions",
+    srcs = ["check_debug_assertions.rs"],
+    edition = "2024",
+    rustc_flags = ["--cfg=expect_debug_assertions"] if rust_debug_assertions else [],
+)
+
+# Verify compiler_build_flags() with configurable (select()) attributes in Rust.
+compiler_build_flags(
+    name = "compiler_flags_select_rust",
+    rust_llvm_flags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["--inline-threshold=225"],
+    }),
+    rustenv = select({
+        "@platforms//os:fuchsia": ["RUSTENV_TEST_VAR=wrong"],
+        "//conditions:default": ["RUSTENV_TEST_VAR=hello_world"],
+    }),
+    rustflags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["--cfg=rustflags_work"],
+    }),
+)
+
+build_flags_rust_binary_host_test(
+    name = "check_compiler_build_flags_select_rust",
+    srcs = ["check_rustflags_and_rustenv.rs"],
+    build_flags = [":compiler_flags_select_rust"],
+    edition = "2024",
+)
+
+# Verify that extra_linker_flags() link_deps and executable_link_deps are
+# linked into Rust executable targets.
+fx_cc_library(
+    name = "c_helper_for_test",
+    srcs = ["c_helper_for_test.c"],
+)
+
+extra_linker_flags(
+    name = "rust_flags_link_deps",
+    link_deps = [":c_helper_for_test"],
+)
+
+build_flags_rust_binary_host_test(
+    name = "check_rust_extra_linker_flags_link_deps",
+    srcs = ["check_extra_linker_flags.rs"],
+    build_flags = [":rust_flags_link_deps"],
+    edition = "2024",
+)
+
+extra_linker_flags(
+    name = "rust_flags_executable_link_deps",
+    executable_link_deps = [":c_helper_for_test"],
+)
+
+build_flags_rust_binary_host_test(
+    name = "check_rust_extra_linker_flags_executable_link_deps",
+    srcs = ["check_extra_linker_flags.rs"],
+    build_flags = [":rust_flags_executable_link_deps"],
+    edition = "2024",
+)
+
+build_flags(
+    name = "flags_rust_invalid",
+    rustflags = ["--this-is-an-invalid-rustc-flag"],
+)
+
+build_flags_rust_binary_host_test(
+    name = "check_disable_build_flags_raw",
+    srcs = ["check_rustflags_and_rustenv.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":flags_rust_invalid",
+    ],
+    disable_build_flags = [":flags_rust_invalid"],
+    edition = "2024",
+)
+
+rustc_binary(
+    name = "check_rustc_binary_disable_build_flags_bin",
+    srcs = ["check_rustflags_and_rustenv.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":flags_rust_invalid",
+    ],
+    disable_build_flags = [":flags_rust_invalid"],
+    edition = "2024",
+)
+
+host_test(
+    name = "check_rustc_binary_disable_build_flags",
+    binary = ":check_rustc_binary_disable_build_flags_bin",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+rustc_library(
+    name = "check_rustc_library_disable_build_flags_lib",
+    srcs = ["check_rustc_library.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":flags_rust_invalid",
+    ],
+    disable_build_flags = [":flags_rust_invalid"],
+    edition = "2024",
+)
+
+rustc_library(
+    name = "check_rustc_library_fast_path_lib",
+    srcs = ["check_rustc_library.rs"],
+    edition = "2024",
+    rustc_env = {"RUSTENV_TEST_VAR": "hello_world"},
+    rustc_flags = ["--cfg=rustflags_work"],
+)
+
+host_rustc_test(
+    name = "check_rustc_test_disable_build_flags",
+    srcs = ["check_rustc_test.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":flags_rust_invalid",
+    ],
+    disable_build_flags = [":flags_rust_invalid"],
+    edition = "2024",
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_library_fast_path_labels",
+    expected_ordered_labels = ["//build/config:relative_paths"],
+    target_under_test = ":check_rustc_library_fast_path_lib",
+    unexpected_labels = ["//build/config:executable_config"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_library_custom_flags_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        ":flags_rust",
+    ],
+    target_under_test = ":check_rustc_library_lib",
+    unexpected_labels = ["//build/config:executable_config"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_binary_fast_path_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:executable_config",
+        "//build/config/fuchsia:maybe_scudo_default_options",
+        "//build/config:default_variant_executable_deps",
+    ],
+    target_under_test = ":check_rust_rules_test_bin",
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_binary_disable_build_flags_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:executable_config",
+        "//build/config/fuchsia:maybe_scudo_default_options",
+        "//build/config:default_variant_executable_deps",
+        ":flags_rust",
+    ],
+    target_under_test = ":check_rustc_binary_disable_build_flags_bin",
+    unexpected_labels = [":flags_rust_invalid"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_library_disable_build_flags_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        ":flags_rust",
+    ],
+    target_under_test = ":check_rustc_library_disable_build_flags_lib",
+    unexpected_labels = [
+        "//build/config:executable_config",
+        ":flags_rust_invalid",
+    ],
+)
+
+# Verify slow-path build_flags preserve two-token --cfg pairs and keep -Dwarnings
+# ahead of lint_config so lint_config allowances still override -Dwarnings.
+build_flags(
+    name = "flags_rust_two_token_cfgs",
+    rustflags = [
+        "--cfg",
+        "two_token_cfg_a",
+        "--cfg",
+        "two_token_cfg_b",
+    ],
+)
+
+rust_lint_config(
+    name = "allow_dead_code_lint_config",
+    rustc = {
+        "dead_code": "allow",
+        "unused_crate_dependencies": "warn",
+    },
+)
+
+rustc_library(
+    name = "check_slow_path_lint_and_cfgs_lib",
+    srcs = ["check_slow_path_lint_and_cfgs.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":flags_rust_two_token_cfgs",
+        "//build/config/rust/lints:allow_unused_crate_dependencies",
+    ],
+    edition = "2024",
+    lint_config = ":allow_dead_code_lint_config",
+    deps = [":check_rustc_library_fast_path_lib"],
+)
+
+host_rustc_test(
+    name = "check_slow_path_lint_and_cfgs_test",
+    srcs = ["check_slow_path_lint_and_cfgs_test.rs"],
+    edition = "2024",
+    deps = [":check_slow_path_lint_and_cfgs_lib"],
+)
+
+# Verify wrapping crates (library and binary) with custom build_flags in host_rustc_test works cleanly.
+build_flags(
+    name = "flags_rust_test_override",
+    rustenv = ["RUST_TEST_OWN_ENV=1"],
+    rustflags = ["--cfg=rust_test_own_flags"],
+)
+
+host_rustc_test(
+    name = "check_wrapped_crate_with_own_build_flags_test",
+    build_flags = [":flags_rust_test_override"],
+    crate = ":check_rustc_library_lib",
+    deps = [],
+)
+
+# `check_disable_werror.rs` intentionally emits a rustc `unused_variables` warning
+# to prove `disable_build_flags = ["//build/config:werror"]` drops `-Dwarnings`.
+# Disable Clippy on these three fixtures because `template.bazelrc` injects
+# `--@rules_rust//rust/settings:clippy_flag=-Dwarnings` at the end of Clippy
+# command lines globally.
+host_rustc_test(
+    name = "check_wrapped_crate_with_disable_build_flags_test",
+    srcs = ["check_disable_werror.rs"],
+    disable_build_flags = ["//build/config:werror"],
+    disable_clippy = True,
+    edition = "2024",
+)
+
+rustc_library(
+    name = "check_disable_werror_lib",
+    srcs = ["check_disable_werror.rs"],
+    disable_build_flags = ["//build/config:werror"],
+    disable_clippy = True,
+    edition = "2024",
+)
+
+host_rustc_test(
+    name = "check_wrapped_crate_inherits_disable_werror_test",
+    crate = ":check_disable_werror_lib",
+    disable_clippy = True,
+    deps = [],
+)
+
+host_rustc_test(
+    name = "check_wrapped_crate_with_build_flags_test",
+    crate = ":check_rustc_library_lib",
+    deps = [],
+)
+
+host_rustc_test(
+    name = "check_wrapped_bin_with_build_flags_test",
+    crate = ":check_rustc_binary_with_rustflags_and_rustenv_bin",
+    deps = [],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_wrapped_crate_with_build_flags_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:executable_config",
+        "//build/config/fuchsia:maybe_scudo_default_options",
+        "//build/config:default_variant_executable_deps",
+        ":flags_rust",
+    ],
+    target_under_test = ":check_wrapped_crate_with_build_flags_test_bin",
+)
+
+verify_build_flags_labels_test(
+    name = "verify_wrapped_crate_inherits_disable_werror_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:executable_config",
+        "//build/config/fuchsia:maybe_scudo_default_options",
+        "//build/config:default_variant_executable_deps",
+    ],
+    target_under_test = ":check_wrapped_crate_inherits_disable_werror_test_bin",
+    unexpected_labels = ["//build/config:werror"],
+)
+
+rustc_library(
+    name = "check_crate_disable_lib",
+    srcs = ["check_wrapped_crate_disable_build_flags.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":flags_rust_two_token_cfgs",
+    ],
+    edition = "2024",
+)
+
+host_rustc_test(
+    name = "check_wrapped_crate_own_disable_build_flags_test",
+    crate = ":check_crate_disable_lib",
+    disable_build_flags = [":flags_rust_two_token_cfgs"],
+    deps = [],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_wrapped_crate_own_disable_build_flags_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:executable_config",
+        "//build/config/fuchsia:maybe_scudo_default_options",
+        "//build/config:default_variant_executable_deps",
+        ":flags_rust",
+    ],
+    target_under_test = ":check_wrapped_crate_own_disable_build_flags_test_bin",
+    unexpected_labels = [":flags_rust_two_token_cfgs"],
+)
+
+# Verify standalone rustc_test(crate = ...) can re-enable a build_flags() target
+# that was disabled on the wrapped crate.
+host_rustc_test(
+    name = "check_wrapped_crate_reenable_disabled_flag_test",
+    build_flags = ["//build/config:werror"],
+    crate = ":check_disable_werror_lib",
+    disable_clippy = True,
+    rustc_flags = ["-Aunused-variables"],
+    deps = [],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_wrapped_crate_reenable_disabled_flag_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:executable_config",
+        "//build/config/fuchsia:maybe_scudo_default_options",
+        "//build/config:default_variant_executable_deps",
+        "//build/config:werror",
+    ],
+    target_under_test = ":check_wrapped_crate_reenable_disabled_flag_test_bin",
+)
+
+# Verify exec-transitioned rustc_binary() targets retain //build/config:werror on
+# both fast and slow paths, and support explicit disable_build_flags opt-out.
+rustc_binary(
+    name = "check_exec_werror_fast_bin",
+    srcs = ["check_exec_bin.rs"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+rustc_binary(
+    name = "check_exec_werror_slow_bin",
+    srcs = ["check_exec_bin.rs"],
+    build_flags = [":flags_rust_two_token_cfgs"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+rustc_binary(
+    name = "check_exec_disable_werror_bin",
+    srcs = ["check_exec_werror_bin.rs"],
+    disable_build_flags = ["//build/config:werror"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+verify_exec_build_flags_test(
+    name = "verify_exec_werror_fast_path_test",
+    exec_target = ":check_exec_werror_fast_bin",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:default_optimize_without_lto",
+        "//build/config:werror",
+        "//build/config:executable_config",
+    ],
+    unexpected_labels = ["//build/config:default_optimize"],
+)
+
+verify_exec_build_flags_test(
+    name = "verify_exec_werror_slow_path_test",
+    exec_target = ":check_exec_werror_slow_bin",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:default_optimize_without_lto",
+        "//build/config:werror",
+        "//build/config:executable_config",
+        ":flags_rust_two_token_cfgs",
+    ],
+    unexpected_labels = ["//build/config:default_optimize"],
+)
+
+verify_exec_build_flags_test(
+    name = "verify_exec_disable_werror_test",
+    exec_target = ":check_exec_disable_werror_bin",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:default_optimize_without_lto",
+        "//build/config:executable_config",
+    ],
+    unexpected_default_response_flags = ["--remap-path-prefix==../.."],
+    unexpected_labels = [
+        "//build/config:default_optimize",
+        "//build/config:werror",
+    ],
+)
+
+# Verify proc-macro targets retain //build/config:werror (and strip LTO) under
+# exec transition on both fast and slow paths, including via proc_macro_deps.
+verify_exec_build_flags_test(
+    name = "verify_exec_proc_macro_fast_path_test",
+    exec_target = ":check_rustc_proc_macro_fast_path_lto_lib",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:default_optimize_without_lto",
+        "//build/config:werror",
+    ],
+    unexpected_labels = [
+        "//build/config:default_optimize",
+        "//build/config/lto:lto",
+        "//build/config/lto:thinlto",
+        "//build/config/lto:thinlto-clang",
+    ],
+)
+
+verify_exec_build_flags_test(
+    name = "verify_exec_proc_macro_slow_path_test",
+    exec_target = ":check_rustc_proc_macro_lib",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:default_optimize_without_lto",
+        "//build/config:werror",
+        ":flags_rust",
+    ],
+    unexpected_labels = [
+        "//build/config:default_optimize",
+        "//build/config/lto:lto",
+        "//build/config/lto:thinlto",
+        "//build/config/lto:thinlto-clang",
+    ],
+)
+
+rustc_binary(
+    name = "check_proc_macro_deps_exec_werror_bin",
+    srcs = ["check_proc_macro_deps_exec_werror.rs"],
+    edition = "2024",
+    proc_macro_deps = [
+        ":check_rustc_proc_macro_fast_path_lto_lib",
+        ":check_rustc_proc_macro_lib",
+    ],
+)
+
+host_test(
+    name = "check_proc_macro_deps_exec_werror_test",
+    binary = ":check_proc_macro_deps_exec_werror_bin",
+)
+
+# Verify LTO opt-out (disable default_optimize + add default_optimize_without_lto),
+# optimize override, default-vs-target deduplication, and wrapped-crate opt-out.
+rustc_binary(
+    name = "check_lto_opt_out_bin",
+    srcs = ["check_exec_bin.rs"],
+    build_flags = ["//build/config:default_optimize_without_lto"],
+    disable_build_flags = ["//build/config:default_optimize"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_lto_opt_out_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:werror",
+        "//build/config:executable_config",
+        "//build/config:default_optimize_without_lto",
+    ],
+    target_under_test = ":check_lto_opt_out_bin",
+    unexpected_labels = ["//build/config:default_optimize"],
+)
+
+verify_exec_build_flags_test(
+    name = "verify_exec_lto_opt_out_labels",
+    exec_target = ":check_lto_opt_out_bin",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:werror",
+        "//build/config:executable_config",
+        "//build/config:default_optimize_without_lto",
+    ],
+    unexpected_labels = ["//build/config:default_optimize"],
+)
+
+rustc_binary(
+    name = "check_exec_override_optimize_bin",
+    srcs = ["check_exec_bin.rs"],
+    build_flags = ["//build/config:optimize_speed"],
+    disable_build_flags = ["//build/config:default_optimize"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+verify_exec_build_flags_test(
+    name = "verify_exec_override_optimize_labels",
+    exec_target = ":check_exec_override_optimize_bin",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:werror",
+        "//build/config:executable_config",
+        "//build/config:optimize_speed",
+    ],
+    unexpected_labels = [
+        "//build/config:default_optimize",
+        "//build/config:default_optimize_without_lto",
+    ],
+)
+
+rustc_binary(
+    name = "check_explicit_without_lto_dedup_bin",
+    srcs = ["check_exec_bin.rs"],
+    build_flags = ["//build/config:default_optimize_without_lto"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_explicit_without_lto_dedup_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:default_optimize",
+        "//build/config:werror",
+        "//build/config:executable_config",
+        "//build/config:default_optimize_without_lto",
+    ],
+    target_under_test = ":check_explicit_without_lto_dedup_bin",
+)
+
+verify_exec_build_flags_test(
+    name = "verify_exec_explicit_without_lto_dedup_labels",
+    exec_target = ":check_explicit_without_lto_dedup_bin",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:default_optimize_without_lto",
+        "//build/config:werror",
+        "//build/config:executable_config",
+    ],
+    unexpected_labels = ["//build/config:default_optimize"],
+)
+
+rustc_library(
+    name = "check_lto_opt_out_lib",
+    srcs = ["check_rustc_library.rs"],
+    build_flags = [
+        ":flags_rust",
+        "//build/config:default_optimize_without_lto",
+    ],
+    disable_build_flags = ["//build/config:default_optimize"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+host_rustc_test(
+    name = "check_wrapped_crate_lto_opt_out_test",
+    crate = ":check_lto_opt_out_lib",
+    disable_clippy = True,
+    deps = [],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_wrapped_crate_lto_opt_out_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:werror",
+        "//build/config:executable_config",
+        ":flags_rust",
+        "//build/config:default_optimize_without_lto",
+    ],
+    target_under_test = ":check_wrapped_crate_lto_opt_out_test_bin",
+    unexpected_labels = ["//build/config:default_optimize"],
+)
+
+# Verify standalone rustc_test(crate = ...) inheriting disable_build_flags
+# suppresses cc_toolchain's fuchsia_default_build_flags ldflags (e.g.
+# --gc-sections / -fdata-sections / -ffunction-sections from
+# //build/config:default_linker_gc) rather than re-injecting them via
+# find_cc_toolchain().
+rustc_library(
+    name = "check_linker_gc_baseline_lib",
+    srcs = ["check_rustc_library.rs"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+rustc_test(
+    name = "check_wrapped_crate_linker_gc_baseline_test_bin",
+    crate = ":check_linker_gc_baseline_lib",
+    disable_clippy = True,
+    tags = ["manual"],
+)
+
+verify_rustc_action_argv_test(
+    name = "verify_wrapped_crate_linker_gc_baseline_argv",
+    expected_argv_substrings = ["--gc-sections"],
+    target_under_test = ":check_wrapped_crate_linker_gc_baseline_test_bin",
+)
+
+rustc_library(
+    name = "check_linker_gc_opt_out_lib",
+    srcs = ["check_rustc_library.rs"],
+    disable_build_flags = ["//build/config:default_linker_gc"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+rustc_test(
+    name = "check_wrapped_crate_linker_gc_opt_out_test_bin",
+    crate = ":check_linker_gc_opt_out_lib",
+    disable_clippy = True,
+    tags = ["manual"],
+)
+
+verify_rustc_action_argv_test(
+    name = "verify_wrapped_crate_linker_gc_opt_out_argv",
+    expected_argv_substrings = [".rust_default_compile.build_flags"],
+    target_under_test = ":check_wrapped_crate_linker_gc_opt_out_test_bin",
+    unexpected_argv_substrings = [
+        "--gc-sections",
+        "-fdata-sections",
+        "-ffunction-sections",
+    ],
+)
+
+# Verify rustc_dylib() and rustc_cdylib() fast/slow link_deps and labels wiring.
+rustc_dylib(
+    name = "check_rustc_dylib_fast_path_lib",
+    srcs = ["check_rustc_library.rs"],
+    edition = "2024",
+    rustc_env = {"RUSTENV_TEST_VAR": "hello_world"},
+    rustc_flags = ["--cfg=rustflags_work"],
+)
+
+rustc_dylib(
+    name = "check_rustc_dylib_slow_path_lib",
+    srcs = ["check_rustc_library.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":rust_flags_link_deps",
+    ],
+    edition = "2024",
+)
+
+rustc_cdylib(
+    name = "check_rustc_cdylib_fast_path_lib",
+    srcs = ["check_rustc_library.rs"],
+    edition = "2024",
+    rustc_env = {"RUSTENV_TEST_VAR": "hello_world"},
+    rustc_flags = ["--cfg=rustflags_work"],
+)
+
+rustc_cdylib(
+    name = "check_rustc_cdylib_slow_path_lib",
+    srcs = ["check_rustc_cdylib.rs"],
+    build_flags = [
+        ":flags_rust",
+        ":rust_flags_link_deps",
+    ],
+    edition = "2024",
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_dylib_fast_path_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:shared_library_config",
+    ],
+    target_under_test = ":check_rustc_dylib_fast_path_lib",
+    unexpected_labels = ["//build/config:executable_config"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_dylib_slow_path_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:shared_library_config",
+        ":flags_rust",
+        ":rust_flags_link_deps",
+    ],
+    target_under_test = ":check_rustc_dylib_slow_path_lib",
+    unexpected_labels = ["//build/config:executable_config"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_cdylib_fast_path_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:shared_library_config",
+    ],
+    target_under_test = ":check_rustc_cdylib_fast_path_lib",
+    unexpected_labels = ["//build/config:executable_config"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_cdylib_slow_path_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:shared_library_config",
+        ":flags_rust",
+        ":rust_flags_link_deps",
+    ],
+    target_under_test = ":check_rustc_cdylib_slow_path_lib",
+    unexpected_labels = ["//build/config:executable_config"],
+)
+
+# Verify collect_build_flags_labels_aspect classifies unwrapped
+# rust_shared_library() (rule kind "rust_cdylib_library") as
+# rust_shared_library rather than falling through to rust_common.
+rust_shared_library(
+    name = "check_unwrapped_rust_shared_library",
+    srcs = ["check_rustc_cdylib.rs"],
+    edition = "2024",
+    tags = ["manual"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_unwrapped_rust_shared_library_labels",
+    expected_ordered_labels = [
+        "//build/config:relative_paths",
+        "//build/config:shared_library_config",
+    ],
+    target_under_test = ":check_unwrapped_rust_shared_library",
+    unexpected_labels = ["//build/config:executable_config"],
+)
+
+# Verify Linux host Rust links get -Wl,-rpath=$ORIGIN/ once from Rust default
+# build_flags (rust_toolchain on the fast path, .rust_default_compile.build_flags
+# on the disable_build_flags opt-out path) without duplication from cc_toolchain.
+rustc_binary(
+    name = "check_host_linux_rpath_fast_path_bin",
+    srcs = ["check_exec_bin.rs"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+verify_rustc_action_argv_test(
+    name = "verify_host_linux_rpath_fast_path_argv",
+    expected_argv_substrings = ["-Clink-arg=-Wl,-rpath=$ORIGIN/"],
+    target_compatible_with = ["@platforms//os:linux"],
+    target_under_test = ":check_host_linux_rpath_fast_path_bin",
+    unexpected_argv_substrings = ["--codegen=link-arg=-Wl,-rpath=$ORIGIN/"],
+)
+
+rustc_binary(
+    name = "check_host_linux_rpath_opt_out_bin",
+    srcs = ["check_exec_bin.rs"],
+    disable_build_flags = ["//build/config:werror"],
+    disable_clippy = True,
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+verify_rustc_action_argv_test(
+    name = "verify_host_linux_rpath_opt_out_argv",
+    expected_argv_substrings = [".rust_default_compile.build_flags"],
+    expected_default_response_flags = ["-Clink-arg=-Wl,-rpath=$ORIGIN/"],
+    target_compatible_with = ["@platforms//os:linux"],
+    target_under_test = ":check_host_linux_rpath_opt_out_bin",
+    unexpected_argv_substrings = ["--codegen=link-arg=-Wl,-rpath=$ORIGIN/"],
+)
+
+host_rustc_test(
+    name = "check_rustc_cdylib_link_deps_test",
+    crate = ":check_rustc_cdylib_slow_path_lib",
+    test_data = [
+        ":check_rustc_cdylib_fast_path_lib",
+        ":check_rustc_cdylib_slow_path_lib",
+    ],
+    deps = [],
+)
+
+# Verify rustc_proc_macro omits default_variant_build_flags while keeping werror
+# on both the fast and slow paths.
+rustc_proc_macro(
+    name = "check_rustc_proc_macro_fast_path_lib",
+    srcs = ["check_rustc_proc_macro.rs"],
+    edition = "2024",
+    rustc_env = {"RUSTENV_TEST_VAR": "hello_world"},
+    rustc_flags = ["--cfg=rustflags_work"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_proc_macro_slow_path_labels",
+    expected_ordered_labels = [
+        "//build/config:werror",
+        ":flags_rust",
+    ],
+    target_under_test = ":check_rustc_proc_macro_lib",
+    unexpected_labels = ["//build/config:default_variant_build_flags"],
+)
+
+verify_build_flags_labels_test(
+    name = "verify_rustc_proc_macro_fast_path_labels",
+    expected_ordered_labels = ["//build/config:werror"],
+    target_under_test = ":check_rustc_proc_macro_fast_path_lib",
+    unexpected_labels = ["//build/config:default_variant_build_flags"],
+)

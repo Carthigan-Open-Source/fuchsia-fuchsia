@@ -1,0 +1,733 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "codec_adapter_aac_encoder.h"
+
+#include <lib/async/cpp/task.h>
+#include <lib/syslog/cpp/macros.h>
+#include <lib/trace/event.h>
+
+#include "chunk_input_stream.h"
+#include "lib/media/codec_impl/codec_port.h"
+#include "output_sink.h"
+
+namespace {
+
+constexpr char kAacMimeType[] = "audio/aac";
+
+constexpr uint32_t kInputMinBufferCountForCamping = 1;
+constexpr uint32_t kOutputMinBufferCountForCamping = 1;
+
+void PostTask(async_dispatcher_t* dispatcher, fit::closure task) {
+  auto result = async::PostTask(dispatcher, std::move(task));
+  ZX_ASSERT_MSG(result == ZX_OK, "Failed to post to dispatcher: %d", result);
+}
+
+}  // namespace
+
+CodecAdapterAacEncoder::CodecAdapterAacEncoder(std::mutex& lock,
+                                               CodecAdapterEvents* codec_adapter_events)
+    : CodecAdapter(lock, codec_adapter_events),
+      input_processing_loop_(&kAsyncLoopConfigNoAttachToCurrentThread) {}
+
+CodecAdapterAacEncoder::~CodecAdapterAacEncoder() {}
+
+bool CodecAdapterAacEncoder::IsCoreCodecRequiringOutputConfigForFormatDetection() { return false; }
+
+bool CodecAdapterAacEncoder::IsCoreCodecMappedBufferUseful(CodecPort port) { return true; }
+
+bool CodecAdapterAacEncoder::IsCoreCodecHwBased(CodecPort port) { return false; }
+
+void CodecAdapterAacEncoder::CoreCodecInit(
+    std::shared_ptr<const fuchsia_media::FormatDetails> initial_input_format_details) {
+  ZX_DEBUG_ASSERT(!output_sink_);
+
+  thrd_t input_processing_thread;
+  zx_status_t result = input_processing_loop_.StartThread(nullptr, &input_processing_thread);
+  if (result != ZX_OK) {
+    events_->onCoreCodecFailCodec(
+        "CodecCodecInit(): Failed to start input processing thread with "
+        "zx_status_t: %d",
+        result);
+    return;
+  }
+
+  output_sink_.emplace(/*sender=*/
+                       [this](CodecPacket* output_packet) {
+                         TRACE_INSTANT("codec_runner", "Media:PacketSent", TRACE_SCOPE_THREAD);
+                         events_->onCoreCodecOutputPacket(output_packet,
+                                                          /*error_detected_before=*/false,
+                                                          /*error_detected_during=*/false);
+                         return OutputSink::kSuccess;
+                       },
+                       /*writer_thread=*/input_processing_thread);
+}
+
+std::optional<CodecAdapter::CoreCodecGetBufferCollectionConstraints3Result>
+CodecAdapterAacEncoder::CoreCodecGetBufferCollectionConstraints3(CodecPort port) {
+  fuchsia_sysmem2::BufferCollectionConstraints constraints;
+
+  if (port == kOutputPort) {
+    constraints.min_buffer_count_for_camping() = kOutputMinBufferCountForCamping;
+  } else {
+    constraints.min_buffer_count_for_camping() = kInputMinBufferCountForCamping;
+  }
+
+  auto& bmc = constraints.buffer_memory_constraints().emplace();
+
+  if (port == kOutputPort) {
+    std::lock_guard<std::mutex> lock(lock_);
+    ZX_DEBUG_ASSERT_MSG(format_configuration_,
+                        "The input thread triggered this call to generate "
+                        "buffer constraints, so "
+                        "it should have prepared the format configuration.");
+    bmc.min_size_bytes() =
+        static_cast<uint32_t>(format_configuration_->recommended_output_buffer_size);
+  } else {
+    // TODO(turnage): Allow codec adapters to specify that input format details
+    // are required before buffer collection constraints can be provided, so
+    // that a stream-specific recommendation can be made here.
+    bmc.min_size_bytes() = 2048;
+  }
+
+  return CoreCodecGetBufferCollectionConstraints3Result{
+      .constraints = std::move(constraints),
+  };
+}
+
+void CodecAdapterAacEncoder::CoreCodecSetBufferCollectionInfo(
+    CodecPort port, const fuchsia_sysmem2::BufferCollectionInfo& buffer_collection_info) {
+  // Nothing to do here.
+}
+
+void CodecAdapterAacEncoder::CoreCodecStartStream() {
+  output_sink_->Reset(/*keep_data=*/true);
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    stream_active_ = true;
+    output_reconfig_pending_ = false;
+  }
+
+  TRACE_INSTANT("codec_runner", "Media:Start", TRACE_SCOPE_THREAD);
+}
+
+void CodecAdapterAacEncoder::CoreCodecQueueInputFormatDetails(
+    std::shared_ptr<const fuchsia_media::FormatDetails> per_stream_override_format_details) {
+  PostTask(input_processing_loop_.dispatcher(),
+           [this, item = CodecInputItem::FormatDetails(
+                      std::move(per_stream_override_format_details))]() mutable {
+             ProcessInput(std::move(item));
+           });
+}
+
+void CodecAdapterAacEncoder::CoreCodecQueueInputPacket(const CodecPacket* packet) {
+  TRACE_INSTANT("codec_runner", "Media:PacketReceived", TRACE_SCOPE_THREAD);
+  PostTask(input_processing_loop_.dispatcher(),
+           [this, packet]() { ProcessInput(CodecInputItem::Packet(packet)); });
+}
+
+void CodecAdapterAacEncoder::CoreCodecQueueInputEndOfStream() {
+  PostTask(input_processing_loop_.dispatcher(),
+           [this]() { ProcessInput(CodecInputItem::EndOfStream()); });
+}
+
+void CodecAdapterAacEncoder::CoreCodecStopStream() {
+  ZX_DEBUG_ASSERT(output_sink_);
+
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    stream_active_ = false;
+    output_reconfig_pending_ = false;
+    reconfig_cond_.notify_all();
+  }
+  output_sink_->StopAllWaits();
+
+  // TODO(turnage): Replace with OneShotEvent when it is in-tree.
+  zx::event stream_stopped;
+  zx_status_t status = zx::event::create(0, &stream_stopped);
+  ZX_DEBUG_ASSERT_MSG(status == ZX_OK, "Failed to create event object: %d", status);
+
+  PostTask(input_processing_loop_.dispatcher(), [this, &stream_stopped]() {
+    stream_ = std::nullopt;
+    stream_stopped.signal(ZX_EVENT_SIGNAL_MASK, ZX_EVENT_SIGNALED);
+  });
+
+  stream_stopped.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite(), nullptr);
+
+  TRACE_INSTANT("codec_runner", "Media:Stop", TRACE_SCOPE_THREAD);
+}
+
+void CodecAdapterAacEncoder::CoreCodecAddBuffer(CodecPort port, const CodecBuffer* buffer) {
+  ZX_DEBUG_ASSERT(output_sink_);
+
+  if (port != kOutputPort) {
+    return;
+  }
+
+  staged_buffers_.Push(std::move(buffer));
+}
+
+void CodecAdapterAacEncoder::CoreCodecConfigureBuffers(
+    CodecPort port, const std::vector<std::unique_ptr<CodecPacket>>& packets) {
+  // Nothing to do here.
+}
+
+void CodecAdapterAacEncoder::CoreCodecRecycleOutputPacket(CodecPacket* packet) {
+  ZX_DEBUG_ASSERT(output_sink_);
+
+  output_sink_->AddOutputPacket(packet);
+}
+
+void CodecAdapterAacEncoder::CoreCodecEnsureBuffersNotConfigured(CodecPort port) {
+  ZX_DEBUG_ASSERT(output_sink_);
+
+  output_sink_->Reset();
+  if (port == kOutputPort) {
+    staged_buffers_.Clear();
+  }
+}
+
+fuchsia_media::StreamOutputFormat CodecAdapterAacEncoder::CoreCodecGetOutputFormat2(
+    uint64_t stream_lifetime_ordinal, uint64_t new_output_format_details_version_ordinal) {
+  ZX_DEBUG_ASSERT(output_sink_);
+
+  fuchsia_media::FormatDetails format_details;
+  format_details.format_details_version_ordinal() = new_output_format_details_version_ordinal;
+  format_details.mime_type() = kAacMimeType;
+
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    ZX_DEBUG_ASSERT_MSG(format_configuration_,
+                        "The input thread triggered this call to generate output format, so it "
+                        "should have prepared the format configuration.");
+    format_details.oob_bytes() = format_configuration_->oob_bytes;
+  }
+
+  fuchsia_media::StreamOutputFormat format;
+  format.stream_lifetime_ordinal() = stream_lifetime_ordinal;
+  format.format_details() = std::move(format_details);
+
+  return format;
+}
+
+void CodecAdapterAacEncoder::CoreCodecMidStreamOutputBufferReConfigPrepare() {
+  // Nothing to do here.
+}
+
+void CodecAdapterAacEncoder::CoreCodecMidStreamOutputBufferReConfigFinish() {
+  ZX_DEBUG_ASSERT(output_sink_);
+
+  std::vector<const CodecBuffer*> buffers;
+  std::optional<const CodecBuffer*> staged_buffer;
+  while ((staged_buffer = staged_buffers_.Pop())) {
+    buffers.push_back(*staged_buffer);
+  }
+
+  // Defense against Hyrum's Law.
+  std::shuffle(buffers.begin(), buffers.end(), not_for_security_prng_);
+
+  for (const auto buffer : buffers) {
+    output_sink_->AddOutputBuffer(buffer);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    output_reconfig_pending_ = false;
+    reconfig_cond_.notify_all();
+  }
+}
+
+void CodecAdapterAacEncoder::ProcessInput(CodecInputItem input_item) {
+  ZX_DEBUG_ASSERT(output_sink_);
+
+  auto return_packet = fit::defer([this, &input_item] {
+    if (input_item.is_packet()) {
+      events_->onCoreCodecInputPacketDone(input_item.packet());
+    }
+  });
+
+  bool is_active = [this, &input_item]() FXL_NO_THREAD_SAFETY_ANALYSIS {
+    std::unique_lock<std::mutex> lock(lock_);
+    while (stream_active_ && output_reconfig_pending_ && !input_item.is_format_details()) {
+      reconfig_cond_.wait(lock);
+    }
+    return stream_active_;
+  }();
+
+  if (!is_active) {
+    return;
+  }
+
+  if (input_item.is_format_details()) {
+    if (stream_) {
+      // TODO(https://fxbug.dev/568171550): Compare only format_details_version_ordinal once
+      // CodecImpl calls FailLocked() instead of LOG(ERROR, ...) when FormatDetails changes without
+      // increasing format_details_version_ordinal.
+      if (*stream_->format_details != input_item.format_details2()) {
+        {
+          std::lock_guard<std::mutex> lock(lock_);
+          stream_active_ = false;
+          output_reconfig_pending_ = false;
+        }
+        stream_ = std::nullopt;
+        events_->onCoreCodecFailCodec("Midstream format change not supported.");
+      }
+      return;
+    }
+
+    auto build_stream_result = BuildStreamFromFormatDetails(input_item.format_details_ptr());
+    if (build_stream_result.is_error()) {
+      {
+        std::lock_guard<std::mutex> lock(lock_);
+        stream_active_ = false;
+      }
+      ReportError(build_stream_result.error());
+      return;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(lock_);
+      output_reconfig_pending_ = true;
+    }
+
+    events_->onCoreCodecMidStreamOutputConstraintsChange(
+        /*output_re_config_required=*/true);
+
+    return;
+  }
+
+  ChunkInputStream::Status status;
+  if (input_item.is_packet()) {
+    ZX_DEBUG_ASSERT(stream_.has_value());
+    status = stream_->chunk_input_stream.ProcessInputPacket(input_item.packet());
+  } else {
+    ZX_DEBUG_ASSERT(input_item.is_end_of_stream());
+    // On an empty stream (where input EOS is queued before any input packets),
+    // CodecImpl intentionally omits CoreCodecQueueInputFormatDetails() to avoid
+    // triggering an unnecessary output buffer reconfiguration. Consequently,
+    // `stream_` (which holds the encoder instance and chunker) was never
+    // initialized. Emit output EOS directly without attempting to flush.
+    if (!stream_.has_value()) {
+      events_->onCoreCodecOutputEndOfStream(/*error_detected_before=*/false);
+      return;
+    }
+    status = stream_->chunk_input_stream.Flush();
+  }
+
+  switch (status) {
+    case ChunkInputStream::kExtrapolationFailedWithoutTimebase:
+      fprintf(stderr,
+              "Codec stream failed; extrapolation was needed because "
+              "of an unaligned timestamp, but no timebase was provided "
+              "in `input_details`.\n");
+      events_->onCoreCodecFailStream(fuchsia_media::StreamError::kEncoderUnknown);
+      __FALLTHROUGH;
+    case ChunkInputStream::kUserTerminated:
+      // A failure was reported through `events_`.
+      {
+        std::lock_guard<std::mutex> lock(lock_);
+        stream_active_ = false;
+      }
+      stream_ = std::nullopt;
+      __FALLTHROUGH;
+    case ChunkInputStream::kOk:
+      return;
+  };
+}
+
+fpromise::result<void, CodecAdapterAacEncoder::Error>
+CodecAdapterAacEncoder::BuildStreamFromFormatDetails(
+    std::shared_ptr<const fuchsia_media::FormatDetails> format_details) {
+  if (!format_details->encoder_settings().has_value() ||
+      format_details->encoder_settings()->Which() != fuchsia_media::EncoderSettings::Tag::kAac) {
+    return fpromise::error(kSettingsMissing);
+  }
+  const auto& encoder_settings = format_details->encoder_settings()->aac().value();
+
+  auto validate_result = ValidateInputFormat(*format_details);
+  if (validate_result.is_error()) {
+    return fpromise::error(validate_result.error());
+  }
+  const auto& pcm_format = *format_details->pcm_format();
+
+  auto create_encoder_result = CreateEncoder(pcm_format, encoder_settings);
+  if (create_encoder_result.is_error()) {
+    return fpromise::error(create_encoder_result.error());
+  }
+  auto encoder = create_encoder_result.take_value();
+
+  AACENC_InfoStruct enc_info = {};
+  AACENC_ERROR status = aacEncInfo(encoder.get(), &enc_info);
+  if (status != AACENC_OK) {
+    return fpromise::error(status);
+  }
+  ZX_DEBUG_ASSERT(static_cast<size_t>(enc_info.inputChannels) == pcm_format.channel_map()->size());
+
+  // FDK can output in one frame at most 6144 bits per channel (from
+  // documentation; tediously, the constant is not exported).
+  constexpr size_t kFdkMaxOutBytesPerChannel = 6144 / 8;
+  const size_t max_output_size = kFdkMaxOutBytesPerChannel * enc_info.inputChannels;
+
+  std::vector<uint8_t> oob_bytes(enc_info.confSize, 0);
+  memcpy(&oob_bytes[0], enc_info.confBuf, enc_info.confSize);
+  {  // scope lock
+    std::lock_guard<std::mutex> lock(lock_);
+    format_configuration_.emplace(FormatConfiguration{
+        .oob_bytes = std::move(oob_bytes),
+        .recommended_output_buffer_size = max_output_size,
+    });
+  }  // ~lock
+
+  ChunkInputStream::InputBlockProcessor input_block_processor =
+      [this](ChunkInputStream::InputBlock input_block) { return ProcessInputBlock(input_block); };
+
+  const size_t pcm_frame_size = enc_info.inputChannels * sizeof(int16_t);
+  const size_t bytes_per_second = *pcm_format.frames_per_second() * pcm_frame_size;
+  auto extrapolator = format_details->timebase().has_value()
+                          ? TimestampExtrapolator(*format_details->timebase(), bytes_per_second)
+                          : TimestampExtrapolator();
+
+  const size_t pcm_frames_per_aac_frame = enc_info.frameLength;
+  const size_t chunk_input_size = pcm_frame_size * pcm_frames_per_aac_frame;
+  stream_.emplace(chunk_input_size, std::move(extrapolator), std::move(input_block_processor),
+                  std::move(encoder), std::move(format_details), max_output_size);
+
+  return fpromise::ok();
+}
+
+fpromise::result<void, CodecAdapterAacEncoder::InputError>
+CodecAdapterAacEncoder::ValidateInputFormat(const fuchsia_media::FormatDetails& format_details) {
+  if (!format_details.pcm_format().has_value()) {
+    return fpromise::error(kNotPcm);
+  }
+  const auto& pcm_format = *format_details.pcm_format();
+
+  if (!pcm_format.pcm_mode().has_value() ||
+      *pcm_format.pcm_mode() != fuchsia_media::AudioPcmMode2::kLinear) {
+    return fpromise::error(kNotLinear);
+  }
+
+  if (!pcm_format.bits_per_sample().has_value() || *pcm_format.bits_per_sample() != 16u ||
+      (pcm_format.bytes_per_sample().has_value() &&
+       *pcm_format.bytes_per_sample() != sizeof(int16_t))) {
+    return fpromise::error(kNot16Bit);
+  }
+
+  if (!pcm_format.frames_per_second().has_value() || !pcm_format.channel_map().has_value() ||
+      pcm_format.channel_map()->empty()) {
+    return fpromise::error(kNotPcm);
+  }
+
+  return fpromise::ok();
+}
+
+fpromise::result<CodecAdapterAacEncoder::Encoder, CodecAdapterAacEncoder::Error>
+CodecAdapterAacEncoder::CreateEncoder(const fuchsia_media::PcmFormat2& pcm_format,
+                                      const fuchsia_media::AacEncoderSettings& encoder_settings) {
+  HANDLE_AACENCODER encoder = nullptr;
+  AACENC_ERROR status = aacEncOpen(&encoder, 0, 0);
+  if (status != AACENC_OK) {
+    return fpromise::error(status);
+  }
+  Encoder encoder_owner(encoder, [](AACENCODER* encoder) { aacEncClose(&encoder); });
+
+  uint32_t aot = INT_MAX;
+  switch (encoder_settings.aot()) {
+    case fuchsia_media::AacAudioObjectType::kMpeg2AacLc:
+      aot = AOT_MP2_AAC_LC;
+      break;
+    case fuchsia_media::AacAudioObjectType::kMpeg4AacLc:
+      aot = AOT_AAC_LC;
+      break;
+    default:
+      return fpromise::error(kUnsupportedObjectType);
+  };
+
+  if ((status = aacEncoder_SetParam(encoder, AACENC_AOT, aot)) != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  constexpr uint32_t kFdkMono = MODE_1;
+  constexpr uint32_t kFdkStereo = MODE_2;
+
+  uint32_t channel_mode = INT_MAX;
+  size_t expected_channels = 0;
+  switch (encoder_settings.channel_mode()) {
+    case fuchsia_media::AacChannelMode::kMono:
+      channel_mode = kFdkMono;
+      expected_channels = 1;
+      break;
+    case fuchsia_media::AacChannelMode::kStereo:
+      channel_mode = kFdkStereo;
+      expected_channels = 2;
+      break;
+    default:
+      return fpromise::error(kUnsupportedChannelMode);
+  };
+
+  if (pcm_format.channel_map()->size() != expected_channels) {
+    return fpromise::error(kChannelCountMismatch);
+  }
+
+  if ((status = aacEncoder_SetParam(encoder, AACENC_CHANNELMODE, channel_mode)) != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  if ((status = aacEncoder_SetParam(encoder, AACENC_SAMPLERATE, *pcm_format.frames_per_second())) !=
+      AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  uint32_t bit_rate = 0;
+  uint32_t bit_rate_mode = 0;
+  if (encoder_settings.bit_rate().Which() == fuchsia_media::AacBitRate::Tag::kConstant) {
+    bit_rate = static_cast<uint32_t>(encoder_settings.bit_rate().constant()->bit_rate());
+  } else {
+    bit_rate_mode = static_cast<uint32_t>(encoder_settings.bit_rate().variable().value());
+  }
+
+  if ((status = aacEncoder_SetParam(encoder, AACENC_BITRATEMODE, bit_rate_mode)) != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  if ((status = aacEncoder_SetParam(encoder, AACENC_BITRATE, bit_rate)) != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  uint32_t transmux = INT_MAX;
+  if (encoder_settings.transport().Which() == fuchsia_media::AacTransport::Tag::kRaw) {
+    transmux = TT_MP4_RAW;
+  } else if (encoder_settings.transport().Which() == fuchsia_media::AacTransport::Tag::kLatm) {
+    if (encoder_settings.transport().latm()->mux_config_present()) {
+      transmux = TT_MP4_LATM_MCP1;
+    } else {
+      transmux = TT_MP4_LATM_MCP0;
+    }
+  } else if (encoder_settings.transport().Which() == fuchsia_media::AacTransport::Tag::kAdts) {
+    transmux = TT_MP4_ADTS;
+  } else {
+    return fpromise::error(kUnsupportedTransport);
+  }
+
+  if ((status = aacEncoder_SetParam(encoder, AACENC_TRANSMUX, transmux)) != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  if (transmux == TT_MP4_LATM_MCP1) {
+    uint32_t header_period = 1;
+    if ((status = aacEncoder_SetParam(encoder, AACENC_HEADER_PERIOD, header_period)) != AACENC_OK) {
+      return fpromise::error(status);
+    }
+
+    uint32_t audio_mux_version = 2;
+    if ((status = aacEncoder_SetParam(encoder, AACENC_AUDIOMUXVER, audio_mux_version)) !=
+        AACENC_OK) {
+      return fpromise::error(status);
+    }
+  }
+
+  // Enable extra psychoacoustic processing for better audio quality. Not observed to use an
+  // appreciable amount of extra CPU.
+  uint32_t afterburner = 1;
+  if ((status = aacEncoder_SetParam(encoder, AACENC_AFTERBURNER, afterburner)) != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  if ((status = aacEncoder_SetParam(encoder, AACENC_SIGNALING_MODE, SIG_EXPLICIT_BW_COMPATIBLE)) !=
+      AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  if ((status = aacEncEncode(encoder, NULL, NULL, NULL, NULL)) != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  return fpromise::ok(std::move(encoder_owner));
+}
+
+ChunkInputStream::ControlFlow CodecAdapterAacEncoder::ProcessInputBlock(
+    ChunkInputStream::InputBlock input_block) {
+  EncodeResult encode_result;
+  if (input_block.non_padding_len > 0) {
+    auto output_sink_status = output_sink_->NextOutputBlock(
+        stream_->output_buffer_size, input_block.timestamp_ish,
+        [this, &input_block,
+         &encode_result](OutputSink::OutputBlock output_block) -> OutputSink::OutputResult {
+          ZX_DEBUG_ASSERT(output_block.len == stream_->output_buffer_size);
+
+          auto result = Encode(input_block, output_block);
+          if (result.is_error()) {
+            events_->onCoreCodecFailCodec("Encoding failed: %d", result.error());
+            return {.len = 0, .status = OutputSink::kError};
+          }
+
+          encode_result = result.take_value();
+          return {.len = encode_result.bytes_written, .status = OutputSink::kSuccess};
+        });
+    if (output_sink_status != OutputSink::kOk) {
+      ReportOutputSinkError(output_sink_status);
+      return ChunkInputStream::kTerminate;
+    }
+  }
+
+  auto flush_timestamp = [timestamp = input_block.flush_timestamp_ish]() mutable {
+    auto value = timestamp;
+    timestamp = std::nullopt;
+    return value;
+  };
+
+  while (input_block.is_end_of_stream && !encode_result.is_end_of_stream) {
+    auto output_sink_status = output_sink_->NextOutputBlock(
+        stream_->output_buffer_size, flush_timestamp(),
+        [this, &encode_result](OutputSink::OutputBlock output_block) -> OutputSink::OutputResult {
+          auto result = Flush(output_block);
+          if (result.is_error()) {
+            events_->onCoreCodecFailCodec("Flushing encoder failed: %d", result.error());
+            return {.len = 0, .status = OutputSink::kError};
+          }
+          encode_result = result.take_value();
+          return {.len = encode_result.bytes_written, .status = OutputSink::kSuccess};
+        });
+    if (output_sink_status != OutputSink::kOk) {
+      ReportOutputSinkError(output_sink_status);
+      return ChunkInputStream::kTerminate;
+    }
+  }
+
+  if (input_block.is_end_of_stream) {
+    auto output_sink_status = output_sink_->Flush();
+    if (output_sink_status != OutputSink::kOk) {
+      ReportOutputSinkError(output_sink_status);
+      return ChunkInputStream::kTerminate;
+    }
+    events_->onCoreCodecOutputEndOfStream(/*error_encountered_before=*/false);
+  }
+
+  return ChunkInputStream::kContinue;
+}
+
+fpromise::result<CodecAdapterAacEncoder::EncodeResult, AACENC_ERROR> CodecAdapterAacEncoder::Encode(
+    ChunkInputStream::InputBlock input_block, OutputSink::OutputBlock output_block) {
+  void* input_buffers[] = {const_cast<uint8_t*>(input_block.data)};
+  INT input_buffer_identifiers[] = {IN_AUDIO_DATA};
+  INT input_buffer_sizes[] = {static_cast<INT>(input_block.non_padding_len)};
+  INT input_buffer_element_sizes[] = {sizeof(int16_t)};
+  AACENC_InArgs input_args = {
+      .numInSamples = static_cast<INT>(input_block.len / sizeof(int16_t)),
+      .numAncBytes = 0,
+  };
+  AACENC_BufDesc input_buffer_descriptor = {.numBufs = 1,
+                                            .bufs = static_cast<void**>(input_buffers),
+                                            .bufferIdentifiers = input_buffer_identifiers,
+                                            .bufSizes = input_buffer_sizes,
+                                            .bufElSizes = input_buffer_element_sizes};
+
+  return CallEncoder(&input_args, &input_buffer_descriptor, output_block);
+}
+
+fpromise::result<CodecAdapterAacEncoder::EncodeResult, AACENC_ERROR> CodecAdapterAacEncoder::Flush(
+    OutputSink::OutputBlock output_block) {
+  void* input_buffers[] = {};
+  INT input_buffer_identifiers[] = {IN_AUDIO_DATA};
+  INT input_buffer_sizes[] = {};
+  INT input_buffer_element_sizes[] = {sizeof(uint8_t)};
+  AACENC_InArgs input_args = {
+      .numInSamples = -1,
+      .numAncBytes = 0,
+  };
+  AACENC_BufDesc input_buffer_descriptor = {.numBufs = 0,
+                                            .bufs = static_cast<void**>(input_buffers),
+                                            .bufferIdentifiers = input_buffer_identifiers,
+                                            .bufSizes = input_buffer_sizes,
+                                            .bufElSizes = input_buffer_element_sizes};
+
+  return CallEncoder(&input_args, &input_buffer_descriptor, output_block);
+}
+
+fpromise::result<CodecAdapterAacEncoder::EncodeResult, AACENC_ERROR>
+CodecAdapterAacEncoder::CallEncoder(AACENC_InArgs* in_args, AACENC_BufDesc* in_buffer,
+                                    OutputSink::OutputBlock output_block) {
+  void* output_buffers[] = {output_block.data};
+  INT output_buffer_identifiers[] = {OUT_BITSTREAM_DATA};
+  INT output_buffer_sizes[] = {static_cast<INT>(output_block.len)};
+  INT output_buffer_element_sizes[] = {sizeof(uint8_t)};
+
+  AACENC_OutArgs output_args = {};
+  AACENC_BufDesc output_buffer_descriptor = {
+      .numBufs = 1,
+      .bufs = static_cast<void**>(output_buffers),
+      .bufferIdentifiers = output_buffer_identifiers,
+      .bufSizes = output_buffer_sizes,
+      .bufElSizes = output_buffer_element_sizes,
+  };
+
+  EncodeResult result = {};
+  AACENC_ERROR status = aacEncEncode(stream_->encoder.get(), in_buffer, &output_buffer_descriptor,
+                                     in_args, &output_args);
+  if (status == AACENC_ENCODE_EOF) {
+    result.is_end_of_stream = true;
+  } else if (status != AACENC_OK) {
+    return fpromise::error(status);
+  }
+
+  result.bytes_written = output_args.numOutBytes;
+  return fpromise::ok(result);
+}
+
+void CodecAdapterAacEncoder::ReportError(Error error) {
+  std::visit(
+      [this](auto&& error) {
+        using T = std::decay_t<decltype(error)>;
+
+        if constexpr (std::is_same_v<T, InputError>) {
+          switch (error) {
+            case kNotPcm:
+              events_->onCoreCodecFailCodec(
+                  "Input to aac encoder must be complete uncompressed pcm.");
+              break;
+            case kNot16Bit:
+              events_->onCoreCodecFailCodec("Input to aac encoder must be 16bit samples.");
+              break;
+            case kNotLinear:
+              events_->onCoreCodecFailCodec("Input to aac encoder must be linear samples.");
+              break;
+            case kChannelCountMismatch:
+              events_->onCoreCodecFailCodec(
+                  "Input channel count does not match AAC encoder channel_mode.");
+              break;
+          }
+        } else if constexpr (std::is_same_v<T, SettingsError>) {
+          switch (error) {
+            case kSettingsMissing:
+              events_->onCoreCodecFailCodec("AAC encoder settings missing.");
+              break;
+            case kUnsupportedObjectType:
+              events_->onCoreCodecFailCodec("Unsupported object type.");
+              break;
+            case kUnsupportedTransport:
+              events_->onCoreCodecFailCodec("Unsupported transport.");
+              break;
+            case kUnsupportedChannelMode:
+              events_->onCoreCodecFailCodec("Unsupported channel mode.");
+              break;
+          }
+        } else if constexpr (std::is_same_v<T, AACENC_ERROR>) {
+          events_->onCoreCodecFailCodec("FDK error: %d; consult FDK_audio.h.", error);
+        }
+      },
+      error);
+}
+
+void CodecAdapterAacEncoder::ReportOutputSinkError(OutputSink::Status status) {
+  switch (status) {
+    case OutputSink::kBuffersTooSmall:
+      events_->onCoreCodecFailCodec(
+          "Output buffers do not satisfy the codec's minimum size "
+          "constraints.");
+      break;
+    default:
+      // Other errors originate from us; we report them ourselves.
+      break;
+  }
+}

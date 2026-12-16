@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "hid",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { service: "fuchsia.hardware.hidbus.Service" },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.input.Service" },
+        { devfs_class: "input" },
+    ],
+    use: [
+        { service: "fuchsia.hardware.hidbus.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.input.Service",
+            from: "self",
+        },
+    ],
+}

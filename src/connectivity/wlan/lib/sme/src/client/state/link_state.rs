@@ -1,0 +1,916 @@
+// Copyright 2019 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use super::{EAPOL_REKEY_WAKE_LEASE, Protection, StateChangeContext, StateChangeContextExt, now};
+use crate::client::EstablishRsnaFailureReason;
+use crate::client::event::{self, Event, RsnaCompletionTimeout, RsnaResponseTimeout};
+use crate::client::internal::Context;
+use crate::client::rsn::Rsna;
+use crate::{MlmeRequest, MlmeSink, sec_assoc_update_name};
+use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
+use fidl_fuchsia_wlan_mlme as fidl_mlme;
+use fuchsia_inspect_contrib::inspect_log;
+use ieee80211::{Bssid, MacAddr, MacAddrBytes, WILDCARD_BSSID};
+use log::{error, info, warn};
+use wlan_common::bss::BssDescription;
+use wlan_common::timer::EventHandle;
+use wlan_rsn::MichaelMicFailureOutcome;
+use wlan_rsn::key::Tk;
+use wlan_rsn::key::exchange::Key;
+use wlan_rsn::rsna::{self, SecAssocStatus, SecAssocUpdate};
+use wlan_statemachine::*;
+
+#[derive(Debug)]
+pub struct Init;
+
+#[derive(Debug)]
+pub struct EstablishingRsna {
+    pub rsna: Rsna,
+    // Timeout for the total duration RSNA may take to complete. This timeout is
+    // never rescheduled.
+    pub rsna_completion_timeout: Option<EventHandle>,
+    // Timeout for the duration RSNA will await a response after transmitting a frame.
+    // This timeout will be rescheduled upon receiving each valid frame.
+    pub rsna_response_timeout: Option<EventHandle>,
+    // Timeout for the duration RSNA will await a response after transmitting a frame
+    // before possibly retransmitting the same frame. This timeout will be rescheduled
+    // upon transmitting each frame.
+    pub rsna_retransmission_timeout: Option<EventHandle>,
+
+    // The following conditions must all be satisfied to consider an RSNA established. They
+    // may be satisfied in multiple orders, so we represent them as a threshold rather than
+    // as additional link states.
+    // Indicates that all handshake frames have been sent or received.
+    pub handshake_complete: bool,
+    // If empty, indicates that we have received confirms for all keys we've installed.
+    pub pending_key_ids: std::collections::HashSet<u16>,
+    pub wake_lease: Option<wlan_power_manager::WakeLease>,
+}
+
+#[derive(Debug)]
+pub struct LinkUp {
+    pub protection: Protection,
+    pub since: zx::MonotonicInstant,
+}
+
+#[derive(Debug)]
+pub struct LinkUpReconfiguring {
+    pub link_up: LinkUp,
+    // Failsafe timeout that transitions `LinkUpReconfiguring` back to `LinkUp`
+    // if MLME never confirms the transmitted EAPOL frame or key installation.
+    pub completion_timeout: Option<EventHandle>,
+    pub eapol_conf_pending: bool,
+    pub pending_key_ids: std::collections::HashSet<u16>,
+    pub wake_lease: Option<wlan_power_manager::WakeLease>,
+}
+
+statemachine!(
+    #[derive(Debug)]
+    pub enum LinkState,
+    () => Init,
+    // If the association does not use an Rsna, we move directly from Init to LinkUp.
+    Init => [EstablishingRsna, LinkUp],
+    EstablishingRsna => LinkUp,
+    LinkUp => LinkUpReconfiguring,
+    LinkUpReconfiguring => LinkUp,
+);
+
+#[derive(Debug)]
+pub struct LinkStateFailure {
+    pub reason: EstablishRsnaFailureReason,
+
+    // Wake lease held by the link state pre-failure. This should be held until failure
+    // handling is complete or another wake lease is taken.
+    pub wake_lease: Option<wlan_power_manager::WakeLease>,
+}
+
+#[derive(Debug)]
+enum LinkUpReconfigureProgressed {
+    Complete(LinkUp),
+    InProgress(LinkUpReconfiguring),
+}
+
+impl LinkUpReconfiguring {
+    fn try_complete(self) -> LinkUpReconfigureProgressed {
+        if !self.eapol_conf_pending && self.pending_key_ids.is_empty() {
+            LinkUpReconfigureProgressed::Complete(self.link_up)
+        } else {
+            LinkUpReconfigureProgressed::InProgress(self)
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RsnaStatus {
+    Failed(EstablishRsnaFailureReason),
+    Unchanged,
+    Progressed {
+        ap_responsive: Option<EventHandle>,
+        new_retransmission_timeout: Option<EventHandle>,
+        handshake_complete: bool,
+        sent_keys: Vec<u16>,
+        eapol_conf_pending: bool,
+    },
+}
+
+#[derive(Debug)]
+enum RsnaProgressed {
+    Complete(LinkUp),
+    InProgress(EstablishingRsna),
+}
+
+impl EstablishingRsna {
+    pub fn into_protection(self) -> Protection {
+        match self.rsna.negotiated_protection.protection_type {
+            rsna::ProtectionType::LegacyWpa1 => Protection::LegacyWpa(self.rsna),
+            rsna::ProtectionType::Rsne => Protection::Rsna(self.rsna),
+        }
+    }
+
+    fn on_rsna_progressed(
+        mut self,
+        ap_responsive: Option<EventHandle>,
+        rsna_retransmission_timeout: Option<EventHandle>,
+        handshake_complete: bool,
+        sent_keys: Vec<u16>,
+    ) -> Self {
+        sent_keys.into_iter().for_each(|key| {
+            let _ = self.pending_key_ids.insert(key);
+        });
+        self.handshake_complete |= handshake_complete;
+
+        // Always cancel the retransmission timeout if RSNA progresssed since,
+        // once transmitting frames, all meaningful progression implies the last
+        // tranmsmitted frame resulted in progress.
+        self.rsna_retransmission_timeout = rsna_retransmission_timeout;
+        // If the AP is responsive, then reset the response timeout.
+        self.rsna_response_timeout = ap_responsive.or(self.rsna_response_timeout);
+        self
+    }
+
+    /// Establish the RSNA if all conditions are met.
+    fn try_establish(mut self, bss: &BssDescription, context: &mut Context) -> RsnaProgressed {
+        if self.handshake_complete && self.pending_key_ids.is_empty() {
+            let wake_lease = self.wake_lease.take();
+            context.mlme_sink.send(MlmeRequest::SetCtrlPort {
+                req: fidl_mlme::SetControlledPortRequest {
+                    peer_sta_address: bss.bssid.to_array(),
+                    state: fidl_mlme::ControlledPortState::Open,
+                },
+                wake_lease,
+            });
+
+            let now = now();
+            RsnaProgressed::Complete(LinkUp { protection: self.into_protection(), since: now })
+        } else {
+            RsnaProgressed::InProgress(self)
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    fn handle_rsna_response_timeout(mut self) -> Result<Self, LinkStateFailure> {
+        warn!("RSNA response timeout expired: {}ms", event::RSNA_RESPONSE_TIMEOUT_MILLIS);
+        self.rsna_retransmission_timeout = None;
+        self.rsna_response_timeout = None;
+        self.rsna_completion_timeout = None;
+        Err(LinkStateFailure {
+            reason: self.rsna.supplicant.on_rsna_response_timeout(),
+            wake_lease: self.wake_lease,
+        })
+    }
+
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    fn handle_rsna_completion_timeout(mut self) -> Result<Self, LinkStateFailure> {
+        warn!("RSNA completion timeout expired: {}ms", event::RSNA_COMPLETION_TIMEOUT_MILLIS);
+        self.rsna_retransmission_timeout = None;
+        self.rsna_response_timeout = None;
+        self.rsna_completion_timeout = None;
+        Err(LinkStateFailure {
+            reason: self.rsna.supplicant.on_rsna_completion_timeout(),
+            wake_lease: self.wake_lease,
+        })
+    }
+}
+
+impl From<EstablishingRsna> for Protection {
+    fn from(state: EstablishingRsna) -> Self {
+        state.into_protection()
+    }
+}
+
+impl LinkState {
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    pub fn new(
+        protection: Protection,
+        wake_lease: Option<wlan_power_manager::WakeLease>,
+        context: &mut Context,
+    ) -> Result<Self, LinkStateFailure> {
+        let mut rsna = match protection {
+            Protection::Open | Protection::Wep(_) => {
+                let now = now();
+                return Ok(State::new(Init)
+                    .transition_to(LinkUp { protection, since: now })
+                    .into());
+            }
+            Protection::Rsna(rsna) | Protection::LegacyWpa(rsna) => rsna,
+        };
+        let mut update_sink = rsna::UpdateSink::default();
+        if let Err(e) = rsna.supplicant.start(&mut update_sink) {
+            error!("could not start Supplicant: {}", e);
+            return Err(LinkStateFailure {
+                reason: EstablishRsnaFailureReason::StartSupplicantFailed,
+                wake_lease,
+            });
+        }
+        let rsna_status = process_rsna_updates(context, None, update_sink, None);
+        let state = State::new(Init).transition_to(EstablishingRsna {
+            rsna,
+            rsna_completion_timeout: Some(context.timer.schedule(event::RsnaCompletionTimeout)),
+            rsna_response_timeout: Some(context.timer.schedule(event::RsnaResponseTimeout)),
+            rsna_retransmission_timeout: None,
+            handshake_complete: false,
+            pending_key_ids: Default::default(),
+            wake_lease,
+        });
+        let (transition, state) = state.release_data();
+        match rsna_status {
+            RsnaStatus::Unchanged => Ok(transition.to(state).into()),
+            // RSNA progress during start() should only be trivial.
+            RsnaStatus::Progressed {
+                ap_responsive: None,
+                new_retransmission_timeout: None,
+                handshake_complete: false,
+                sent_keys,
+                eapol_conf_pending: false,
+            } if sent_keys.is_empty() => {
+                // Normally, we call both on_rsna_progressed() and
+                // try_establish(). Here, we omit try_establish() since it is not
+                // possible to establish an RSNA without any EAPOL frames exchanged.
+                let state = state.on_rsna_progressed(None, None, false, sent_keys);
+                Ok(transition.to(state).into())
+            }
+            RsnaStatus::Failed(reason) => {
+                Err(LinkStateFailure { reason, wake_lease: state.wake_lease })
+            }
+            rsna_status => {
+                error!("Unexpected RsnaStatus upon Supplicant::start(): {:?}", rsna_status);
+                Err(LinkStateFailure {
+                    reason: EstablishRsnaFailureReason::StartSupplicantFailed,
+                    wake_lease: state.wake_lease,
+                })
+            }
+        }
+    }
+
+    pub fn duplicate_wake_lease_token(&self) -> Option<zx::EventPair> {
+        match self {
+            Self::EstablishingRsna(state) => {
+                state.wake_lease.as_ref().and_then(wlan_power_manager::WakeLease::duplicate_token)
+            }
+            Self::LinkUpReconfiguring(state) => {
+                state.wake_lease.as_ref().and_then(wlan_power_manager::WakeLease::duplicate_token)
+            }
+            Self::Init(_) | Self::LinkUp(_) => None,
+        }
+    }
+
+    pub fn disconnect(
+        self,
+    ) -> (Protection, Option<zx::MonotonicDuration>, Option<wlan_power_manager::WakeLease>) {
+        match self {
+            Self::EstablishingRsna(state) => {
+                let (_, mut state) = state.release_data();
+                let wake_lease = state.wake_lease.take();
+                (state.into_protection(), None, wake_lease)
+            }
+            Self::LinkUp(state) => {
+                let (_, state) = state.release_data();
+                let connected_duration = now() - state.since;
+                (state.protection, Some(connected_duration), None)
+            }
+            Self::LinkUpReconfiguring(state) => {
+                let (_, state) = state.release_data();
+                let connected_duration = now() - state.link_up.since;
+                (state.link_up.protection, Some(connected_duration), state.wake_lease)
+            }
+            // We always transition to EstablishingRsna or LinkUp on initialization
+            // and never transition back
+            #[expect(clippy::unreachable)]
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    fn on_eapol_event<T, H>(
+        self,
+        eapol_event: T,
+        process_eapol_event: H,
+        driver_wake_lease: Option<zx::EventPair>,
+        bss: &BssDescription,
+        state_change_msg: &mut Option<StateChangeContext>,
+        context: &mut Context,
+    ) -> Result<Self, LinkStateFailure>
+    where
+        H: Fn(&mut Context, &mut Rsna, &T) -> RsnaStatus,
+    {
+        match self {
+            Self::EstablishingRsna(state) => {
+                let (transition, mut state) = state.release_data();
+                state.wake_lease = state
+                    .wake_lease
+                    .or_else(|| driver_wake_lease.map(wlan_power_manager::WakeLease::from_token));
+                match process_eapol_event(context, &mut state.rsna, &eapol_event) {
+                    RsnaStatus::Failed(failure_reason) => {
+                        state_change_msg.set_msg(format!("{failure_reason:?}"));
+                        Err(LinkStateFailure {
+                            reason: failure_reason,
+                            wake_lease: state.wake_lease,
+                        })
+                    }
+                    RsnaStatus::Progressed {
+                        ap_responsive,
+                        new_retransmission_timeout,
+                        sent_keys,
+                        handshake_complete,
+                        eapol_conf_pending: _,
+                    } => {
+                        match state
+                            .on_rsna_progressed(
+                                ap_responsive,
+                                new_retransmission_timeout,
+                                handshake_complete,
+                                sent_keys,
+                            )
+                            .try_establish(bss, context)
+                        {
+                            RsnaProgressed::Complete(link_up) => {
+                                state_change_msg.set_msg("RSNA established".to_string());
+                                Ok(transition.to(link_up).into())
+                            }
+                            RsnaProgressed::InProgress(still_establishing_rsna) => {
+                                Ok(transition.to(still_establishing_rsna).into())
+                            }
+                        }
+                    }
+                    RsnaStatus::Unchanged => Ok(transition.to(state).into()),
+                }
+            }
+            Self::LinkUp(state) => {
+                let (transition, mut state) = state.release_data();
+                // Drop EAPOL frames if the BSS is not an RSN.
+                if let Protection::Rsna(rsna) | Protection::LegacyWpa(rsna) = &mut state.protection
+                {
+                    match process_eapol_event(context, rsna, &eapol_event) {
+                        RsnaStatus::Unchanged => {}
+                        // This can happen when there's a GTK rotation.
+                        // Timeout is ignored because only one RX frame is
+                        // needed in the exchange, so we are not waiting for
+                        // another one.
+                        RsnaStatus::Progressed {
+                            ap_responsive,
+                            new_retransmission_timeout: _,
+                            handshake_complete: _,
+                            sent_keys,
+                            eapol_conf_pending,
+                        } => {
+                            if eapol_conf_pending || !sent_keys.is_empty() {
+                                let reconfiguring = LinkUpReconfiguring {
+                                    link_up: state,
+                                    completion_timeout: ap_responsive,
+                                    eapol_conf_pending,
+                                    pending_key_ids: sent_keys.into_iter().collect(),
+                                    wake_lease: driver_wake_lease
+                                        .map(wlan_power_manager::WakeLease::from_token)
+                                        .or_else(|| {
+                                            context
+                                                .power_manager
+                                                .take_wake_lease(EAPOL_REKEY_WAKE_LEASE)
+                                        }),
+                                };
+                                return Ok(transition.to(reconfiguring).into());
+                            }
+                        }
+                        // Once re-keying is supported, the RSNA can fail in
+                        // LinkUp as well and cause deauthentication.
+                        s => error!("unexpected RsnaStatus in LinkUp state: {:?}", s),
+                    };
+                }
+                Ok(transition.to(state).into())
+            }
+            Self::LinkUpReconfiguring(state) => {
+                let (transition, mut state) = state.release_data();
+                state.wake_lease = state
+                    .wake_lease
+                    .or_else(|| driver_wake_lease.map(wlan_power_manager::WakeLease::from_token));
+                if let Protection::Rsna(rsna) | Protection::LegacyWpa(rsna) =
+                    &mut state.link_up.protection
+                {
+                    match process_eapol_event(context, rsna, &eapol_event) {
+                        RsnaStatus::Unchanged => {}
+                        // This can happen when there's a GTK rotation.
+                        // Timeout is ignored because only one RX frame is
+                        // needed in the exchange, so we are not waiting for
+                        // another one.
+                        RsnaStatus::Progressed {
+                            ap_responsive,
+                            new_retransmission_timeout: _,
+                            handshake_complete: _,
+                            sent_keys,
+                            eapol_conf_pending,
+                        } => {
+                            state.eapol_conf_pending |= eapol_conf_pending;
+                            state.pending_key_ids.extend(sent_keys);
+                            state.completion_timeout = ap_responsive.or(state.completion_timeout);
+                        }
+                        s => error!("unexpected RsnaStatus in LinkUpReconfiguring state: {:?}", s),
+                    };
+                }
+                match state.try_complete() {
+                    LinkUpReconfigureProgressed::Complete(link_up) => {
+                        Ok(transition.to(link_up).into())
+                    }
+                    LinkUpReconfigureProgressed::InProgress(reconfiguring) => {
+                        Ok(transition.to(reconfiguring).into())
+                    }
+                }
+            }
+            // We always transition to EstablishingRsna or LinkUp on initialization
+            // and never transition back
+            #[expect(clippy::unreachable)]
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    pub fn on_eapol_ind(
+        self,
+        eapol_ind: fidl_mlme::EapolIndication,
+        driver_wake_lease: Option<zx::EventPair>,
+        bss: &BssDescription,
+        state_change_msg: &mut Option<StateChangeContext>,
+        context: &mut Context,
+    ) -> Result<Self, LinkStateFailure> {
+        self.on_eapol_event(
+            eapol_ind,
+            process_eapol_ind,
+            driver_wake_lease,
+            bss,
+            state_change_msg,
+            context,
+        )
+    }
+
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    pub fn on_eapol_conf(
+        mut self,
+        eapol_conf: fidl_mlme::EapolConfirm,
+        bss: &BssDescription,
+        state_change_msg: &mut Option<StateChangeContext>,
+        context: &mut Context,
+    ) -> Result<Self, LinkStateFailure> {
+        if let Self::LinkUpReconfiguring(state) = &mut self {
+            state.eapol_conf_pending = false;
+        }
+        self.on_eapol_event(eapol_conf, process_eapol_conf, None, bss, state_change_msg, context)
+    }
+
+    /// IEEE 802.11-2020 12.5.2.4: sends a Michael MIC Failure Report while the link is up.
+    /// Returns the new link state and whether the failure counts toward TKIP countermeasures.
+    pub fn on_michael_mic_failure(
+        self,
+        key_type: eapol::KeyType,
+        bss: &BssDescription,
+        context: &mut Context,
+    ) -> (Self, bool) {
+        match self {
+            Self::LinkUp(state) => {
+                let (transition, mut state) = state.release_data();
+                let (Protection::Rsna(rsna) | Protection::LegacyWpa(rsna)) = &mut state.protection
+                else {
+                    return (transition.to(state).into(), false);
+                };
+                let (status, counted) =
+                    process_michael_mic_failure(context, rsna, bss.bssid, key_type);
+                let RsnaStatus::Progressed { ap_responsive, eapol_conf_pending: true, .. } = status
+                else {
+                    return (transition.to(state).into(), counted);
+                };
+                let reconfiguring = LinkUpReconfiguring {
+                    link_up: state,
+                    completion_timeout: ap_responsive,
+                    eapol_conf_pending: true,
+                    pending_key_ids: Default::default(),
+                    wake_lease: context.power_manager.take_wake_lease(EAPOL_REKEY_WAKE_LEASE),
+                };
+                (transition.to(reconfiguring).into(), counted)
+            }
+            Self::LinkUpReconfiguring(state) => {
+                let (transition, mut state) = state.release_data();
+                let (Protection::Rsna(rsna) | Protection::LegacyWpa(rsna)) =
+                    &mut state.link_up.protection
+                else {
+                    return (transition.to(state).into(), false);
+                };
+                let (status, counted) =
+                    process_michael_mic_failure(context, rsna, bss.bssid, key_type);
+                if let RsnaStatus::Progressed { ap_responsive, eapol_conf_pending, .. } = status {
+                    state.eapol_conf_pending |= eapol_conf_pending;
+                    state.completion_timeout = ap_responsive.or(state.completion_timeout);
+                }
+                (transition.to(state).into(), counted)
+            }
+            Self::Init(_) | Self::EstablishingRsna(_) => {
+                info!("Ignoring MichaelMicFailureInd from {} while RSNA link is not up", bss.bssid);
+                (self, false)
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    pub fn on_set_keys_conf(
+        self,
+        set_keys_conf: fidl_mlme::SetKeysConfirm,
+        bss: &BssDescription,
+        state_change_msg: &mut Option<StateChangeContext>,
+        context: &mut Context,
+    ) -> Result<Self, LinkStateFailure> {
+        for key_result in &set_keys_conf.results {
+            if zx::Status::ok(key_result.status).is_err() {
+                state_change_msg.set_msg("Failed to set key in driver".to_string());
+                let wake_lease = match self {
+                    Self::EstablishingRsna(state) => state.release_data().1.wake_lease,
+                    Self::LinkUpReconfiguring(state) => state.release_data().1.wake_lease,
+                    Self::Init(_) | Self::LinkUp(_) => None,
+                };
+                return Err(LinkStateFailure {
+                    reason: EstablishRsnaFailureReason::InternalError,
+                    wake_lease,
+                });
+            }
+        }
+
+        match self {
+            Self::EstablishingRsna(state) => {
+                let (transition, mut state) = state.release_data();
+                for key_result in set_keys_conf.results {
+                    let _ = state.pending_key_ids.remove(&key_result.key_id);
+                }
+                match state.try_establish(bss, context) {
+                    RsnaProgressed::Complete(link_up) => {
+                        state_change_msg.set_msg("RSNA established".to_string());
+                        Ok(transition.to(link_up).into())
+                    }
+                    RsnaProgressed::InProgress(still_establishing_rsna) => {
+                        Ok(transition.to(still_establishing_rsna).into())
+                    }
+                }
+            }
+            Self::LinkUpReconfiguring(state) => {
+                let (transition, mut state) = state.release_data();
+                for key_result in set_keys_conf.results {
+                    let _ = state.pending_key_ids.remove(&key_result.key_id);
+                }
+                match state.try_complete() {
+                    LinkUpReconfigureProgressed::Complete(link_up) => {
+                        Ok(transition.to(link_up).into())
+                    }
+                    LinkUpReconfigureProgressed::InProgress(reconfiguring) => {
+                        Ok(transition.to(reconfiguring).into())
+                    }
+                }
+            }
+            _ => Ok(self),
+        }
+    }
+
+    #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
+    pub fn handle_timeout(
+        self,
+        event: Event,
+        state_change_msg: &mut Option<StateChangeContext>,
+        context: &mut Context,
+    ) -> Result<Self, LinkStateFailure> {
+        match self {
+            Self::EstablishingRsna(state) => match event {
+                Event::RsnaResponseTimeout(RsnaResponseTimeout {}) => {
+                    let (transition, state) = state.release_data();
+                    match state.handle_rsna_response_timeout() {
+                        Ok(still_establishing_rsna) => {
+                            Ok(transition.to(still_establishing_rsna).into())
+                        }
+                        Err(failure) => {
+                            state_change_msg.set_msg("RSNA response timeout".to_string());
+                            Err(failure)
+                        }
+                    }
+                }
+                Event::RsnaCompletionTimeout(RsnaCompletionTimeout {}) => {
+                    let (transition, state) = state.release_data();
+                    match state.handle_rsna_completion_timeout() {
+                        Ok(still_establishing_rsna) => {
+                            Ok(transition.to(still_establishing_rsna).into())
+                        }
+                        Err(failure) => {
+                            state_change_msg.set_msg("RSNA completion timeout".to_string());
+                            Err(failure)
+                        }
+                    }
+                }
+                Event::RsnaRetransmissionTimeout(timeout) => {
+                    let (transition, mut state) = state.release_data();
+                    match process_rsna_retransmission_timeout(context, timeout, &mut state.rsna) {
+                        RsnaStatus::Failed(failure_reason) => Err(LinkStateFailure {
+                            reason: failure_reason,
+                            wake_lease: state.wake_lease,
+                        }),
+                        RsnaStatus::Unchanged => Ok(transition.to(state).into()),
+                        RsnaStatus::Progressed {
+                            ap_responsive,
+                            new_retransmission_timeout,
+                            sent_keys,
+                            handshake_complete,
+                            eapol_conf_pending: _,
+                        } => {
+                            let still_establishing_rsna = state.on_rsna_progressed(
+                                ap_responsive,
+                                new_retransmission_timeout,
+                                handshake_complete,
+                                sent_keys,
+                            );
+                            Ok(transition.to(still_establishing_rsna).into())
+                        }
+                    }
+                }
+                _ => Ok(state.into()),
+            },
+            Self::LinkUp(state) => Ok(state.into()),
+            Self::LinkUpReconfiguring(state) => {
+                let (transition, state) = state.release_data();
+                if matches!(event, Event::RsnaResponseTimeout(RsnaResponseTimeout {})) {
+                    warn!(
+                        "RSNA response timeout expired during LinkUpReconfiguring: {}ms",
+                        event::RSNA_RESPONSE_TIMEOUT_MILLIS
+                    );
+                    Ok(transition.to(state.link_up).into())
+                } else {
+                    Ok(transition.to(state).into())
+                }
+            }
+            // We always transition to EstablishingRsna or LinkUp on initialization
+            // and never transition back
+            #[expect(clippy::unreachable)]
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn inspect_log_key(context: &mut Context, key: &Key) {
+    let (cipher, key_index) = match key {
+        Key::Ptk(ptk) => (Some(&ptk.cipher), None),
+        Key::Gtk(gtk) => (Some(gtk.cipher()), Some(gtk.key_id())),
+        _ => (None, None),
+    };
+    inspect_log!(context.inspect.rsn_events.lock(), {
+        derived_key: key.name(),
+        cipher?: cipher.map(|c| format!("{c:?}")),
+        key_index?: key_index,
+    });
+}
+
+fn send_keys(mlme_sink: &MlmeSink, bssid: Bssid, key: Key) -> Option<u16> {
+    let key_descriptor = match key {
+        Key::Ptk(ptk) => fidl_mlme::SetKeyDescriptor {
+            key_type: fidl_mlme::KeyType::Pairwise,
+            key: ptk.tk().to_vec(),
+            key_id: 0,
+            address: bssid.to_array(),
+            cipher_suite_oui: eapol::to_array(&ptk.cipher.oui[..]),
+            cipher_suite_type: fidl_ieee80211::CipherSuiteType::from_primitive_allow_unknown(
+                ptk.cipher.suite_type.into(),
+            ),
+            rsc: 0,
+        },
+        Key::Gtk(gtk) => fidl_mlme::SetKeyDescriptor {
+            key_type: fidl_mlme::KeyType::Group,
+            key: gtk.tk().to_vec(),
+            key_id: gtk.key_id() as u16,
+            address: WILDCARD_BSSID.to_array(),
+            cipher_suite_oui: eapol::to_array(&gtk.cipher().oui[..]),
+            cipher_suite_type: fidl_ieee80211::CipherSuiteType::from_primitive_allow_unknown(
+                gtk.cipher().suite_type.into(),
+            ),
+            rsc: gtk.key_rsc(),
+        },
+        Key::Igtk(igtk) => {
+            let mut rsc = [0u8; 8];
+            rsc[2..].copy_from_slice(&igtk.ipn[..]);
+            fidl_mlme::SetKeyDescriptor {
+                key_type: fidl_mlme::KeyType::Igtk,
+                key: igtk.igtk,
+                key_id: igtk.key_id,
+                address: [0xFFu8; 6],
+                cipher_suite_oui: eapol::to_array(&igtk.cipher.oui[..]),
+                cipher_suite_type: fidl_ieee80211::CipherSuiteType::from_primitive_allow_unknown(
+                    igtk.cipher.suite_type.into(),
+                ),
+                rsc: u64::from_be_bytes(rsc),
+            }
+        }
+        _ => {
+            error!("derived unexpected key");
+            return None;
+        }
+    };
+    let key_id = key_descriptor.key_id;
+    mlme_sink
+        .send(MlmeRequest::SetKeys(fidl_mlme::SetKeysRequest { keylist: vec![key_descriptor] }));
+    Some(key_id)
+}
+
+/// Sends an eapol frame, and optionally schedules a timeout for the response.
+/// If schedule_timeout is true, we should expect our peer to send us an eapol
+/// frame in response to this one, and schedule a timeout as well.
+fn send_eapol_frame(
+    context: &mut Context,
+    bssid: Bssid,
+    sta_addr: MacAddr,
+    frame: eapol::KeyFrameBuf,
+    schedule_timeout: bool,
+) -> Option<EventHandle> {
+    let resp_timeout = if schedule_timeout {
+        Some(context.timer.schedule(event::RsnaRetransmissionTimeout { bssid, sta_addr }))
+    } else {
+        None
+    };
+    inspect_log!(context.inspect.rsn_events.lock(), tx_eapol_frame_len: frame.len() as u64);
+    context.mlme_sink.send(MlmeRequest::Eapol(fidl_mlme::EapolRequest {
+        src_addr: sta_addr.to_array(),
+        dst_addr: bssid.to_array(),
+        data: frame.into(),
+    }));
+    resp_timeout
+}
+
+fn process_eapol_conf(
+    context: &mut Context,
+    rsna: &mut Rsna,
+    eapol_conf: &fidl_mlme::EapolConfirm,
+) -> RsnaStatus {
+    let mut update_sink = rsna::UpdateSink::default();
+    match rsna.supplicant.on_eapol_conf(&mut update_sink, eapol_conf.result_code) {
+        Err(e) => {
+            error!("error handling EAPOL confirm: {}", e);
+            RsnaStatus::Unchanged
+        }
+        Ok(()) => {
+            process_rsna_updates(context, Some(Bssid::from(eapol_conf.dst_addr)), update_sink, None)
+        }
+    }
+}
+
+fn process_michael_mic_failure(
+    context: &mut Context,
+    rsna: &mut Rsna,
+    bssid: Bssid,
+    key_type: eapol::KeyType,
+) -> (RsnaStatus, bool) {
+    let mut update_sink = rsna::UpdateSink::default();
+    match rsna.supplicant.on_michael_mic_failure(&mut update_sink, key_type) {
+        Ok(MichaelMicFailureOutcome::Ignored) => return (RsnaStatus::Unchanged, false),
+        Ok(MichaelMicFailureOutcome::Reported) => {}
+        Err(e) => error!("Failed to build Michael MIC failure report: {}", e),
+    }
+    let ap_responsive =
+        (!update_sink.is_empty()).then(|| context.timer.schedule(event::RsnaResponseTimeout {}));
+    (process_rsna_updates(context, Some(bssid), update_sink, ap_responsive), true)
+}
+
+fn process_rsna_retransmission_timeout(
+    context: &mut Context,
+    timeout: event::RsnaRetransmissionTimeout,
+    rsna: &mut Rsna,
+) -> RsnaStatus {
+    let mut update_sink = rsna::UpdateSink::default();
+    match rsna.supplicant.on_rsna_retransmission_timeout(&mut update_sink) {
+        Err(e) => {
+            error!("{:?}", e);
+            RsnaStatus::Failed(EstablishRsnaFailureReason::InternalError)
+        }
+        Ok(()) => process_rsna_updates(context, Some(timeout.bssid), update_sink, None),
+    }
+}
+
+fn process_eapol_ind(
+    context: &mut Context,
+    rsna: &mut Rsna,
+    ind: &fidl_mlme::EapolIndication,
+) -> RsnaStatus {
+    let mic_size = rsna.negotiated_protection.mic_size;
+    let eapol_pdu = &ind.data[..];
+    let eapol_frame = match eapol::KeyFrameRx::parse(mic_size as usize, eapol_pdu) {
+        Ok(key_frame) => eapol::Frame::Key(key_frame),
+        Err(e) => {
+            error!("received invalid EAPOL Key frame: {:?}", e);
+            inspect_log!(context.inspect.rsn_events.lock(), {
+                rx_eapol_frame_len: eapol_pdu.len() as u64,
+                status: format!("rejected (parse error): {:?}", e)
+            });
+            return RsnaStatus::Unchanged;
+        }
+    };
+
+    let mut update_sink = rsna::UpdateSink::default();
+    if let Err(e) = rsna.supplicant.on_eapol_frame(&mut update_sink, eapol_frame) {
+        error!("error processing EAPOL key frame: {}", e);
+        inspect_log!(context.inspect.rsn_events.lock(), {
+            rx_eapol_frame_len: eapol_pdu.len() as u64,
+            status: format!("rejected (processing error): {}", e)
+        });
+        return RsnaStatus::Unchanged;
+    }
+
+    inspect_log!(context.inspect.rsn_events.lock(), {
+        rx_eapol_frame_len: eapol_pdu.len() as u64,
+        status: "processed"
+    });
+    let ap_responsive =
+        (!update_sink.is_empty()).then(|| context.timer.schedule(event::RsnaResponseTimeout {}));
+    process_rsna_updates(context, Some(Bssid::from(ind.src_addr)), update_sink, ap_responsive)
+}
+
+fn process_rsna_updates(
+    context: &mut Context,
+    bssid: Option<Bssid>,
+    updates: rsna::UpdateSink,
+    ap_responsive: Option<EventHandle>,
+) -> RsnaStatus {
+    if updates.is_empty() {
+        return RsnaStatus::Unchanged;
+    }
+
+    let sta_addr = MacAddr::from(context.device_info.sta_addr);
+    let mut new_retransmission_timeout = None;
+    let mut handshake_complete = false;
+    let mut sent_keys = vec![];
+    let mut eapol_conf_pending = false;
+    for update in updates {
+        match update {
+            // ESS Security Association requests to send an EAPOL frame.
+            // Forward EAPOL frame to MLME.
+            SecAssocUpdate::TxEapolKeyFrame { frame, expect_response } => {
+                new_retransmission_timeout = match bssid {
+                    None => {
+                        error!("No BSSID set to handle SecAssocUpdate::TxEapolKeyFrame");
+                        return RsnaStatus::Failed(EstablishRsnaFailureReason::InternalError);
+                    }
+                    Some(bssid) => {
+                        eapol_conf_pending = true;
+                        send_eapol_frame(context, bssid, sta_addr, frame, expect_response)
+                    }
+                }
+            }
+            // ESS Security Association derived a new key.
+            // Configure key in MLME.
+            SecAssocUpdate::Key(key) => match bssid {
+                None => {
+                    error!("No BSSID set to handle SecAssocUpdate::Key");
+                    return RsnaStatus::Failed(EstablishRsnaFailureReason::InternalError);
+                }
+                Some(bssid) => {
+                    inspect_log_key(context, &key);
+                    if let Some(key_id) = send_keys(&context.mlme_sink, bssid, key) {
+                        sent_keys.push(key_id);
+                    }
+                }
+            },
+            // Received a status update.
+            SecAssocUpdate::Status(status) => {
+                inspect_log!(
+                    context.inspect.rsn_events.lock(),
+                    rsna_status: format!("{:?}", status)
+                );
+                match status {
+                    // ESS Security Association was successfully established. Link is now up.
+                    SecAssocStatus::EssSaEstablished => {
+                        handshake_complete = true;
+                    }
+                    SecAssocStatus::WrongPassword => {
+                        return RsnaStatus::Failed(EstablishRsnaFailureReason::InternalError);
+                    }
+                    SecAssocStatus::PmkSaEstablished => (),
+                }
+            }
+            // TODO(https://fxbug.dev/42103820): We must handle SAE here for FullMAC devices.
+            update => warn!("Unhandled association update: {:?}", sec_assoc_update_name(&update)),
+        }
+    }
+
+    RsnaStatus::Progressed {
+        ap_responsive,
+        new_retransmission_timeout,
+        handshake_complete,
+        sent_keys,
+        eapol_conf_pending,
+    }
+}

@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "logging",
+    srcs = ["override/logging.cc"],
+    build_flags = ["//src/lib/android:android_config"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    public_configs = [":logging_config"],
+    visibility = [
+        "//src/lib/android:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        # Android liblog headers are provided to GN consumers via
+        # `logging_config` in `public_configs`.
+        # @bazel2gn:skip
+        "//third_party/android/platform/system:android_liblog_headers",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/lib/android/bionic_compat"],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)

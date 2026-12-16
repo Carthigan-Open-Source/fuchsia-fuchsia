@@ -1,0 +1,203 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "logger",
+    srcs = ["logger.cc"],
+    hdrs = ["logger.h"],
+    visibility = ["//src/virtualization/tests:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "periodic_logger",
+    srcs = ["periodic_logger.cc"],
+    hdrs = ["periodic_logger.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+    ],
+    visibility = ["//src/virtualization/tests:__subpackages__"],
+    deps = ["//zircon/system/ulib/zx"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "socket_logger",
+    srcs = ["socket_logger.cc"],
+    hdrs = ["socket_logger.h"],
+    visibility = ["//src/virtualization:__subpackages__"],
+    deps = [
+        ":logger",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "guest_console",
+    srcs = [
+        "guest_console.cc",
+        "socket.cc",
+    ],
+    hdrs = [
+        "guest_console.h",
+        "socket.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.virtualization:fuchsia.virtualization_hlcpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+    ],
+    visibility = ["//src/virtualization:__subpackages__"],
+    deps = [
+        ":logger",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "guest_constants",
+    hdrs = ["guest_constants.h"],
+    visibility = ["//src/virtualization:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fake_netstack",
+    testonly = True,
+    srcs = ["fake_netstack.cc"],
+    hdrs = ["fake_netstack.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_hlcpp",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
+        "//sdk/fidl/fuchsia.net.virtualization:fuchsia.net.virtualization_hlcpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/connectivity/lib/network-device/cpp",
+        "//src/lib/inet",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/virtualization:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.net:fuchsia.net_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fake_memory_pressure_provider",
+    testonly = True,
+    srcs = ["fake_memory_pressure_provider.cc"],
+    hdrs = ["fake_memory_pressure_provider.h"],
+    implementation_deps = [
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/virtualization:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_hlcpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "unit_tests",
+    srcs = [
+        "guest_console_test.cc",
+        "periodic_logger_test.cc",
+    ],
+    gn_output_name = "guest_unit_tests",
+    tags = ["manual"],
+    deps = [
+        ":guest_console",
+        ":periodic_logger",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_library(
+    name = "test_main",
+    testonly = True,
+    srcs = ["test_main.cc"],
+    implementation_deps = [
+        ":logger",
+        "//src/lib/fxl/test:test_settings",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = [
+        "//src/storage/f2fs/test/compatibility:__subpackages__",
+        "//src/virtualization/tests:__subpackages__",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lib",
+    testonly = True,
+    srcs = ["enclosed_guest.cc"],
+    hdrs = [
+        "enclosed_guest.h",
+        "guest_test.h",
+    ],
+    implementation_deps = [
+        ":guest_constants",
+        ":periodic_logger",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_hlcpp",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_hlcpp",
+        "//sdk/fidl/fuchsia.net.virtualization:fuchsia.net.virtualization_hlcpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_hlcpp",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_hlcpp",
+        "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_hlcpp",
+        "//sdk/lib/fit-promise",
+        "//src/lib/fxl",
+    ],
+    visibility = [
+        "//src/storage/f2fs/test/compatibility:__subpackages__",
+        "//src/virtualization/tests:__subpackages__",
+    ],
+    deps = [
+        ":fake_memory_pressure_provider",
+        ":fake_netstack",
+        ":guest_console",
+        ":socket_logger",
+        "//sdk/fidl/fuchsia.virtualization:fuchsia.virtualization_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_unittest_package(
+    name = "guest_unit_tests",
+    unit_tests = [":unit_tests"],
+)

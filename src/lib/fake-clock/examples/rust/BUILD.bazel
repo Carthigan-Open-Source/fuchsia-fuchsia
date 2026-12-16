@@ -1,0 +1,141 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "example_bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "rust_example_bin",
+    crate_name = "rust_example_bin",
+    edition = "2024",
+    link_deps = ["//src/lib/fake-clock/lib"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fake-clock/examples/fidl:fuchsia.fakeclock.test_rust",
+        "//src/lib/fake-clock/named-timer",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "test_bin",
+    srcs = ["test/test.rs"],
+    crate_root = "test/test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fake-clock/examples/fidl:fuchsia.fakeclock.test_rust",
+        "//src/lib/fake-clock/fidl:fidl_rust",
+        "//src/lib/fake-clock/named-timer",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+    ],
+)
+
+fx_packaged_binary(
+    name = "example_bin_packaged",
+    testonly = True,
+    binary = ":example_bin",
+    binary_name = "rust_example_bin",
+)
+
+fx_component_manifest(
+    name = "rust_example_manifest",
+    testonly = True,
+    component_name = "rust_example",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fake-clock/lib:client.shard",
+    ],
+    manifest = "meta/example.cml",
+)
+
+fx_component(
+    name = "rust_example",
+    testonly = True,
+    compiled_manifest = ":rust_example_manifest",
+    deps = [":example_bin_packaged"],
+)
+
+fx_packaged_binary(
+    name = "test_bin_packaged",
+    testonly = True,
+    binary = ":test_bin",
+    binary_name = "integ_test_bin",
+)
+
+fx_component_manifest(
+    name = "rust_integ_test_driver_manifest",
+    testonly = True,
+    component_name = "rust_integ_test_driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test_driver.cml",
+)
+
+fx_component(
+    name = "rust_integ_test_driver",
+    testonly = True,
+    compiled_manifest = ":rust_integ_test_driver_manifest",
+    deps = [":test_bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "rust_integ_test_manifest",
+    testonly = True,
+    component_name = "rust_integ_test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "rust_integ_test",
+    compiled_manifest = ":rust_integ_test_manifest",
+)
+
+fx_package(
+    name = "fake-clock-rust-package",
+    package_name = "fake-clock-rust",
+    testonly = True,
+    components = [
+        ":rust_example",
+        ":rust_integ_test_driver",
+        "//src/lib/fake-clock/svc",
+    ],
+    test_components = [":rust_integ_test"],
+)
+
+fx_test(
+    name = "fake-clock-rust",
+    package = ":fake-clock-rust-package",
+)

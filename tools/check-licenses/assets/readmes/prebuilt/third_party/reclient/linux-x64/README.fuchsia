@@ -1,0 +1,8 @@
+Name: third_party reclient linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/infra/rbe/client/linux-amd64
+Revision: re_client_version:0.188.0.24ec5b7b-gomaip
+Security Critical: no
+
+License: Apache-2.0, MIT, NCSA
+License File: LICENSE
+License File: NOTICE

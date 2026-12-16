@@ -1,0 +1,240 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fourcc",
+    hdrs = [
+        "include/lib/media/codec_impl/fourcc.h",
+    ],
+    # TODO(https://fxbug.dev/525150193): Stop doing #include <lib/media/codec_impl/fourcc.h>
+    # and instead have clients include src/media/lib/codec_impl/fourcc.h.
+    includes = ["include"],
+    public_configs = [":codec_impl_include_config"],
+    visibility = [
+        "//src/media/codec/examples/use_media_decoder:__pkg__",
+    ],
+    alwayslink = True,
+)
+
+_CODEC_IMPL_INTERNAL_SRCS = [
+    "codec_adapter.cc",
+    "codec_admission_control.cc",
+    "codec_buffer.cc",
+    "codec_diagnostics.cc",
+    "codec_frame.cc",
+    "codec_impl.cc",
+    "codec_input_item.cc",
+    "codec_metrics.cc",
+    "codec_packet.cc",
+    "codec_vmo_range.cc",
+    "decryptor_adapter.cc",
+    "fake_map_range.cc",
+    "log.cc",
+    "utils.h",
+]
+
+_CODEC_IMPL_INTERNAL_HDRS = [
+    # Not intended for codec_impl clients to include directly, but needed by
+    # local dependent targets:
+    "dispatcher.h",
+    "include/lib/media/codec_impl/codec_adapter.h",
+    "include/lib/media/codec_impl/codec_adapter_events.h",
+    "include/lib/media/codec_impl/codec_admission_control.h",
+    "include/lib/media/codec_impl/codec_buffer.h",
+    "include/lib/media/codec_impl/codec_diagnostics.h",
+    "include/lib/media/codec_impl/codec_frame.h",
+    "include/lib/media/codec_impl/codec_impl.h",
+    "include/lib/media/codec_impl/codec_input_item.h",
+    "include/lib/media/codec_impl/codec_metrics.h",
+    "include/lib/media/codec_impl/codec_packet.h",
+    "include/lib/media/codec_impl/codec_port.h",
+    "include/lib/media/codec_impl/codec_vmo_range.h",
+    "include/lib/media/codec_impl/decryptor_adapter.h",
+    "include/lib/media/codec_impl/fake_map_range.h",
+    "include/lib/media/codec_impl/log.h",
+]
+
+_CODEC_IMPL_INTERNAL_DEPS = [
+    ":fourcc",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.media.drm:fuchsia.media.drm_cpp",
+    "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+    "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    "//sdk/lib/async-default",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fit",
+    "//sdk/lib/inspect/component/cpp",
+    "//src/lib/ddk",
+    "//src/lib/metrics_buffer",
+    "//src/media/lib/blocking_mpsc_queue",
+    "//src/media/lib/metrics",
+    "//zircon/system/ulib/closure-queue",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/sysmem-version",
+    "//zircon/system/ulib/thread-safe-deleter",
+    "//zircon/system/ulib/trace",
+    "//zircon/system/ulib/trace-vthread",
+    "//zircon/system/ulib/zx",
+    "//zircon/third_party/ulib/safemath",
+]
+
+_CODEC_IMPL_INTERNAL_IMPLEMENTATION_DEPS = [
+    "//sdk/lib/memory_barriers",
+    "//sdk/lib/syslog/cpp",
+    "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
+    "//zircon/system/ulib/image-format",
+]
+
+fx_cc_library(
+    name = "codec_impl_internal_no_dynamic",
+    srcs = _CODEC_IMPL_INTERNAL_SRCS,
+    hdrs = _CODEC_IMPL_INTERNAL_HDRS,
+    defines = ["CODEC_IMPL_INTERNAL_ENABLE_DYNAMIC_BUFFERS=0"],
+    implementation_deps = _CODEC_IMPL_INTERNAL_IMPLEMENTATION_DEPS,
+    includes = ["include"],
+    public_configs = [
+        ":codec_impl_include_config",
+        ":codec_impl_no_dynamic_config",
+    ],
+    # Uses Fuchsia-only FIDL, Zircon, and driver APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/media/lib/codec_impl:__subpackages__"],
+    deps = _CODEC_IMPL_INTERNAL_DEPS,
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "codec_impl_internal_dynamic",
+    srcs = _CODEC_IMPL_INTERNAL_SRCS,
+    hdrs = _CODEC_IMPL_INTERNAL_HDRS,
+    defines = ["CODEC_IMPL_INTERNAL_ENABLE_DYNAMIC_BUFFERS=1"],
+    implementation_deps = _CODEC_IMPL_INTERNAL_IMPLEMENTATION_DEPS,
+    includes = ["include"],
+    public_configs = [
+        ":codec_impl_include_config",
+        ":codec_impl_dynamic_config",
+    ],
+    # Uses Fuchsia-only FIDL, Zircon, and driver APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/media/lib/codec_impl:__subpackages__"],
+    deps = _CODEC_IMPL_INTERNAL_DEPS,
+    alwayslink = True,
+)
+
+# non-driver/DFv1 variant (see codec_impl_dfv2 for DFv2 variant)
+#
+# This uses async::Loop (not DFv2 fdf::SynchronizedDispatcher; see
+# codec_impl_dfv2).
+#
+# Logs via fprintf.
+fx_cc_library(
+    name = "codec_impl",
+    srcs = [
+        "dispatcher_via_async_loop.cc",
+        "log_via_fprintf.cc",
+    ],
+    # Uses Fuchsia-only FIDL, Zircon, and async-loop APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/media/codec/codecs:__subpackages__",
+        "//src/media/drivers/amlogic_decoder:__pkg__",
+        "//src/media/lib/codec_impl/unit_tests:__pkg__",
+        "//src/media/third_party/chromium_media:__pkg__",
+        "//vendor:__subpackages__",
+    ],
+    deps = [
+        ":codec_impl_internal_no_dynamic",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+# Non-driver variant with dynamic buffer support enabled
+# (CODEC_IMPL_INTERNAL_ENABLE_DYNAMIC_BUFFERS=1), used by unit tests and
+# components that exercise dynamic buffer lifetimes.
+fx_cc_library(
+    name = "codec_impl_dynamic",
+    srcs = [
+        "dispatcher_via_async_loop.cc",
+        "log_via_fprintf.cc",
+    ],
+    # Uses Fuchsia-only FIDL, Zircon, and async-loop APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/media/lib/codec_impl/test_utils:__pkg__",
+        "//src/media/lib/codec_impl/unit_tests:__pkg__",
+    ],
+    deps = [
+        ":codec_impl_internal_dynamic",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+# DFv1 driver variant
+#
+# This uses async::Loop (not DFv2 fdf::SynchronizedDispatcher; see
+# codec_impl_dfv2).
+#
+# This logs via zxlogvf.
+fx_cc_library(
+    name = "codec_impl_dfv1",
+    srcs = [
+        "dispatcher_via_async_loop.cc",
+        "log_via_dfv1.cc",
+    ],
+    # Uses Fuchsia-only FIDL, Zircon, and DDK APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":codec_impl_internal_no_dynamic",
+        "//src/lib/ddk",
+    ],
+    alwayslink = True,
+)
+
+# Variant for non-driver/SW codecs using syslog logging
+fx_cc_library(
+    name = "codec_impl_syslog",
+    srcs = [
+        "dispatcher_via_async_loop.cc",
+        "log_via_syslog.cc",
+    ],
+    # Uses Fuchsia-only FIDL, Zircon, and async-loop APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":codec_impl_internal_no_dynamic",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+# DFv2 variant (see codec_impl for non-driver/DFv1 variant)
+#
+# This avoids depending on async::Loop, whose StartThread is disallowed in DFv2.
+#
+# This uses DFv2 fdf::SynchronizedDispatcher.
+fx_cc_library(
+    name = "codec_impl_dfv2",
+    srcs = [
+        "dispatcher_via_fdf_dispatcher.cc",
+        "log_via_fdf.cc",
+    ],
+    # Uses Fuchsia-only FIDL, Zircon, and DFv2 dispatcher APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":codec_impl_internal_dynamic",
+        "//src/lib/ddk",
+    ],
+    alwayslink = True,
+)

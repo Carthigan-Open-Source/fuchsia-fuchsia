@@ -1,0 +1,1188 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/components.gni")
+import("//src/lib/vulkan/vulkan.gni")
+
+group("tests") {
+  testonly = true
+  public_deps = [
+    ":display-ownership-integration-test",
+    ":flatland-allocation-test",
+    ":flatland-focus-integration-test",
+    ":flatland-mouse-integration-test",
+    ":flatland-pixeltest-exotic-srgb",
+    ":flatland-pixeltest-flip-and-orientation",
+    ":flatland-pixeltest-flip-and-orientation-rgba",
+    ":flatland-pixeltest-general",
+    ":flatland-pixeltest-opacity",
+    ":flatland-pixeltest-screenshot-format",
+    ":flatland-pixeltest-srgb",
+    ":flatland-pixeltest-yuv",
+    ":flatland-protected-memory-integration-test",
+    ":flatland-touch-integration-test",
+    ":flatland-view-integration-test",
+    ":flatland-view-ref-installed-integration-test",
+    ":null-renderer-integration-test",
+    ":observer-registry-integration-test",
+    ":scoped-observer-registry-integration-test",
+    ":screen-capture-integration-test",
+    ":screen-capture2-integration-test",
+    ":singleton-display-integration-test",
+    ":trusted-flatland-factory-integration-test",
+    ":vsync-source-integration-test",
+  ]
+}
+
+group("ctf-tests") {
+  testonly = true
+  deps = [
+    ":flatland-focus-integration-test-suite_archive",
+    ":flatland-touch-integration-test-suite_archive",
+    ":observer-registry-integration-test-suite_archive",
+    ":scoped-observer-registry-integration-test-suite_archive",
+
+    # TODO(https://fxbug.dev/362762825): Update the test to the current
+    # fuchsia.ui.composition API and re-enable.
+    # ":screen-capture2-integration-test-suite_archive",
+
+    ":flatland-allocation-test-suite_archive",
+    ":flatland-mouse-integration-test-suite_archive",
+    ":flatland-pixeltest-flip-and-orientation-rgba-suite_archive",
+    ":flatland-pixeltest-flip-and-orientation-suite_archive",
+    ":flatland-pixeltest-general-suite_archive",
+    ":flatland-pixeltest-opacity-suite_archive",
+    ":flatland-pixeltest-screenshot-format-suite_archive",
+    ":flatland-pixeltest-srgb-suite_archive",
+    ":flatland-pixeltest-yuv-suite_archive",
+    ":flatland-protected-memory-integration-test-suite_archive",
+    ":flatland-view-integration-test-suite_archive",
+    ":flatland-view-ref-installed-integration-test-suite_archive",
+    ":null-renderer-integration-test-suite_archive",
+    ":screen-capture-integration-test-suite_archive",
+    ":singleton-display-integration-test-suite_archive",
+  ]
+}
+
+# Parent test root packages stay in GN because they subpackage
+# //src/ui/testing/scenic_realm_factory:pkg, which has no Bazel target yet.
+# The CTF test suite packages themselves are defined in BUILD.bazel below.
+template("ctf_components_packages") {
+  _test_specs = invoker.test_specs
+  assert(defined(_test_specs), "test_specs must be provided")
+  test_prefix = target_name
+
+  _test_component_target = "${test_prefix}-component"
+
+  fuchsia_test_component("$_test_component_target") {
+    testonly = true
+    component_name = "${test_prefix}"
+    manifest = "meta/${test_prefix}.cml"
+    test_type = "ctf"
+  }
+
+  fuchsia_test_package(target_name) {
+    test_components = [ ":$_test_component_target" ]
+    subpackages = [
+      ":${test_prefix}-suite",
+      "//src/ui/testing/scenic_realm_factory:pkg",
+    ]
+    test_specs = _test_specs
+  }
+}
+
+ctf_components_packages("flatland-allocation-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-touch-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-focus-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-view-ref-installed-integration-test") {
+  test_specs = {
+    environments = [
+      astro_env,
+      sherlock_env,
+      nelson_env,
+    ]
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-view-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("null-renderer-integration-test") {
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("observer-registry-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("scoped-observer-registry-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-protected-memory-integration-test") {
+  test_specs = {
+    environments = [
+      astro_env,
+      sherlock_env,
+      nelson_env,
+    ]
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("screen-capture-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("screen-capture2-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("display-ownership-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("singleton-display-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("vsync-source-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-mouse-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-general") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-srgb") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-exotic-srgb") {
+  test_specs = {
+    # TODO(https://fxbug.dev/42137913): Skip this test for AEMU as format support is lacking
+    environments = vulkan_envs - vulkan_goldfish_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-flip-and-orientation") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-flip-and-orientation-rgba") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-opacity") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-screenshot-format") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("flatland-pixeltest-yuv") {
+  test_specs = {
+    # TODO(https://fxbug.dev/42137913): Skip this test for AEMU as YUV Sysmem images are not supported yet.
+    # TODO(https://fxbug.dev/321072153) - lavapipe can't create images with explicit multiplane formats.
+    environments = vulkan_envs - vulkan_goldfish_envs - vulkan_lavapipe_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+ctf_components_packages("trusted-flatland-factory-integration-test") {
+  test_specs = {
+    environments = vulkan_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+if (is_fuchsia) {
+  source_set("promise") {
+    testonly = true
+    sources = [ "utils/promise.cc" ]
+    public = [ "utils/promise.h" ]
+    visibility = [
+      ":*",
+      "//src/ui/scenic/lib/*",
+    ]
+    public_deps = [
+      "//sdk/lib/async",
+      "//sdk/lib/async:async-cpp",
+      "//sdk/lib/async-testing",
+      "//src/lib/fidl/contrib/fpromise",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("common-deps-zxtest") {
+    testonly = true
+    sources = [
+      "utils/blocking_present.cc",
+      "utils/scenic_ctf_test_base.cc",
+      "utils/scenic_ctf_test_environment.cc",
+      "utils/utils.cc",
+    ]
+    public = [
+      "utils/blocking_present.h",
+      "utils/flatland_client_with_event_handler.h",
+      "utils/scenic_ctf_test_base.h",
+      "utils/scenic_ctf_test_environment.h",
+      "utils/simple_watcher_client.h",
+      "utils/utils.h",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//sdk/fidl/fuchsia.testing.harness:fuchsia.testing.harness_cpp",
+      "//sdk/fidl/fuchsia.ui.test.context:fuchsia.ui.test.context_cpp",
+      "//sdk/lib/sys/cpp",
+      "//sdk/lib/syslog/cpp",
+      "//sdk/lib/ui/scenic/cpp",
+      "//src/ui/testing/util:loop_fixture",
+      "//src/ui/testing/util:screenshot_helper",
+      "//third_party/googletest:gtest",
+      "//zircon/system/ulib/zxtest",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("screen-capture-utils") {
+    testonly = true
+    sources = [ "utils/screen_capture_utils.cc" ]
+    public = [ "utils/screen_capture_utils.h" ]
+    deps = [
+      "//src/ui/scenic/lib/utils:helpers",
+      "//src/ui/testing/util:buffers_helper",
+      "//zircon/system/ulib/fbl",
+    ]
+    public_deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-allocation-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_allocation_test.cc",
+      "run_vk_tests.cc",
+    ]
+    output_name = "flatland-allocation-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-pixeltest-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_pixeltest.cc",
+      "run_vk_tests.cc",
+    ]
+    output_name = "flatland-pixeltest-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//src/ui/scenic/lib/utils:pixel",
+      "//src/ui/testing/util:screenshot_helper",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-pixeltest-exotic-srgb-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_pixeltest.cc",
+      "run_vk_tests.cc",
+    ]
+    output_name = "flatland-pixeltest-exotic-srgb-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//src/ui/scenic/lib/utils:pixel",
+      "//src/ui/testing/util:screenshot_helper",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-touch-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_touch_integration_test.cc",
+      "flatland_integration_tests/flatland_touch_local_hit_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "flatland-touch-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+      "//sdk/fidl/fuchsia.ui.pointer.augment:fuchsia.ui.pointer.augment_cpp",
+      "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-focus-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_focus_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "flatland-focus-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-mouse-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_mouse_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "flatland-mouse-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
+      "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+      "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-view-ref-installed-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_view_ref_installed_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "flatland-view-ref-installed-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-view-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/flatland_view_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "flatland-view-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("null-renderer-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/null_renderer_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "null-renderer-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//src/ui/scenic/lib/utils:pixel",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("observer-registry-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "observer_integration_tests/observer_registry_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "observer-registry-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+      "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+      "//sdk/fidl/fuchsia.ui.observation.test:fuchsia.ui.observation.test_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("scoped-observer-registry-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "observer_integration_tests/scoped_observer_registry_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "scoped-observer-registry-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+      "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+      "//sdk/fidl/fuchsia.ui.observation.scope:fuchsia.ui.observation.scope_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("flatland-protected-memory-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/protected_memory_integration_test.cc",
+      "run_vk_tests.cc",
+    ]
+    output_name = "flatland-protected-memory-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//src/ui/scenic/lib/utils:pixel",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("screen-capture-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/screen_capture_integration_test.cc",
+      "run_vk_tests.cc",
+    ]
+    output_name = "screen-capture-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      ":screen-capture-utils",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//src/ui/testing/util:zxtest_helpers",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("screen-capture2-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/screen_capture2_integration_test.cc",
+      "run_vk_tests.cc",
+    ]
+    output_name = "screen-capture2-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      ":screen-capture-utils",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("display-ownership-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "display_ownership_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "display-ownership-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+      "//src/ui/scenic/lib/utils:helpers",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("singleton-display-integration-test-validator-bin") {
+    testonly = true
+    sources = [ "singleton_display_integration_test.cc" ]
+    output_name = "singleton-display-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+      "//sdk/lib/component/incoming/cpp",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("vsync-source-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "run_vk_tests.cc",
+      "vsync_source_integration_test.cc",
+    ]
+    output_name = "vsync-source-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
+}
+if (is_fuchsia) {
+  executable("trusted-flatland-factory-integration-test-validator-bin") {
+    testonly = true
+    sources = [
+      "flatland_integration_tests/trusted_flatland_factory_integration_test.cc",
+      "run_non_graphical_tests.cc",
+    ]
+    output_name = "trusted-flatland-factory-integration-test-validator"
+    deps = [
+      ":common-deps-zxtest",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    ]
+  }
+}
+
+fuchsia_component_manifest("flatland-allocation-test-validator_manifest") {
+  testonly = true
+  component_name = "flatland-allocation-test-validator"
+  manifest = "meta/flatland-allocation-test-validator.cml"
+}
+
+fuchsia_component("flatland-allocation-test-validator") {
+  testonly = true
+  cm_label = ":flatland-allocation-test-validator_manifest"
+  deps = [ ":flatland-allocation-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-allocation-test-suite") {
+  testonly = true
+  package_name = "flatland-allocation-test-suite"
+  deps = [ ":flatland-allocation-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-touch-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "flatland-touch-integration-test-validator"
+  manifest = "meta/flatland-touch-integration-test-validator.cml"
+}
+
+fuchsia_component("flatland-touch-integration-test-validator") {
+  testonly = true
+  cm_label = ":flatland-touch-integration-test-validator_manifest"
+  deps = [ ":flatland-touch-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-touch-integration-test-suite") {
+  testonly = true
+  package_name = "flatland-touch-integration-test-suite"
+  deps = [ ":flatland-touch-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-focus-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "flatland-focus-integration-test-validator"
+  manifest = "meta/flatland-focus-integration-test-validator.cml"
+}
+
+fuchsia_component("flatland-focus-integration-test-validator") {
+  testonly = true
+  cm_label = ":flatland-focus-integration-test-validator_manifest"
+  deps = [ ":flatland-focus-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-focus-integration-test-suite") {
+  testonly = true
+  package_name = "flatland-focus-integration-test-suite"
+  deps = [ ":flatland-focus-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-view-ref-installed-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "flatland-view-ref-installed-integration-test-validator"
+  manifest = "meta/flatland-view-ref-installed-integration-test-validator.cml"
+}
+
+fuchsia_component("flatland-view-ref-installed-integration-test-validator") {
+  testonly = true
+  cm_label = ":flatland-view-ref-installed-integration-test-validator_manifest"
+  deps = [ ":flatland-view-ref-installed-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-view-ref-installed-integration-test-suite") {
+  testonly = true
+  package_name = "flatland-view-ref-installed-integration-test-suite"
+  deps = [ ":flatland-view-ref-installed-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-view-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "flatland-view-integration-test-validator"
+  manifest = "meta/flatland-view-integration-test-validator.cml"
+}
+
+fuchsia_component("flatland-view-integration-test-validator") {
+  testonly = true
+  cm_label = ":flatland-view-integration-test-validator_manifest"
+  deps = [ ":flatland-view-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-view-integration-test-suite") {
+  testonly = true
+  package_name = "flatland-view-integration-test-suite"
+  deps = [ ":flatland-view-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "null-renderer-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "null-renderer-integration-test-validator"
+  manifest = "meta/null-renderer-integration-test-validator.cml"
+}
+
+fuchsia_component("null-renderer-integration-test-validator") {
+  testonly = true
+  cm_label = ":null-renderer-integration-test-validator_manifest"
+  deps = [ ":null-renderer-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("null-renderer-integration-test-suite") {
+  testonly = true
+  package_name = "null-renderer-integration-test-suite"
+  deps = [ ":null-renderer-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "observer-registry-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "observer-registry-integration-test-validator"
+  manifest = "meta/observer-registry-integration-test-validator.cml"
+}
+
+fuchsia_component("observer-registry-integration-test-validator") {
+  testonly = true
+  cm_label = ":observer-registry-integration-test-validator_manifest"
+  deps = [ ":observer-registry-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("observer-registry-integration-test-suite") {
+  testonly = true
+  package_name = "observer-registry-integration-test-suite"
+  deps = [ ":observer-registry-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "scoped-observer-registry-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "scoped-observer-registry-integration-test-validator"
+  manifest = "meta/scoped-observer-registry-integration-test-validator.cml"
+}
+
+fuchsia_component("scoped-observer-registry-integration-test-validator") {
+  testonly = true
+  cm_label = ":scoped-observer-registry-integration-test-validator_manifest"
+  deps = [ ":scoped-observer-registry-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("scoped-observer-registry-integration-test-suite") {
+  testonly = true
+  package_name = "scoped-observer-registry-integration-test-suite"
+  deps = [ ":scoped-observer-registry-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-protected-memory-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "flatland-protected-memory-integration-test-validator"
+  manifest = "meta/flatland-protected-memory-integration-test-validator.cml"
+}
+
+fuchsia_component("flatland-protected-memory-integration-test-validator") {
+  testonly = true
+  cm_label = ":flatland-protected-memory-integration-test-validator_manifest"
+  deps = [ ":flatland-protected-memory-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-protected-memory-integration-test-suite") {
+  testonly = true
+  package_name = "flatland-protected-memory-integration-test-suite"
+  deps = [ ":flatland-protected-memory-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "screen-capture-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "screen-capture-integration-test-validator"
+  manifest = "meta/screen-capture-integration-test-validator.cml"
+}
+
+fuchsia_component("screen-capture-integration-test-validator") {
+  testonly = true
+  cm_label = ":screen-capture-integration-test-validator_manifest"
+  deps = [ ":screen-capture-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("screen-capture-integration-test-suite") {
+  testonly = true
+  package_name = "screen-capture-integration-test-suite"
+  deps = [ ":screen-capture-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "screen-capture2-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "screen-capture2-integration-test-validator"
+  manifest = "meta/screen-capture2-integration-test-validator.cml"
+}
+
+fuchsia_component("screen-capture2-integration-test-validator") {
+  testonly = true
+  cm_label = ":screen-capture2-integration-test-validator_manifest"
+  deps = [ ":screen-capture2-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("screen-capture2-integration-test-suite") {
+  testonly = true
+  package_name = "screen-capture2-integration-test-suite"
+  deps = [ ":screen-capture2-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "display-ownership-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "display-ownership-integration-test-validator"
+  manifest = "meta/display-ownership-integration-test-validator.cml"
+}
+
+fuchsia_component("display-ownership-integration-test-validator") {
+  testonly = true
+  cm_label = ":display-ownership-integration-test-validator_manifest"
+  deps = [ ":display-ownership-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("display-ownership-integration-test-suite") {
+  testonly = true
+  package_name = "display-ownership-integration-test-suite"
+  deps = [ ":display-ownership-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "singleton-display-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "singleton-display-integration-test-validator"
+  manifest = "meta/singleton-display-integration-test-validator.cml"
+}
+
+fuchsia_component("singleton-display-integration-test-validator") {
+  testonly = true
+  cm_label = ":singleton-display-integration-test-validator_manifest"
+  deps = [ ":singleton-display-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("singleton-display-integration-test-suite") {
+  testonly = true
+  package_name = "singleton-display-integration-test-suite"
+  deps = [ ":singleton-display-integration-test-validator" ]
+}
+
+fuchsia_component_manifest("vsync-source-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "vsync-source-integration-test-validator"
+  manifest = "meta/vsync-source-integration-test-validator.cml"
+}
+
+fuchsia_component("vsync-source-integration-test-validator") {
+  testonly = true
+  cm_label = ":vsync-source-integration-test-validator_manifest"
+  deps = [ ":vsync-source-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("vsync-source-integration-test-suite") {
+  testonly = true
+  package_name = "vsync-source-integration-test-suite"
+  deps = [ ":vsync-source-integration-test-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-mouse-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "flatland-mouse-integration-test-validator"
+  manifest = "meta/flatland-mouse-integration-test-validator.cml"
+}
+
+fuchsia_component("flatland-mouse-integration-test-validator") {
+  testonly = true
+  cm_label = ":flatland-mouse-integration-test-validator_manifest"
+  deps = [ ":flatland-mouse-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-mouse-integration-test-suite") {
+  testonly = true
+  package_name = "flatland-mouse-integration-test-suite"
+  deps = [ ":flatland-mouse-integration-test-validator" ]
+}
+
+fuchsia_component_manifest("flatland-pixeltest-general-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-general-validator"
+  manifest = "meta/flatland-pixeltest-general-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-general-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-general-validator_manifest"
+  deps = [ ":flatland-pixeltest-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-general-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-general-suite"
+  deps = [ ":flatland-pixeltest-general-validator" ]
+}
+
+fuchsia_component_manifest("flatland-pixeltest-srgb-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-srgb-validator"
+  manifest = "meta/flatland-pixeltest-srgb-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-srgb-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-srgb-validator_manifest"
+  deps = [ ":flatland-pixeltest-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-srgb-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-srgb-suite"
+  deps = [ ":flatland-pixeltest-srgb-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-pixeltest-exotic-srgb-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-exotic-srgb-validator"
+  manifest = "meta/flatland-pixeltest-exotic-srgb-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-exotic-srgb-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-exotic-srgb-validator_manifest"
+  deps = [ ":flatland-pixeltest-exotic-srgb-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-exotic-srgb-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-exotic-srgb-suite"
+  deps = [ ":flatland-pixeltest-exotic-srgb-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-pixeltest-flip-and-orientation-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-flip-and-orientation-validator"
+  manifest = "meta/flatland-pixeltest-flip-and-orientation-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-flip-and-orientation-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-flip-and-orientation-validator_manifest"
+  deps = [ ":flatland-pixeltest-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-flip-and-orientation-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-flip-and-orientation-suite"
+  deps = [ ":flatland-pixeltest-flip-and-orientation-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-pixeltest-flip-and-orientation-rgba-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-flip-and-orientation-rgba-validator"
+  manifest = "meta/flatland-pixeltest-flip-and-orientation-rgba-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-flip-and-orientation-rgba-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-flip-and-orientation-rgba-validator_manifest"
+  deps = [ ":flatland-pixeltest-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-flip-and-orientation-rgba-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-flip-and-orientation-rgba-suite"
+  deps = [ ":flatland-pixeltest-flip-and-orientation-rgba-validator" ]
+}
+
+fuchsia_component_manifest("flatland-pixeltest-opacity-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-opacity-validator"
+  manifest = "meta/flatland-pixeltest-opacity-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-opacity-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-opacity-validator_manifest"
+  deps = [ ":flatland-pixeltest-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-opacity-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-opacity-suite"
+  deps = [ ":flatland-pixeltest-opacity-validator" ]
+}
+
+fuchsia_component_manifest(
+    "flatland-pixeltest-screenshot-format-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-screenshot-format-validator"
+  manifest = "meta/flatland-pixeltest-screenshot-format-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-screenshot-format-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-screenshot-format-validator_manifest"
+  deps = [ ":flatland-pixeltest-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-screenshot-format-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-screenshot-format-suite"
+  deps = [ ":flatland-pixeltest-screenshot-format-validator" ]
+}
+
+fuchsia_component_manifest("flatland-pixeltest-yuv-validator_manifest") {
+  testonly = true
+  component_name = "flatland-pixeltest-yuv-validator"
+  manifest = "meta/flatland-pixeltest-yuv-validator.cml"
+}
+
+fuchsia_component("flatland-pixeltest-yuv-validator") {
+  testonly = true
+  cm_label = ":flatland-pixeltest-yuv-validator_manifest"
+  deps = [ ":flatland-pixeltest-validator-bin" ]
+}
+
+ctf_fuchsia_package("flatland-pixeltest-yuv-suite") {
+  testonly = true
+  package_name = "flatland-pixeltest-yuv-suite"
+  deps = [ ":flatland-pixeltest-yuv-validator" ]
+}
+
+fuchsia_component_manifest(
+    "trusted-flatland-factory-integration-test-validator_manifest") {
+  testonly = true
+  component_name = "trusted-flatland-factory-integration-test-validator"
+  manifest = "meta/trusted-flatland-factory-integration-test-validator.cml"
+}
+
+fuchsia_component("trusted-flatland-factory-integration-test-validator") {
+  testonly = true
+  cm_label = ":trusted-flatland-factory-integration-test-validator_manifest"
+  deps = [ ":trusted-flatland-factory-integration-test-validator-bin" ]
+}
+
+ctf_fuchsia_package("trusted-flatland-factory-integration-test-suite") {
+  testonly = true
+  package_name = "trusted-flatland-factory-integration-test-suite"
+  deps = [ ":trusted-flatland-factory-integration-test-validator" ]
+}

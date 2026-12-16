@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_binary.gni")
+import("//build/rust/rustc_cdylib.gni")
+import("//build/rust/rustc_library.gni")
+import("//build/rust/rustc_staticlib.gni")
+
+rustc_library("beads_rust_example_lib") {
+  name = "beads_rust_example_lib"
+  edition = "2024"
+  source_root = "src/lib.rs"
+  sources = [ "src/lib.rs" ]
+}
+
+rustc_binary("beads_rust_example_bin") {
+  name = "beads_rust_example_bin"
+  edition = "2024"
+  source_root = "src/main.rs"
+  sources = [ "src/main.rs" ]
+  deps = [ ":beads_rust_example_lib" ]
+}
+
+config("beads_rust_linker_args_config") {
+  rustflags = [
+    "-Clink-arg=-Wl,--build-id=md5",
+    "-Clink-arg=-Wl,--hash-style=sysv",
+  ]
+}
+
+rustc_binary("beads_rust_example_bin_with_linker_args") {
+  name = "beads_rust_example_bin_with_linker_args"
+  edition = "2024"
+  source_root = "src/main.rs"
+  sources = [ "src/main.rs" ]
+  deps = [ ":beads_rust_example_lib" ]
+  configs += [ ":beads_rust_linker_args_config" ]
+}
+
+rustc_library("beads_rust_no_werror_lib") {
+  name = "beads_rust_no_werror_lib"
+  edition = "2024"
+  source_root = "src/lib.rs"
+  sources = [ "src/lib.rs" ]
+  configs -= [ "//build/config:werror" ]
+}
+
+rustc_staticlib("beads_rust_example_staticlib") {
+  crate_name = "beads_rust_example_staticlib"
+  edition = "2024"
+  source_root = "src/lib.rs"
+  sources = [ "src/lib.rs" ]
+  deps = [ ":beads_rust_example_lib" ]
+}
+
+rustc_cdylib("beads_rust_example_cdylib") {
+  crate_name = "beads_rust_example_cdylib"
+  edition = "2024"
+  source_root = "src/cdylib.rs"
+  sources = [ "src/cdylib.rs" ]
+  deps = [ ":beads_rust_example_lib" ]
+}
+
+rustc_binary("beads_rust_no_inst_bin") {
+  name = "beads_rust_no_inst_bin"
+  edition = "2024"
+  source_root = "src/main.rs"
+  sources = [ "src/main.rs" ]
+  deps = [ ":beads_rust_example_lib" ]
+  exclude_toolchain_tags = [ "instrumented" ]
+}

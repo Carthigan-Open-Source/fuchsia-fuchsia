@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "test.trippoint",
+    srcs = ["control.test.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+dml_outputs(
+    name = "fake_trippoint_dml",
+    dml = "meta/fake-trippoint.dml",
+    driver_name = "fake-trippoint",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "fake-trippoint.bindbc",
+    dml = ":fake_trippoint_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "driver",
+    srcs = [
+        "trippoint_driver.cc",
+        "trippoint_driver.h",
+    ],
+    output_name = "fake_trippoint",
+    deps = [
+        ":test.trippoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "fake_trippoint_component",
+    dml = ":fake_trippoint_dml",
+    visibility = ["//src/power:__pkg__"],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)

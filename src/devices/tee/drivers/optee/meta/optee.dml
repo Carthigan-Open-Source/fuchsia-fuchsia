@@ -1,0 +1,40 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "optee",
+    composite_name: "tee",
+    program: {
+        compat: "driver/optee.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        allowed_scheduler_roles: [ "fuchsia.tee.default" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.tee.Service" },
+        { service: "fuchsia.hardware.tee.DriverService" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,optee" },
+        },
+        { protocol: "fuchsia.scheduler.RoleManager" },
+        {
+            name: "rpmb",
+            service: "fuchsia.hardware.rpmb.Service",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.tee.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.tee.DriverService",
+            from: "self",
+        },
+    ],
+}

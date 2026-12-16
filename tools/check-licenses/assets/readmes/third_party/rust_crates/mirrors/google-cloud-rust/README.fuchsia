@@ -1,0 +1,9 @@
+Name: google-cloud-rust
+URL: https://github.com/googleapis/google-cloud-rust
+Version: 0.4.1-rc1
+Revision: v0.4.1-rc1
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+Non-License File: generator/internal/license/license.go

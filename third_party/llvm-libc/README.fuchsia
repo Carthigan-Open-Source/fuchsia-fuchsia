@@ -1,0 +1,13 @@
+Name: llvm-libc
+URL: https://github.com/llvm/llvm-project
+Original URL: https://llvm.org/docs/Proposals/LLVMLibC.html
+Upstream Git: https://github.com/llvm/llvm-project
+Revision: 8361eedc6d4bb2614e1bf08daab69c1d36511ff9
+Security Critical: yes
+
+License: Apache-2.0-with-LLVM-Exception, NCSA
+License File: src/LICENSE.TXT
+
+Description:
+  llvm-libc is a retargetable implementation of the C standard library.
+  Revision found via GitOrigin-RevId from commits.

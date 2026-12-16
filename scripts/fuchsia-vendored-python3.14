@@ -1,0 +1,44 @@
+#!/bin/bash
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+
+# LINT.IfChange
+function find_tree_root {
+  local parent="$1"
+  if [[ ! -d "$parent" ]]; then
+    return 1
+  fi
+  while [[ ! -f "${parent}/.fx-root" ]]; do
+    if [[ "$parent" == "/" ]]; then
+      return 1
+    fi
+    parent="$(dirname "${parent}")"
+  done
+  echo "$parent"
+}
+
+# When running `fuchsia-vendored-python` via `/.jiri_root/bin/` from `$PATH`
+# within a foreign fuchsia checkout that is owned by the current user, redirect
+# to the foreign checkout's `fuchsia-vendored-python` so it picks up the foreign
+# checkout's Python version and `hermetic-env` without requiring a
+# `.jiri_root/bin/hermetic-env` symlink.
+if [[ "$0" == *"/.jiri_root/bin/"* ]]; then
+  if fuchsia_dir="$(find_tree_root "$(pwd)")"; then
+    if [[ "${script_dir}/" != "${fuchsia_dir}/"* && "${script_dir}/" != "$(realpath "${fuchsia_dir}")/"* ]] && \
+       [[ -O "${fuchsia_dir}" ]] && \
+       [[ -x "${fuchsia_dir}/scripts/fuchsia-vendored-python" ]]; then
+      exec "${fuchsia_dir}/scripts/fuchsia-vendored-python" "$@"
+    fi
+  fi
+fi
+# LINT.ThenChange(
+#   //scripts/fx,
+#   //scripts/hermetic-env,
+#   //scripts/zsh-completion/_fx,
+#   //src/developer/ffx/scripts/ffx,
+# )
+
+exec "${script_dir}/hermetic-env" python3.14 "$@"

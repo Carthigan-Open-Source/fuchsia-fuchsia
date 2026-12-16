@@ -1,0 +1,35 @@
+{
+  "name": "set",
+  "description": "Replace the registry with the targets that match the queries",
+  "examples": [
+    "To register two devices by serial number and one by address:\n\n    $ ffx --strict -c shared_data=/tmp/session ... target registry set \\\n        id:0123456789 id:ABCDEF0123 127.0.0.1:8022"
+  ],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    }
+  ],
+  "notes": [
+    "Finds one target for each query and writes the results as the entire\nregistry. Targets that were in the registry before and match none of the\nqueries are dropped.\n\nA query that names a target by serial number or nodename is found by discovery.\nA query that is an address is connected to directly to learn the target's name\nand serial number, so it also works for targets that discovery cannot see.\n\nNothing is written unless every query matches exactly one target."
+  ],
+  "commands": [],
+  "positionals": [
+    {
+      "name": "queries",
+      "description": "targets to register: serial numbers (`id:<serial>`), nodenames, or addresses",
+      "optionality": "repeating",
+      "hidden": false
+    }
+  ],
+  "error_codes": [
+    {
+      "code": 1,
+      "description": "A query matched no target or several targets, or two queries matched the same target."
+    }
+  ]
+}

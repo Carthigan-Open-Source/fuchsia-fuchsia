@@ -1,0 +1,60 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+host_test_data_files(
+    name = "netsvc_user_tools",
+    testonly = True,
+    srcs = [
+        "//tools/loglistener",
+        "//tools/netprotocol:netaddr",
+        "//tools/netprotocol:netls",
+        "//tools/netprotocol:netruncmd",
+    ],
+    dest_dir = "test_data/limited_netsvc",
+)
+
+emulator_test_product_bundle(
+    name = "test_product_bundle",
+    product_config_json = {
+        "platform": {
+            "build_type": "eng",
+            "development_support": {
+                "include_netsvc": True,
+            },
+            "feature_set_level": "bootstrap",
+            "kernel": {
+                "oom": {
+                    "behavior": "job_kill",
+                },
+            },
+            "storage": {
+                "filesystems": {
+                    "image_mode": "no_image",
+                },
+            },
+        },
+    },
+)
+
+# TODO(scottmg): Colocate this test with netsvc when it moves out of //zircon.
+emulator_go_test(
+    name = "limited_netsvc_tests",
+    srcs = ["limited_netsvc_test.go"],
+    product_bundle = ":test_product_bundle",
+    test_data = [":netsvc_user_tools"],
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+        "//tools/virtual_device:proto",
+    ],
+)

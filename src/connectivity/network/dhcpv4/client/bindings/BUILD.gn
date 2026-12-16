@@ -1,0 +1,15 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# Kept in GN because non-assembly GN targets (such as
+# //src/connectivity/network/testing/network-test-realm/service,
+# //src/connectivity/network/tests/fidl,
+# //src/connectivity/network/tests/integration, and
+# //src/connectivity/policy/tests/integration) still subpackage :package.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
+  package_name = "dhcp-client"
+}

@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//src/lib/vulkan:vulkan_layer_group.bzl", "vulkan_layer_group")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(validation_layers)
+# Like GN's loadable_module(), installs the layer to lib/ for every variant.
+fx_packaged_binary(
+    name = "VkLayer_khronos_validation_packaged",
+    binary = "//third_party/Vulkan-ValidationLayers:VkLayer_khronos_validation",
+    binary_name = "VkLayer_khronos_validation.so",
+    install_root = "lib/",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+resource(
+    name = "VkLayer_khronos_validation_json",
+    src = "//third_party/Vulkan-ValidationLayers:vulkan_gen_json_files",
+    dest = "data/vulkan/explicit_layer.d/VkLayer_khronos_validation.json",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Installs the Vulkan validation layer module and its JSON manifest in any
+# fx_package() or fx_component() that depends on it.
+vulkan_layer_group(
+    name = "validation_layers",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":VkLayer_khronos_validation_json",
+        ":VkLayer_khronos_validation_packaged",
+    ],
+)
+# LINT.ThenChange(//src/lib/vulkan/validation_layers/BUILD.gn:validation_layers)

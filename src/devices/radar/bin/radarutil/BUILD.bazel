@@ -1,0 +1,95 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "radarutil-bin",
+    srcs = [
+        "main.cc",
+        "radarutil.cc",
+        "radarutil.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    gn_output_name = "radarutil",
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "radarutil_packaged_bin",
+    binary = ":radarutil-bin",
+    binary_name = "radarutil",
+)
+
+fx_package(
+    name = "radarutil",
+    resources = [":radarutil_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "radarutil-component-manifest",
+    component_name = "radarutil-component",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/radarutil.cml",
+)
+
+fx_component(
+    name = "radarutil-component",
+    compiled_manifest = ":radarutil-component-manifest",
+    deps = [":radarutil_packaged_bin"],
+)
+
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "radarutil-test-bin",
+    srcs = [
+        "radarutil.cc",
+        "radarutil.h",
+        "radarutil-test.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "radarutil-test",
+    unit_tests = [":radarutil-test-bin"],
+)

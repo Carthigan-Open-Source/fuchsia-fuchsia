@@ -1,0 +1,49 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // Shares the bind rules generated from `ufs-pdev.dml`.
+    name: "ufs-pdev-bind",
+    include: [ "//src/devices/block/drivers/ufs/meta/ufs-rust.shard.cml" ],
+    program: {
+        binary: "driver/ufs_rust.so",
+    },
+    capabilities: [
+        {
+            driver_config: "fuchsia.hardware.ufs.Config",
+            properties: {
+                // Map the UTP transfer request list and command descriptors with
+                // CachePolicy::Cached and rely on hardware cache coherency with no explicit
+                // descriptor cache maintenance. Must ONLY be enabled when host-controller DMA is
+                // hardware-coherent with CPU caches; enabling it on a non-coherent host risks data
+                // corruption and lost-OCS races on shared cache lines.
+                io_coherent_dma: {
+                    type: "bool",
+                    description: "DMA is coherent with CPU caches; map descriptors cached.",
+                },
+
+                // Increment local PA_TActivate by 1 PA_Granularity unit after link startup on host
+                // controllers that require additional Hibern8-exit PHY wake margin beyond those
+                // matched automatically by HCMID.
+                bump_host_tactivate: {
+                    type: "bool",
+                    description: "Increment local PA_TActivate by 1 PA_Granularity unit.",
+                },
+
+                // Set to false to disable hardware Auto-Hibernate on host controllers that miss
+                // transfer completion interrupts in single-doorbell mode while Auto-Hibernate is
+                // active. The value can only turn Auto-Hibernate off; the driver fails to start if
+                // it is true while fuchsia.storage.ufs.EnableAutoHibernate is false.
+                enable_auto_hibernate: {
+                    type: "bool",
+                    description: "Set to false to disable Auto-Hibernate for this node.",
+                },
+            },
+        },
+    ],
+    use: [
+        { service: "fuchsia.hardware.ufs.phy.Service" },
+        { service: "fuchsia.hardware.interconnect.PathService" },
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+}

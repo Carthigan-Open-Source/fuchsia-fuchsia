@@ -1,0 +1,480 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Unit tests for the Starnix binder analysis plugin."""
+
+import unittest
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+from binder import (
+    CATEGORY_NOT_FOUND_NOTE,
+    BinderPlugin,
+    _has_starnix_binder_category,
+    _starnix_binder_delays_query,
+)
+from plugins import PluginArgumentError
+
+
+class BinderPluginTest(unittest.TestCase):
+    """Tests for the BinderPlugin and its analysis functions."""
+
+    def test_analyze_empty_trace(self) -> None:
+        """Tests analyzing a trace with no binder activity."""
+        plugin = BinderPlugin()
+        mock_tp = MagicMock()
+        mock_tp.get_tables.return_value = {
+            "thread_state",
+            "slice",
+            "thread_track",
+            "thread",
+            "process",
+            "process_track",
+            "flow",
+            "args",
+            "trace_bounds",
+            "counter",
+            "process_counter_track",
+        }
+        mock_tp.run_query.return_value = [{"1": 1}]
+
+        def run_query_side_effect(sql: str) -> list[dict[str, Any]]:
+            if "category = 'starnix:binder'" in sql and "SELECT 1" in sql:
+                return [{"1": 1}]
+            return []
+
+        mock_tp.run_query.side_effect = run_query_side_effect
+
+        with patch("binder.PerfettoTraceProcessor") as mock_tp_class:
+            mock_tp_class.return_value.__enter__.return_value = mock_tp
+            results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0].name, "Missed Wakeups (Wakeup Latencies)")
+        self.assertEqual(results[0].results, [])
+        self.assertEqual(
+            results[1].name, "Binder Delays (Transaction Queue Latencies)"
+        )
+        self.assertEqual(results[1].results, [])
+        self.assertEqual(
+            results[2].name, "Spawn Looper Events (Late-Spawned Wakers)"
+        )
+        self.assertEqual(results[2].results, [])
+
+    def test_analyze_normal_waker_delay(self) -> None:
+        """Tests identifying wakeups and binder delays without spawning loopers."""
+        plugin = BinderPlugin()
+        mock_tp = MagicMock()
+        mock_tp.get_tables.return_value = {
+            "thread_state",
+            "slice",
+            "thread_track",
+            "thread",
+            "process",
+            "process_track",
+            "flow",
+            "args",
+            "trace_bounds",
+        }
+
+        def run_query_mock(sql: str) -> list[dict[str, Any]]:
+            if "category = 'starnix:binder'" in sql and "SELECT 1" in sql:
+                return [{"1": 1}]
+            if "thread_state" in sql:
+                return [
+                    {
+                        "wakeup_ts": 1000,
+                        "scheduling_delay_ns": 15000000,
+                        "thread_name": "binder:100",
+                        "tid": 100,
+                        "process_name": "target_proc",
+                        "pid": 50,
+                        "waker_thread_name": "waker_proc",
+                        "waker_tid": 200,
+                    }
+                ]
+            elif "flow" in sql and "SpawnLooper" not in sql:
+                return [
+                    {
+                        "flow_id": 1,
+                        "send_ts": 2000,
+                        "recv_ts": 17000,
+                        "queue_latency_ns": 15000000,
+                        "sender_thread": "sender_thread",
+                        "sender_tid": 200,
+                        "receiver_thread": "binder:100",
+                        "receiver_tid": 100,
+                        "status": "Completed",
+                        "cmd": "Transaction { ... }",
+                    }
+                ]
+            return []
+
+        mock_tp.run_query.side_effect = run_query_mock
+
+        with patch("binder.PerfettoTraceProcessor") as mock_tp_class:
+            mock_tp_class.return_value.__enter__.return_value = mock_tp
+            results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
+
+        self.assertEqual(len(results), 3)
+        r0 = results[0].results
+        r1 = results[1].results
+        r2 = results[2].results
+        assert r0 is not None
+        assert r1 is not None
+        assert r2 is not None
+        self.assertEqual(len(r0), 1)
+        self.assertEqual(r0[0]["thread_name"], "binder:100")
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(r1[0]["queue_latency_ns"], 15000000)
+        self.assertEqual(len(r2), 0)
+
+    def test_analyze_spawn_looper_events(self) -> None:
+        """Tests auditing SpawnLooper instant events."""
+        plugin = BinderPlugin()
+        mock_tp = MagicMock()
+        mock_tp.get_tables.return_value = {
+            "thread_state",
+            "slice",
+            "thread_track",
+            "thread",
+            "process",
+            "process_track",
+            "flow",
+            "args",
+            "trace_bounds",
+        }
+
+        def run_query_mock(sql: str) -> list[dict[str, Any]]:
+            if "category = 'starnix:binder'" in sql and "SELECT 1" in sql:
+                return [{"1": 1}]
+            if "thread_state" in sql:
+                return []
+            elif "flow" in sql:
+                return [
+                    {
+                        "flow_id": 1,
+                        "send_ts": 2000,
+                        "recv_ts": 17000,
+                        "queue_latency_ns": 15000000,
+                        "sender_thread": "sender_thread",
+                        "sender_tid": 200,
+                        "receiver_thread": "binder:100",
+                        "receiver_tid": 100,
+                        "status": "Completed",
+                        "cmd": "Transaction",
+                    }
+                ]
+            elif "SpawnLooper" in sql:
+                return [
+                    {
+                        "ts": 3000,
+                        "process_name": "target_proc",
+                        "pid": 50,
+                        "thread_name": "binder:100",
+                        "tid": 100,
+                        "parent_slice_name": "BinderIoctl",
+                        "parent_dur_ns": 500000,
+                    }
+                ]
+            return []
+
+        mock_tp.run_query.side_effect = run_query_mock
+
+        with patch("binder.PerfettoTraceProcessor") as mock_tp_class:
+            mock_tp_class.return_value.__enter__.return_value = mock_tp
+            results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
+
+        self.assertEqual(len(results), 3)
+        r0 = results[0].results
+        r1 = results[1].results
+        r2 = results[2].results
+        assert r0 is not None
+        assert r1 is not None
+        assert r2 is not None
+        self.assertEqual(len(r0), 0)
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(r2[0]["parent_slice_name"], "BinderIoctl")
+
+    def test_analyze_negative_threshold(self) -> None:
+        """Tests that passing a negative threshold raises PluginArgumentError."""
+        plugin = BinderPlugin()
+        with self.assertRaises(PluginArgumentError):
+            plugin.analyze(["--threshold-ms", "-1.0"], "dummy_trace")
+
+    def test_analyze_missing_tables(self) -> None:
+        """Tests behavior when required Perfetto tables are missing."""
+        plugin = BinderPlugin()
+        mock_tp = MagicMock()
+        # Mocking empty database schema (missing required tables)
+        mock_tp.get_tables.return_value = set()
+        mock_tp.run_query.return_value = []
+
+        with patch("binder.PerfettoTraceProcessor") as mock_tp_class:
+            mock_tp_class.return_value.__enter__.return_value = mock_tp
+            results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
+
+        self.assertEqual(len(results), 4)
+        self.assertEqual(results[0].name, "Trace Category Status")
+        expected_names = [
+            "Missed Wakeups (Wakeup Latencies)",
+            "Binder Delays (Transaction Queue Latencies)",
+            "Spawn Looper Events (Late-Spawned Wakers)",
+        ]
+        self.assertEqual([item.name for item in results[1:]], expected_names)
+        for item in results[1:]:
+            self.assertIsNotNone(item.error)
+            assert item.error is not None
+            self.assertIn("Required schema tables/views missing", item.error)
+
+    def test_analyze_incomplete_transactions(self) -> None:
+        """Tests that incomplete transactions are returned by default and filtered with --complete-only."""
+        plugin = BinderPlugin()
+        mock_tp = MagicMock()
+        mock_tp.get_tables.return_value = {
+            "thread_state",
+            "slice",
+            "thread_track",
+            "thread",
+            "process",
+            "process_track",
+            "flow",
+            "args",
+            "trace_bounds",
+            "counter",
+            "process_counter_track",
+        }
+        completed = {
+            "send_ts": 2000,
+            "kind": "two-way",
+            "status": "Completed",
+            "queue_ns": 15000000,
+            "server_ns": 1000,
+            "reply_ns": 1000,
+            "total_ns": 15002000,
+            "client_thread": "sender_thread",
+            "client_tid": 200,
+            "client_process": "client",
+            "server_thread": "binder:100",
+            "server_tid": 100,
+            "server_process": "server",
+            "method": "AIDL::java::IFoo::bar::server",
+        }
+        incomplete = dict(
+            completed,
+            send_ts=1000,
+            status="Incomplete (queued)",
+            queue_ns=50000000,
+            server_ns=None,
+            reply_ns=None,
+            total_ns=50000000,
+            server_thread=None,
+            server_tid=None,
+            server_process=None,
+            method="code: 7",
+        )
+
+        def run_query_mock(sql: str) -> list[dict[str, Any]]:
+            if "category = 'starnix:binder'" in sql and "SELECT 1" in sql:
+                return [{"1": 1}]
+            if "enqueue_transaction" in sql:
+                if "reply_dequeue_ts IS NOT NULL)" in sql:
+                    return [completed]
+                return [incomplete, completed]
+            return []
+
+        mock_tp.run_query.side_effect = run_query_mock
+
+        with patch("binder.PerfettoTraceProcessor") as mock_tp_class:
+            mock_tp_class.return_value.__enter__.return_value = mock_tp
+
+            # Test default (includes incomplete)
+            results_default = plugin.analyze(
+                ["--threshold-ms", "10.0"], "dummy_trace"
+            )
+            self.assertEqual(len(results_default), 3)
+            delays_default = results_default[1].results
+            assert delays_default is not None
+            self.assertEqual(len(delays_default), 2)
+            self.assertEqual(delays_default[0]["status"], "Incomplete (queued)")
+            self.assertEqual(delays_default[1]["status"], "Completed")
+
+            # Test --complete-only
+            results_complete_only = plugin.analyze(
+                ["--threshold-ms", "10.0", "--complete-only"], "dummy_trace"
+            )
+            delays_complete_only = results_complete_only[1].results
+            assert delays_complete_only is not None
+            self.assertEqual(len(delays_complete_only), 1)
+            self.assertEqual(delays_complete_only[0]["status"], "Completed")
+
+    def test_starnix_binder_delays_query_follows_instant_flows(self) -> None:
+        """Tests that Starnix transactions are built from the enqueue/dequeue instant chain."""
+        query = _starnix_binder_delays_query(10_000_000, complete_only=False)
+        # Flows attach to the instants, not to the HandleTransaction duration slices.
+        self.assertNotIn("HandleTransaction", query)
+        self.assertIn(
+            "e.name IN ('enqueue_transaction', 'enqueue_oneway')", query
+        )
+        self.assertIn(
+            "d.name IN ('dequeue_transaction', 'dequeue_oneway')", query
+        )
+        self.assertIn("r.name GLOB 'enqueue_*reply'", query)
+        self.assertIn("c.name GLOB 'dequeue_*reply'", query)
+        # Server execution is reported separately from queueing and reply delivery.
+        for column in [
+            "AS queue_ns",
+            "AS server_ns",
+            "AS reply_ns",
+            "AS total_ns",
+        ]:
+            with self.subTest(column=column):
+                self.assertIn(column, query)
+        self.assertIn("a.name GLOB 'AIDL::*::server'", query)
+        self.assertIn("> 10000000", query)
+        self.assertNotIn("reply_dequeue_ts IS NOT NULL)", query)
+        self.assertIn(
+            "reply_dequeue_ts IS NOT NULL)",
+            _starnix_binder_delays_query(10_000_000, complete_only=True),
+        )
+
+    def test_missed_wakeups_include_fuchsia_waking_state(self) -> None:
+        """Tests that FXT 'W' (woken, waiting to run) records count as wakeup latency."""
+        plugin = BinderPlugin()
+        mock_tp = MagicMock()
+        mock_tp.get_tables.return_value = {
+            "thread_state",
+            "slice",
+            "thread_track",
+            "thread",
+            "process",
+        }
+        captured: list[str] = []
+
+        def run_query_mock(sql: str) -> list[dict[str, Any]]:
+            captured.append(sql)
+            if "category = 'starnix:binder'" in sql and "SELECT 1" in sql:
+                return [{"1": 1}]
+            return []
+
+        mock_tp.run_query.side_effect = run_query_mock
+        with patch("binder.PerfettoTraceProcessor") as mock_tp_class:
+            mock_tp_class.return_value.__enter__.return_value = mock_tp
+            results = plugin.analyze([], "dummy_trace")
+
+        wakeups = next(q for q in captured if "FROM thread_state" in q)
+        self.assertIn("ts.state IN ('R', 'R+', 'W')", wakeups)
+        self.assertIn("ts.state as state", wakeups)
+        self.assertEqual(len(results), 3)
+
+    def test_has_starnix_binder_category(self) -> None:
+        """Tests _has_starnix_binder_category logic."""
+        mock_tp = MagicMock()
+
+        # Missing slice table
+        self.assertFalse(_has_starnix_binder_category(mock_tp, set()))
+
+        # Present
+        mock_tp.run_query.return_value = [{"1": 1}]
+        self.assertTrue(_has_starnix_binder_category(mock_tp, {"slice"}))
+
+        # Empty result
+        mock_tp.run_query.return_value = []
+        self.assertFalse(_has_starnix_binder_category(mock_tp, {"slice"}))
+
+        # Query exception
+        mock_tp.run_query.side_effect = RuntimeError("database locked")
+        self.assertFalse(_has_starnix_binder_category(mock_tp, {"slice"}))
+
+    def test_analyze_category_missing_fallback(self) -> None:
+        """Tests that missing starnix:binder triggers category status, warning note, and fallback queries."""
+        plugin = BinderPlugin()
+        mock_tp = MagicMock()
+        mock_tp.get_tables.return_value = {
+            "thread_state",
+            "slice",
+            "thread_track",
+            "thread",
+            "process",
+            "process_track",
+            "flow",
+            "args",
+            "trace_bounds",
+        }
+
+        queries_executed: list[str] = []
+
+        def run_query_mock(sql: str) -> list[dict[str, Any]]:
+            queries_executed.append(sql)
+            if "category = 'starnix:binder'" in sql and "SELECT 1" in sql:
+                return []
+            if "thread_state" in sql:
+                return [
+                    {
+                        "wakeup_ts": 1000,
+                        "scheduling_delay_ns": 15000000,
+                        "thread_name": "binder:100",
+                        "tid": 100,
+                        "process_name": "target_proc",
+                        "pid": 50,
+                        "waker_thread_name": "waker_proc",
+                        "waker_tid": 200,
+                    }
+                ]
+            elif "flow" in sql and "SpawnLooper" not in sql:
+                return [
+                    {
+                        "flow_id": 1,
+                        "send_ts": 2000,
+                        "recv_ts": 17000,
+                        "queue_latency_ns": 15000000,
+                        "sender_thread": "sender_thread",
+                        "sender_tid": 200,
+                        "receiver_thread": "binder:100",
+                        "receiver_tid": 100,
+                        "status": "Completed",
+                        "cmd": "Transaction { ... }",
+                    }
+                ]
+            return []
+
+        mock_tp.run_query.side_effect = run_query_mock
+
+        with patch("binder.PerfettoTraceProcessor") as mock_tp_class:
+            mock_tp_class.return_value.__enter__.return_value = mock_tp
+            results = plugin.analyze(["--threshold-ms", "10.0"], "dummy_trace")
+
+        self.assertEqual(len(results), 4)
+        self.assertEqual(results[0].name, "Trace Category Status")
+        self.assertEqual(results[0].note, CATEGORY_NOT_FOUND_NOTE)
+        r0 = results[0].results
+        assert r0 is not None
+        self.assertIn("recommendation", r0[0])
+
+        for item in results[1:]:
+            self.assertEqual(item.note, CATEGORY_NOT_FOUND_NOTE)
+
+        # Verify fallback query SQL used binder:%, binder_%, and binder_ioctl heuristics
+        wakeups_query = [q for q in queries_executed if "thread_state" in q][0]
+        self.assertIn("binder:%", wakeups_query)
+        self.assertIn("binder_%", wakeups_query)
+        self.assertIn("binder_ioctl", wakeups_query)
+        self.assertIn("ts.state IN ('R', 'R+', 'W')", wakeups_query)
+
+        delays_query = [
+            q
+            for q in queries_executed
+            if "flow" in q and "SpawnLooper" not in q
+        ][0]
+        self.assertIn("binder:%", delays_query)
+        self.assertIn("binder_%", delays_query)
+        self.assertIn("binder_ioctl", delays_query)
+
+        # Verify SpawnLooper query was skipped
+        self.assertFalse(any("SpawnLooper" in q for q in queries_executed))
+
+
+if __name__ == "__main__":
+    unittest.main()

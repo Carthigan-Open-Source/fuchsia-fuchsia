@@ -1,0 +1,101 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtio_rng-dml",
+    component_name = "virtio_rng",
+    dml = "meta/virtio-rng.dml",
+    driver_name = "virtio-rng",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "virtio_rng_bind",
+    dml = ":virtio_rng-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+fx_cc_library(
+    name = "rng_lib",
+    srcs = ["rng.cc"],
+    hdrs = ["rng.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "virtio_rng-driver",
+    srcs = ["rng_driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "virtio_rng",
+    deps = [
+        ":rng_lib",
+        "//sdk/lib/driver/component/cpp",
+    ],
+)
+
+driver_component(
+    name = "virtio_rng",
+    component_name = "virtio_rng",
+    dml = ":virtio_rng-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/devices/misc:__pkg__",
+    ],
+    deps = [
+        ":virtio_rng-driver",
+        ":virtio_rng_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "rng_test_bin",
+    srcs = ["rng_test.cc"],
+    gn_output_name = "virtio-rng-test",
+    deps = [
+        ":rng_lib",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/bus/lib/virtio",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "rng_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":rng_test_bin"],
+)

@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "suspend_for_socket_wakeup_binary_bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    tags = ["manual"],
+    deps = ["//third_party/rust_crates/vendor:argh"],
+)
+
+linux_resource(
+    name = "suspend_for_socket_wakeup_binary",
+    testonly = True,
+    src = ":suspend_for_socket_wakeup_binary_bin",
+    dest = "data/tests/suspend_for_socket_wakeup_binary",
+)
+
+fx_component_manifest(
+    name = "suspend_for_tcp_wakeup_manifest",
+    testonly = True,
+    component_name = "suspend_for_tcp_wakeup",
+    includes = ["//src/starnix/tests:run_as_root.shard"],
+    manifest = "meta/suspend_for_tcp_wakeup.cml",
+)
+
+fx_component(
+    name = "suspend_for_tcp_wakeup",
+    testonly = True,
+    compiled_manifest = ":suspend_for_tcp_wakeup_manifest",
+    visibility = ["//src/starnix/tests/netstack:__pkg__"],
+    deps = [":suspend_for_socket_wakeup_binary"],
+)
+
+fx_component_manifest(
+    name = "suspend_for_udp_wakeup_manifest",
+    testonly = True,
+    component_name = "suspend_for_udp_wakeup",
+    includes = ["//src/starnix/tests:run_as_root.shard"],
+    manifest = "meta/suspend_for_udp_wakeup.cml",
+)
+
+fx_component(
+    name = "suspend_for_udp_wakeup",
+    testonly = True,
+    compiled_manifest = ":suspend_for_udp_wakeup_manifest",
+    visibility = ["//src/starnix/tests/netstack:__pkg__"],
+    deps = [":suspend_for_socket_wakeup_binary"],
+)

@@ -1,0 +1,142 @@
+{
+  "name": "test.servicecrosslibrary",
+  "platform": "unversioned",
+  "available": {
+    "fuchsia": [
+      "HEAD"
+    ],
+    "test": [
+      "HEAD"
+    ]
+  },
+  "experiments": [
+    "output_index_json"
+  ],
+  "library_dependencies": [
+    {
+      "name": "test.servicecrosslibrary.imported",
+      "declarations": {
+        "test.servicecrosslibrary.imported/ImportedProtocol": {
+          "kind": "protocol"
+        }
+      }
+    }
+  ],
+  "bits_declarations": [],
+  "const_declarations": [],
+  "enum_declarations": [],
+  "experimental_resource_declarations": [],
+  "protocol_declarations": [
+    {
+      "name": "test.servicecrosslibrary/LocalProtocol",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+        "line": 9,
+        "column": 17,
+        "length": 13
+      },
+      "deprecated": false,
+      "openness": "closed",
+      "composed_protocols": [],
+      "methods": [
+        {
+          "kind": "oneway",
+          "ordinal": 7099529188582085552,
+          "name": "MethodOnLocal",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+            "line": 10,
+            "column": 12,
+            "length": 13
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": false,
+          "is_composed": false,
+          "has_error": false
+        }
+      ]
+    }
+  ],
+  "service_declarations": [
+    {
+      "name": "test.servicecrosslibrary/CrossLibraryService",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+        "line": 13,
+        "column": 9,
+        "length": 19
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "client",
+            "protocol": "test.servicecrosslibrary/LocalProtocol",
+            "nullable": false,
+            "protocol_transport": "Channel",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "local_member",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+            "line": 14,
+            "column": 5,
+            "length": 12
+          },
+          "deprecated": false
+        },
+        {
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "client",
+            "protocol": "test.servicecrosslibrary.imported/ImportedProtocol",
+            "nullable": false,
+            "protocol_transport": "Channel",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "imported_member",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+            "line": 15,
+            "column": 5,
+            "length": 15
+          },
+          "deprecated": false
+        }
+      ]
+    }
+  ],
+  "struct_declarations": [],
+  "external_struct_declarations": [],
+  "table_declarations": [],
+  "union_declarations": [],
+  "alias_declarations": [],
+  "new_type_declarations": [],
+  "declaration_order": [
+    "test.servicecrosslibrary/CrossLibraryService",
+    "test.servicecrosslibrary/LocalProtocol"
+  ],
+  "declarations": {
+    "test.servicecrosslibrary/LocalProtocol": "protocol",
+    "test.servicecrosslibrary/CrossLibraryService": "service"
+  }
+}

@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Matches `current_cpu == "x64" && !is_fuchsia_coverage` in
+# //src/lib/vulkan/vulkan.gni (`vulkan_lavapipe_envs`).
+# @bazel2gn:skip
+selects.config_setting_group(
+    name = "x64_non_coverage",
+    match_all = [
+        "@platforms//cpu:x86_64",
+        "//build/bazel/config/select/is_coverage:false",
+    ],
+)
+
+fx_cc_binary(
+    name = "vkconnect_bin",
+    testonly = True,
+    srcs = ["vkconnect.cc"],
+    gn_output_name = "vkconnect",
+    deps = [
+        "//src/graphics/tests/common",
+        "//src/graphics/tests/common:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "vkconnect_bin_packaged",
+    testonly = True,
+    binary = ":vkconnect_bin",
+    binary_name = "vkconnect",
+)
+
+fx_component_manifest(
+    name = "vkconnect_manifest",
+    testonly = True,
+    component_name = "vkconnect_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/vkconnect.cml",
+)
+
+fx_test_component(
+    name = "vkconnect_test",
+    compiled_manifest = ":vkconnect_manifest",
+    test_type = "device",
+    deps = [":vkconnect_bin_packaged"],
+)
+
+# GN copy is hand-written in BUILD.gn because it uses `vulkan_envs` (which uses
+# `select()` for `qemu_env`).
+# @bazel2gn:skip
+fx_package(
+    name = "vkconnect",
+    testonly = True,
+    test_components = [":vkconnect_test"],
+)
+
+# GN copy is hand-written in BUILD.gn because it uses `vulkan_envs` (which uses
+# `select()` for `qemu_env`).
+# @bazel2gn:skip
+fx_test(
+    name = "vkconnect_pkg_test",
+    # Mirrors `vulkan_envs` in //src/lib/vulkan/vulkan.gni.
+    environments = [
+        "//build/testing/environments:aemu_env",
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:vim3_env",
+    ] + select({
+        ":x64_non_coverage": ["//build/testing/environments:qemu_env"],
+        "//conditions:default": [],
+    }),
+    package = ":vkconnect",
+)

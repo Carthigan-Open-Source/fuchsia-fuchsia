@@ -1,0 +1,10 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Intentionally empty: unit tests under this directory have been migrated to
+# Bazel (`//src/testing:bazel_tests`), while
+# `//src/testing/end_to_end/honeydew:unit_tests` still references `:tests`.
+group("tests") {
+  testonly = true
+}

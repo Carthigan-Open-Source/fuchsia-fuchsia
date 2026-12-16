@@ -1,0 +1,34 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "usb-ncm-function",
+    include: [ "driver/dml/usb.constants.dml" ],
+    program: {
+        colocate: "true",
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.COMM",
+                subclass: "usb.COMM_SUBCLASS.CTRL",
+                protocol: 0,
+            },
+        },
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.network.driver.Service" },
+    ],
+    use: [
+        {
+            service: "fuchsia.boot.metadata.MacAddressMetadata",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.network.driver.Service",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,24 @@
+Name: arm64-semantics
+URL: https://github.com/google-deepmind/code-verification
+Revision: 4cdd81c5efb0751f32b1871545e1c4cb3158473e
+Security Critical: no
+
+License: Apache-2.0
+License File: src/LICENSE
+
+Description:
+  Lean 4 formal operational semantics for the AArch64 ISA (`Arm64.Trusted`),
+  specification DSL (`Specs`), verification proof library (`ProofLib`), and
+  bitvector/spatial SMT solver (`tools/bv-smt`) from Google DeepMind's
+  `code-verification` repository (`arm64-semantics/`), used for host-side
+  formal verification in Fuchsia.
+
+Local Modifications:
+  - See b/589476816.
+  - Vendored `arm64-semantics/LICENSE`, `arm64-semantics/lean-toolchain`,
+    `arm64-semantics/Arm64.lean`, `arm64-semantics/Arm64/` (excluding
+    `Arm64/Testing/` and `Arm64/Testing.lean`), `arm64-semantics/Specs/`,
+    `arm64-semantics/ProofLib.lean`, `arm64-semantics/ProofLib/` (excluding
+    `ProofLib/Testing/` and `ProofLib/Testing.lean`), and
+    `arm64-semantics/tools/bv-smt/` from upstream with no modifications to the
+    copied files.

@@ -1,0 +1,136 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load(
+    "//build/bazel/rules/testing:fx_test.bzl",
+    "fx_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_library(
+    name = "files",
+    srcs = [
+        "directory.cc",
+        "file.cc",
+        "file_descriptor.cc",
+        "glob.cc",
+        "path.cc",
+        "scoped_temp_dir.cc",
+    ],
+    hdrs = [
+        "directory.h",
+        "eintr_wrapper.h",
+        "file.h",
+        "file_descriptor.h",
+        "glob.h",
+        "path.h",
+        "scoped_temp_dir.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/utf-utils",
+        "//src/lib/fxl:memory",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+            "//sdk/lib/fdio",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//examples:__subpackages__",
+        "//sdk/lib:__subpackages__",
+        "//src:__subpackages__",
+        "//tools/symbolizer:__pkg__",
+        "//vendor:__subpackages__",
+        "//zircon/system/ulib/debugdata/test:__pkg__",
+    ],
+    deps = [
+        "//src/lib/fxl:strings",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "files_unittests",
+    srcs = [
+        "directory_unittest.cc",
+        "file_descriptor_unittest.cc",
+        "file_unittest.cc",
+        "glob_unittest.cc",
+        "path_unittest.cc",
+        "scoped_temp_dir_unittest.cc",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":files",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl:common",
+        "//src/lib/fxl:strings",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+            "//sdk/lib/fdio",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+fx_packaged_binary(
+    name = "files_unittests_packaged_bin",
+    testonly = True,
+    binary = ":files_unittests",
+    binary_name = "files_unittests",
+)
+
+fx_component_manifest(
+    name = "files-tests-manifest",
+    testonly = True,
+    component_name = "files-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/files_unittests.cml",
+)
+
+fx_test_component(
+    name = "files-tests-component",
+    compiled_manifest = ":files-tests-manifest",
+    deps = [
+        ":files_unittests_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "files-tests-package",
+    package_name = "files-tests",
+    test_components = [
+        ":files-tests-component",
+    ],
+)
+
+fx_test(
+    name = "files-tests",
+    package = ":files-tests-package",
+)

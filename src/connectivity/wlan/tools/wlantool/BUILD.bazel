@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Packaged as bin/wlan-dev for the wlan_development AIB shell_commands entry.
+fx_packaged_binary(
+    name = "wlan_dev_packaged_bin",
+    binary = "//src/connectivity/wlan/tools/wlantool/cli:bin",
+    binary_name = "wlan-dev",
+)
+
+fx_package(
+    name = "wlan-dev",
+    package_name = "wlan",
+    resources = [":wlan_dev_packaged_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

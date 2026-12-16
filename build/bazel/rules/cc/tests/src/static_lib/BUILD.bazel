@@ -1,0 +1,30 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Standalone `fx_cc_library()` test fixture."""
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+write_file(
+    name = "empty_linker_input",
+    out = "empty.ld",
+    content = [
+        "/* Empty linker input for testing `additional_linker_inputs` filtering. */",
+        "",
+    ],
+)
+
+fx_cc_library(
+    name = "static_lib",
+    srcs = ["static_lib.cc"],
+    hdrs = ["include/static_lib/static_lib.h"],
+    additional_linker_inputs = [":empty_linker_input"],
+    defines = ["STATIC_LIB_DEFINE=1"],
+    includes = ["include"],
+    linkopts = ["-Wl,-z,relro"],
+    visibility = ["//build/bazel/rules/cc/tests:__subpackages__"],
+)

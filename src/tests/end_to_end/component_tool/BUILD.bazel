@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+emulator_test_product_bundle(
+    name = "test_product_bundle",
+)
+
+emulator_go_test(
+    name = "component_tool_test",
+    srcs = ["component_tool_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)

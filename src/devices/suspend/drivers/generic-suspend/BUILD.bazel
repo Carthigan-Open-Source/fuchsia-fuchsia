@@ -1,0 +1,176 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "generic-suspend.cc",
+        "generic-suspend.h",
+    ],
+    visibility = ["//src/devices/suspend/drivers/generic-suspend/tests:__pkg__"],
+)
+
+dml_outputs(
+    name = "generic-suspend-dml",
+    dml = "meta/generic-suspend.dml",
+    driver_name = "generic-suspend",
+    includes = ["meta/generic-suspend-config.shard.cml"],
+)
+
+driver_bind_bytecode(
+    name = "generic-suspend-bind",
+    bind_output = "generic-suspend.bindbc",
+    dml = ":generic-suspend-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+# Both driver variants declare their config via
+# `meta/generic-suspend-config.shard.cml`, so they share this library.
+fuchsia_structured_config_cpp_elf_lib(
+    name = "generic-suspend-config",
+    cm_label = ":generic-suspend-dml_manifest",
+    visibility = [
+        "//src/devices/suspend/drivers/generic-suspend/tests:__pkg__",
+    ],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "generic-suspend-driver",
+    srcs = [
+        "driver-registration.cc",
+        "generic-suspend.cc",
+        "generic-suspend.h",
+    ],
+    output_name = "generic-suspend",
+    deps = [
+        ":generic-suspend-config",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.power.observability:fuchsia.power.observability_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "generic-suspend-component",
+    dml = ":generic-suspend-dml",
+    deps = [
+        ":generic-suspend-bind",
+        ":generic-suspend-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "generic-suspend",
+    archive = "@gn_targets//src/devices/suspend/drivers/generic-suspend:package",
+    drivers = [
+        "meta/generic-suspend.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Test fixtures
+
+dml_outputs(
+    name = "generic-suspend-with-fake-syscall-dml",
+    testonly = True,
+    dml = "meta/generic-suspend-with-fake-syscall.dml",
+    driver_name = "generic-suspend-with-fake-syscall",
+    includes = ["meta/generic-suspend-config.shard.cml"],
+)
+
+driver_bind_bytecode(
+    name = "generic-suspend-bind-with-fake-syscall",
+    testonly = True,
+    bind_output = "generic-suspend-with-fake-syscall.bindbc",
+    dml = ":generic-suspend-with-fake-syscall-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
+cc_driver(
+    name = "generic-suspend-driver-with-fake-syscall",
+    testonly = True,
+    srcs = [
+        "generic-suspend.cc",
+        "generic-suspend.h",
+        "//src/devices/suspend/drivers/generic-suspend/tests:generic-suspend-for-tests.cc",
+        "//src/devices/suspend/drivers/generic-suspend/tests:generic-suspend-for-tests.h",
+    ],
+    output_name = "generic-suspend-with-fake-syscall",
+    deps = [
+        ":generic-suspend-config",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.power.observability:fuchsia.power.observability_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        # Overrides the default vDSO call to zx_system_suspend_enter.
+        "//src/devices/testing/syscall-intercept:lib",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "generic-suspend-with-fake-syscall",
+    testonly = True,
+    dml = ":generic-suspend-with-fake-syscall-dml",
+    visibility = [
+        "//src/starnix/tests/diagnostics/suspend_inspect/testing/suspend_driver_realm_proxy:__pkg__",
+    ],
+    deps = [
+        ":generic-suspend-bind-with-fake-syscall",
+        ":generic-suspend-driver-with-fake-syscall",
+    ],
+)

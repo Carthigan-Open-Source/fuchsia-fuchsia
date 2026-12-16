@@ -1,0 +1,56 @@
+{
+    "policy_exceptions": {
+        "ReadmeFuchsiaNeedsUpdate": [
+            {
+                "bug": "b/585200385",
+                "description": "Legacy README.fuchsia files missing required fields; tracked for cleanup.",
+                "paths": [
+                    "prebuilt/third_party/bazel_oot/linux-x64",
+                    "prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/py/six",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/bazel_features+",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/bazel_skylib+",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/platforms",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/rules_cc+",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/rules_java+",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/rules_license+",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/rules_python+",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/rules_python+/third_party/rules_pycross",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/rules_rust+",
+                    "third_party/bazel_vendor/bazel_sdk_in_tree/rules_shell+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/bazel_features+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/bazel_skylib+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/platforms",
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_cc+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_java+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_license+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_python+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_python+/third_party/rules_pycross",
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_rust+",
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_shell+",
+                    "tools/check-licenses/assets/readmes/prebuilt/third_party/bazel_oot/linux-x64",
+                    "tools/check-licenses/assets/readmes/prebuilt/third_party/bazel_oot/linux-x64/install_base/embedded_tools/third_party/py/six",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/bazel_features+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/bazel_skylib+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/platforms",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/rules_cc+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/rules_java+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/rules_license+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/rules_python+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/rules_python+/third_party/rules_pycross",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/rules_rust+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_in_tree/rules_shell+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/bazel_features+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/bazel_skylib+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/platforms",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/rules_cc+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/rules_java+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/rules_license+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/rules_python+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/rules_python+/third_party/rules_pycross",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/rules_rust+",
+                    "tools/check-licenses/assets/readmes/third_party/bazel_vendor/bazel_sdk_oot/rules_shell+"
+                ]
+            }
+        ]
+    }
+}

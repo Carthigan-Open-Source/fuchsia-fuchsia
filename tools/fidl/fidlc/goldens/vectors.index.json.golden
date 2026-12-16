@@ -1,0 +1,101 @@
+{
+  "name": "test.vectors",
+  "lib_declarations": [
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/vectors.test.fidl",
+      "data": "test.vectors",
+      "start_offset": 172,
+      "end_offset": 184
+    }
+  ],
+  "using_declarations": [],
+  "dependencies": [],
+  "dependency_identifiers": [],
+  "consts": [
+    {
+      "identifier": "test.vectors/MAX_LEN",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/vectors.test.fidl",
+        "data": "MAX_LEN",
+        "start_offset": 193,
+        "end_offset": 200
+      },
+      "value": {
+        "type": "literal"
+      }
+    }
+  ],
+  "enums": [],
+  "unions": [],
+  "tables": [],
+  "structs": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.vectors/ExampleUseOfVectors",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/vectors.test.fidl",
+        "data": "ExampleUseOfVectors",
+        "start_offset": 220,
+        "end_offset": 239
+      },
+      "members": [
+        {
+          "name": "vector_of_uint8",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/vectors.test.fidl",
+            "data": "vector_of_uint8",
+            "start_offset": 255,
+            "end_offset": 270
+          },
+          "type": {
+            "kind": "vector"
+          }
+        },
+        {
+          "name": "vector_of_vector_of_bool",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/vectors.test.fidl",
+            "data": "vector_of_vector_of_bool",
+            "start_offset": 290,
+            "end_offset": 314
+          },
+          "type": {
+            "kind": "vector"
+          }
+        },
+        {
+          "name": "const_bounded_vector",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/vectors.test.fidl",
+            "data": "const_bounded_vector",
+            "start_offset": 349,
+            "end_offset": 369
+          },
+          "type": {
+            "kind": "vector"
+          }
+        },
+        {
+          "name": "const_bounded_string",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/vectors.test.fidl",
+            "data": "const_bounded_string",
+            "start_offset": 397,
+            "end_offset": 417
+          },
+          "type": {
+            "kind": "string"
+          }
+        }
+      ]
+    }
+  ],
+  "protocols": []
+}

@@ -1,0 +1,75 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "inspect/offer.shard.cml",
+        "syslog/offer.shard.cml",
+    ],
+    children: [
+        {
+            name: "test_driver",
+            url: "fuchsia-pkg://fuchsia.com/omaha-client-service-bin-tests#meta/test-driver.cm",
+        },
+        {
+            name: "shutdown_shim",
+            url: "fuchsia-pkg://fuchsia.com/omaha-client-service-bin-tests#meta/shutdown-shim.cm",
+        },
+        {
+            name: "fake_channel_control",
+            url: "fuchsia-pkg://fuchsia.com/omaha-client-service-bin-tests#meta/fake-channel-control.cm",
+        },
+    ],
+    offer: [
+        {
+            directory: "pkg",
+            from: "framework",
+            as: "config-data",
+            to: "#test_driver",
+            subdir: "test-config-data",
+        },
+        {
+            protocol: "fuchsia.update.channelcontrol.ChannelControl",
+            from: "#fake_channel_control",
+            to: "#test_driver",
+        },
+        {
+            protocol: "fuchsia.boot.WriteOnlyLog",
+            from: "parent",
+            to: "#shutdown_shim",
+        },
+        {
+            protocol: "fuchsia.sys2.SystemController",
+            from: "parent",
+            to: "#shutdown_shim",
+        },
+
+        // TODO(https://fxbug.dev/389134835): Remove the initiator capability.
+        {
+            protocol: "fuchsia.power.CollaborativeRebootInitiator",
+            from: "#shutdown_shim",
+            to: "#test_driver",
+        },
+        {
+            protocol: "fuchsia.power.internal.CollaborativeRebootScheduler",
+            from: "#shutdown_shim",
+            to: "#test_driver",
+        },
+        {
+            protocol: [ "fuchsia.process.Launcher" ],
+            from: "parent",
+            to: "#test_driver",
+        },
+        {
+            storage: "tmp",
+            from: "parent",
+            to: "#test_driver",
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.test.Suite",
+            from: "#test_driver",
+        },
+    ],
+}

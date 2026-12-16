@@ -1,0 +1,279 @@
+# Copyright 2021 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Constraints and platforms for Fuchsia.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load(":target_compatibility.bzl", "COMPATIBILITY", "define_host_can_build_fuchsia_flag")
+
+package(
+    default_visibility = ["//:__subpackages__"],
+)
+
+filegroup(
+    name = "bzl_srcs",
+    srcs = glob(["*.bzl"]),
+    visibility = ["//fuchsia:__pkg__"],
+)
+
+# An internal flag used by the "can_host_build_fuchsia" condition below.
+define_host_can_build_fuchsia_flag(
+    name = "_host_can_build_fuchsia_flag",
+)
+
+# A condition that holds True if the current Bazel host system is
+# supported by the Fuchsia SDK cross-toolchain.
+config_setting(
+    name = "can_host_build_fuchsia",
+    flag_values = {
+        ":_host_can_build_fuchsia_flag": "yes",
+    },
+)
+
+# The version of the Fuchsia toolchain. Specific to particular local builds of
+# Fuchsia or particular versions of the IDK.
+constraint_setting(
+    name = "version",
+    visibility = ["//visibility:public"],
+)
+
+# CPU based configurations
+selects.config_setting_group(
+    name = "cpu_arm64",
+    match_any = [
+        ":cpu_arm64_flag",
+        "@platforms//cpu:arm64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "cpu_x64",
+    match_any = [
+        ":cpu_x64_flag",
+        "@platforms//cpu:x86_64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "cpu_riscv64",
+    match_any = [
+        ":cpu_riscv64_flag",
+        "@platforms//cpu:riscv64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "cpu_arm64_flag",
+    values = {"cpu": "aarch64"},
+)
+
+config_setting(
+    name = "cpu_x64_flag",
+    values = {"cpu": "x86_64"},
+)
+
+config_setting(
+    name = "cpu_riscv64_flag",
+    values = {"cpu": "riscv64"},
+)
+
+# Exact target CPU configurations that prioritize --platforms when targeting
+# Fuchsia (@platforms//os:fuchsia) and fall back to legacy --cpu flags only on
+# Linux/macOS host platforms (avoiding match_any collisions between --cpu and
+# the default host platform's @platforms//cpu:*).
+#
+# Contract:
+#   - On @platforms//os:fuchsia, @platforms//cpu:* is authoritative and --cpu
+#     is ignored.
+#   - On @platforms//os:linux and @platforms//os:macos, --cpu is authoritative
+#     and @platforms//cpu:* is ignored (so custom Linux/macOS platforms follow
+#     --cpu).
+#   - Other OSes (e.g. Windows) and OS-less platforms (e.g. //build/bazel/platforms:common)
+#     intentionally do not match any target_cpu_* group and hit //conditions:default.
+#
+# Note: The helper config_setting members below must be publicly visible
+# because selects.config_setting_group forwards visibility checks to caller
+# packages.
+config_setting(
+    name = "_fuchsia_platform_cpu_arm64",
+    constraint_values = [
+        "@platforms//os:fuchsia",
+        "@platforms//cpu:arm64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_fuchsia_platform_cpu_x64",
+    constraint_values = [
+        "@platforms//os:fuchsia",
+        "@platforms//cpu:x86_64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_fuchsia_platform_cpu_riscv64",
+    constraint_values = [
+        "@platforms//os:fuchsia",
+        "@platforms//cpu:riscv64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_linux_cpu_arm64_flag",
+    constraint_values = ["@platforms//os:linux"],
+    values = {"cpu": "aarch64"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_linux_cpu_x64_flag",
+    constraint_values = ["@platforms//os:linux"],
+    values = {"cpu": "x86_64"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_linux_cpu_k8_flag",
+    constraint_values = ["@platforms//os:linux"],
+    values = {"cpu": "k8"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_linux_cpu_riscv64_flag",
+    constraint_values = ["@platforms//os:linux"],
+    values = {"cpu": "riscv64"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_macos_cpu_arm64_flag",
+    constraint_values = ["@platforms//os:macos"],
+    values = {"cpu": "aarch64"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_macos_cpu_darwin_arm64_flag",
+    constraint_values = ["@platforms//os:macos"],
+    values = {"cpu": "darwin_arm64"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_macos_cpu_x64_flag",
+    constraint_values = ["@platforms//os:macos"],
+    values = {"cpu": "x86_64"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_macos_cpu_darwin_x64_flag",
+    constraint_values = ["@platforms//os:macos"],
+    values = {"cpu": "darwin_x86_64"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_macos_cpu_darwin_flag",
+    constraint_values = ["@platforms//os:macos"],
+    values = {"cpu": "darwin"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "_macos_cpu_riscv64_flag",
+    constraint_values = ["@platforms//os:macos"],
+    values = {"cpu": "riscv64"},
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "target_cpu_arm64",
+    match_any = [
+        ":_fuchsia_platform_cpu_arm64",
+        ":_linux_cpu_arm64_flag",
+        ":_macos_cpu_arm64_flag",
+        ":_macos_cpu_darwin_arm64_flag",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "target_cpu_x64",
+    match_any = [
+        ":_fuchsia_platform_cpu_x64",
+        ":_linux_cpu_x64_flag",
+        ":_linux_cpu_k8_flag",
+        ":_macos_cpu_x64_flag",
+        ":_macos_cpu_darwin_x64_flag",
+        ":_macos_cpu_darwin_flag",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "target_cpu_riscv64",
+    match_any = [
+        ":_fuchsia_platform_cpu_riscv64",
+        ":_linux_cpu_riscv64_flag",
+        ":_macos_cpu_riscv64_flag",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "is_fuchsia_arm64",
+    match_all = [
+        "@platforms//os:fuchsia",
+        ":cpu_arm64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "is_fuchsia_x64",
+    match_all = [
+        "@platforms//os:fuchsia",
+        ":cpu_x64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+selects.config_setting_group(
+    name = "is_fuchsia_riscv64",
+    match_all = [
+        "@platforms//os:fuchsia",
+        ":cpu_riscv64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# This is a stub target specifying a `target_compatible_with` clause effectively constraining the
+# acceptable exec build platform to linux-amd64.
+#
+# For more context see `COMPATIBILITY`, `COMPATIBILITY.HOST_DEPS` in
+# `//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/constraints/target_compatibility.bzl`.
+filegroup(
+    name = "check_host_compatibility",
+    target_compatible_with = COMPATIBILITY.HOST_CONDITION,
+    visibility = ["//visibility:public"],
+)
+
+# This is a stub target constraining the target os to fuchsia and the exec build platform to
+# linux-amd64 via `target_compatible_with` -- effectively a superset of `:check_host_compatibility`.
+#
+# For more context see `COMPATIBILITY`, `COMPATIBILITY.FUCHSIA_DEPS` in
+# `//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/constraints/target_compatibility.bzl`.
+filegroup(
+    name = "check_fuchsia_compatibility",
+    target_compatible_with = COMPATIBILITY.FUCHSIA_CONDITION,
+    visibility = ["//visibility:public"],
+)

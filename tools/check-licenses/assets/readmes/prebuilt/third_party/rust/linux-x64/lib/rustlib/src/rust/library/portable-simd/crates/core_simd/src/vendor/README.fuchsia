@@ -1,0 +1,4 @@
+Name: third_party rust linux-x64 lib rustlib src rust library portable-simd crates core_simd src vendor
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/rust/host/linux-amd64
+Revision: git_revisions:7189d39d9ce936881b8132c6addeaf3e295cd455,61aea712077a33fc4aa2be6594f5957686be2547
+Security Critical: yes

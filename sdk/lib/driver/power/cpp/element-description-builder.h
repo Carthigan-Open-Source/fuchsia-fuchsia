@@ -1,0 +1,86 @@
+// Copyright 2024 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef LIB_DRIVER_POWER_CPP_ELEMENT_DESCRIPTION_BUILDER_H_
+#define LIB_DRIVER_POWER_CPP_ELEMENT_DESCRIPTION_BUILDER_H_
+
+#include <fidl/fuchsia.hardware.power/cpp/fidl.h>
+#include <fidl/fuchsia.power.broker/cpp/fidl.h>
+#include <lib/driver/power/cpp/types.h>
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+
+namespace fdf_power {
+
+using TokenMap = std::unordered_map<ParentElement, zx::event>;
+
+using ElementDependencyMap =
+    std::unordered_map<ParentElement, std::vector<fuchsia_power_broker::LevelDependency>>;
+
+struct ElementDesc {
+  PowerElementConfiguration element_config;
+  TokenMap tokens;
+  zx::event assertive_token;
+  fidl::ServerEnd<fuchsia_power_broker::ElementControl> element_control_server;
+  std::optional<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> element_runner_client;
+  std::optional<fidl::ServerEnd<fuchsia_power_broker::ElementRunner>> element_runner_server;
+
+  // Created if the caller did not supply the corresponding server end.
+  std::optional<fidl::ClientEnd<fuchsia_power_broker::ElementControl>> element_control_client;
+
+  // If `element_config.initial_level` is non-zero (or `SetInitialLeaseToken` is called), an
+  // initial lease on the element will be taken via `AddElement` and this token will be passed to
+  // Power Broker.
+  std::optional<fuchsia_power_broker::LeaseToken> initial_lease_token_broker;
+  // Created when `element_config.initial_level` is non-zero unless `initial_lease_token_broker`
+  // was supplied manually via `SetInitialLeaseToken`.
+  std::optional<fuchsia_power_broker::LeaseToken> initial_lease_token_client;
+};
+
+class ElementDescBuilder {
+ public:
+  explicit ElementDescBuilder(PowerElementConfiguration config, TokenMap tokens)
+      : element_config(std::move(config)), tokens_(std::move(tokens)) {}
+
+  /// Build an `ElementDesc` object based on the information we've been given.
+  ///
+  /// If the assertive token is not set, a `zx::event` object will be created.
+  ///
+  /// If element control is not set, a channel is created and placed in `element_control_client`
+  /// and `element_control_server`. Similarly, if element runner is not set, a channel is created
+  /// and placed in `element_runner_client` and `element_runner_server`.
+  ElementDesc Build();
+
+  /// Sets the assertive token to associate with this element by duplicating
+  /// the token passed in.
+  ElementDescBuilder& SetAssertiveToken(const zx::unowned_event& assertive_token);
+
+  /// Sets the channel to use for the ElementControl protocol.
+  ElementDescBuilder& SetElementControl(
+      fidl::ServerEnd<fuchsia_power_broker::ElementControl> element_control);
+
+  /// Sets the channel to use for the ElementRunner protocol.
+  ElementDescBuilder& SetElementRunner(
+      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner);
+
+  /// Sets the initial lease token for the element to be passed to Power Broker via AddElement.
+  /// The other half should be retained by the client as the LeaseToken, and
+  /// `element_config.initial_level` must be set to a non-zero valid level for `AddElement` to
+  /// succeed. See fuchsia_power_broker::ElementSchema for more details.
+  ElementDescBuilder& SetInitialLeaseToken(fuchsia_power_broker::LeaseToken broker_token);
+
+ private:
+  PowerElementConfiguration element_config;
+  TokenMap tokens_;
+  std::optional<zx::event> assertive_token_;
+  std::optional<fidl::ServerEnd<fuchsia_power_broker::ElementControl>> element_control_;
+  std::optional<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> element_runner_;
+  std::optional<fuchsia_power_broker::LeaseToken> initial_lease_token_;
+};
+
+}  // namespace fdf_power
+
+#endif
+
+#endif  // LIB_DRIVER_POWER_CPP_ELEMENT_DESCRIPTION_BUILDER_H_

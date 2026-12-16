@@ -1,0 +1,88 @@
+// Copyright 2017 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef SRC_UI_LIB_ESCHER_BASE_OWNER_H_
+#define SRC_UI_LIB_ESCHER_BASE_OWNER_H_
+
+#include <atomic>
+
+#include "src/lib/fxl/memory/ref_counted.h"
+#include "src/ui/lib/escher/base/ownable.h"
+
+namespace escher {
+
+// Subclasses of Owner manage the lifecycle of Ownable objects.  When the
+// ref-count of an Ownable reaches zero, Owner::ReceiveOwnable() is invoked;
+// the Owner is then responsible for deciding whether to destroy it, recycle it,
+// etc.  The Owner may only own Ownables that are parameterized with the same
+// TypeInfoT type.
+template <typename OwnableT, typename TypeInfoT>
+class Owner {
+ public:
+  // `Ownable`s hold a raw pointer to their `Owner`, so destroying an `Owner` that still owns
+  // `Ownable`s would leave them to call into freed memory when their ref-count reaches zero or
+  // when they are destroyed. Abort in all build modes rather than allow that use-after-free.
+  virtual ~Owner() {
+    const uint32_t live_ownables = ownable_count_.load(std::memory_order_acquire);
+    FX_CHECK(live_ownables == 0) << "Owner destroyed while " << live_ownables
+                                 << " Ownables still hold a raw pointer to it";
+  }
+
+  // Return the number of `Ownable`s currently owned by this owner. Must be
+  // zero when the `Owner` is destroyed.
+  uint32_t ownable_count() const { return ownable_count_.load(std::memory_order_relaxed); }
+
+ protected:
+  // Allow subclasses of Owner to take ownership of |unowned_ownable|, which
+  // must not already have an owner.
+  void BecomeOwnerOf(OwnableT* ownable) {
+    FX_DCHECK(OwnerOf(ownable) == nullptr);
+    ownable->set_owner(this);
+    IncrementOwnableCount();
+  }
+
+  // Allow subclasses of Owner to relinquish ownership of |ownable|; afterward,
+  // it is safe for |ownable| to be destroyed.  This must not be called if
+  // this Owner does not own |ownable|.
+  void RelinquishOwnershipOf(OwnableT* ownable) {
+    FX_DCHECK(OwnerOf(ownable) == this);
+    ownable->set_owner(nullptr);
+    DecrementOwnableCount();
+  }
+
+ private:
+  friend class Ownable<OwnableT, TypeInfoT>;
+
+  Owner* OwnerOf(OwnableT* ownable) {
+    FX_DCHECK(ownable);
+    return static_cast<Ownable<OwnableT, TypeInfoT>*>(ownable)->owner();
+  }
+
+  // Called by Ownable::OnZeroRefCount().  This owner is now responsible for
+  // the lifecycle of the dereferenced Ownable.
+  void ReceiveOwnable(std::unique_ptr<OwnableT> unreffed) {
+    FX_DCHECK(OwnerOf(unreffed.get()) == this);
+    OnReceiveOwnable(std::move(unreffed));
+  }
+
+  // Called by ReceiveOwnable() to allow subclasses to specify what should
+  // happen to the unreffed Ownable.  This is a separate function to guarantee
+  // that the checks in ReceiveOwnable() always take place.
+  virtual void OnReceiveOwnable(std::unique_ptr<OwnableT> unreffed) = 0;
+
+  // `Ownable`s hold a raw pointer to their owner. This count detects programming errors that
+  // cause an `Ownable` to outlive its `Owner`. It is atomic because `Ownable` subclasses (for
+  // example, `Resource`s managed by `ResourceRecycler`) may be constructed or destroyed across
+  // threads.
+  void IncrementOwnableCount() { ownable_count_.fetch_add(1, std::memory_order_relaxed); }
+  void DecrementOwnableCount() {
+    uint32_t prev = ownable_count_.fetch_sub(1, std::memory_order_release);
+    FX_DCHECK(prev > 0);
+  }
+  std::atomic<uint32_t> ownable_count_{0};
+};
+
+}  // namespace escher
+
+#endif  // SRC_UI_LIB_ESCHER_BASE_OWNER_H_

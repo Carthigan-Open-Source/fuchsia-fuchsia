@@ -1,0 +1,60 @@
+# SDMMC drivers architecture
+
+The SDMMC driver stack is divided into two main components: platform drivers
+that talk directly to controller hardware, and the core driver that handles
+protocol-specific device initialization and communication. The core driver is
+further divided into an SDIO driver and a block driver (for SD and eMMC). Each
+SDMMC controller has a different platform driver, while the core driver is
+used on all platforms.
+
+## Bringup
+
+Bringing up an SoC with a new SDMMC controller requires writing a new platform
+driver. If the controller implements the SDHCI specification then this driver
+should implement
+[fuchsia.hardware.sdhci](/sdk/fidl/fuchsia.hardware.sdhci/sdhci.fidl), otherwise it
+should implement
+[fuchsia.hardware.sdmmc](/sdk/fidl/fuchsia.hardware.sdmmc/sdmmc.fidl). It may be
+helpful to disable DMA and higher speed modes through `SdmmcHostInfo` and
+`SdmmcHostPrefs` until the basic functionality of the hardware has been
+validated. See the SDHCI and SDMMC protocol definitions for more information.
+
+## SD/eMMC core driver
+
+The SD/eMMC block driver serves
+[fuchsia.hardware.block.volume.Service](/sdk/fidl/fuchsia.hardware.block.volume/volume.fidl)
+instances for the user data partition, as well as for the `boot1` and `boot2`
+partitions if enabled (eMMC only). A device serving
+[fuchsia.hardware.rpmb.Service](/sdk/fidl/fuchsia.hardware.rpmb/rpmb.fidl) is
+created if the device supports it (eMMC only, based on JEDEC standard JESD84-B51
+section 6.6.22). When command queueing is enabled (eMMC only), the driver
+instead creates a child node offering
+[fuchsia.hardware.cqhci.Service](/sdk/fidl/fuchsia.hardware.cqhci/cqhci.fidl),
+and the child `cqhci` driver serves the partition and RPMB services.
+
+## SDIO core driver
+
+The SDIO core driver creates child nodes that serve
+[fuchsia.hardware.sdio](/sdk/fidl/fuchsia.hardware.sdio/sdio.fidl), one for
+each IO function. Whereas the only expected client of the SD/eMMC block driver
+is the storage stack, the SDIO driver will have different clients depending on
+what kind of SDIO card is detected. Client drivers bind to the SDIO core driver
+using the bind properties specified in the table below. Client drivers that use
+more than one IO function should bind to a composite node that has each
+function node as a parent. Note that there could be multiple concurrent SDIO
+client drivers for combo cards, e.g. for Bluetooth and WiFi, in which case
+access to the bus will be shared through the core driver. Clients also cannot
+directly access function 0 to prevent possibly disrupting other clients. See the
+SDIO protocol definition for more information.
+
+### SDIO client binding
+
+| Bind property           | Meaning                                         |
+| ----------------------- | ----------------------------------------------- |
+| `fuchsia.sdio.VID`      | The IO function's manufacturer ID read from FBR |
+| `fuchsia.sdio.PID`      | The IO function's product ID read from FBR      |
+| `fuchsia.sdio.FUNCTION` | The IO function number from 1 to 7              |
+
+## Device diagram
+
+![SDMMC device diagram](images/sdmmc_architecture.png)

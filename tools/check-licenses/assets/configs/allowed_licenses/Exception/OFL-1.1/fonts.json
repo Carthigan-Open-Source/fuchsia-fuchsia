@@ -1,0 +1,16 @@
+{
+    "allowed_licenses": {
+        "OFL-1.1": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved OFL-1.1 license usage for fonts projects",
+                "paths": [
+                    "prebuilt/third_party/fonts/noto-cjk",
+                    "prebuilt/third_party/fonts/noto-emoji",
+                    "prebuilt/third_party/fonts/notosans",
+                    "prebuilt/third_party/fonts/notosansui"
+                ]
+            }
+        ]
+    }
+}

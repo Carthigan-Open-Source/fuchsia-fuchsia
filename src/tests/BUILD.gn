@@ -1,0 +1,50 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("tests") {
+  testonly = true
+
+  # WARNING: Only tests that are NOT end to end (E2E) product tests must be
+  # added to this target.
+  #
+  # E2E tests, by contrast, must be added directly to the product they test, so
+  # that they get executed only against their product, and not others.
+  deps = [
+    ":bazel_tests",
+    "assembly:tests",
+    "coverage:tests",
+
+    # These are host interaction tests, that bring up their own emulator and
+    # verify the coverage data produced by early boot.
+    "early-boot-coverage:tests",
+
+    # fidlcat is an e2e test for all products.
+    "end_to_end/fidlcat:tests",
+    "end_to_end/lib/power:tests",
+    "end_to_end/package_manager:tests",
+    "end_to_end/reboot_hang:tests",
+    "end_to_end/usb/functional:host_tests",
+    "end_to_end/usb/lib:tests",
+    "kernel_cprng:tests",
+    "microbenchmarks:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  tests = [ "//src/tests/..." ]
+  exclude_tests = [
+    # Bringup-only E2E tests, which run from //src/bringup/tests:emulator_tests
+    # instead.
+    "//src/tests/drivers_serial_log/...",
+    "//src/tests/reboot/power_reboot_bringup_test/...",
+  ]
+}
+
+# The FIDL subset of :bazel_tests, for //bundles/fidl:tests_no_e2e, which
+# must not pull in the rest of //src/tests.
+bazel_test_suite("fidl_tests") {
+  tests = [ "//src/tests/fidl/..." ]
+}

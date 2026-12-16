@@ -1,0 +1,80 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "options",
+    srcs = ["options.cc"],
+    hdrs = ["options.h"],
+    visibility = ["//src/storage/volume_image/utils:__pkg__"],
+    deps = ["//sdk/lib/fit-promise"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "address-descriptor",
+    srcs = ["address_descriptor.cc"],
+    hdrs = ["address_descriptor.h"],
+    implementation_deps = ["//third_party/rapidjson"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "volume-descriptor",
+    srcs = ["volume_descriptor.cc"],
+    hdrs = ["volume_descriptor.h"],
+    visibility = ["//src/storage/volume_image/fvm:__pkg__"],
+    deps = [
+        ":options",
+        "//sdk/lib/fit-promise",
+        "//src/storage/volume_image/utils:guid",
+        "//third_party/rapidjson",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "partition",
+    srcs = ["partition.cc"],
+    hdrs = ["partition.h"],
+    implementation_deps = ["//third_party/rapidjson"],
+    visibility = [
+        "//src/storage/volume_image/adapter:__pkg__",
+        "//src/storage/volume_image/ftl:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = [
+        ":address-descriptor",
+        ":volume-descriptor",
+        "//src/storage/volume_image/utils:io-interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "volume-descriptor-test",
+    testonly = True,
+    srcs = [
+        "address_descriptor_test.cc",
+        "options_test.cc",
+        "partition_test.cc",
+        "volume_descriptor_test.cc",
+    ],
+    implementation_deps = [
+        ":address-descriptor",
+        ":partition",
+        ":volume-descriptor",
+        "//src/lib/json_parser",
+        "//src/storage/volume_image/serialization:schema",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)

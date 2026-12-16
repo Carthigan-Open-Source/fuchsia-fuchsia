@@ -1,0 +1,7 @@
+Name: OpenCL-ICD-Loader
+URL: https://github.com/KhronosGroup/OpenCL-ICD-Loader
+Revision: 9ef8b1f3d66a491335863f490c07d0f8d9d1ac9b
+Security Critical: yes
+
+License: Apache-2.0
+License File: LICENSE

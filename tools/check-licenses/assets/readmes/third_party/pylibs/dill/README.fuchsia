@@ -1,0 +1,8 @@
+Name: pylibs dill
+URL: https://fuchsia.googlesource.com/third_party/github.com/uqfoundation/dill
+Version: 0.4.1
+Revision: a9d4d39c411296fb3608c4ffd142134559942d21
+Security Critical: no
+
+License: BSD-3-Clause
+License File: src/LICENSE

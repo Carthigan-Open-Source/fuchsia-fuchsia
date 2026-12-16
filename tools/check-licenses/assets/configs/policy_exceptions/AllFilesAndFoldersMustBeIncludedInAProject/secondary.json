@@ -1,0 +1,13 @@
+{
+    "policy_exceptions": {
+        "AllFilesAndFoldersMustBeIncludedInAProject": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "build/secondary/vendor/google/build"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,7 @@
+library test.middle;
+
+using test.bottom;
+
+closed protocol Middle {
+    compose test.bottom.Bottom;
+};

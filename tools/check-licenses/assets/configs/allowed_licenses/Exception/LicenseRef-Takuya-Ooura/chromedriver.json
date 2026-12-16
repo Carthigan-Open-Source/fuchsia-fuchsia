@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "LicenseRef-Takuya-Ooura": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved LicenseRef-Takuya-Ooura license usage for chromedriver projects",
+                "paths": [
+                    "prebuilt/third_party/chromedriver_latest/linux-x64"
+                ]
+            }
+        ]
+    }
+}

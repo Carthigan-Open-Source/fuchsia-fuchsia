@@ -1,0 +1,8 @@
+Name: rules_rust+
+URL: https://github.com/bazelbuild/rules_rust
+Version: 0.74.0
+Revision: 0.74.0
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE.txt

@@ -1,0 +1,155 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ahci-dml",
+    dml = "meta/ahci.dml",
+    driver_name = "ahci",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "ahci_bind",
+    dml = ":ahci-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+fx_cc_library(
+    name = "shared",
+    srcs = [
+        "bus.cc",
+        "controller.cc",
+        "pci-bus.cc",
+        "pci-bus.h",
+        "port.cc",
+        "sata.cc",
+    ],
+    hdrs = [
+        "ahci.h",
+        "bus.h",
+        "controller.h",
+        "port.h",
+        "sata.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//src/devices/block/lib/common",
+    ],
+    visibility = ["//src/devices/block/drivers/ahci:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/lib/io-buffer",
+        "//src/storage/lib/block_server:block_server_cc",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ahci-driver",
+    srcs = ["export.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "ahci",
+    deps = [
+        ":shared",
+        "//sdk/lib/driver/component/cpp",
+    ],
+)
+
+driver_component(
+    name = "ahci-component",
+    component_name = "ahci",
+    dml = ":ahci-dml",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":ahci-driver",
+        ":ahci_bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by //build/images/guest.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "ahci",
+    archive = "@gn_targets//src/devices/block/drivers/ahci:package",
+    drivers = [
+        "meta/ahci.cm",
+    ],
+    visibility = ["//build/images/guest:__pkg__"],
+)
+
+# Binaries do not export public headers in GN.
+# Includes headers from visibility-restricted //sdk/lib/driver/runtime:driver_runtime_env.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:public = []
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_test_binary(
+    name = "ahci-unittest-bin",
+    srcs = [
+        "test/fake-bus.cc",
+        "test/fake-bus.h",
+        "test/main.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    gn_output_name = "ahci-unittest",
+    tags = ["manual"],
+    deps = [
+        ":shared",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/storage/lib/block_protocol:block_fifo",
+        "//src/storage/lib/block_server:block_server_cc",
+        "//src/storage/lib/buffer",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "ahci-unittest",
+    # PortTest.ShutdownWaitsForTransactionsInFlight tests timeout errors.
+    max_log_severity = "ERROR",
+    unit_tests = [":ahci-unittest-bin"],
+)

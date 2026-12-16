@@ -1,0 +1,94 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
+
+package(default_applicable_licenses = ["//:license"])
+
+package_group(
+    name = "board_users",
+    packages = [
+        "//examples/...",
+        "//products/...",
+        "//vendor/...",
+    ],
+)
+
+alias(
+    name = "default_for_emulator",
+    # Picked from GN's target_cpu at loading time rather than with select(),
+    # because buildfiles genquery()s walk every select() branch, and the
+    # @gn_targets inputs of other CPUs' boards don't exist in this build.
+    actual = {
+        "arm64": ":qemu-arm64",
+        "riscv64": ":riscv64",
+    }.get(target_cpu, ":x64"),
+    visibility = [
+        ":board_users",
+        "//src/bringup/bin/console-launcher/qemu-tests:__pkg__",
+        "//src/devices/block/drivers/ufs/test/e2e:__pkg__",
+        "//src/recovery/simulator:__pkg__",
+        "//src/tests:__subpackages__",
+    ],
+)
+
+alias(
+    name = "x64",
+    actual = "//boards/x64",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "x64_reduced_perf_variation",
+    actual = "//boards/x64:reduced_perf_variation",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "arm64",
+    actual = "//boards/arm64",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "qemu-arm64",
+    actual = "//boards/qemu-arm64",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "vim3",
+    actual = "//boards/vim3",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "vim3_reduced_perf_variation",
+    actual = "//boards/vim3:reduced_perf_variation",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "vim3_recovery",
+    actual = "//boards/vim3:vim3_recovery",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "riscv64",
+    actual = "//boards/riscv64",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "pkvm-x64",
+    actual = "//boards/pkvm:x64",
+    visibility = [":board_users"],
+)
+
+alias(
+    name = "pkvm-arm64",
+    actual = "//boards/pkvm:arm64",
+    visibility = [":board_users"],
+)

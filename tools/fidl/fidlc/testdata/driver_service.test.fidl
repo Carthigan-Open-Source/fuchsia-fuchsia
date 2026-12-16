@@ -1,0 +1,19 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library test.driverservice;
+
+@transport("Driver")
+closed protocol SomeDriverProtocol {};
+
+@transport("Driver")
+open protocol AnotherDriverProtocol {};
+
+service DriverOnlyService {
+    member client_end:SomeDriverProtocol;
+};
+
+service MultiMemberDriverService {
+    first client_end:SomeDriverProtocol;
+    second client_end:AnotherDriverProtocol;
+};

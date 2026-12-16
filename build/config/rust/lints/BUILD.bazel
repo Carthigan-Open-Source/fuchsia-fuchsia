@@ -1,0 +1,136 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@rules_rust//rust:defs.bzl", "rust_lint_config")
+load(
+    ":lint_configs.bzl",
+    "CLIPPY_WARN_DEFAULT",
+    "CLIPPY_WARN_PRODUCTION",
+    "RUSTC_LINT_CONFIGS",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(allow_default)
+build_flags(
+    name = "allow_default",
+    rustflags = ["-Aunknown_lints"],
+    # Used in-tree and by @fuchsia_build_info//default_build_flags.
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_build_info//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:allow_default)
+
+# TODO(https://fxbug.dev/42055130): Delete this config when all unused
+# dependencies are removed.
+#
+# PLEASE DO NOT USE.
+# LINT.IfChange(allow_unused_crate_dependencies)
+build_flags(
+    name = "allow_unused_crate_dependencies",
+    rustflags = ["-Aunused_crate_dependencies"],
+    # Please do not add to this list.
+    visibility = [
+        "//build:__subpackages__",
+        "//examples:__subpackages__",
+        "//sdk:__subpackages__",
+        "//src:__subpackages__",
+        "//tools:__subpackages__",
+        "//vendor:__subpackages__",
+        "//zircon:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:allow_unused_crate_dependencies)
+
+# LINT.IfChange(deny_default)
+build_flags(
+    name = "deny_default",
+    rustflags = [
+        "-Dderef_nullptr",
+        "-Dinvalid_value",
+        "-Dunused_must_use",
+    ],
+    # Used in-tree and by @fuchsia_build_info//default_build_flags.
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_build_info//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:deny_default)
+
+# LINT.IfChange(deny_unused_results)
+build_flags(
+    name = "deny_unused_results",
+    rustflags = ["-Dunused_results"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(BUILD.gn:deny_unused_results)
+
+# LINT.IfChange(toolchain_roll_exceptions)
+build_flags(
+    name = "toolchain_roll_exceptions",
+    rustflags = [
+        "-Arenamed_and_removed_lints",
+        "-Anon_local_definitions",
+        "-Amismatched_lifetime_syntaxes",
+        "-Arustdoc::redundant_explicit_links",
+        "-Auncommon_codepoints",
+    ],
+    # Used in-tree and by @fuchsia_build_info//default_build_flags.
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_build_info//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:toolchain_roll_exceptions)
+
+# LINT.IfChange(warn_default)
+build_flags(
+    name = "warn_default",
+    rustflags = [
+        "-Wmissing_unsafe_on_extern",
+        "-Wunsafe_attr_outside_unsafe",
+        "-Wunused_crate_dependencies",
+    ],
+    # Used in-tree and by @fuchsia_build_info//default_build_flags.
+    visibility = [
+        "//:__subpackages__",
+        "@fuchsia_build_info//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:warn_default)
+
+rust_lint_config(
+    name = "clippy_warn_default",
+    clippy = CLIPPY_WARN_DEFAULT,
+    rustc = RUSTC_LINT_CONFIGS,
+    visibility = ["//:__subpackages__"],
+)
+
+rust_lint_config(
+    name = "clippy_warn_production",
+    clippy = CLIPPY_WARN_PRODUCTION,
+    rustc = RUSTC_LINT_CONFIGS,
+    visibility = ["//:__subpackages__"],
+)
+
+rust_lint_config(
+    name = "clippy_warn_all",
+    # In Bazel, `lint_config` replaces default lint configs rather than
+    # appending as GN does.
+    #
+    # We bake `CLIPPY_WARN_PRODUCTION` in because `clippy::all` only covers
+    # default groups (correctness, style, complexity, perf, suspicious) and
+    # omits nursery and pedantic lints enabled by our default configs (e.g.
+    # `collection_is_never_read`, `large_futures`).
+    # See https://doc.rust-lang.org/clippy/index.html
+    clippy = CLIPPY_WARN_PRODUCTION | {
+        "all": "warn",
+    },
+    rustc = RUSTC_LINT_CONFIGS,
+    visibility = ["//:__subpackages__"],
+)

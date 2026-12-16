@@ -1,0 +1,66 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "devfs",
+    srcs = [
+        "builtin_devices.cc",
+        "builtin_devices.h",
+        "class_names.h",
+        "devfs.cc",
+    ],
+    hdrs = ["devfs.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+        "//src/devices/lib/log",
+        "//src/lib/fxl",
+    ],
+    visibility = ["//src/devices/bin/driver_manager:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
+        "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fidl",
+        "//src/devices/bin/driver_manager:component_owner",
+        "//src/lib/ddk",
+        "//src/storage/lib/vfs/cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "devfs-driver",
+    manifest = "meta/devfs-driver.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    visibility = ["//:__subpackages__"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "devfs-driver",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

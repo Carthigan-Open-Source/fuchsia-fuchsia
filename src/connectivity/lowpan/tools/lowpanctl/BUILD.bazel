@@ -1,0 +1,107 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    srcs = [
+        "src/attach_all_nodes_to_command.rs",
+        "src/context.rs",
+        "src/dataset_command.rs",
+        "src/energy_scan_command.rs",
+        "src/form_command.rs",
+        "src/get_counters_command.rs",
+        "src/get_credential.rs",
+        "src/get_external_routes_command.rs",
+        "src/get_mac_filter_settings_command.rs",
+        "src/get_neighbor_table_command.rs",
+        "src/get_on_mesh_nets_command.rs",
+        "src/get_supported_channels.rs",
+        "src/get_supported_network_types.rs",
+        "src/invocation.rs",
+        "src/join_command.rs",
+        "src/leave_command.rs",
+        "src/list_command.rs",
+        "src/main.rs",
+        "src/make_joinable_command.rs",
+        "src/mfg_command.rs",
+        "src/network_scan_command.rs",
+        "src/otcli_command.rs",
+        "src/provision_command.rs",
+        "src/register_external_route_command.rs",
+        "src/register_on_mesh_net_command.rs",
+        "src/repeat_command.rs",
+        "src/replace_mac_filter_settings_command.rs",
+        "src/reset_command.rs",
+        "src/set_active_comamnd.rs",
+        "src/status_command.rs",
+        "src/unregister_external_route_command.rs",
+        "src/unregister_on_mesh_net_command.rs",
+    ],
+    crate_name = "lowpanctl",
+    edition = "2024",
+    visibility = ["//src/connectivity/lowpan/tools/lowpanctl/test:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.factory.lowpan:fuchsia.factory.lowpan_rust",
+        "//sdk/fidl/fuchsia.lowpan.device:fuchsia.lowpan.device_rust",
+        "//sdk/fidl/fuchsia.lowpan.experimental:fuchsia.lowpan.experimental_rust",
+        "//sdk/fidl/fuchsia.lowpan:fuchsia.lowpan_rust",
+        "//sdk/fidl/fuchsia.lowpan.test:fuchsia.lowpan.test_rust",
+        "//sdk/fidl/fuchsia.lowpan.thread:fuchsia.lowpan.thread_rust",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/line-editor",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:hex",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "lowpanctl",
+)
+
+# Packaged CLI binary; `:bin` transitively links dual-built `rustc_dylib`
+# `//src/storage/lib/vfs/rust:vfs_dylib` via `//src/lib/fuchsia-component`, and
+# unmigrated GN callers (`//src/testing/sl4f:lib` and
+# `//src/connectivity/lowpan/tools:tools`) depend on `:lowpanctl`.
+# Now built in Bazel (`BUILD.gn` keeps a `bazel_fuchsia_package` bridge).
+fx_package(
+    name = "lowpanctl",
+    package_repository_name = "fuchsia.com",
+    resources = [":bin_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_test(
+    name = "bin_test",
+    crate = ":bin",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "lowpanctl-unittests",
+    unit_tests = [":bin_test"],
+)

@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Top-level test component that composes its own filesystem host, SWD stack, and
+# package server for receiving OTA.
+# Preserve GN data_deps on the GN-only hello_world meta_far resource targets
+# consumed by the GN pkg_test assembly packages in //src/security/tests/pkg_test/tests.
+# @bazel2gn:raw_attribute:data_deps = [ "//src/security/tests/pkg_test/assemblies/hello_world_v0:meta_far", "//src/security/tests/pkg_test/assemblies/hello_world_v1:meta_far" ]
+rustc_test(
+    name = "bad_signature_update-test",
+    srcs = ["src/main.rs"],
+    crate_name = "bad_signature_update",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    # Runtime meta.far resources and the test realm are provided by the GN
+    # package template in //src/security/tests/pkg_test/tests, so this unpacked
+    # binary cannot run under wildcard `fx bazel test`.
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/security/tests/pkg_test/pkg_server:test.security.pkg_rust",
+        "//src/security/tests/pkg_test/util",
+        "//src/sys/pkg/fidl/fuchsia.update.installer:fuchsia.update.installer_rust",
+        "//src/sys/pkg/lib/fuchsia-hash",
+        "//src/sys/pkg/lib/fuchsia-merkle",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)

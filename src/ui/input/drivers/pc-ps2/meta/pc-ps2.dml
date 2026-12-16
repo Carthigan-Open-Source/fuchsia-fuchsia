@@ -1,0 +1,44 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "i8042_bind",
+    composite_name: "pc_ps2",
+    program: {
+        colocate: "true",
+        compat: "driver/pc-ps2.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.input.report.Service" },
+    ],
+    use: [
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            primary: true,
+            bind: {
+                one_of: [
+                    {
+                        acpi: { hid: "PNP0303" },
+                    },
+                    {
+                        acpi: { first_cid: "PNP0303" },
+                    },
+                ],
+            },
+        },
+        { protocol: "fuchsia.kernel.IoportResource" },
+        { protocol: "fuchsia.kernel.IrqResource" },
+        {
+            name: "irq000",
+            service: "fuchsia.hardware.interrupt.Service",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.input.report.Service",
+            from: "self",
+        },
+    ],
+}

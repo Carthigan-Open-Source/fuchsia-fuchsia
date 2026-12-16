@@ -1,0 +1,220 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "attachments",
+    srcs = [
+        "attachment_manager.cc",
+        "metrics.cc",
+    ],
+    hdrs = [
+        "attachment_manager.h",
+        "metrics.h",
+        "provider.h",
+        "types.h",
+    ],
+    implementation_deps = [
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/lib/files",
+        "//src/lib/fxl",
+    ],
+    # Headers unguardedly include <lib/zx/time.h> and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback:redactor_factory",
+        "//src/developer/forensics/feedback_data:inspect_budget",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/developer/forensics/utils/redact",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "disk_backed_system_log",
+    srcs = ["disk_backed_system_log.cc"],
+    hdrs = ["disk_backed_system_log.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:vmo",
+    ],
+    # disk_backed_system_log.h unguardedly includes FIDL and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback:__subpackages__"],
+    deps = [
+        ":attachments",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/feedback_data/system_log_recorder/fidl:fuchsia.feedback.internal_cpp",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/backoff",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "inspect",
+    srcs = ["inspect.cc"],
+    hdrs = ["inspect.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data:inspect_budget",
+        "//src/developer/forensics/utils:errors",
+        "//src/lib/fsl",
+    ],
+    # inspect.h unguardedly includes FIDL and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback:__subpackages__"],
+    deps = [
+        ":attachments",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/backoff",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "kernel_log",
+    srcs = ["kernel_log.cc"],
+    hdrs = ["kernel_log.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/utils:errors",
+    ],
+    # kernel_log.h unguardedly includes FIDL and <lib/zx/debuglog.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback:__subpackages__"],
+    deps = [
+        ":attachments",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/backoff",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "previous_boot_inspect",
+    srcs = ["previous_boot_inspect.cc"],
+    hdrs = ["previous_boot_inspect.h"],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/files",
+        "//third_party/zlib",
+    ],
+    # previous_boot_inspect.h unguardedly includes FIDL and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback:__subpackages__"],
+    deps = [
+        ":attachments",
+        "//sdk/fidl/fuchsia.diagnostics.persistence:fuchsia.diagnostics.persistence_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/backoff",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "file_backed_provider",
+    srcs = ["file_backed_provider.cc"],
+    hdrs = ["file_backed_provider.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+    ],
+    # file_backed_provider.h unguardedly includes Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback:__subpackages__"],
+    deps = [
+        ":attachments",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "process_tree",
+    srcs = ["process_tree.cc"],
+    hdrs = ["process_tree.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/utils:errors",
+        "//zircon/system/ulib/task-utils",
+    ],
+    # process_tree.h unguardedly includes <lib/zx/job.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback:__pkg__"],
+    deps = [
+        ":attachments",
+        "//sdk/lib/fit-promise",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "zxdump",
+    srcs = ["zxdump.cc"],
+    hdrs = ["zxdump.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:vmo",
+    ],
+    # zxdump.h unguardedly includes FIDL and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback:__subpackages__"],
+    deps = [
+        ":attachments",
+        "//sdk/lib/async",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp",
+    ],
+    alwayslink = True,
+)

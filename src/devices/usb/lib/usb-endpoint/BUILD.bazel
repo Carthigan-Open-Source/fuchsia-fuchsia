@@ -1,0 +1,219 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "usb-endpoint-client",
+    srcs = ["usb-endpoint-client.cc"],
+    hdrs = ["include/usb-endpoint/usb-endpoint-client.h"],
+    implementation_deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+    ],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//src/devices/usb/lib/usb:usb-fidl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "usb-endpoint-client-dfv2-compat-logging",
+    srcs = ["usb-endpoint-client.cc"],
+    hdrs = ["include/usb-endpoint/usb-endpoint-client.h"],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable-dfv2-compat-logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    implementation_deps = [
+        "//sdk/lib/driver/compat/cpp:logging",
+    ],
+    includes = ["include"],
+    public_configs = [
+        ":enable-dfv2-compat-logging",
+        ":includes",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "usb-endpoint-client-syslog",
+    srcs = ["usb-endpoint-client.cc"],
+    hdrs = ["include/usb-endpoint/usb-endpoint-client.h"],
+    # In GN, SYSLOG_LOGGING is provided by :enable-syslog-logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["SYSLOG_LOGGING"],
+    includes = ["include"],
+    public_configs = [
+        ":enable-syslog-logging",
+        ":includes",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/devices/usb/lib/usb:usb-fidl-syslog",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "vmo-validation",
+    hdrs = ["include/usb-endpoint/internal/vmo-validation.h"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices/usb/drivers/usb-virtual-bus:__pkg__",
+        "//src/devices/usb/lib/usb-endpoint:__pkg__",
+    ],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+            # @bazel2gn:skip
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/428285014): Migrate Banjo-dependent targets to Bazel
+# once Banjo C/C++ bindings are supported in `fidl_library()`.
+fx_cc_library(
+    name = "usb-endpoint-server",
+    srcs = ["usb-endpoint-server.cc"],
+    hdrs = ["include/usb-endpoint/usb-endpoint-server.h"],
+    implementation_deps = [":vmo-validation"],
+    includes = ["include"],
+    public_configs = [":includes"],
+    # Depends on Fuchsia-only usb, io-buffer, FIDL, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/usb/lib/usb-endpoint/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/io-buffer",
+        "//src/devices/usb/lib/usb",
+        "//src/devices/usb/lib/usb:usb-fidl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "usb-endpoint-server-dfv2-compat-logging",
+    srcs = ["usb-endpoint-server.cc"],
+    hdrs = ["include/usb-endpoint/usb-endpoint-server.h"],
+    # In GN, DFV2_COMPAT_LOGGING is provided by :enable-dfv2-compat-logging in public_configs.
+    # @bazel2gn:skip
+    defines = ["DFV2_COMPAT_LOGGING"],
+    implementation_deps = [":vmo-validation"],
+    includes = ["include"],
+    public_configs = [
+        ":enable-dfv2-compat-logging",
+        ":includes",
+    ],
+    # Depends on Fuchsia-only usb, io-buffer, FIDL, and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/devices/usb/drivers/xhci:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//src/devices/lib/io-buffer",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "usb-endpoint-server-sdk",
+    srcs = ["usb-endpoint-server-sdk.cc"],
+    hdrs = ["include/usb-endpoint/sdk/usb-endpoint-server.h"],
+    implementation_deps = [
+        ":vmo-validation",
+        "//sdk/lib/fit",
+        "//src/zircon/lib/zircon",
+    ],
+    includes = ["include"],
+    public_configs = [":includes"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/usb/lib/usb:usb-fidl-sdk",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+            "//sdk/lib/async",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            # @bazel2gn:skip
+            "@fuchsia_sdk//fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fake-usb-endpoint-server-zxtest",
+    testonly = True,
+    hdrs = ["testing/fake-usb-endpoint-server.h"],
+    # In GN, USE_ZXTEST is provided by :use-zxtest-config in public_configs.
+    # @bazel2gn:skip
+    defines = ["USE_ZXTEST"],
+    public_configs = [":use-zxtest-config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":vmo-validation",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fake-usb-endpoint-server",
+    testonly = True,
+    hdrs = ["testing/fake-usb-endpoint-server.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":vmo-validation",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)

@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+#
+# A starlark input file for bazel cquery that prints one line of output
+# that contains a JSON-encoded FuchsiaTestInfo
+#
+# All paths are relative to the Bazel execroot.
+#
+# Example use:
+#   bazel cquery <config-options>                              \
+#         --output=starlark --starlark:file=/path/to/this/file \
+#         'tests(//build/bazel/rules/packages/tests:example_test)'
+#
+
+"""Starlark cquery formatter for FuchsiaTestInfo."""
+
+def format(target):
+    """Formats a target's FuchsiaTestInfo provider as JSON.
+
+    Args:
+        target: The configured target being queried.
+
+    Returns:
+        A JSON-encoded string representing the target's FuchsiaTestInfo.
+    """
+    p = providers(target)
+    if not p:
+        return json.encode({
+            "error": "missing_fuchsia_test_info",
+            "label": str(target.label),
+        })
+    if "IncompatiblePlatformProvider" in p:
+        return json.encode({
+            "incompatible": True,
+            "label": str(target.label),
+        })
+    test_info = p.get("//build/bazel/rules/testing:fx_test.bzl%FuchsiaTestInfo")
+    if not test_info:
+        return json.encode({
+            "error": "missing_fuchsia_test_info",
+            "label": str(target.label),
+        })
+
+    # LINT.IfChange(cquery_output_schema)
+    result = {
+        "label": str(test_info.test_label),
+        "os": test_info.os,
+        "cpu": test_info.cpu,
+        "environments": test_info.environments,
+        "build_only": test_info.build_only,
+        "unstripped_binary_execroot_paths": [
+            f.path
+            for f in test_info.unstripped_binaries.to_list()
+        ],
+    }
+
+    # FuchsiaTestInfo sets exactly one of `packaged_test` and `bootfs_test`.
+    packaged_test = test_info.packaged_test
+    if packaged_test:
+        result.update({
+            "build_rule": "fx_test",
+            # The path below is relative to the Bazel execroot, and must be converted
+            # by the caller into a path relative to the Ninja build directory.
+            "package_manifest_execroot_path": packaged_test.package_manifest.path,
+            "create_no_exception_channel": packaged_test.create_no_exception_channel,
+            "max_log_severity": packaged_test.max_log_severity,
+            "min_log_severity": packaged_test.min_log_severity,
+            "parallel": packaged_test.parallel,
+            "package_resolution_timeout_secs": packaged_test.package_resolution_timeout_secs,
+            "test_components": [
+                {
+                    "component_name": component.component_name,
+                    "package_url": component.package_url,
+                    "realm": component.realm,
+                }
+                for component in packaged_test.test_components
+            ],
+        })
+    else:
+        result.update({
+            "build_rule": "bootfs_test",
+            "test_path": test_info.bootfs_test.test_path,
+        })
+
+    # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:device_cquery_output_schema)
+    return json.encode(result)

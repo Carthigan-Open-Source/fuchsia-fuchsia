@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mocks",
+    testonly = True,
+    srcs = [
+        "mock_screen_reader_context.cc",
+        "mock_screen_reader_message_generator.cc",
+        "mock_tts_engine.cc",
+    ],
+    hdrs = [
+        "mock_screen_reader_context.h",
+        "mock_screen_reader_message_generator.h",
+        "mock_tts_engine.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/a11y/lib/tts",
+    ],
+    visibility = [
+        "//src/ui/a11y/bin/a11y_manager/tests:__pkg__",
+        "//src/ui/a11y/lib/screen_reader/tests:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_hlcpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+        "//src/ui/a11y/lib/screen_reader",
+        "//src/ui/a11y/lib/screen_reader/focus/tests/mocks",
+    ],
+    alwayslink = True,
+)

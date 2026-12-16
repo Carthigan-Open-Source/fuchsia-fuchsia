@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:feature_flag.bzl", "feature_flag")
+load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "SUPPORTED_VARIANT_FEATURES")
+
+package(default_applicable_licenses = ["//:license"])
+
+# NOTE: "thinlto" is intentionally spelled without an underscore to avoid
+# colliding with upstream Bazel / @rules_cc / @rules_rust / @rules_go's
+# built-in "thin_lto" feature, which triggers hardcoded LTO indexing and
+# backend actions that Fuchsia does not use.
+_VARIANT_FEATURE_VISIBILITY = [
+    "//:__subpackages__",
+    "@fuchsia_build_info//:__subpackages__",
+]
+
+[
+    feature_flag(
+        name = _feature,
+        feature_name = _feature,
+        visibility = _VARIANT_FEATURE_VISIBILITY,
+    )
+    for _feature in SUPPORTED_VARIANT_FEATURES
+]
+
+[
+    config_setting(
+        name = _feature + "_true",
+        flag_values = {
+            ":" + _feature: "True",
+        },
+        visibility = _VARIANT_FEATURE_VISIBILITY,
+    )
+    for _feature in SUPPORTED_VARIANT_FEATURES
+]
+
+[
+    config_setting(
+        name = _feature + "_false",
+        flag_values = {
+            ":" + _feature: "False",
+        },
+        visibility = _VARIANT_FEATURE_VISIBILITY,
+    )
+    for _feature in SUPPORTED_VARIANT_FEATURES
+]

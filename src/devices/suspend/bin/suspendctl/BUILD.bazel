@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "suspendctl",
+    srcs = [
+        "main.cc",
+        "suspendctl.cc",
+        "suspendctl.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "suspendctl-test-bin",
+    srcs = [
+        "suspendctl.cc",
+        "suspendctl.h",
+        "suspendctl-test.cc",
+    ],
+    gn_output_name = "suspendctl-test",
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
+        "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp_testing",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "suspendctl-test",
+    unit_tests = [":suspendctl-test-bin"],
+)

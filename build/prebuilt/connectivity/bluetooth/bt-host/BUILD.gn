@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+cipd_prebuilt_license("arm64_license") {
+  public_package_name = "bt-host"
+  paths =
+      [ "//prebuilt/connectivity/bluetooth/bt-host/arm64/licenses.spdx.json" ]
+}
+
+cipd_prebuilt("arm64") {
+  applicable_licenses = [ ":arm64_license" ]
+  paths = [ "//prebuilt/connectivity/bluetooth/bt-host/arm64/bt-host" ]
+}
+
+cipd_prebuilt_license("riscv64_license") {
+  public_package_name = "bt-host"
+  paths =
+      [ "//prebuilt/connectivity/bluetooth/bt-host/riscv64/licenses.spdx.json" ]
+}
+
+cipd_prebuilt("riscv64") {
+  applicable_licenses = [ ":riscv64_license" ]
+  paths = [ "//prebuilt/connectivity/bluetooth/bt-host/riscv64/bt-host" ]
+}
+
+cipd_prebuilt_license("x64_license") {
+  public_package_name = "bt-host"
+  paths = [ "//prebuilt/connectivity/bluetooth/bt-host/x64/licenses.spdx.json" ]
+}
+
+cipd_prebuilt("x64") {
+  applicable_licenses = [ ":x64_license" ]
+  paths = [ "//prebuilt/connectivity/bluetooth/bt-host/x64/bt-host" ]
+}

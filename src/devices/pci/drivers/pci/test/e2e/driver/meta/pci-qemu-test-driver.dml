@@ -1,0 +1,46 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "pci-qemu-test-driver",
+    include: [
+        "driver/dml/pci.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
+    constants: {
+        PCI_TESTDEV_VID: 0x1b36,
+        PCI_TESTDEV_DID: 0x0005,
+        VIRTIO_BALLOON_DID: 0x1045,
+        EDU_VID: 0x1234,
+        EDU_DID: 0x11e8,
+        E1000E_DID: 0x10d3,
+    },
+    use: [
+        {
+            name: "pci",
+            service: "fuchsia.hardware.pci.Service",
+            primary: true,
+            bind: {
+                pci: {
+                    vid: [
+                        "PCI_TESTDEV_VID",
+                        "pci.VID.VIRTIO",
+                        "EDU_VID",
+                        "pci.VID.INTEL",
+                    ],
+                    did: [
+                        "PCI_TESTDEV_DID",
+                        "VIRTIO_BALLOON_DID",
+                        "EDU_DID",
+                        "E1000E_DID",
+                    ],
+                },
+            },
+        },
+        {
+            name: "acpi",
+            service: "fuchsia.hardware.acpi.Service",
+            availability: "optional",
+        },
+    ],
+}

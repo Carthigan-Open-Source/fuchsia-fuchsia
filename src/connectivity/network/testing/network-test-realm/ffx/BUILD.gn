@@ -1,0 +1,21 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/testing/host_test_data.gni")
+import("//src/developer/ffx/build/ffx_tool.gni")
+
+assert(is_host, "bazel_ffx_tool() can only be called in a host toolchain.")
+
+bazel_ffx_tool("ffx_net_test_realm_tool") {
+  output_name = "ffx-net-test-realm"
+}
+
+host_test_data("ffx_net_test_realm_tool_test_data") {
+  visibility = [ "//src/connectivity/network/testing/conformance/emulator:*" ]
+  data_deps = [ ":ffx_net_test_realm_tool_host_tool" ]
+  sources = [
+    "${host_tools_dir}/ffx-net-test-realm",
+    "${host_tools_dir}/ffx-net-test-realm.json",
+  ]
+}

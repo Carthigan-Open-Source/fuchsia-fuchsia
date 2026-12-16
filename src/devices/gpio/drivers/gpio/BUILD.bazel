@@ -1,0 +1,143 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//sdk/lib/driver/dml:dml_parser_sdk_cc_library.bzl", "dml_parser_sdk_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "gpio-dml",
+    dml = "meta/gpio.dml",
+    driver_name = "gpio",
+)
+
+dml_parser_cc_library(
+    name = "gpio-metadata",
+    dml = ":gpio-dml",
+)
+
+# SDK-based parser library for @fuchsia_sdk drivers (e.g., aml-gpio).
+# @bazel2gn:skip
+dml_parser_sdk_cc_library(
+    name = "gpio-metadata-sdk",
+    dml = ":gpio-dml",
+    visibility = ["//src/devices/gpio/drivers/aml-gpio:__pkg__"],
+)
+
+driver_bind_bytecode(
+    name = "gpio_bind",
+    bind_output = "gpio.bindbc",
+    dml = ":gpio-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "gpio-config",
+    cm_label = ":gpio-dml_manifest",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["gpio.cc"],
+    hdrs = ["gpio.h"],
+    implementation_deps = [
+        ":gpio-metadata",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/node/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        ":gpio-config",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "gpio-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "gpio",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "gpio",
+    cm_label = ":gpio-dml_manifest",
+    visibility = [
+        "//src/devices/bus/drivers/platform/test:__pkg__",
+        "//src/devices/gpio:__pkg__",
+    ],
+    deps = [
+        ":gpio-driver",
+        ":gpio_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "gpio",
+    components = [":gpio"],
+    package_repository_name = "fuchsia.com",
+    validate_structured_config = False,
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "gpio-test-bin",
+    srcs = ["gpio-test.cc"],
+    gn_output_name = "gpio-test",
+    tags = ["manual"],
+    deps = [
+        ":common",
+        ":gpio-config",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.pinimpl:fuchsia.hardware.pinimpl_cpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "gpio-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":gpio-test-bin"],
+)

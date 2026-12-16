@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+filegroup(
+    name = "fidl",
+    testonly = True,
+    srcs = [
+        "//examples/fidl/calculator:all",
+        "//examples/fidl/cpp:all",
+        "//examples/fidl/fuchsia.examples.docs:all",
+        "//examples/fidl/new:all",
+        "//examples/fidl/rust:all",
+        "//examples/fidl/rust_next:all",
+    ],
+    visibility = [
+        "//examples:__subpackages__",
+    ],
+)

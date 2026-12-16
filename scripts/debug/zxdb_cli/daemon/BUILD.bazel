@@ -1,0 +1,355 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/python:py_zipapp_binary.bzl", "py_zipapp_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/575968075): Fix Pyrefly errors and remove no-pyrefly.
+# Enable mypy for the dual-built GN target so GN consumers
+# (//scripts/debug/zxdb_cli/tests:integration_test_lib and GN host tests)
+# that run mypy still receive type information.
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "daemon_lib",
+    srcs = [
+        "__init__.py",
+        "constants.py",
+        "daemon.py",
+        "debug_agent_bridge.py",
+        "debug_ipc_relay.py",
+        "driver_utils.py",
+        "fc_loader.py",
+        "ffx_utils.py",
+        "handlers/__init__.py",
+        "handlers/aspace.py",
+        "handlers/async_backtrace.py",
+        "handlers/attach.py",
+        "handlers/break_req.py",
+        "handlers/console.py",
+        "handlers/continue_req.py",
+        "handlers/detach.py",
+        "handlers/diagnose_hang.py",
+        "handlers/driver_list.py",
+        "handlers/evaluate.py",
+        "handlers/finish.py",
+        "handlers/frame_utils.py",
+        "handlers/get_state.py",
+        "handlers/handles.py",
+        "handlers/hello.py",
+        "handlers/mem_read.py",
+        "handlers/modules.py",
+        "handlers/next_req.py",
+        "handlers/pause.py",
+        "handlers/stack_trace.py",
+        "handlers/start.py",
+        "handlers/step_in.py",
+        "handlers/stop.py",
+        "handlers/threads.py",
+        "handlers/tracepoint.py",
+        "handlers/variables.py",
+        "handlers/wait_for_event.py",
+        "handlers/watch_req.py",
+        "host_env.py",
+        "socket_utils.py",
+        "state.py",
+        "target_discovery.py",
+        "target_repo.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//scripts/debug/zxdb_cli/tests:__pkg__"],
+    deps = [
+        "//scripts/debug/zxdb_cli/shared:cleanup_lib",
+        "//scripts/debug/zxdb_cli/shared:protocol_lib",
+        "//scripts/debug/zxdb_cli/shared:session_lib",
+        "//scripts/lib/build_dir",
+        "//scripts/lib/ffx_cmd",
+        "//scripts/lib/package_server",
+        "//src/lib/debug/dap/python:lib",
+        "//src/lib/debug/dap/python/zxdb:zxdb_dap",
+        "//third_party/python_portpicker:portpicker",
+    ] + select({
+        "@platforms//os:linux": [
+            "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_python",
+            "//src/developer/fuchsia-controller:fidl_bindings",
+            "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# Enable mypy for the dual-built GN target so GN host tests that run mypy
+# still receive type information for DaemonTestCase.
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "test_helpers",
+    testonly = True,
+    srcs = [
+        "tests/__init__.py",
+        "tests/helpers.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":daemon_lib"],
+)
+
+# Enable mypy for the dual-built GN target so GN host tests that run mypy
+# still receive type information for daemon.main.
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "main_lib",
+    testonly = True,
+    srcs = ["main.py"],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":daemon_lib"],
+)
+
+py_zipapp_binary(
+    name = "daemon_bin",
+    srcs = ["main.py"],
+    main = "main.py",
+    output_name = "zxdb-daemon.pyz",
+    visibility = ["//scripts/debug/zxdb_cli/tests:__pkg__"],
+    deps = [":daemon_lib"],
+)
+
+# In Bazel, unlike GN, Python binaries are not zipped, so pydantic_core's
+# DSO stays in runfiles via //third_party/pylibs/pydantic without a
+# separate test_data target. Original GN comment:
+# Explicitly depend on pydantic-core's test_data. This is to ensure that the
+# module's DSO is bundled together with our test so the top-level pydantic
+# module loads correctly.
+host_py_test(
+    name = "daemon_test",
+    testonly = True,
+    srcs = ["tests/test_daemon.py"],
+    main = "tests/test_daemon.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "debug_agent_bridge_test",
+    testonly = True,
+    srcs = ["tests/test_debug_agent_bridge.py"],
+    main = "tests/test_debug_agent_bridge.py",
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":daemon_lib",
+        "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+    ],
+)
+
+host_py_test(
+    name = "daemon_events_test",
+    testonly = True,
+    srcs = ["tests/test_events.py"],
+    main = "tests/test_events.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "host_env_test",
+    testonly = True,
+    srcs = ["tests/test_host_env.py"],
+    main = "tests/test_host_env.py",
+    deps = [":daemon_lib"],
+)
+
+host_py_test(
+    name = "target_discovery_test",
+    testonly = True,
+    srcs = ["tests/test_target_discovery.py"],
+    main = "tests/test_target_discovery.py",
+    deps = [":daemon_lib"],
+)
+
+host_py_test(
+    name = "target_repo_test",
+    testonly = True,
+    srcs = ["tests/test_target_repo.py"],
+    main = "tests/test_target_repo.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_async_backtrace",
+    testonly = True,
+    srcs = ["handlers/tests/test_async_backtrace.py"],
+    main = "handlers/tests/test_async_backtrace.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_attach",
+    testonly = True,
+    srcs = ["handlers/tests/test_attach.py"],
+    main = "handlers/tests/test_attach.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_breakpoints",
+    testonly = True,
+    srcs = ["handlers/tests/test_breakpoints.py"],
+    main = "handlers/tests/test_breakpoints.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_detach",
+    testonly = True,
+    srcs = ["handlers/tests/test_detach.py"],
+    main = "handlers/tests/test_detach.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_diagnose_hang",
+    testonly = True,
+    srcs = ["handlers/tests/test_diagnose_hang.py"],
+    main = "handlers/tests/test_diagnose_hang.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_driver_list",
+    testonly = True,
+    srcs = ["handlers/tests/test_driver_list.py"],
+    main = "handlers/tests/test_driver_list.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_evaluate_and_console",
+    testonly = True,
+    srcs = ["handlers/tests/test_evaluate_and_console.py"],
+    main = "handlers/tests/test_evaluate_and_console.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_execution",
+    testonly = True,
+    srcs = ["handlers/tests/test_execution.py"],
+    main = "handlers/tests/test_execution.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_main",
+    testonly = True,
+    srcs = ["tests/test_main.py"],
+    main = "tests/test_main.py",
+    deps = [
+        ":daemon_lib",
+        ":main_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_process_inspection",
+    testonly = True,
+    srcs = ["handlers/tests/test_process_inspection.py"],
+    main = "handlers/tests/test_process_inspection.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_stack_trace",
+    testonly = True,
+    srcs = ["handlers/tests/test_stack_trace.py"],
+    main = "handlers/tests/test_stack_trace.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_start",
+    testonly = True,
+    srcs = ["handlers/tests/test_start.py"],
+    main = "handlers/tests/test_start.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_threads_and_state",
+    testonly = True,
+    srcs = ["handlers/tests/test_threads_and_state.py"],
+    main = "handlers/tests/test_threads_and_state.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_tracepoint",
+    testonly = True,
+    srcs = ["handlers/tests/test_tracepoint.py"],
+    main = "handlers/tests/test_tracepoint.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)
+
+host_py_test(
+    name = "test_variables",
+    testonly = True,
+    srcs = ["handlers/tests/test_variables.py"],
+    main = "handlers/tests/test_variables.py",
+    deps = [
+        ":daemon_lib",
+        ":test_helpers",
+    ],
+)

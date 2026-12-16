@@ -1,0 +1,296 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <print>
+#include <sstream>
+
+#include "src/ui/tests/integration_input_tests/starnix-input/relay-api.h"
+#include "third_party/android/platform/bionic/libc/kernel/uapi/linux/input.h"
+
+// Note: This program uses `fprintf()` instead of `std::cerr`, because the latter flushes the writes
+// after each token. That flushing causing a single error message to be split over multiple log
+// lines.
+
+void fail() {
+  std::string packet(relay_api::kFailedMessage);
+  write(STDOUT_FILENO, packet.data(), packet.size());
+  abort();
+}
+
+template <auto F, typename... Args>
+auto ensure(size_t caller_lineno, const std::string& callee, Args... args) {
+  auto res = F(args...);
+  if (res < 0) {
+    fprintf(stderr, "`%s` failed: %s (called from line %zu)\n", callee.c_str(), strerror(errno),
+            caller_lineno);
+    fail();
+  }
+  return res;
+}
+
+// Invoke `function`, then `fail()` if return value is negative.
+// In case of failure, logs the caller line number and callee name.
+#define ENSURE(function, ...) ensure<function>(__LINE__, #function, __VA_ARGS__)
+
+// Asserts that `val1` equals `val2`.
+//
+// Written as a macro so that the compiler can verify that
+// `format` matches the types of `val1` and `val2`.
+//
+// Evaluates macro parameters into local variables to ensure
+// that any expressions are only evaluated once.
+#define ASSERT_EQ(val1, val2, format) \
+  do {                                \
+    auto v1 = val1;                   \
+    auto v2 = val2;                   \
+    auto f = format;                  \
+    if (v1 != v2) {                   \
+      fprintf(stderr, f, v1, v2);     \
+      fail();                         \
+    }                                 \
+  } while (0)
+
+// Asserts that `val1` is greater than or equal to `val2`.
+//
+// Written as a macro so that the compiler can verify that
+// `format` matches the types of `val1` and `val2`.
+//
+// Evaluates macro parameters into local variables to ensure
+// that any expressions are only evaluated once.
+#define ASSERT_GE(val1, val2, format) \
+  do {                                \
+    auto v1 = val1;                   \
+    auto v2 = val2;                   \
+    auto f = format;                  \
+    if (v1 < v2) {                    \
+      fprintf(stderr, f, v1, v2);     \
+      fail();                         \
+    }                                 \
+  } while (0)
+
+namespace {
+
+struct DeviceCapabilities {
+  std::array<uint8_t, (KEY_CNT + 7) / 8> key_bits{};
+  std::array<uint8_t, (ABS_CNT + 7) / 8> abs_bits{};
+  std::array<uint8_t, (REL_CNT + 7) / 8> rel_bits{};
+};
+
+template <size_t N>
+bool has_capability_bit(const std::array<uint8_t, N>& bits, uint16_t code) {
+  size_t byte_idx = code / 8;
+  size_t bit_idx = code % 8;
+  return byte_idx < N && (bits[byte_idx] & (1u << bit_idx)) != 0;
+}
+
+void query_capability_bits(int device_fd, uint64_t request, uint8_t* buf, const char* label) {
+  if (ioctl(device_fd, static_cast<unsigned int>(request), buf) < 0) {
+    std::println(stderr, "ioctl({}) failed: {}", label, strerror(errno));
+    fail();
+  }
+}
+
+void verify_event_advertised(const input_event& event, const DeviceCapabilities& caps) {
+  switch (event.type) {
+    case EV_KEY:
+      if (event.code >= KEY_CNT || !has_capability_bit(caps.key_bits, event.code)) {
+        std::println(stderr, "unadvertised EV_KEY code={}", event.code);
+        fail();
+      }
+      break;
+    case EV_ABS:
+      if (event.code >= ABS_CNT || !has_capability_bit(caps.abs_bits, event.code)) {
+        std::println(stderr, "unadvertised EV_ABS code={}", event.code);
+        fail();
+      }
+      break;
+    case EV_REL:
+      if (event.code >= REL_CNT || !has_capability_bit(caps.rel_bits, event.code)) {
+        std::println(stderr, "unadvertised EV_REL code={}", event.code);
+        fail();
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void relay_events(int epoll_fd, size_t num_of_events, const DeviceCapabilities& caps) {
+  // To account for variable call counts, we subtract each batch from a
+  // running count. If we ever read more than the expected amount, something
+  // has gone wrong.
+  size_t num_remaining = num_of_events;
+  constexpr size_t kExpectedEventLen = sizeof(input_event);
+  constexpr int kMaxEvents = 1;
+  constexpr int kInfiniteTimeout = -1;
+  while (num_remaining > 0) {
+    // Wait for data.
+    std::array<epoll_event, kMaxEvents> event_buf{};
+    int n_ready = ENSURE(epoll_wait, epoll_fd, event_buf.data(), kMaxEvents, kInfiniteTimeout);
+    ASSERT_EQ(kMaxEvents, n_ready, "expected n_ready=%d, but got %d");
+    ASSERT_EQ(EPOLLIN, event_buf[0].events, "expected events_buf[0].events=%u, but got %u");
+
+    // Read the raw data into an `input_event`.
+    std::array<unsigned char, static_cast<size_t>(64 * 1024)> data_buf{};
+    ssize_t n_read = ENSURE(read, event_buf[0].data.fd, data_buf.data(), data_buf.size());
+    size_t num_read = n_read / kExpectedEventLen;
+    ASSERT_GE(num_remaining, num_read, "expected %zu events at most but got %zu");
+    num_remaining = num_remaining - num_read;
+
+    std::array<char, relay_api::kMaxPacketLen * relay_api::kMaxBatchPackets> text_event_buf{};
+    size_t total_formatted_len = 0;
+
+    for (size_t i = 0; i < num_read; i++) {
+      struct input_event event{};
+      memcpy(&event, &data_buf[i * kExpectedEventLen], kExpectedEventLen);
+      verify_event_advertised(event, caps);
+
+      // Format the event as a string.
+      std::array<char, relay_api::kMaxPacketLen> partial_text_event_buf{};
+      size_t formatted_len = snprintf(partial_text_event_buf.data(), partial_text_event_buf.size(),
+                                      relay_api::kEventFormat, event.time.tv_sec,
+                                      event.time.tv_usec, event.type, event.code, event.value);
+      ASSERT_GE(partial_text_event_buf.size(), formatted_len,
+                "expected formatted_len < %zu, but got %zu");
+      ASSERT_GE(text_event_buf.size(), total_formatted_len + formatted_len,
+                "expected total_formatted_len <= %zu, but got %zu");
+      memcpy(&text_event_buf[total_formatted_len], partial_text_event_buf.data(), formatted_len);
+      total_formatted_len = total_formatted_len + formatted_len;
+    }
+
+    // Write the string to `stdout`.
+    ssize_t n_written = ENSURE(write, STDOUT_FILENO, text_event_buf.data(), total_formatted_len);
+    ASSERT_EQ(total_formatted_len, static_cast<size_t>(n_written),
+              "expected n_written=%zu, but got %zd");
+  }
+}
+
+int open_device(int epoll_fd, const std::string& device_path, DeviceCapabilities* caps) {
+  int device_fd = -1;
+  // Device may be dynamically or lazily registered.
+  // Retry if the device node is not yet present.
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    device_fd = open(device_path.c_str(), O_RDONLY);
+    if (device_fd >= 0) {
+      break;
+    }
+    if (errno == ENOENT) {
+      usleep(50000);
+      continue;
+    }
+    break;
+  }
+  if (device_fd < 0) {
+    std::println(stderr, "failed to open {}: {}", device_path, strerror(errno));
+    fail();
+  }
+  query_capability_bits(device_fd, EVIOCGBIT(EV_KEY, caps->key_bits.size()), caps->key_bits.data(),
+                        "EVIOCGBIT(EV_KEY)");
+  query_capability_bits(device_fd, EVIOCGBIT(EV_ABS, caps->abs_bits.size()), caps->abs_bits.data(),
+                        "EVIOCGBIT(EV_ABS)");
+  query_capability_bits(device_fd, EVIOCGBIT(EV_REL, caps->rel_bits.size()), caps->rel_bits.data(),
+                        "EVIOCGBIT(EV_REL)");
+  epoll_event epoll_params = {.events = EPOLLIN, .data = {.fd = device_fd}};
+  ENSURE(epoll_ctl, epoll_fd, EPOLL_CTL_ADD, device_fd, &epoll_params);
+  return device_fd;
+}
+
+}  // namespace
+
+void close_device(int device_fd, int epoll_fd) {
+  ENSURE(epoll_ctl, epoll_fd, EPOLL_CTL_DEL, device_fd, nullptr);
+  ENSURE(close, device_fd);
+}
+
+void write_message_to_stdout(const std::string& message) {
+  auto n_written = ENSURE(write, STDOUT_FILENO, message.data(), message.size());
+  ASSERT_EQ(message.size(), static_cast<size_t>(n_written), "expected n_written=%zu, but got %zd");
+}
+
+// Each integration test runs in an isolated realm that dynamically registers a single input
+// device, which therefore receives event0.
+constexpr std::string kTouchDevice = "/dev/input/event0";
+constexpr std::string kMouseDevice = "/dev/input/event0";
+// Correlated synthetic direct input devices reuse the InputEventsRelay node (event0).
+constexpr std::string kDirectInputDevice = "/dev/input/event0";
+
+int main() {
+  int epoll_fd = ENSURE(epoll_create, 1);  // Per manual page, must be >0.
+
+  char input_buffer[128];
+
+  std::string device;
+
+  while (true) {
+    // Let starnix test fixture know that we are ready for an input message.
+    write_message_to_stdout(relay_api::kWaitForStdinMessage);
+
+    std::string cmd;
+
+    // Read input from STDIN_FILENO
+    ssize_t bytes_read = read(STDIN_FILENO, input_buffer, sizeof(input_buffer) - 1);
+    if (bytes_read <= 0) {
+      write_message_to_stdout(relay_api::kFailedMessage);
+      return 0;
+    }
+    // Null-terminate the string
+    input_buffer[bytes_read] = '\0';
+
+    std::stringstream ss(input_buffer);
+
+    ss >> cmd;
+    if (cmd == relay_api::kQuitCmd) {
+      return 0;
+    }
+
+    if (cmd == relay_api::kDeviceDelimiter) {
+      ss >> device;
+      if (device == relay_api::kTouchDev) {
+        device = kTouchDevice;
+      } else if (device == relay_api::kMouseDev) {
+        device = kMouseDevice;
+      } else if (device == relay_api::kDirectInputDev) {
+        device = kDirectInputDevice;
+      }
+      continue;
+    }
+
+    if (cmd == relay_api::kEventCmd) {
+      // open the device, handle X events, then close.
+      size_t num_of_events;
+      ss >> num_of_events;
+
+      DeviceCapabilities caps{};
+      int device_fd = open_device(epoll_fd, device, &caps);
+
+      // Let starnix test fixture know that we're ready for it to inject input events.
+      write_message_to_stdout(relay_api::kReadyMessage);
+
+      // Now just copy events from `evdev` to stdout.
+      // We expect two taps received across two to four calls to `read`, depending
+      // on the state of what's been written at the time that we read.
+      relay_events(epoll_fd, num_of_events, caps);
+
+      // Close file.
+      close_device(device_fd, epoll_fd);
+
+    } else {
+      // Unknown command.
+      write_message_to_stdout(relay_api::kFailedMessage);
+      return 0;
+    }
+  }
+}

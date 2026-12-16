@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Declarative Lean 4 FIDL specifications (`role = "spec"`)."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+lean_library(
+    name = "wire_predicates",
+    src = "WirePredicates.lean",
+    role = "spec",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)
+
+lean_library(
+    name = "encoder",
+    src = "Encoder.lean",
+    role = "spec",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/tcb/fidl:persist",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)
+
+lean_library(
+    name = "validator_contract",
+    src = "ValidatorContract.lean",
+    role = "spec",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)
+
+lean_library(
+    name = "persist_spec",
+    src = "PersistSpec.lean",
+    role = "spec",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//sdk/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        "//sdk/vx/tcb/fidl:persist",
+        "//sdk/vx/tcb/fidl:wire",
+    ],
+)

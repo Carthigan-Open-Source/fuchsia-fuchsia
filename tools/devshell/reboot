@@ -1,0 +1,50 @@
+#!/bin/bash
+# Copyright 2017 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+#### CATEGORY=Device management
+### reboot a target fuchsia system
+
+## usage: fx reboot [-r|--recovery] [-b|--bootloader]
+##   -r|--recovery   Reboot into recovery image
+##   -b|--bootloader Reboot into bootloader
+##
+## This will reboot the device specified with `fx set-device`; otherwise
+## one of the devices on the link-local network.
+
+set -e
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/lib/vars.sh || exit $?
+fx-config-read
+
+function usage() {
+    fx-command-help
+}
+
+reboot_flags=()
+while [[ "$1" =~ ^- ]]; do
+  case "$1" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  -r|--recovery)
+    reboot_flags+=("--recovery")
+    ;;
+  -b|--bootloader)
+    reboot_flags+=("--bootloader")
+    ;;
+  *)
+    break
+  esac
+  shift
+done
+
+if [[ $# -gt 0 ]]; then
+  usage
+  exit 1
+fi
+
+echo "Rebooting..."
+fx-command-run ffx target reboot "${reboot_flags[@]}"

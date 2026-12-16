@@ -1,0 +1,174 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/fuse_attr.rs",
+        "src/fuse_errors.rs",
+        "src/fuse_fs.rs",
+        "src/fuse_vfs.rs",
+        "src/golden_common.rs",
+        "src/golden_generate.rs",
+        "src/lib.rs",
+        "src/ops.rs",
+    ],
+    crate_name = "tools",
+    edition = "2024",
+    link_deps = ["//third_party/zstd"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
+        "//src/lib/fuchsia",
+        "//src/storage/crypt/fxfs/common:lib",
+        "//src/storage/fxfs:lib",
+        "//src/storage/fxfs/crypto",
+        "//src/storage/fxfs/crypto/insecure",
+        "//src/storage/fxfs/make-blob-image",
+        "//src/storage/lib/sparse/rust:lib",
+        "//src/storage/lib/storage_device",
+        "//third_party/rust_crates/vendor:aes-gcm-siv",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:chrono",
+        "//third_party/rust_crates/vendor:event-listener",
+        "//third_party/rust_crates/vendor:fuse3",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:futures-util",
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:rustc-hash",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:tokio",
+        "//third_party/rust_crates/vendor:zstd",
+    ],
+)
+
+host_rustc_test(
+    name = "tools_lib_test",
+    crate = ":lib",
+)
+
+rustc_binary_host_tool(
+    name = "fxfs_tool",
+    srcs = [
+        "src/main.rs",
+        "src/type_fprint.rs",
+    ],
+    binary_name = "fxfs",
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":lib",
+        "//src/lib/fuchsia",
+        "//src/storage/fxfs:lib",
+        "//src/storage/fxfs/crypto",
+        "//src/storage/fxfs/crypto/insecure",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:fuse3",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)
+
+rustc_test(
+    name = "fxfs_golden_image_test_bin",
+    srcs = [
+        "src/golden_common.rs",
+        "src/golden_test.rs",
+    ],
+    crate_root = "src/golden_test.rs",
+    edition = "2024",
+    link_deps = ["//third_party/zstd"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-fs",
+        "//src/memory/attribution/refaults_vmo",
+        "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
+        "//src/storage/fxfs:lib",
+        "//src/storage/fxfs/crypto",
+        "//src/storage/fxfs/crypto/insecure",
+        "//src/storage/fxfs/make-blob-image",
+        "//src/storage/fxfs/platform",
+        "//src/storage/lib/blob_pager_and_verifier",
+        "//src/storage/lib/block_server:block_server_testing",
+        "//src/storage/lib/storage_device",
+        "//src/sys/pkg/lib/fuchsia-hash",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:zstd",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fxfs_golden_image_test_bin_packaged",
+    testonly = True,
+    binary = ":fxfs_golden_image_test_bin",
+    binary_name = "fxfs_golden_image_test_bin",
+)
+
+fx_component_manifest(
+    name = "fxfs-golden-image-test-manifest",
+    testonly = True,
+    component_name = "fxfs-golden-image-test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:next-vdso.shard.cml",
+    ],
+    manifest = "meta/golden_test.cml",
+)
+
+fx_test_component(
+    name = "fxfs-golden-image-test",
+    compiled_manifest = ":fxfs-golden-image-test-manifest",
+    deps = [":fxfs_golden_image_test_bin_packaged"],
+)
+
+fx_package(
+    name = "fxfs_golden_image_test_package",
+    package_name = "fxfs_golden_image_test",
+    resources = [
+        "//src/storage/fxfs/testdata:golden_image_manifest",
+        "//src/storage/fxfs/testdata:golden_images",
+    ],
+    test_components = [":fxfs-golden-image-test"],
+)
+
+fx_test(
+    name = "fxfs_golden_image_test",
+    package = ":fxfs_golden_image_test_package",
+)

@@ -1,0 +1,12 @@
+# Copyright 2024 The Fuchsia Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# TODO(https://fxbug.dev/447659171): Remove once downstream vendor test
+# packages stop subpackaging :enumeration-test-adapter from GN.
+bazel_fuchsia_package("enumeration-test-adapter") {
+  bazel_config = "fuchsia_platform"
+  testonly = true
+}

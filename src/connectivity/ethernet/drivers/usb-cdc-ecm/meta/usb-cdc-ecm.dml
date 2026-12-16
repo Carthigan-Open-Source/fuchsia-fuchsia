@@ -1,0 +1,44 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "usb-cdc-ecm",
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        device_categories: [
+            {
+                category: "usb",
+                subcategory: "",
+            },
+            {
+                category: "connectivity",
+                subcategory: "ethernet",
+            },
+        ],
+        bind: {
+            one_of: [
+                {
+                    protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+                    usb: {
+                        class: "usb.CLASS.COMM",
+                        subclass: "usb.COMM_SUBCLASS.ETHERNET",
+                        protocol: 0,
+                    },
+                },
+                {
+                    protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE_ASSOCIATION",
+                    usb: {
+                        class: "usb.CLASS.COMM",
+                        subclass: "usb.COMM_SUBCLASS.ETHERNET",
+                        protocol: 0,
+                    },
+                },
+            ],
+        },
+    },
+}

@@ -1,0 +1,114 @@
+# Lake package for the trusted AArch64 ISA model, semantics, and spec vocabulary
+# (`Arm64.lean` + `Arm64/Trusted/**`). It has no dependencies, so `lake build` here
+# compiles only trusted definitions and never sees `ProofLib` or `CaseStudies` on `LEAN_PATH`.
+# Module paths are resolved from the repository root (`srcDir = ".."`), so
+# `Arm64.Trusted.ISA.Syntax` is `../Arm64/Trusted/ISA/Syntax.lean`.
+name = "arm64"
+version = "0.1.0"
+srcDir = ".."
+defaultTargets = ["Arm64", "Specs", "SpecsDsl"]
+weakLeanArgs = ["-M", "12288", "-j4"]
+moreGlobalServerArgs = ["-M", "12288", "-j4"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "Arm64"
+roots = ["Arm64.Trusted"]
+globs = [
+  "Arm64.Trusted.Pure.Align",
+  "Arm64.Trusted.Pure.Bytes",
+  "Arm64.Trusted.Pure.Ascii",
+  "Arm64.Trusted.Pure",
+  "Arm64.Trusted.ISA.Syntax",
+  "Arm64.Trusted.ISA.Decode",
+  "Arm64.Trusted.ISA.Memory",
+  "Arm64.Trusted.ISA.State",
+  "Arm64.Trusted.ISA.Float",
+  "Arm64.Trusted.ISA.Eval",
+  "Arm64.Trusted.ISA.Semantics",
+  "Arm64.Trusted.ISA",
+  "Arm64.Trusted.Linux.State",
+  "Arm64.Trusted.Linux.Program",
+  "Arm64.Trusted.Syscalls.Include.Errno",
+  "Arm64.Trusted.Syscalls.Include.Uapi",
+  "Arm64.Trusted.Syscalls.Common",
+  "Arm64.Trusted.Syscalls.Fs.ReadWrite",
+  "Arm64.Trusted.Syscalls.Fs.ReadWritev",
+  "Arm64.Trusted.Syscalls.Fs.Ioctl",
+  "Arm64.Trusted.Syscalls.Stdio",
+  "Arm64.Trusted.Syscalls.Fs.Open",
+  "Arm64.Trusted.Syscalls.Fs.Stat",
+  "Arm64.Trusted.Syscalls.Fs.Fcntl",
+  "Arm64.Trusted.Syscalls.FileIo",
+  "Arm64.Trusted.Syscalls.Mm.Mmap",
+  "Arm64.Trusted.Syscalls.Mm.Mprotect",
+  "Arm64.Trusted.Syscalls.Mm.Mremap",
+  "Arm64.Trusted.Syscalls.Mm.Madvise",
+  "Arm64.Trusted.Syscalls.Alloc",
+  "Arm64.Trusted.Syscalls.Kernel.Signal",
+  "Arm64.Trusted.Syscalls.Signals",
+  "Arm64.Trusted.Syscalls.Kernel.Time",
+  "Arm64.Trusted.Syscalls.Time",
+  "Arm64.Trusted.Syscalls.Drivers.Random",
+  "Arm64.Trusted.Syscalls.Random",
+  "Arm64.Trusted.Syscalls.Kernel.Exit",
+  "Arm64.Trusted.Syscalls.Kernel.Sys",
+  "Arm64.Trusted.Syscalls.Misc",
+  "Arm64.Trusted.Syscalls.Fs.Select",
+  "Arm64.Trusted.Syscalls.Poll",
+  "Arm64.Trusted.Syscalls",
+  "Arm64.Trusted.Object.Reloc",
+  "Arm64.Trusted.Process.Types",
+  "Arm64.Trusted.Process.Loader",
+  "Arm64.Trusted.Process.Assumptions",
+  "Arm64.Trusted.Process.Semantics",
+  "Arm64.Trusted.Process.Overrides",
+  "Arm64.Trusted.Spec.AsciiNum",
+  "Arm64.Trusted.Surface.Ascii",
+  "Arm64.Trusted",
+  "Arm64",
+  "Arm64.Trusted.Surface.IncludeBytes",
+  "Arm64.Trusted.Surface.FileBytes",
+  "Arm64.Trusted.Process",
+  "Arm64.Trusted.*",
+]
+libName = "arm64_Arm64_Trusted"
+precompileModules = true
+
+[[lean_lib]]
+name = "Specs"
+roots = ["Specs.Codec"]
+globs = [
+  "Specs.Codec.Codec",
+  "Specs.Codec.Enc",
+  "Specs.Codec.Wire",
+  "Specs.Codec.CmdCli",
+  "Specs.Codec.Cli",
+  "Specs.Codec.Adler32",
+  "Specs.Codec.Inflate",
+  "Specs.Codec.Zlib",
+  "Specs.Codec",
+  "Specs.Codec.*",
+]
+libName = "arm64_Specs_Codec"
+precompileModules = true
+
+[[lean_lib]]
+name = "SpecsDsl"
+roots = ["Specs.Dsl"]
+globs = [
+  "Specs.Dsl.SepLogic",
+  "Specs.Dsl.Core",
+  "Specs.Dsl.Linux",
+  "Specs.Dsl.RustAbi",
+  "Specs.Dsl.Abi",
+  "Specs.Dsl.CType",
+  "Specs.Dsl",
+  "Specs.Dsl.*",
+]
+libName = "arm64_Specs_Dsl"
+precompileModules = true

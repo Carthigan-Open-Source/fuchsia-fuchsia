@@ -1,0 +1,137 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/diagnostics-persistence.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_component_manifest(
+    name = "persistence-manifest",
+    component_name = "diagnostics-persistence",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/diagnostics-persistence.cml",
+)
+
+fx_component(
+    name = "diagnostics-persistence-component",
+    compiled_manifest = ":persistence-manifest",
+    visibility = ["//src/diagnostics/persistence/tests:__pkg__"],
+    deps = [
+        "//src/diagnostics/launcher:bin_packaged",  # @bazel2gn:path_overwrite://src/diagnostics/launcher:bin
+    ],
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "persistence-build-config",
+    cm_label = ":persistence-manifest",
+)
+
+rustc_library(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "persistence",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = [
+        "//src/diagnostics/launcher:__subpackages__",
+        "//src/diagnostics/persistence:__subpackages__",
+    ],
+    deps = [
+        ":persistence-build-config",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/fidl/fuchsia.diagnostics.persistence:fuchsia.diagnostics.persistence_rust",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+        "//sdk/fidl/fuchsia.update:fuchsia.update_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/diagnostics/reader",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:flate2",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Only bazel2gn uses this, as the GN `output_name`, matching the
+    # `bin/persistence_lib_test` binary in meta/diagnostics-persistence-tests.cml.
+    crate_name = "persistence_lib_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//third_party/rust_crates/vendor:tempfile"],
+)
+
+fx_packaged_binary(
+    name = "lib_test_packaged_bin",
+    testonly = True,
+    binary = ":lib_test",
+    binary_name = "persistence_lib_test",
+)
+
+fx_component_manifest(
+    name = "diagnostics-persistence-tests-manifest",
+    testonly = True,
+    component_name = "diagnostics-persistence-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:rust_test_runner.shard",
+    ],
+    manifest = "meta/diagnostics-persistence-tests.cml",
+)
+
+fx_test_component(
+    name = "diagnostics-persistence-tests-component",
+    compiled_manifest = ":diagnostics-persistence-tests-manifest",
+    deps = [":lib_test_packaged_bin"],
+)
+
+fx_package(
+    name = "diagnostics-persistence-tests-package",
+    package_name = "diagnostics-persistence-tests",
+    test_components = [":diagnostics-persistence-tests-component"],
+)
+
+fx_test(
+    name = "diagnostics-persistence-tests",
+    package = ":diagnostics-persistence-tests-package",
+)

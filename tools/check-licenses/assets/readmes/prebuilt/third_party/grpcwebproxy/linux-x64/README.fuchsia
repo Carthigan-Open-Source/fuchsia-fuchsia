@@ -1,0 +1,4 @@
+Name: third_party grpcwebproxy linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/grpcwebproxy/linux-amd64
+Revision: c71ae8fa744867b49f83d4c128a8facb96c9c848
+Security Critical: no

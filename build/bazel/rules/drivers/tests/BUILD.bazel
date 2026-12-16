@@ -1,0 +1,1123 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for the Fuchsia driver rules in //build/bazel/rules/drivers."""
+
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:dml_parser_rust_library.bzl", "dml_parser_rust_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:defs.bzl",
+    "analysis_failure_test",
+)
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load(
+    ":driver_rules_test.bzl",
+    "build_driver_unittest_package",
+    "dml_cml_shards_test",
+    "dml_constants_attrs_test",
+    "dml_constants_cpp_info_test",
+    "dml_constants_rust_info_test",
+    "dml_constants_src_info_test",
+    "dml_manifest_info_test",
+    "dml_outputs_filegroup_test",
+    "dml_outputs_info_test",
+    "driver_assert_no_deps_failure_test",
+    "driver_binary_info_test",
+    "driver_component_info_test",
+    "driver_package_info_test",
+    "driver_sdk_platform_failure_test",
+    "driver_unittest_package_dests_test",
+    "rust_driver_soname_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Although this will output errors when built with `bazel build`, it will not
+# fail the build unless run with `bazel test` (or via `_end_or_fail_build`).
+# See https://fxbug.dev/580033745.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":cc_driver_assert_no_deps_failure_test",
+        ":cc_driver_binary_info_test",
+        ":cc_driver_component_info_test",
+        ":cm_label_driver_component_info_test",
+        ":config_driver_component_info_test",
+        ":dml_constants_attrs_cpp_test",
+        ":dml_constants_attrs_rust_test",
+        ":dml_constants_attrs_src_test",
+        ":dml_constants_custom_cpp_info_test",
+        ":dml_constants_custom_rust_info_test",
+        ":dml_constants_custom_src_info_test",
+        ":dml_constants_lib_cpp_info_test",
+        ":dml_constants_lib_rust_info_test",
+        ":dml_constants_lib_src_info_test",
+        ":dml_constants_no_ns_cpp_info_test",
+        ":dml_constants_no_ns_rust_info_test",
+        ":dml_constants_transitive_cpp_info_test",
+        ":dml_constants_transitive_rust_info_test",
+        ":dml_constants_transitive_src_info_test",
+        ":dml_includes_default_component_name_failure_test",
+        ":dml_manifest_custom_component_name_info_test",
+        ":dml_manifest_default_component_name_info_test",
+        ":dml_mismatched_component_name_failure_test",
+        ":dml_outputs_bind_filegroup_test",
+        ":dml_outputs_cml_filegroup_test",
+        ":dml_outputs_constants_cml_shards_test",
+        ":dml_outputs_constants_info_test",
+        ":dml_outputs_constants_lib_cml_shards_test",
+        ":dml_outputs_constants_lib_info_test",
+        ":dml_outputs_constants_transitive_cml_shards_test",
+        ":dml_outputs_constants_transitive_info_test",
+        ":dml_outputs_disable_autobind_info_test",
+        ":dml_outputs_info_test",
+        ":dml_outputs_unsupported_include_failure_test",
+        ":dml_redundant_component_name_driver_component_info_test",
+        ":dml_redundant_includes_driver_component_info_test",
+        ":driver_bind_bytecode_deps_without_dml_bind_failure_test",
+        ":driver_bind_bytecode_src_and_dml_failure_test",
+        ":driver_component_rejects_legacy_driver_test",
+        ":driver_component_sdk_platform_failure_test",
+        ":driver_component_two_drivers_failure_test",
+        ":driver_component_zero_drivers_failure_test",
+        ":driver_package_info_test",
+        ":fx_component_rejects_driver_binary_test",
+        ":fx_test_component_rejects_driver_binary_test",
+        ":legacy_dfv1_driver_assert_no_deps_failure_test",
+        ":legacy_dfv1_driver_binary_info_test",
+        ":legacy_dfv1_driver_component_info_test",
+        ":legacy_dfv1_driver_package_info_test",
+        ":legacy_driver_component_rejects_modern_driver_test",
+        ":rust_driver_assert_no_deps_failure_test",
+        ":rust_driver_binary_info_test",
+        ":rust_driver_component_info_test",
+        ":rust_driver_soname_test",
+        ":rust_driver_unittest_package_info_test",
+        "//build/bazel/rules/drivers/tests/board_dml:analysis_tests",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+dml_outputs(
+    name = "test_driver_dml",
+    testonly = True,
+    dml = "meta/test-driver.dml",
+    driver_name = "test_driver",
+)
+
+dml_outputs(
+    name = "test_constants_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "test_constants_driver",
+    includes = [
+        "meta/test-constants.dml",
+        "//sdk/lib/driver_component:power_managed_dispatchers.shard",
+    ],
+)
+
+dml_outputs(
+    name = "test_constants_lib_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "test_constants_lib_driver",
+    includes = [
+        ":test_constants_lib",
+        "//sdk/lib/driver_component:power_managed_dispatchers.shard",
+    ],
+)
+
+dml_outputs(
+    name = "test_constants_transitive_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "test_constants_transitive_driver",
+    includes = [
+        ":test_constants_custom_lib",
+        "//sdk/lib/driver_component:power_managed_dispatchers.shard",
+    ],
+)
+
+dml_outputs(
+    name = "test_manual_bind_dml",
+    testonly = True,
+    disable_autobind = True,
+    dml = "meta/test-driver.dml",
+    driver_name = "test_manual_bind_driver",
+    tags = ["manual"],
+)
+
+dml_outputs(
+    name = "test_config_driver_dml",
+    testonly = True,
+    component_name = "custom_config_driver",
+    disable_autobind = True,
+    dml = "meta/test-config-driver.dml",
+    driver_name = "test_config_driver",
+    includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "test_config_driver_config",
+    testonly = True,
+    cm_label = ":test_config_driver_dml_manifest",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "test_config_driver_rust_config",
+    testonly = True,
+    cm_label = ":test_config_driver_dml_manifest",
+)
+
+driver_bind_bytecode(
+    name = "test_config_driver_bind",
+    testonly = True,
+    bind_output = "test_config_driver.bindbc",
+    dml = ":test_config_driver_dml",
+)
+
+dml_manifest_info_test(
+    name = "dml_manifest_default_component_name_info_test",
+    expected_component_name = "test_driver",
+    target_under_test = ":test_driver_dml_manifest",
+)
+
+dml_manifest_info_test(
+    name = "dml_manifest_custom_component_name_info_test",
+    expected_component_name = "custom_config_driver",
+    target_under_test = ":test_config_driver_dml_manifest",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_info_test",
+    expected_has_bind = True,
+    target_under_test = ":test_driver_dml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_constants_info_test",
+    expected_dml_includes = ["meta/test-constants.dml"],
+    expected_has_bind = True,
+    target_under_test = ":test_constants_driver_dml",
+)
+
+dml_cml_shards_test(
+    name = "dml_outputs_constants_cml_shards_test",
+    expected_transitive_shards = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    forbidden_transitive_shards = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_driver_dml.cml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_constants_lib_info_test",
+    expected_dml_includes = ["meta/test-constants.dml"],
+    expected_has_bind = True,
+    target_under_test = ":test_constants_lib_driver_dml",
+)
+
+dml_cml_shards_test(
+    name = "dml_outputs_constants_lib_cml_shards_test",
+    expected_transitive_shards = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    forbidden_transitive_shards = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_lib_driver_dml.cml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_constants_transitive_info_test",
+    expected_dml_includes = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    expected_has_bind = True,
+    target_under_test = ":test_constants_transitive_driver_dml",
+)
+
+dml_cml_shards_test(
+    name = "dml_outputs_constants_transitive_cml_shards_test",
+    expected_transitive_shards = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    forbidden_transitive_shards = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    target_under_test = ":test_constants_transitive_driver_dml.cml",
+)
+
+filegroup(
+    name = "bad_dml_include_fg",
+    testonly = True,
+    srcs = ["meta/test-constants.dml"],
+    tags = ["manual"],
+)
+
+dml_outputs(
+    name = "bad_dml_include_driver_dml",
+    testonly = True,
+    dml = "meta/test-constants-driver.dml",
+    driver_name = "bad_dml_include_driver",
+    includes = [":bad_dml_include_fg"],
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "dml_outputs_unsupported_include_failure_test",
+    expected_message = "unsupported target",
+    target_under_test = ":bad_dml_include_driver_dml",
+)
+
+dml_outputs_info_test(
+    name = "dml_outputs_disable_autobind_info_test",
+    expected_has_bind = False,
+    target_under_test = ":test_manual_bind_dml",
+)
+
+dml_outputs_filegroup_test(
+    name = "dml_outputs_bind_filegroup_test",
+    expected_basename = "test_driver.bind",
+    target_under_test = ":test_driver_dml.bind",
+)
+
+dml_outputs_filegroup_test(
+    name = "dml_outputs_cml_filegroup_test",
+    expected_basename = "test_driver.cml",
+    target_under_test = ":test_driver_dml.cml",
+)
+
+dml_parser_cc_library(
+    name = "test_driver_dml_parser_cc",
+    testonly = True,
+    dml = ":test_driver_dml",
+)
+
+dml_parser_rust_library(
+    name = "test_driver_dml_parser_rust",
+    testonly = True,
+    dml = ":test_driver_dml",
+)
+
+driver_bind_bytecode(
+    name = "test_driver_bind",
+    testonly = True,
+    bind_output = "test_driver.bindbc",
+    dml = ":test_driver_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+cc_driver(
+    name = "test_cc_driver_bin",
+    testonly = True,
+    srcs = ["test_cc_driver.cc"],
+    output_name = "test_driver",
+    deps = [
+        ":test_config_driver_config",
+        ":test_driver_dml_parser_cc",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test_cc_driver_component",
+    testonly = True,
+    dml = ":test_driver_dml",
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+    ],
+)
+
+# Exercises `driver_component(dml = ...)` reusing `{dml}_manifest` (including
+# `component_name` and `includes`) from `dml_outputs()`.
+cc_driver(
+    name = "test_config_driver_bin",
+    testonly = True,
+    srcs = ["test_cc_driver.cc"],
+    output_name = "test_config_driver",
+    deps = [
+        ":test_config_driver_config",
+        ":test_driver_dml_parser_cc",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "test_config_driver_component",
+    testonly = True,
+    dml = ":test_config_driver_dml",
+    deps = [
+        ":test_config_driver_bin",
+        ":test_config_driver_bind",
+    ],
+)
+
+# TODO(https://fxbug.dev/584335219): Remove the following redundant
+# `component_name` and `includes` cases (and turn the mismatch cases into
+# "cannot be set with `dml`" failures) once callers stop passing them.
+
+# A redundant `component_name` matching `{dml}_manifest` is tolerated, and the
+# component still reuses `{dml}_manifest`.
+driver_component(
+    name = "test_dml_redundant_component_name_component",
+    testonly = True,
+    component_name = "test_driver",
+    dml = ":test_driver_dml",
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+    ],
+)
+
+# Redundant `includes` (with a matching `component_name`) are tolerated by
+# compiling the generated `.cml` again with them.
+driver_component(
+    name = "test_dml_redundant_includes_component",
+    testonly = True,
+    component_name = "custom_config_driver",
+    dml = ":test_config_driver_dml",
+    includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    deps = [
+        ":test_config_driver_bin",
+        ":test_config_driver_bind",
+    ],
+)
+
+driver_component(
+    name = "bad_dml_mismatched_component_name_component",
+    testonly = True,
+    component_name = "not_test_driver",
+    dml = ":test_driver_dml",
+    tags = ["manual"],
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+    ],
+)
+
+# With `includes`, the component name defaults to `name` with `_` replaced by
+# `-`, as with `manifest`, which must also match `{dml}_manifest`.
+driver_component(
+    name = "bad_dml_includes_default_component_name_component",
+    testonly = True,
+    dml = ":test_config_driver_dml",
+    includes = ["//sdk/lib/driver_component:power_managed_dispatchers.shard"],
+    tags = ["manual"],
+    deps = [
+        ":test_config_driver_bin",
+        ":test_config_driver_bind",
+    ],
+)
+
+rust_driver(
+    name = "test_rust_driver_bin",
+    testonly = True,
+    srcs = ["test_rust_driver.rs"],
+    aspect_hints = ["//sdk/lib/syslog:client_includes"],
+    crate_root = "test_rust_driver.rs",
+    edition = "2024",
+    output_name = "test_rust_driver",
+    deps = [
+        ":test_config_driver_rust_config",
+        ":test_driver_dml_parser_rust",
+    ],
+)
+
+# The default component name is the target name with `_` replaced by `-`.
+driver_component(
+    name = "test_rust_driver",
+    testonly = True,
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+    deps = [
+        ":test_driver_bind",
+        ":test_rust_driver_bin",
+    ],
+)
+
+fx_component_manifest(
+    name = "test_precompiled_driver_manifest",
+    testonly = True,
+    component_name = "precompiled-rust-driver",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+)
+
+driver_component(
+    name = "test_cm_label_driver_component",
+    testonly = True,
+    cm_label = ":test_precompiled_driver_manifest",
+    deps = [
+        ":test_driver_bind",
+        ":test_rust_driver_bin",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "test_legacy_dfv1_driver_bin",
+    testonly = True,
+    srcs = ["test_legacy_dfv1_driver.cc"],
+    output_name = "test_legacy_dfv1_driver",
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "test_legacy_dfv1_driver_component",
+    testonly = True,
+    component_name = "test_legacy_dfv1_driver",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test_legacy_dfv1_driver.cml",
+    deps = [
+        ":test_driver_bind",
+        ":test_legacy_dfv1_driver_bin",
+    ],
+)
+
+fx_package(
+    name = "test_driver_package",
+    package_name = "test-driver-package",
+    testonly = True,
+    components = [
+        ":test_cc_driver_component",
+        ":test_cm_label_driver_component",
+        ":test_config_driver_component",
+        ":test_rust_driver",
+    ],
+    visibility = ["//build/bazel/rules/assembly/tests:__pkg__"],
+)
+
+fx_package(
+    name = "test_legacy_dfv1_driver_package",
+    package_name = "test-legacy-dfv1-driver-package",
+    testonly = True,
+    components = [":test_legacy_dfv1_driver_component"],
+)
+
+# The `.dml` file includes `driver/platform-device.shard.cml`, supplied via
+# `includes`.
+dml_outputs(
+    name = "test_pdev_driver_dml",
+    testonly = True,
+    dml = "meta/test-pdev-driver.dml",
+    driver_name = "test_pdev_driver",
+    includes = ["//sdk/lib/driver:platform-device.shard"],
+)
+
+driver_bind_bytecode(
+    name = "test_pdev_driver_bind",
+    testonly = True,
+    bind_output = "test_pdev_driver.bindbc",
+    dml = ":test_pdev_driver_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+driver_component(
+    name = "test_pdev_driver_component",
+    testonly = True,
+    dml = ":test_pdev_driver_dml",
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_pdev_driver_bind",
+    ],
+)
+
+fx_package(
+    name = "test_pdev_driver_package",
+    package_name = "test-pdev-driver-package",
+    testonly = True,
+    components = [":test_pdev_driver_component"],
+)
+
+rustc_test(
+    name = "test_rust_driver_unit_test",
+    crate = ":test_rust_driver_bin_cdylib",
+    edition = "2024",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "test_rust_driver_unittest_package",
+    package_name = "test-rust-driver-unittests",
+    tags = ["manual"],
+    unit_tests = [":test_rust_driver_unit_test"],
+)
+
+build_driver_unittest_package(
+    name = "build_rust_driver_unittest_package",
+    testonly = True,
+    test = ":test_rust_driver_unittest_package",
+)
+
+# Verifies that `rustc_test(crate = ":test_rust_driver_bin_cdylib")` packages
+# the unit test binary without bundling `driver/test_rust_driver.so`.
+driver_unittest_package_dests_test(
+    name = "rust_driver_unittest_package_info_test",
+    expected_binary_dests = [
+        "bin/test_rust_driver_unit_test",
+    ],
+    forbidden_binary_dests = [
+        "driver/test_rust_driver.so",
+        "lib/libtest_rust_driver.so",
+    ],
+    target_under_test = ":test_rust_driver_unittest_package",
+)
+
+driver_binary_info_test(
+    name = "cc_driver_binary_info_test",
+    expected_binary_file_name = "test_driver.so",
+    expected_is_legacy_dfv1 = False,
+    expected_is_rust = False,
+    target_under_test = ":test_cc_driver_bin",
+)
+
+driver_binary_info_test(
+    name = "rust_driver_binary_info_test",
+    expected_binary_file_name = "test_rust_driver.so",
+    expected_is_legacy_dfv1 = False,
+    expected_is_rust = True,
+    target_under_test = ":test_rust_driver_bin",
+)
+
+rust_driver_soname_test(
+    name = "rust_driver_soname_test",
+    expected_default_soname = "libtest_rust_driver.so",
+    expected_driver_soname = "test_rust_driver.so",
+    target_under_test = ":test_rust_driver_bin",
+)
+
+driver_binary_info_test(
+    name = "legacy_dfv1_driver_binary_info_test",
+    expected_binary_file_name = "test_legacy_dfv1_driver.so",
+    expected_is_legacy_dfv1 = True,
+    expected_is_rust = False,
+    target_under_test = ":test_legacy_dfv1_driver_bin",
+)
+
+driver_component_info_test(
+    name = "cc_driver_component_info_test",
+    expected_component_name = "test_driver",
+    expected_manifest_label = ":test_driver_dml_manifest",
+    target_under_test = ":test_cc_driver_component",
+)
+
+driver_component_info_test(
+    name = "rust_driver_component_info_test",
+    expected_component_name = "test-rust-driver",
+    target_under_test = ":test_rust_driver",
+)
+
+driver_component_info_test(
+    name = "cm_label_driver_component_info_test",
+    expected_component_name = "precompiled-rust-driver",
+    target_under_test = ":test_cm_label_driver_component",
+)
+
+driver_component_info_test(
+    name = "config_driver_component_info_test",
+    expected_component_name = "custom_config_driver",
+    expected_manifest_label = ":test_config_driver_dml_manifest",
+    target_under_test = ":test_config_driver_component",
+)
+
+driver_component_info_test(
+    name = "dml_redundant_component_name_driver_component_info_test",
+    expected_component_name = "test_driver",
+    expected_manifest_label = ":test_driver_dml_manifest",
+    target_under_test = ":test_dml_redundant_component_name_component",
+)
+
+driver_component_info_test(
+    name = "dml_redundant_includes_driver_component_info_test",
+    expected_component_name = "custom_config_driver",
+    target_under_test = ":test_dml_redundant_includes_component",
+)
+
+analysis_failure_test(
+    name = "dml_mismatched_component_name_failure_test",
+    expected_message = "`component_name` \"not_test_driver\" does not match \"test_driver\", the component name of",
+    target_under_test = ":bad_dml_mismatched_component_name_component",
+)
+
+analysis_failure_test(
+    name = "dml_includes_default_component_name_failure_test",
+    expected_message = "`component_name` \"bad-dml-includes-default-component-name-component\" does not match \"custom_config_driver\", the component name of",
+    target_under_test = ":bad_dml_includes_default_component_name_component",
+)
+
+driver_component_info_test(
+    name = "legacy_dfv1_driver_component_info_test",
+    expected_component_name = "test_legacy_dfv1_driver",
+    target_under_test = ":test_legacy_dfv1_driver_component",
+)
+
+driver_package_info_test(
+    name = "driver_package_info_test",
+    expected_package_name = "test-driver-package",
+    expected_resource_dests = [
+        "driver/test_config_driver.so",
+        "driver/test_driver.so",
+        "driver/test_rust_driver.so",
+        "meta/bind/test_config_driver.bindbc",
+        "meta/bind/test_driver.bindbc",
+        "meta/custom_config_driver.cm",
+        "meta/precompiled-rust-driver.cm",
+        "meta/test-rust-driver.cm",
+        "meta/test_driver.cm",
+    ],
+    forbidden_resource_dests = ["driver/compat.so"],
+    target_under_test = ":test_driver_package",
+)
+
+driver_package_info_test(
+    name = "legacy_dfv1_driver_package_info_test",
+    expected_package_name = "test-legacy-dfv1-driver-package",
+    expected_resource_dests = [
+        "driver/compat.so",
+        "driver/test_legacy_dfv1_driver.so",
+        "meta/bind/test_driver.bindbc",
+        "meta/test_legacy_dfv1_driver.cm",
+    ],
+    target_under_test = ":test_legacy_dfv1_driver_package",
+)
+
+# Negative (`expect_failure = True`) analysis tests for driver rule invariants.
+
+cc_driver(
+    name = "bad_cc_driver_with_driver_runtime",
+    testonly = True,
+    srcs = ["test_cc_driver.cc"],
+    tags = ["manual"],
+    deps = [
+        ":test_config_driver_config",
+        ":test_driver_dml_parser_cc",
+        "//src/devices/bin/driver_runtime",
+    ],
+)
+
+driver_assert_no_deps_failure_test(
+    name = "cc_driver_assert_no_deps_failure_test",
+    expected_message = "violates assert_no_deps: found forbidden dependencies: //src/devices/bin/driver_runtime:driver_runtime",
+    target_under_test = ":bad_cc_driver_with_driver_runtime",
+)
+
+rust_driver(
+    name = "bad_rust_driver_with_driver_runtime",
+    testonly = True,
+    srcs = ["test_rust_driver.rs"],
+    crate_root = "test_rust_driver.rs",
+    edition = "2024",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    deps = [
+        ":test_config_driver_rust_config",
+        ":test_driver_dml_parser_rust",
+    ],
+)
+
+driver_assert_no_deps_failure_test(
+    name = "rust_driver_assert_no_deps_failure_test",
+    expected_message = "violates assert_no_deps: found forbidden dependencies: //src/devices/bin/driver_runtime:driver_runtime",
+    target_under_test = ":bad_rust_driver_with_driver_runtime",
+)
+
+fx_component(
+    name = "bad_fx_component_with_driver_bin",
+    testonly = True,
+    compiled_manifest = ":test_precompiled_driver_manifest",
+    tags = ["manual"],
+    deps = [":test_cc_driver_bin"],
+)
+
+analysis_failure_test(
+    name = "fx_component_rejects_driver_binary_test",
+    expected_message = "cannot depend directly on driver binary",
+    target_under_test = ":bad_fx_component_with_driver_bin",
+)
+
+fx_test_component(
+    name = "bad_fx_test_component_with_driver_bin",
+    compiled_manifest = ":test_precompiled_driver_manifest",
+    tags = ["manual"],
+    deps = [":test_rust_driver_bin"],
+)
+
+analysis_failure_test(
+    name = "fx_test_component_rejects_driver_binary_test",
+    expected_message = "cannot depend directly on driver binary",
+    target_under_test = ":bad_fx_test_component_with_driver_bin",
+)
+
+driver_component(
+    name = "bad_driver_component_zero_drivers",
+    testonly = True,
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+    tags = ["manual"],
+    deps = [":test_driver_bind"],
+)
+
+analysis_failure_test(
+    name = "driver_component_zero_drivers_failure_test",
+    expected_message = "must have exactly one driver binary in `deps`, found 0",
+    target_under_test = ":bad_driver_component_zero_drivers",
+)
+
+driver_component(
+    name = "bad_driver_component_two_drivers",
+    testonly = True,
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/test_rust_driver.cml",
+    tags = ["manual"],
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+        ":test_rust_driver_bin",
+    ],
+)
+
+analysis_failure_test(
+    name = "driver_component_two_drivers_failure_test",
+    expected_message = "must have exactly one driver binary in `deps`, found 2",
+    target_under_test = ":bad_driver_component_two_drivers",
+)
+
+driver_component(
+    name = "bad_driver_component_with_legacy_driver",
+    testonly = True,
+    includes = [
+        "//sdk/lib/driver/compat:compat.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test_legacy_dfv1_driver.cml",
+    tags = ["manual"],
+    deps = [
+        ":test_driver_bind",
+        ":test_legacy_dfv1_driver_bin",
+    ],
+)
+
+analysis_failure_test(
+    name = "driver_component_rejects_legacy_driver_test",
+    expected_message = "is a legacy driver; it can only be used by deprecated_do_not_use_legacy_dfv1_driver_component()",
+    target_under_test = ":bad_driver_component_with_legacy_driver",
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "bad_legacy_driver_component_with_modern_driver",
+    testonly = True,
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test_legacy_dfv1_driver.cml",
+    tags = ["manual"],
+    deps = [
+        ":test_cc_driver_bin",
+        ":test_driver_bind",
+    ],
+)
+
+analysis_failure_test(
+    name = "legacy_driver_component_rejects_modern_driver_test",
+    expected_message = "is not a legacy driver; use driver_component()",
+    target_under_test = ":bad_legacy_driver_component_with_modern_driver",
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "bad_legacy_dfv1_driver_with_driver_runtime",
+    testonly = True,
+    srcs = ["test_legacy_dfv1_driver.cc"],
+    tags = ["manual"],
+    deps = [
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/lib/driver",
+    ],
+)
+
+driver_assert_no_deps_failure_test(
+    name = "legacy_dfv1_driver_assert_no_deps_failure_test",
+    expected_message = "violates assert_no_deps: found forbidden dependencies: //src/devices/bin/driver_runtime:driver_runtime",
+    target_under_test = ":bad_legacy_dfv1_driver_with_driver_runtime",
+)
+
+driver_sdk_platform_failure_test(
+    name = "driver_component_sdk_platform_failure_test",
+    expected_message = "`driver_component` can only be evaluated in the non-SDK `fuchsia_platform` Bazel configuration.",
+    target_under_test = ":test_cc_driver_component",
+)
+
+driver_bind_bytecode(
+    name = "bad_driver_bind_with_src_and_dml",
+    testonly = True,
+    src = "meta/test_driver.bind",
+    dml = ":test_driver_dml",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "driver_bind_bytecode_src_and_dml_failure_test",
+    expected_message = "`src` and `dml` are mutually exclusive",
+    target_under_test = ":bad_driver_bind_with_src_and_dml",
+)
+
+driver_bind_bytecode(
+    name = "bad_driver_bind_deps_with_autobind_disabled_dml",
+    testonly = True,
+    dml = ":test_manual_bind_dml",
+    tags = ["manual"],
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+analysis_failure_test(
+    name = "driver_bind_bytecode_deps_without_dml_bind_failure_test",
+    expected_message = "`deps` cannot be set without bind rules",
+    target_under_test = ":bad_driver_bind_deps_with_autobind_disabled_dml",
+)
+
+dml_constants_library(
+    name = "test_constants_lib",
+    testonly = True,
+    src = "meta/test-constants.dml",
+)
+
+dml_constants_library(
+    name = "test_constants_custom_lib",
+    testonly = True,
+    src = "meta/test-constants-child.dml",
+    crate_name = "custom_test_constants",
+    header_path = "custom/test_constants.h",
+    includes = ["meta/test-constants.dml"],
+    namespace = "custom::ns",
+)
+
+dml_constants_library(
+    name = "test-constants.no-ns",
+    testonly = True,
+    src = "meta/test-constants.dml",
+    namespace = "",
+)
+
+dml_constants_library(
+    name = "test_constants_transitive_lib",
+    testonly = True,
+    src = "meta/test-constants-grandchild.dml",
+    includes = [":test_constants_custom_lib"],
+    namespace = "transitive::ns",
+)
+
+license(
+    name = "test_constants_license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-2-Clause"],
+    license_text = "meta/test-constants.dml",
+)
+
+dml_constants_library(
+    name = "test_constants_attrs_lib",
+    testonly = True,
+    src = "meta/test-constants.dml",
+    package_metadata = [":test_constants_license"],
+    tags = ["dml-constants-custom-tag"],
+)
+
+fx_cc_library(
+    name = "test_constants_cpp_consumer",
+    testonly = True,
+    srcs = ["test_constants_cpp_consumer.cc"],
+    deps = [
+        ":test-constants.no-ns_cpp",
+        ":test_constants_custom_lib_cpp",
+        ":test_constants_lib_cpp",
+        ":test_constants_transitive_lib_cpp",
+    ],
+)
+
+rustc_library(
+    name = "test_constants_rust_consumer",
+    testonly = True,
+    srcs = ["test_constants_rust_consumer.rs"],
+    edition = "2024",
+    deps = [
+        ":test-constants.no-ns_rust",
+        ":test_constants_custom_lib_rust",
+        ":test_constants_lib_rust",
+        ":test_constants_transitive_lib_rust",
+    ],
+)
+
+dml_constants_src_info_test(
+    name = "dml_constants_lib_src_info_test",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test_constants_lib",
+)
+
+dml_constants_src_info_test(
+    name = "dml_constants_custom_src_info_test",
+    expected_src = "meta/test-constants-child.dml",
+    expected_transitive_sources = ["meta/test-constants.dml"],
+    target_under_test = ":test_constants_custom_lib",
+)
+
+dml_constants_src_info_test(
+    name = "dml_constants_transitive_src_info_test",
+    expected_src = "meta/test-constants-grandchild.dml",
+    expected_transitive_sources = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    target_under_test = ":test_constants_transitive_lib",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_lib_cpp_info_test",
+    expected_header_path = "dml/test_constants_lib.h",
+    expected_namespace = "dml",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test_constants_lib_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_lib_rust_info_test",
+    expected_crate_name = "dml_test_constants_lib",
+    expected_output_basename = "test_constants_lib_rust_file_gen.rs",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test_constants_lib_rust",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_custom_cpp_info_test",
+    expected_header_path = "custom/test_constants.h",
+    expected_includes = ["meta/test-constants.dml"],
+    expected_namespace = "custom::ns",
+    expected_src = "meta/test-constants-child.dml",
+    target_under_test = ":test_constants_custom_lib_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_custom_rust_info_test",
+    expected_crate_name = "custom_test_constants",
+    expected_includes = ["meta/test-constants.dml"],
+    expected_output_basename = "test_constants_custom_lib_rust_file_gen.rs",
+    expected_src = "meta/test-constants-child.dml",
+    target_under_test = ":test_constants_custom_lib_rust",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_transitive_cpp_info_test",
+    expected_header_path = "dml/test_constants_transitive_lib.h",
+    expected_includes = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    expected_namespace = "transitive::ns",
+    expected_src = "meta/test-constants-grandchild.dml",
+    target_under_test = ":test_constants_transitive_lib_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_transitive_rust_info_test",
+    expected_crate_name = "dml_test_constants_transitive_lib",
+    expected_includes = [
+        "meta/test-constants-child.dml",
+        "meta/test-constants.dml",
+    ],
+    expected_output_basename = "test_constants_transitive_lib_rust_file_gen.rs",
+    expected_src = "meta/test-constants-grandchild.dml",
+    target_under_test = ":test_constants_transitive_lib_rust",
+)
+
+dml_constants_cpp_info_test(
+    name = "dml_constants_no_ns_cpp_info_test",
+    expected_header_path = "dml/test-constants.no-ns.h",
+    expected_namespace = "",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test-constants.no-ns_cpp",
+)
+
+dml_constants_rust_info_test(
+    name = "dml_constants_no_ns_rust_info_test",
+    expected_crate_name = "dml_test_constants_no_ns",
+    expected_output_basename = "test-constants.no-ns_rust_file_gen.rs",
+    expected_src = "meta/test-constants.dml",
+    target_under_test = ":test-constants.no-ns_rust",
+)
+
+dml_constants_attrs_test(
+    name = "dml_constants_attrs_src_test",
+    expect_gen_target = False,
+    expected_license = ":test_constants_license",
+    expected_tags = ["dml-constants-custom-tag"],
+    target_under_test = ":test_constants_attrs_lib",
+)
+
+dml_constants_attrs_test(
+    name = "dml_constants_attrs_cpp_test",
+    expect_gen_target = True,
+    expected_license = ":test_constants_license",
+    expected_tags = ["dml-constants-custom-tag"],
+    target_under_test = ":test_constants_attrs_lib_cpp",
+)
+
+dml_constants_attrs_test(
+    name = "dml_constants_attrs_rust_test",
+    expect_gen_target = True,
+    expected_license = ":test_constants_license",
+    expected_tags = ["dml-constants-custom-tag"],
+    target_under_test = ":test_constants_attrs_lib_rust",
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":build_rust_driver_unittest_package",
+        ":test_constants_attrs_lib",
+        ":test_constants_cpp_consumer",
+        ":test_constants_driver_dml",
+        ":test_constants_driver_dml_manifest",
+        ":test_constants_lib",
+        ":test_constants_lib_driver_dml",
+        ":test_constants_lib_driver_dml_manifest",
+        ":test_constants_rust_consumer",
+        ":test_constants_transitive_driver_dml",
+        ":test_constants_transitive_driver_dml_manifest",
+        ":test_driver_dml.bind",
+        ":test_driver_dml.cml",
+        ":test_driver_package",
+        ":test_legacy_dfv1_driver_package",
+        ":test_pdev_driver_package",
+        "//build/bazel/rules/drivers/tests/board_dml:build_only_tests",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

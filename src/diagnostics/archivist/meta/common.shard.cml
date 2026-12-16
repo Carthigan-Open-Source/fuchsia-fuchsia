@@ -1,0 +1,83 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+// This shard is meant to contain stuff that is meant to be shared across all flavors of the
+// archivist.
+{
+    program: {
+        runner: "elf",
+        binary: "bin/archivist",
+        lifecycle: { stop_event: "notify" },
+        forward_stdout_to: "none",
+        forward_stderr_to: "none",
+        use_next_vdso: "true",
+    },
+    capabilities: [
+        {
+            dictionary: "diagnostics-accessors",
+            path: "/svc/fuchsia.component.runtime.DictionaryRouter",
+        },
+        {
+            // NOTE: fuchsia.diagnostics.ArchiveAccessor.logs exposes unredacted
+            // system logs prior to redaction by Feedback. Routing this protocol
+            // to any component other than /core/feedback is restricted by
+            // security policy in //src/security/policy/component_manager_policy_base.json5
+            // and requires a Fuchsia Privacy review.
+            protocol: [
+                "fuchsia.diagnostics.ArchiveAccessor.logs",
+                "fuchsia.diagnostics.LogFlusher",
+                "fuchsia.diagnostics.LogSettings",
+                "fuchsia.diagnostics.SaltProvider",
+                "fuchsia.diagnostics.system.SerialLogControl",
+                "fuchsia.inspect.InspectSink",
+                "fuchsia.logger.Log",
+                "fuchsia.logger.LogSink",
+            ],
+        },
+    ],
+    use: [
+        {
+            event_stream: [ "capability_requested" ],
+            from: "parent",
+            path: "/events/log_sink_requested_event_stream",
+            filter: { name: "fuchsia.logger.LogSink" },
+        },
+        {
+            event_stream: [ "capability_requested" ],
+            from: "parent",
+            path: "/events/inspect_sink_requested_event_stream",
+            filter: { name: "fuchsia.inspect.InspectSink" },
+        },
+        {
+            protocol: [ "fuchsia.tracing.provider.Registry" ],
+            availability: "optional",
+        },
+        {
+            protocol: [ "fuchsia.inspect.InspectSink" ],
+            from: "self",
+        },
+        {
+            protocol: [ "fuchsia.component.runtime.Capabilities" ],
+            from: "framework",
+        },
+    ],
+    expose: [
+        {
+            protocol: [
+                "fuchsia.diagnostics.ArchiveAccessor.logs",
+                "fuchsia.diagnostics.LogFlusher",
+                "fuchsia.diagnostics.LogSettings",
+                "fuchsia.diagnostics.SaltProvider",
+                "fuchsia.diagnostics.system.SerialLogControl",
+                "fuchsia.inspect.InspectSink",
+                "fuchsia.logger.Log",
+                "fuchsia.logger.LogSink",
+            ],
+            from: "self",
+        },
+        {
+            dictionary: "diagnostics-accessors",
+            from: "self",
+        },
+    ],
+}

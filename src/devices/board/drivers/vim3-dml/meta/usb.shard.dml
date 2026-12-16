@@ -1,0 +1,240 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
+    children: [
+        {
+            name: "usb-phy-ffe09000",
+            url: "fuchsia-pkg://fuchsia.com/aml-usb-phy#meta/aml-usb-phy.cm",
+            compatible: "amlogic,g12b-usb-phy",
+        },
+        {
+            name: "fusb302-22",
+            url: "fuchsia-pkg://fuchsia.com/fusb302#meta/fusb302.cm",
+        },
+        {
+            name: "usb-ff400000",
+            url: "fuchsia-pkg://fuchsia.com/dwc2#meta/dwc2.cm",
+            compatible: "snps,dwc2",
+        },
+        {
+            name: "usb-ff500000",
+            url: "fuchsia-pkg://fuchsia.com/xhci#meta/xhci.cm",
+            compatible: "generic-xhci",
+        },
+    ],
+    offer: [
+        {
+            from: "#self",
+            to: "#usb-phy-ffe09000",
+            driver_config: "fuchsia.hardware.usb.phy.AmlUsbPhyConfig",
+            phy_type: "G12_B",
+            usb_phy_modes: [
+                {
+                    protocol: "USB_2_0",
+                    dr_mode: "HOST",
+                    is_otg_capable: false,
+                },
+                {
+                    protocol: "USB_2_0",
+                    dr_mode: "PERIPHERAL",
+                    is_otg_capable: true,
+                },
+                {
+                    protocol: "USB_3_0",
+                    dr_mode: "HOST",
+                    is_otg_capable: false,
+                },
+            ],
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#usb-phy-ffe09000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "usb-ctrl",
+                        address: "a311d_hw.USBCTRL_BASE",
+                        size: "a311d_hw.USBCTRL_LENGTH",
+                    },
+                    {
+                        name: "usb2-phy",
+                        address: "a311d_hw.USBPHY20_BASE",
+                        size: "a311d_hw.USBPHY20_LENGTH",
+                    },
+                    {
+                        name: "usb2-otg-phy",
+                        address: "a311d_hw.USBPHY21_BASE",
+                        size: "a311d_hw.USBPHY21_LENGTH",
+                    },
+                    {
+                        name: "usb3-phy",
+                        address: "a311d_hw.USB3_PCIE_PHY_BASE",
+                        size: "a311d_hw.USB3_PCIE_PHY_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "primary",
+                        number: "a311d_hw.USB_IDDIG_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                ],
+                btis: [
+                    {
+                        name: "usb-phy-ffe09000",
+                        id: "vim3_bti.USB_PHY",
+                    },
+                ],
+            },
+        },
+        {
+            name: "register-reset",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-1000",
+            to: "#usb-phy-ffe09000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: "a311d_hw.RESET1_REGISTER",
+                        size: 0x4,
+                        mask: 0x10004,
+                    },
+                    {
+                        offset: "a311d_hw.RESET1_LEVEL",
+                        size: 0x4,
+                        mask: 0x30000,
+                    },
+                ],
+            },
+        },
+        {
+            name: "gpio-int",
+            service: "fuchsia.hardware.gpio.Service",
+            from: "#gpio-controller-ff634400",
+            to: "#fusb302-22",
+            constraints: {
+                pin: "a311d_gpio.GPIOAO_8",
+                name: "gpio-int",
+                pull: "Up",
+                buffer_mode: "Input",
+            },
+        },
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            from: "#i2c-5000",
+            to: "#fusb302-22",
+            constraints: { address: 0x22 },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#usb-ff400000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "usb-ff400000",
+                        address: "a311d_hw.USB1_BASE",
+                        size: "a311d_hw.USB1_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "primary",
+                        number: "a311d_hw.USB1_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                ],
+                btis: [
+                    { id: "vim3_bti.DWC2" },
+                ],
+                boot_metadata: [
+                    {
+                        zbi_type: 0x43414d6d,
+                        zbi_extra: 0,
+                    },
+                    {
+                        zbi_type: 0x4e4c5253,
+                        zbi_extra: 0,
+                    },
+                ],
+            },
+        },
+        {
+            // Must match the aml-usb-phy child node name, which looks up its global ID by name.
+            name: "dwc2-phy",
+            service: "fuchsia.hardware.usb.phy.Service",
+            from: "#usb-phy-ffe09000",
+            to: "#usb-ff400000",
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#usb-ff500000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "usb-ff500000",
+                        address: "a311d_hw.USB0_BASE",
+                        size: "a311d_hw.USB0_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "primary",
+                        number: "a311d_hw.USB0_IRQ",
+                        mode: "EdgeHigh",
+                        wake_vector: true,
+                    },
+                ],
+                btis: [
+                    { id: "vim3_bti.XHCI" },
+                ],
+            },
+        },
+        {
+            // Must match the aml-usb-phy child node name, which looks up its global ID by name.
+            name: "xhci",
+            service: "fuchsia.hardware.usb.phy.Service",
+            from: "#usb-phy-ffe09000",
+            to: "#usb-ff500000",
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+            from: "#clock-controller-ff63c000",
+            to: "#usb-phy-ffe09000",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            from: "#gpio-controller-ff634400",
+            to: "#usb-phy-ffe09000",
+            constraints: {
+                states: [
+                    {
+                        name: "default",
+                        pins: [
+                            {
+                                pin: "a311d_gpio.GPIOA_6",
+                                call: { buffer_mode: "OutputHigh" },
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    ],
+}

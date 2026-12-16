@@ -1,0 +1,37 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "component manager is for the Fuchsia toolchain only")
+
+group("non_hermetic_tests") {
+  testonly = true
+  deps = [
+    "fuchsia_boot_resolver:tests($default_toolchain)",
+    "structured_config:tests",
+  ]
+}
+
+group("hermetic_tests") {
+  testonly = true
+  deps = [
+    "attributed_logging:attributed-logging-test",
+    "boot:tests",
+    "crash_introspect:tests",
+    "diagnostics:tests",
+    "realm:tests",
+    "rights:tests",
+    "structured_config/client_integration/cpp_driver",
+    "structured_config/client_integration/cpp_elf",
+    "structured_config/client_integration/rust",
+    "structured_config/parent_overrides:parent_overrides_integration_test",
+  ]
+}
+
+group("benchmarks") {
+  testonly = true
+  deps = [
+    "bootfs_launching_benchmark:benchmark",
+    "lifecycle_benchmark:benchmark",
+  ]
+}

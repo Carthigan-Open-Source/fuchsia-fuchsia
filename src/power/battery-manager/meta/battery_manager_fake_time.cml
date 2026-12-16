@@ -1,0 +1,97 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/lib/fake-clock/lib/client.shard.cml",
+        "//src/power/battery-manager/meta/governors.shard.cml",
+        "inspect/client.shard.cml",
+
+        // Enable system logging
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/battery_manager_fake_time",
+    },
+    capabilities: [
+        {
+            protocol: [
+                "fuchsia.power.battery.BatteryManager",
+                "fuchsia.power.battery.test.BatterySimulator",
+                "fuchsia.power.battery.test.GovernorDebug",
+            ],
+        },
+    ],
+    use: [
+        // Unlike the production manifest, `config` is optional here: most integration tests do
+        // not route it and rely on the `/pkg/config/test_config.json` fallback instead.
+        {
+            directory: "config",
+            rights: [ "r*" ],
+            path: "/config",
+            availability: "optional",
+        },
+
+        // TODO(b/379929394): Storage is temporarily double-mounted in order to
+        // soft-transition both away from /data and the fstab mounting methodology.
+        {
+            storage: "data",
+            path: "/data",
+        },
+        {
+            storage: "tmp",
+            path: "/tmp",
+        },
+        {
+            storage: "data",
+            path: "/userdata",
+        },
+        {
+            service: "fuchsia.hardware.power.battery.Service",
+            availability: "optional",
+        },
+        {
+            service: "fuchsia.hardware.power.charger.Service",
+            availability: "optional",
+        },
+        {
+            service: "fuchsia.power.battery.InfoService",
+            availability: "optional",
+        },
+        {
+            protocol: "fuchsia.power.system.ActivityGovernor",
+            availability: "optional",
+        },
+        {
+            protocol: "fuchsia.thermal.ClientStateConnector",
+            availability: "optional",
+        },
+        {
+            // Wakes the system to sample telemetry for governors. Timers are used instead if it
+            // is unavailable.
+            protocol: "fuchsia.time.alarms.WakeAlarms",
+            availability: "optional",
+        },
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "suspend_enabled",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.power.battery.BatteryManager",
+            from: "self",
+        },
+        {
+            protocol: [
+                "fuchsia.power.battery.test.BatterySimulator",
+                "fuchsia.power.battery.test.GovernorDebug",
+            ],
+            from: "self",
+        },
+    ],
+}

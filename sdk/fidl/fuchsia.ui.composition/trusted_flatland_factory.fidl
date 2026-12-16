@@ -1,0 +1,155 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.ui.composition;
+
+/// All arguments are optional; default values will be provided if they are absent.
+/// By default, the resulting Flatland will behave identically to connecting
+/// to the [Flatland] service instead of connecting via the factory.
+@available(added=HEAD)
+type TrustedFlatlandConfig = resource table {
+    /// If true and the [PresentArgs.requested_presentation_time] passed to [Flatland.Present] is
+    /// set to 0 or less than or equal to the nearest presentation time, a frame will be scheduled
+    /// to be presented as soon as all acquire fences are signaled, instead of waiting for other
+    /// clients to present within the same vsync. This allows the caller to decide when to wake up
+    /// for preparing a frame.
+    ///
+    /// If [requested_presentation_time] is set to a value greater than the nearest presentation
+    /// time, this flag will have no effect and the wakeup time decision will be made by the
+    /// scheduler.
+    ///
+    /// If absent, `schedule_asap` is false.
+    1: schedule_asap bool;
+    /// If true, Scenic should pass acquire fences to the drivers for composition HW, instead of
+    /// waiting for them on CPU. This can improve performance by reducing CPU overhead.
+    ///
+    /// If absent, `pass_acquire_fences` is false.
+    2: pass_acquire_fences bool;
+    /// If true, Scenic skips present-credit checking for [`fuchsia.ui.composition/Flatland.Present`]
+    /// calls, allowing the client to rely on its own flow control system.
+    ///
+    /// [`fuchsia.ui.composition/Flatland.OnNextFrameBegin`] events are still sent (with
+    /// `future_presentation_infos` populated and `additional_present_credits` omitted) unless
+    /// `skips_on_next_frame_begin` is also true.
+    ///
+    /// If absent, `skips_present_credits` is false.
+    3: skips_present_credits bool;
+    /// If true, the client will not receive [Flatland.OnFramePresented] events.
+    ///
+    /// If absent, `skips_on_frame_presented` is false.
+    4: skips_on_frame_presented bool;
+
+    /// If true, clients may use the [`fuchsia.ui.composition/Flatland2`] protocol, which is
+    /// composed into the "classic" [`fuchsia.ui.composition/Flatland`] protocol.
+    ///
+    /// Note: some "classic" Flatland methods are disabled when Flatland2 is enabled; see the
+    /// [`fuchsia.ui.composition/Flatland2`] documentation for details.
+    ///
+    /// If absent, `use_flatland2_api` is false.
+    5: use_flatland2_api bool;
+
+    /// If true, the client will not receive [`fuchsia.ui.composition/Flatland.OnNextFrameBegin`]
+    /// events.
+    ///
+    /// Must only be true when `skips_present_credits` is also true; otherwise
+    /// [`fuchsia.ui.composition/TrustedFlatlandFactory.CreateFlatland`] returns
+    /// [`fuchsia.ui.composition/TrustedFlatlandFactoryError.BAD_OPERATION`].
+    ///
+    /// If absent, `skips_on_next_frame_begin` is false.
+    6: skips_on_next_frame_begin bool;
+};
+
+/// An error that can occur when using the [TrustedFlatlandFactory].
+@available(added=HEAD)
+type TrustedFlatlandFactoryError = flexible enum {
+    /// A general error occurred during the method call. This may happen if the configuration
+    /// is invalid or if the system is unable to create a new Flatland session.
+    BAD_OPERATION = 1;
+};
+
+/// A privileged factory for creating Flatland sessions with special configurations.
+///
+/// This protocol is intended for trusted clients that require fine-grained control over
+/// Flatland's behavior for performance-critical applications. It is not intended for
+/// general use. Misuse of this API can negatively impact system performance and stability.
+@discoverable
+@available(added=HEAD)
+closed protocol TrustedFlatlandFactory {
+    /// Creates a new Flatland session with the specified configuration.
+    ///
+    /// ## Error
+    ///
+    /// Returns a [TrustedFlatlandFactoryError] error if the operation fails.
+    strict CreateFlatland(resource struct {
+        /// The server end of the [Flatland] protocol to be created.
+        server_end server_end:Flatland;
+        /// The configuration for the new Flatland session. See [TrustedFlatlandConfig] for
+        /// details on available options.
+        config TrustedFlatlandConfig;
+    }) -> () error TrustedFlatlandFactoryError;
+};
+
+/// A privileged protocol for trusted Flatland sessions that require special capabilities.
+///
+/// This protocol is composed into the [Flatland] protocol. Methods in this protocol
+/// are only available if the Flatland session was created via [TrustedFlatlandFactory].
+@available(added=HEAD)
+open protocol TrustedFlatland {
+    /// Releases an `Image` immediately, bypassing [`Flatland.Present`] and frame-retirement
+    /// gating. This is a privileged memory-eviction path for trusted clients.
+    ///
+    /// ## Preconditions
+    ///
+    /// Violating any precondition closes the channel with [`FlatlandError.BAD_OPERATION`]:
+    /// - The session must have been created via [`TrustedFlatlandFactory`] with
+    ///   [`TrustedFlatlandConfig.use_flatland2_api`] set to `true`.
+    /// - `image_id` must refer to a valid, unreleased `Image` created via
+    ///   [`Flatland2.CreateImage2`] (not `0`, unknown, or already passed to
+    ///   [`Flatland2.ReleaseImage2`] or `ReleaseImageImmediately2`).
+    ///
+    /// On success, `image_id` is freed for reuse immediately.
+    ///
+    /// ## Immediate resource teardown and client safety requirements
+    ///
+    /// Unlike [`Flatland2.ReleaseImage2`], `ReleaseImageImmediately2` does not wait for a
+    /// [`Flatland.Present`] or vsync retirement: Scenic immediately marks the image released,
+    /// drops its import token, and tears down its display-coordinator
+    /// (`fuchsia.hardware.display/Coordinator.ReleaseImage`) and Vulkan resources on Scenic's main
+    /// thread (once any in-flight asynchronous import finishes), even if a previously presented
+    /// scene still referenced the image.
+    ///
+    /// Scenic does **not** verify that the image is off-screen before releasing it:
+    /// - Calling `ReleaseImageImmediately2` while the image is actively displayed on a powered-on
+    ///   display immediately retires the image from the display coordinator's active hardware
+    ///   configuration and drops its layer(s) from any subsequent Scenic frame without waiting for
+    ///   a replacement frame from this session, causing visible flicker or missing content.
+    /// - `ReleaseImageImmediately2` **does not wait** for in-flight GPU composition or display
+    ///   scanout to finish reading the underlying Sysmem buffer.
+    ///
+    /// Before calling `ReleaseImageImmediately2` (and before reclaiming, unpinning, or overwriting
+    /// the backing Sysmem buffer), the client **must** ensure the image is not actively displayed
+    /// or being read by an in-flight render or scanout, specifically either:
+    /// 1. The image was never presented in a visible layer stack, or
+    /// 2. The client has already presented a scene that no longer displays the image (for example,
+    ///    removing its layer(s) from the active `LayerStack` via [`Flatland2.SetStackLayers`],
+    ///    switching `composition_mode` away from [`CompositionMode.IMAGE`], or presenting a blank
+    ///    scene before powering off the display) **and** waited for that replacement or blanking
+    ///    [`Flatland.Present`] to take effect (or powered off the display after blanking).
+    ///
+    /// ## Layer unbinding and fence semantics
+    ///
+    /// - Every `Layer` in this session currently bound to `image_id` has its image binding
+    ///   forcibly ended (equivalent to [`Flatland2.ResetLayerImage`]): all stored
+    ///   [`LayerProperties`] (including `composition_mode`) remain intact, so a layer in
+    ///   [`CompositionMode.IMAGE`] mode contributes nothing until its next
+    ///   [`Flatland2.SetLayerImage`], and any un-waited `acquire_fence` on those bindings is
+    ///   dropped so a subsequent [`Flatland.Present`] will not block on it.
+    /// - Each ended binding's `release_fence` is **not** signaled synchronously by
+    ///   `ReleaseImageImmediately2`; it is staged to signal on the first frame retire after **this
+    ///   session's next [`Flatland.Present`]** (matching [`Flatland2.ResetLayerImage`]). Clients
+    ///   must not block waiting on an evicted binding's `release_fence` before issuing their next
+    ///   [`Flatland.Present`] (for example, while the display is off).
+    strict ReleaseImageImmediately2(struct {
+        image_id ImageId;
+    });
+};

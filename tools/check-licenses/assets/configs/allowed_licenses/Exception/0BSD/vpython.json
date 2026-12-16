@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "0BSD": [
+            {
+                "bug": "b/585200385",
+                "description": "Python is not shipped.",
+                "paths": [
+                    "prebuilt/third_party/vpython"
+                ]
+            }
+        ]
+    }
+}

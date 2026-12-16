@@ -1,0 +1,273 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <lib/elfldltl/testing/ehdr.h>
+#include <lib/elfldltl/testing/note.h>
+#include <lib/zxdump/task.h>
+#include <lib/zxdump/types.h>
+
+#include <cstddef>
+#include <span>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "core.h"
+#include "dump-file.h"
+#include "test-file.h"
+#include "test-tool-process.h"
+
+namespace {
+
+using namespace std::literals;
+
+TEST(ZxdumpTests, DumpFileBadOpen) {
+  auto result = zxdump::internal::DumpFile::Open({});
+  EXPECT_TRUE(result.is_error());
+}
+
+TEST(ZxdumpTests, DumpFileMmap) {
+  const std::string test_data = "test data";
+
+  zxdump::testing::TestFile test_file;
+  fputs(test_data.c_str(), test_file.stdio());
+
+  auto file = zxdump::internal::DumpFile::Open(test_file.RewoundFd(), true);
+  ASSERT_TRUE(file.is_ok()) << file.error_value();
+
+  EXPECT_EQ(file->size(), test_data.size());
+  EXPECT_EQ(file->size_bytes(), test_data.size());
+
+  auto bytes = file->ReadEphemeral({0, test_data.size()});
+  ASSERT_TRUE(bytes.is_ok()) << bytes.error_value();
+  std::string_view str{
+      reinterpret_cast<const char*>(bytes->data()),
+      bytes->size(),
+  };
+  EXPECT_EQ(str, test_data);
+}
+
+TEST(ZxdumpTests, DumpFileStdio) {
+  const std::string test_data = "test data";
+
+  zxdump::testing::TestFile test_file;
+  fputs(test_data.c_str(), test_file.stdio());
+
+  auto file = zxdump::internal::DumpFile::Open(test_file.RewoundFd(), false);
+  ASSERT_TRUE(file.is_ok()) << file.error_value();
+
+  EXPECT_EQ(file->size(), test_data.size());
+  EXPECT_EQ(file->size_bytes(), test_data.size());
+
+  auto bytes = file->ReadEphemeral({0, test_data.size()});
+  ASSERT_TRUE(bytes.is_ok()) << bytes.error_value();
+  std::string_view str{
+      reinterpret_cast<const char*>(bytes->data()),
+      bytes->size(),
+  };
+  EXPECT_EQ(str, test_data);
+}
+
+TEST(ZxdumpTests, DumpFilePipe) {
+  const std::string test_data = "test data";
+
+  int pipefd[2];
+  ASSERT_EQ(pipe(pipefd), 0) << strerror(errno);
+  fbl::unique_fd in(pipefd[0]);
+
+  {
+    FILE* outf = fdopen(pipefd[1], "w");
+    ASSERT_TRUE(outf) << strerror(errno);
+    fputs(test_data.c_str(), outf);
+    fclose(outf);
+  }
+
+  auto file = zxdump::internal::DumpFile::Open(std::move(in));
+  ASSERT_TRUE(file.is_ok()) << file.error_value();
+
+  EXPECT_EQ(file->size(), std::numeric_limits<size_t>::max());
+  EXPECT_EQ(file->size_bytes(), std::numeric_limits<size_t>::max());
+
+  // Even though it's not seekable, we can re-read the last-read chunk.
+  for (int i = 0; i < 100; ++i) {
+    auto bytes = file->ReadEphemeral({0, test_data.size()});
+    ASSERT_TRUE(bytes.is_ok()) << bytes.error_value();
+    std::string_view str{
+        reinterpret_cast<const char*>(bytes->data()),
+        bytes->size(),
+    };
+    EXPECT_EQ(str, test_data);
+  }
+}
+
+TEST(ZxdumpTests, DumpFileZstd) {
+  constexpr std::string_view kTestData = "test data";
+
+  // Write a compressed file with the zstd tool.
+  zxdump::testing::TestToolProcess zstd;
+  ASSERT_NO_FATAL_FAILURE(zstd.Init());
+  zxdump::testing::TestToolProcess::File& zstd_file =
+      zstd.MakeFile("dump-file-zstd", zxdump::testing::TestToolProcess::File::kZstdSuffix);
+  std::vector<std::string> args({"-q"s, "-o"s, zstd_file.name()});
+  ASSERT_NO_FATAL_FAILURE(zstd.Start("zstd"s, args));
+  ASSERT_NO_FATAL_FAILURE(zstd.SendStdin(std::string(kTestData)));
+  int exit_status;
+  ASSERT_NO_FATAL_FAILURE(zstd.Finish(exit_status));
+  EXPECT_EQ(exit_status, EXIT_SUCCESS);
+
+  auto file = zxdump::internal::DumpFile::Open(zstd_file.OpenOutput());
+  ASSERT_TRUE(file.is_ok()) << zstd.FilePathForRunner(zstd_file) << ": " << file.error_value();
+
+  auto header = file->ReadProbe({0, zxdump::internal::kHeaderProbeSize});
+  ASSERT_TRUE(header.is_ok()) << header.error_value();
+
+  ASSERT_FALSE(header->empty());
+  ASSERT_TRUE(zxdump::internal::DumpFile::IsCompressed(*header));
+
+  auto decompressed = file->Decompress({0, file->size()}, *header);
+  ASSERT_TRUE(decompressed.is_ok()) << decompressed.error_value();
+
+  // The reported size is not really meaningful, since it's streaming input.
+  // But it's guaranteed to be nonzero.
+  EXPECT_GT(decompressed->size(), 0u);
+  EXPECT_GT(decompressed->size_bytes(), 0u);
+
+  auto bytes = decompressed->ReadEphemeral({0, kTestData.size()});
+  ASSERT_TRUE(bytes.is_ok()) << bytes.error_value();
+  std::string_view str{
+      reinterpret_cast<const char*>(bytes->data()),
+      bytes->size(),
+  };
+  EXPECT_EQ(str, kTestData);
+}
+
+TEST(ZxdumpTests, DumpFileZstdCorruptRead) {
+  // Valid 4-byte zstd magic number (0xFD2FB528 in little-endian) followed by
+  // corrupted frame/block data so Decompress() succeeds on the 4-byte header
+  // probe and the subsequent ReadEphemeral() fails in Pump().
+  constexpr std::string_view kCorruptZstd = "\x28\xb5\x2f\xfd\x00\xff\xff\xff\xff\xff\xff\xff"sv;
+
+  zxdump::testing::TestFile test_file;
+  ASSERT_EQ(fwrite(kCorruptZstd.data(), 1, kCorruptZstd.size(), test_file.stdio()),
+            kCorruptZstd.size());
+  ASSERT_EQ(fflush(test_file.stdio()), 0);
+
+  auto file = zxdump::internal::DumpFile::Open(test_file.RewoundFd());
+  ASSERT_TRUE(file.is_ok()) << file.error_value();
+
+  auto header = file->ReadEphemeral({0, 4});
+  ASSERT_TRUE(header.is_ok()) << header.error_value();
+  ASSERT_TRUE(zxdump::internal::DumpFile::IsCompressed(*header));
+
+  auto decompressed = file->Decompress({0, file->size()}, *header);
+  ASSERT_TRUE(decompressed.is_ok()) << decompressed.error_value();
+
+  auto bytes = decompressed->ReadEphemeral({0, 10});
+  ASSERT_TRUE(bytes.is_error());
+  EXPECT_EQ(bytes.error_value().status_, ZX_ERR_IO_DATA_INTEGRITY);
+}
+
+#if !defined(__Fuchsia__) || defined(__aarch64__)
+void WriteSyntheticAarch64Core(FILE* out, const zx_arm64_thread_state_sve_regs_t* sve_regs) {
+  constexpr zx_koid_t kProcessKoid = 1000;
+  constexpr zx_koid_t kThreadKoid = 1001;
+
+  std::vector<std::byte> notes;
+  const zx_info_handle_basic_t process_basic = {
+      .koid = kProcessKoid,
+      .type = ZX_OBJ_TYPE_PROCESS,
+  };
+  elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                             ZX_INFO_HANDLE_BASIC,
+                                             std::as_bytes(std::span{&process_basic, 1}));
+  elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                             ZX_INFO_PROCESS_THREADS,
+                                             std::as_bytes(std::span{&kThreadKoid, 1}));
+
+  const zx_info_handle_basic_t thread_basic = {
+      .koid = kThreadKoid,
+      .type = ZX_OBJ_TYPE_THREAD,
+  };
+  elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kThreadInfoNoteName,
+                                             ZX_INFO_HANDLE_BASIC,
+                                             std::as_bytes(std::span{&thread_basic, 1}));
+  if (sve_regs != nullptr) {
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kThreadStateNoteName,
+                                               ZX_THREAD_STATE_ARM64_SVE,
+                                               std::as_bytes(std::span{sve_regs, 1}));
+  }
+
+  const zxdump::Elf::Ehdr ehdr = elfldltl::testing::MakeEhdr<zxdump::Elf>(
+      elfldltl::ElfType::kCore, elfldltl::ElfMachine::kAarch64, 1);
+
+  const zxdump::Elf::Phdr phdr = {
+      .type = elfldltl::ElfPhdrType::kNote,
+      .offset = sizeof(ehdr) + sizeof(phdr),
+      .filesz = notes.size(),
+      .align = zxdump::NoteAlign(),
+  };
+
+  ASSERT_EQ(fwrite(&ehdr, sizeof(ehdr), 1, out), 1u);
+  ASSERT_EQ(fwrite(&phdr, sizeof(phdr), 1, out), 1u);
+  ASSERT_EQ(fwrite(notes.data(), 1, notes.size(), out), notes.size());
+  ASSERT_EQ(fflush(out), 0);
+}
+
+TEST(ZxdumpTests, ReadArm64SveRegsNote) {
+  zx_arm64_thread_state_sve_regs_t expected = {};
+  expected.ffr = 0x00ff;
+  for (size_t i = 0; i < std::size(expected.p); ++i) {
+    expected.p[i] = static_cast<uint16_t>(0x1100u + i);
+  }
+
+  {
+    zxdump::testing::TestFile test_file;
+    ASSERT_NO_FATAL_FAILURE(WriteSyntheticAarch64Core(test_file.stdio(), &expected));
+
+    zxdump::TaskHolder holder;
+    auto read_result = holder.Insert(test_file.RewoundFd(), false);
+    ASSERT_TRUE(read_result.is_ok()) << read_result.error_value();
+
+    auto proc_result = holder.root_job().find(1000);
+    ASSERT_TRUE(proc_result.is_ok()) << proc_result.error_value();
+    ASSERT_EQ(proc_result->get().type(), ZX_OBJ_TYPE_PROCESS);
+    auto& process = static_cast<zxdump::Process&>(proc_result->get());
+
+    auto thread_result = process.get_child(1001);
+    ASSERT_TRUE(thread_result.is_ok()) << thread_result.error_value();
+    zxdump::Thread& thread = *thread_result;
+
+    auto state_result = thread.read_state<zx_arm64_thread_state_sve_regs_t>();
+    ASSERT_TRUE(state_result.is_ok()) << state_result.error_value();
+    EXPECT_EQ(state_result->ffr, expected.ffr);
+    for (size_t i = 0; i < std::size(expected.p); ++i) {
+      EXPECT_EQ(state_result->p[i], expected.p[i]) << "p[" << i << "]";
+    }
+  }
+
+  {
+    zxdump::testing::TestFile test_file;
+    ASSERT_NO_FATAL_FAILURE(WriteSyntheticAarch64Core(test_file.stdio(), nullptr));
+
+    zxdump::TaskHolder holder;
+    auto read_result = holder.Insert(test_file.RewoundFd(), false);
+    ASSERT_TRUE(read_result.is_ok()) << read_result.error_value();
+
+    auto proc_result = holder.root_job().find(1000);
+    ASSERT_TRUE(proc_result.is_ok()) << proc_result.error_value();
+    ASSERT_EQ(proc_result->get().type(), ZX_OBJ_TYPE_PROCESS);
+    auto& process = static_cast<zxdump::Process&>(proc_result->get());
+
+    auto thread_result = process.get_child(1001);
+    ASSERT_TRUE(thread_result.is_ok()) << thread_result.error_value();
+    zxdump::Thread& thread = *thread_result;
+
+    auto state_result = thread.read_state<zx_arm64_thread_state_sve_regs_t>();
+    ASSERT_TRUE(state_result.is_error());
+    EXPECT_EQ(state_result.error_value().status_, ZX_ERR_NOT_SUPPORTED);
+  }
+}
+#endif
+
+}  // namespace

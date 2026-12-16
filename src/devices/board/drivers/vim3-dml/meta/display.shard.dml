@@ -1,0 +1,266 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-gpio.constants.dml",
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
+    children: [
+        {
+            name: "display-ff900000",
+            url: "fuchsia-pkg://fuchsia.com/amlogic-display#meta/amlogic-display.cm",
+            compatible: "amlogic,display",
+        },
+    ],
+    offer: [
+        {
+            name: "canvas",
+            service: "fuchsia.hardware.amlogiccanvas.Service",
+            from: "#canvas-ff638000",
+            to: "#display-ff900000",
+            constraints: {},
+        },
+        {
+            name: "gpio-hdmi-hotplug-detect",
+            service: "fuchsia.hardware.gpio.Service",
+            from: "#gpio-controller-ff634400",
+            to: "#display-ff900000",
+            constraints: {
+                controller: "gpio-controller-ff634400",
+                pin: "a311d_gpio.GPIOH_2",
+                name: "gpio-hdmi-hotplug-detect",
+                pull: "Down",
+                buffer_mode: "Input",
+            },
+        },
+        {
+            name: "gpio-lcd-reset",
+            service: "fuchsia.hardware.gpio.Service",
+            from: "#gpio-controller-20",
+            to: "#display-ff900000",
+            constraints: {
+                controller: "gpio-controller-20",
+                pin: 0,
+                name: "gpio-lcd-reset",
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#display-ff900000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "vpu",
+                        address: "a311d_hw.VPU_BASE",
+                        size: "a311d_hw.VPU_LENGTH",
+                    },
+                    {
+                        name: "dsi-top",
+                        address: "a311d_hw.TOP_MIPI_DSI_BASE",
+                        size: "a311d_hw.TOP_MIPI_DSI_LENGTH",
+                    },
+                    {
+                        name: "dsi-phy",
+                        address: "a311d_hw.DSI_PHY_BASE",
+                        size: "a311d_hw.DSI_PHY_LENGTH",
+                    },
+                    {
+                        name: "dsi-controller",
+                        address: "a311d_hw.MIPI_DSI_BASE",
+                        size: "a311d_hw.MIPI_DSI_LENGTH",
+                    },
+                    {
+                        name: "ee-reset",
+                        address: "a311d_hw.RESET_BASE",
+                        size: "a311d_hw.RESET_LENGTH",
+                    },
+                    {
+                        name: "gpio-mux",
+                        address: "a311d_hw.GPIO_BASE",
+                        size: "a311d_hw.GPIO_LENGTH",
+                    },
+                    {
+                        name: "hdmitx-controller",
+                        address: "a311d_hw.HDMITX_CONTROLLER_IP_BASE",
+                        size: "a311d_hw.HDMITX_CONTROLLER_IP_LENGTH",
+                    },
+                    {
+                        name: "hdmitx-top",
+                        address: "a311d_hw.HDMITX_TOP_LEVEL_BASE",
+                        size: "a311d_hw.HDMITX_TOP_LEVEL_LENGTH",
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "viu1-vsync",
+                        number: "a311d_hw.VIU1_VSYNC_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "rdma-done",
+                        number: "a311d_hw.RDMA_DONE_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                    {
+                        name: "vdin1-write-done",
+                        number: "a311d_hw.VID1_WR_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                ],
+                btis: [
+                    { id: "vim3_bti.DISPLAY" },
+                ],
+                smcs: [
+                    {
+                        service_call_num_base: 0x02,
+                        count: 1,
+                        exclusive: false,
+                    },
+                ],
+            },
+        },
+        {
+            name: "display-hiu",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff63c000",
+            to: "#display-ff900000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0x0,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 3,
+                    },
+                    {
+                        offset: 0x100,
+                        size: 4,
+                        mask: 0xff00,
+                    },
+                    {
+                        offset: 0x104,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x128,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x134,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x148,
+                        size: 4,
+                        mask: 0x10,
+                    },
+                    {
+                        offset: 0x164,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x17c,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x194,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1a0,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1bc,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1cc,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1f4,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x20c,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x250,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x2ec,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x320,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 7,
+                    },
+                    {
+                        offset: 0x3a0,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x3ac,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x3b4,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                ],
+            },
+        },
+        {
+            name: "display-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff800000",
+            to: "#display-ff900000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    // AO_RTI_GEN_PWR_SLEEP0 (0xe8) bits read/written by amlogic-display
+                    // (AlwaysOnGeneralPowerSleep in
+                    // src/graphics/display/drivers/amlogic-display/power-regs.h):
+                    //   bit 8: vpu_hdmi_powered_off
+                    //   bit 9: vpu_hdmi_isolation_enabled_s905d2_a311d
+                    {
+                        offset: 0xe8,
+                        size: 0x4,
+                        mask: 0x300,
+                    },
+                ],
+            },
+        },
+    ],
+}

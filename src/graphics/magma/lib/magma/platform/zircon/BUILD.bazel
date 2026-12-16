@@ -1,0 +1,457 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "buffer",
+    srcs = ["zircon_platform_buffer.cc"],
+    hdrs = ["zircon_platform_buffer.h"],
+    implementation_deps = ["//src/graphics/magma/lib/magma/platform:trace"],
+    includes = ["../../../.."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//src/graphics/magma/lib/magma_service/sys_driver/tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:buffer_header",
+        "//src/graphics/magma/lib/magma/platform:object",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "bus_mapper",
+    srcs = ["zircon_platform_bus_mapper.cc"],
+    hdrs = ["zircon_platform_bus_mapper.h"],
+    implementation_deps = [
+        "//src/graphics/magma/lib/magma/platform:logger",
+        "//src/graphics/magma/lib/magma/platform:object",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    includes = ["../../../.."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":buffer",
+        ":handle",
+        "//src/graphics/magma/lib/magma/platform:bus_mapper_header",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "mmio",
+    srcs = ["zircon_platform_mmio.cc"],
+    hdrs = ["zircon_platform_mmio.h"],
+    includes = ["../../../.."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/src:__pkg__",
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/graphics/magma/lib/magma/platform:mmio_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "device_dfv2",
+    srcs = ["zircon_platform_device_dfv2.cc"],
+    hdrs = ["zircon_platform_device_dfv2.h"],
+    implementation_deps = [
+        ":bus_mapper",
+        ":handle",
+        ":mmio",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/zx",
+    ],
+    includes = ["../../../.."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/src:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip/src:__pkg__",
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":interrupt",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/graphics/magma/lib/magma/platform:device_header",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "connection_client",
+    srcs = ["zircon_platform_connection_client.cc"],
+    hdrs = ["zircon_platform_connection_client.h"],
+    implementation_deps = ["//src/graphics/magma/lib/magma/util:short_macros"],
+    includes = ["../../../.."],
+    # Fidl bindings should not introduce a dep on libasync-default.so
+    tags = ["assert_no_deps=//sdk/lib/async-default"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = [
+        ":handle",
+        ":status",
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/graphics/magma/lib/magma/platform:connection_client_header",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "device_client",
+    srcs = ["zircon_platform_device_client.cc"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+        "//src/graphics/magma/lib/magma/platform:device_client_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma/util:status",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "sysmem_connection",
+    srcs = ["zircon_platform_sysmem2_connection.cc"],
+    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+    # rather than builders.
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    implementation_deps = [
+        ":buffer",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//src/graphics/magma/lib/magma/platform:sysmem_connection_header",
+        "//src/graphics/magma/lib/magma/platform:thread",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/image-format",
+        "//zircon/system/ulib/zx",
+    ],
+    # Fidl bindings should not introduce a dep on libasync-default.so
+    tags = ["assert_no_deps=//sdk/lib/async-default"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "semaphore",
+    srcs = [
+        "zircon_counter_semaphore.cc",
+        "zircon_platform_semaphore.cc",
+    ],
+    hdrs = [
+        "zircon_counter_semaphore.h",
+        "zircon_platform_semaphore.h",
+    ],
+    implementation_deps = [
+        ":port",
+        "//src/graphics/magma/lib/magma/platform:object",
+    ],
+    includes = ["../../../.."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:semaphore_header",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "trace",
+    srcs = ["zircon_platform_trace.cc"],
+    implementation_deps = ["//src/graphics/magma/lib/magma/platform:trace_header"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "trace_provider",
+    srcs = ["zircon_platform_trace_provider.cc"],
+    hdrs = ["zircon_platform_trace_provider.h"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    includes = ["../../../.."],
+    tags = [
+        "assert_no_deps=//sdk/lib/async-default",
+        "assert_no_deps=//sdk/lib/fdio",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/fit",
+        "//src/graphics/magma/lib/magma/platform:trace_provider_header",
+        "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
+    ],
+    alwayslink = True,
+)
+
+# Like ":trace_provider", but uses the shared libtrace-engine.so instead of the
+# static trace engine, for processes that already use libtrace-engine.so,
+# which must not link a second, static trace engine.
+fx_cc_library(
+    name = "trace_provider_shared_engine",
+    srcs = ["zircon_platform_trace_provider.cc"],
+    hdrs = ["zircon_platform_trace_provider.h"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    includes = ["../../../.."],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/fit",
+        "//src/graphics/magma/lib/magma/platform:trace_provider_header",
+        "//zircon/system/ulib/trace-provider",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "trace_provider_with_fdio",
+    srcs = ["zircon_platform_trace_provider_with_fdio.cc"],
+    implementation_deps = [
+        ":trace_provider",
+        "//sdk/lib/fdio",
+        "//src/graphics/magma/lib/magma/platform:trace_provider_with_fdio_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = ["//sdk/lib/fit"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "interrupt",
+    hdrs = ["zircon_platform_interrupt.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/drivers/msd-arm-mali/src:__pkg__"],
+    deps = [
+        ":port",
+        "//src/graphics/magma/lib/magma/platform:interrupt_header",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_cc_library(
+    name = "thread_profile_dfv2",
+    srcs = ["zircon_platform_thread_profile_dfv2.cc"],
+    implementation_deps = [
+        "//sdk/lib/scheduler/cpp",
+        "//src/graphics/magma/lib/magma/platform:thread_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "thread",
+    srcs = ["zircon_platform_thread.cc"],
+    implementation_deps = [
+        "//src/graphics/magma/lib/magma/platform:object",
+        "//src/graphics/magma/lib/magma/platform:thread_header",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "event",
+    srcs = [
+        "zircon_platform_event.cc",
+        "zircon_platform_event.h",
+    ],
+    implementation_deps = [
+        "//src/graphics/magma/lib/magma/platform:event_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = ["//src/graphics/magma/lib/magma/util:short_macros"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "handle",
+    srcs = ["zircon_platform_handle.cc"],
+    hdrs = ["zircon_platform_handle.h"],
+    implementation_deps = [
+        "//src/graphics/magma/lib/magma/platform:object",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = [
+        ":port",
+        "//src/graphics/magma/lib/magma/platform:handle_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "logger",
+    srcs = ["zircon_platform_logger_syslog.cc"],
+    implementation_deps = [
+        ":handle",
+        ":thread",
+        "//sdk/lib/syslog/structured_backend",
+        "//src/graphics/magma/lib/magma/platform:thread_header",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:logger_header",
+        "//src/graphics/magma/lib/magma/platform:logger_provider_header",
+    ],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/592360908): Verify whether logger_for_dfv2 should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "logger_for_dfv2",
+    srcs = ["zircon_platform_logger_dfv2.cc"],
+    hdrs = ["zircon_platform_logger_dfv2.h"],
+    implementation_deps = ["//src/graphics/magma/lib/magma/util:macros"],
+    # Uses Zircon headers (<zircon/assert.h>) and is only used on Fuchsia.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali:__pkg__",
+        "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-virtio-gpu:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip:__pkg__",
+        "//src/graphics/magma/lib/magma/platform:__pkg__",
+        "//src/graphics/magma/lib/magma_service/sys_driver:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//src/graphics/magma/lib/magma/platform:logger_header",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "logger_for_stderr",
+    srcs = ["zircon_platform_logger_stderr.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//third_party/mesa-migrating/build/src/gallium/frontends/lavapipe:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = ["//src/graphics/magma/lib/magma/platform:logger_header"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "object",
+    srcs = ["zircon_platform_object.cc"],
+    implementation_deps = [
+        "//src/graphics/magma/lib/magma/platform:object_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "port",
+    srcs = ["zircon_platform_port.cc"],
+    hdrs = ["zircon_platform_port.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/graphics/magma/lib/magma/platform:__pkg__"],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:port_header",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "status",
+    hdrs = ["zircon_platform_status.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali:__pkg__",
+        "//src/graphics/drivers/msd-intel-gen:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip:__pkg__",
+        "//src/graphics/magma/lib/magma_service/sys_driver:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:status",
+    ],
+)

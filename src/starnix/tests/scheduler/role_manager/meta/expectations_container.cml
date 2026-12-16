@@ -1,0 +1,71 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "//src/starnix/containers/container.shard.cml" ],
+    program: {
+        runner: "starnix",
+        name: "role_overrides_expectations_test_container",
+        init: [],
+        default_uid: "0",
+        mounts: [ "/tmp:tmpfs" ],
+        modules: [ "system_mode" ],
+        task_role_overrides: [
+            {
+                role: "first_custom_role",
+                processes: [ "renamed_puppet" ],
+                threads: [ "renamed_puppet" ],
+            },
+            {
+                role: "second_custom_role",
+                processes: [ "renamed_again" ],
+                threads: [ "renamed_again" ],
+            },
+            {
+                role: "cpuset_custom_role",
+                processes: [ "puppet" ],
+                threads: [ "puppet" ],
+                cgroups: [ "/bg_tasks" ],
+            },
+            {
+                role: "app.leader",
+                processes: [ "test_app" ],
+                threads: [ "test_app" ],
+                is_leader: "true",
+            },
+            {
+                role: "app.render.launch",
+                processes: [ "test_app" ],
+                threads: [ "RenderThread" ],
+                system_modes: [
+                    "LAUNCH",
+                    "BOOST",
+                ],
+            },
+            {
+                role: "app.render.uclamp",
+                processes: [ "test_app" ],
+                threads: [ "RenderThread" ],
+                uclamp_min: "128..=512",
+            },
+            {
+                role: "app.worker.nice_window",
+                processes: [ "test_app" ],
+                threads: [ "worker" ],
+                min_nice: "-5",
+                max_nice: "5",
+            },
+            {
+                role: "app.binder",
+                processes: [ "test_app" ],
+                thread_prefix: "binder:",
+            },
+            {
+                role: "app.render.default",
+                processes: [ "test_app" ],
+                threads: [ "RenderThread" ],
+            },
+        ],
+        features: [ "container" ],
+    },
+}

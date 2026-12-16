@@ -1,0 +1,28 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files([
+    "format_golden.sh",
+])
+
+py_binary(
+    name = "verify_golden_files",
+    srcs = [
+        "verify_golden_files.py",
+    ],
+    main = "verify_golden_files.py",
+    visibility = ["//build/bazel/rules:__subpackages__"],
+)
+
+py_binary(
+    name = "golden_test",
+    testonly = True,
+    srcs = ["golden_test.py"],
+    main = "golden_test.py",
+    visibility = ["//build/bazel/rules/testing:__pkg__"],
+)

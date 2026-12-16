@@ -1,0 +1,10 @@
+Name: The LLVM Project
+URL: https://github.com/llvm/llvm-project
+Version: 33.20261016.4.1
+Revision: 5891d2c6e70db348cd7fab759bc03e85939a4601
+Security Critical: yes
+
+License: Apache-2.0-with-LLVM-Exception, MIT, NCSA
+License File: LICENSE.TXT
+License File: include/llvm/Support/LICENSE.TXT
+Generated Notice File: NOTICE.fuchsia

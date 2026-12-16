@@ -1,0 +1,37 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "smallvec-litemap",
+    srcs = ["src/lib.rs"],
+    crate_name = "smallvec_litemap",
+    edition = "2024",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//third_party/rust_crates/vendor:litemap",
+        "//third_party/rust_crates/vendor:smallvec",
+    ],
+)
+
+rustc_test(
+    name = "smallvec_litemap_lib_test",
+    crate = ":smallvec-litemap",
+    edition = "2024",
+)
+
+wrap_host_rust_test(
+    name = "smallvec-litemap_test",
+    binary_name = "smallvec_litemap_lib_test",
+)
+
+fx_unittest_package(
+    name = "smallvec-litemap-tests",
+    unit_tests = [":smallvec_litemap_lib_test"],
+)

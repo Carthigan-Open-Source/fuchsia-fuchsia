@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+#### CATEGORY=Documentation
+### create markdown docs for fx subcommands
+
+## usage: fx helpdoc [OPTIONS] OUTPUT_PATH
+##
+## Create markdown documentation for fx and its subcommands, based on
+## the same metadata that is used to create the output of `fx help`
+##
+##     --vendor                  create docs for subcommands in //vendor/*/scripts/devshell.
+##                                 If specified, only vendor docs are documented. There's
+##                                 no way to generate docs for vendor and non-vendor at the
+##                                 same time.
+##     --toc-prefix URL_PREFIX   use URL_PREFIX instead of "/reference/tools/fx"
+##                                 as an URL prefix in generated _toc.yaml files.
+##     --escape-jinja            escape jinja tags in fx help text to avoid
+##                                 parsing errors in fuchsia.dev.
+##     --no-deprecated           do not create docs for deprecated subcommands
+##     --no-contrib              do not create docs for contrib scripts in //tools/devshell/contrib/*
+##     --archive                 creates a compressed archive at OUTPUT_PATH.
+##                                 If specified, output will be compressed
+##                                 and OUTPUT_PATH must end with .tgz or .tar.gz.
+##                                 This must be the last option specified before the OUTPUT_PATH
+##     --depfile DEPFILENAME     creates a depfile for helpdoc generation. Must be run with archive
+
+"""Standalone entrypoint for `fx helpdoc` backed by `tools/devshell/fx_cli/helpdoc.py`."""
+
+import os
+import pathlib
+import platform
+import sys
+
+sys.dont_write_bytecode = True
+
+
+def _host_platform():
+    host_os = "mac" if sys.platform == "darwin" else "linux"
+    machine = platform.machine().lower()
+    host_cpu = "arm64" if machine in ("aarch64", "arm64") else "x64"
+    return "{}-{}".format(host_os, host_cpu)
+
+
+def _resolve_fuchsia_dir():
+    script_path = pathlib.Path(__file__).resolve()
+    if (script_path.parent / "fx_cli" / "helpdoc.py").is_file():
+        return script_path.parent.parent.parent
+    env_dir = os.environ.get("FUCHSIA_DIR")
+    if env_dir:
+        return pathlib.Path(env_dir).resolve()
+    return script_path.parent.parent.parent
+
+
+def _maybe_reexec_vendored_python(fuchsia_dir):
+    if sys.version_info >= (3, 11):
+        return
+    if os.environ.get("_FX_HELPDOC_REEXEC") == "1":
+        return
+    vendored = (
+        fuchsia_dir
+        / "prebuilt"
+        / "third_party"
+        / "python3"
+        / _host_platform()
+        / "bin"
+        / "python3"
+    )
+    if vendored.is_file() and os.access(str(vendored), os.X_OK):
+        os.environ["_FX_HELPDOC_REEXEC"] = "1"
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        os.environ.pop("PYTHONHOME", None)
+        os.environ.pop("PYTHONSAFEPATH", None)
+        os.execv(
+            str(vendored),
+            [str(vendored), "-B", str(pathlib.Path(__file__).resolve())]
+            + sys.argv[1:],
+        )
+
+
+def _main():
+    fuchsia_dir = _resolve_fuchsia_dir()
+    _maybe_reexec_vendored_python(fuchsia_dir)
+    fx_cli_dir = fuchsia_dir / "tools" / "devshell" / "fx_cli"
+    if not fx_cli_dir.is_dir():
+        fx_cli_dir = pathlib.Path(__file__).resolve().parent / "fx_cli"
+    fx_cli_str = str(fx_cli_dir)
+    if fx_cli_str not in sys.path:
+        sys.path.insert(0, fx_cli_str)
+    import helpdoc  # pylint: disable=import-outside-toplevel
+
+    return helpdoc.main(sys.argv[1:], fuchsia_dir=fuchsia_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

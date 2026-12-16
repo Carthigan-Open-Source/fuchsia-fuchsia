@@ -1,0 +1,95 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// TODO(https://fxbug.dev/588524487): Make these open protocols with flexible methods.
+@available(added=HEAD)
+library fuchsia.hardware.inlineencryption;
+
+using zx;
+
+@discoverable
+closed protocol Device {
+    /// Programs the ephemerally wrapped `wrapped_key` into the inline encryption hardware in the
+    /// next available slot and returns a `key_token` capability representing that slot. The
+    /// returned `key_token` must be registered with a block session via
+    /// `fuchsia.storage.block/Session.RegisterKey` before the slot can be used in block I/O
+    /// requests. All slots programmed via the connection this method is called on will be evicted
+    /// once the connection is dropped. It is not possible to evict individual keys (not for any
+    /// technical reasons; a need for this has not yet arisen). `wrapped_key` must be a key wrapped
+    /// by the inline encryption hardware (in the same session/boot) via a separate mechanism to
+    /// this protocol.
+    ///
+    /// Returns
+    /// - ZX_ERR_NO_RESOURCES if there are no available key slots.
+    /// - ZX_ERR_INVALID_ARGS if `wrapped_key` is not the expected size or if the `wrapped_key`
+    ///   fails authentication (e.g. wrapped_key is from a previous boot).
+    /// - ZX_ERR_TIMED_OUT if the operation times out.
+    /// - ZX_ERR_INTERNAL if the operation failed for any other reason.
+    strict ProgramKey(resource struct {
+        wrapped_key vector<uint8>:MAX;
+        data_unit_size uint32;
+    }) -> (resource struct {
+        key_token zx.Handle:EVENTPAIR;
+    }) error zx.Status;
+
+    /// Derives a raw software secret from the ephemerally wrapped `wrapped_key`. `wrapped_key`
+    /// must be a key wrapped by the inline encryption hardware (in the same session/boot) via a
+    /// separate mechanism to this protocol. The returned secret can be used for non-inline
+    /// cryptographic operations e.g. it can be used for encrypting filesystem metadata not covered
+    /// by inline encryption.
+    /// Returns
+    /// - ZX_ERR_INVALID_ARGS if `wrapped_key` is not the expected size or if the `wrapped_key`
+    ///   fails authentication (e.g. wrapped_key is from a previous boot).
+    /// - ZX_ERR_TIMED_OUT if the operation times out.
+    /// - ZX_ERR_INTERNAL if the operation failed for any other reason.
+    strict DeriveRawSecret(resource struct {
+        wrapped_key vector<uint8>:MAX;
+    }) -> (resource struct {
+        secret vector<uint8>:MAX;
+    }) error zx.Status;
+};
+
+/// Static capabilities reported by a hardware inline encryption controller.
+type ControllerProperties = table {
+    /// If true, indicates that this controller supports `Controller.RestoreKeys` which shall
+    /// re-import all active hardware wrapped keys after a power-down or reset clears the slots.
+    1: supports_restore_keys bool;
+};
+
+/// Protocol used between block drivers and hardware inline encryption controllers.
+@discoverable
+closed protocol Controller {
+    /// Returns the static capabilities of this controller.
+    strict GetProperties() -> (ControllerProperties);
+
+    strict ProgramKeySlot(resource struct {
+        wrapped_key vector<uint8>:MAX;
+        data_unit_size uint32;
+    }) -> (struct {
+        slot uint8;
+    }) error zx.Status;
+
+    strict DeriveRawSecret(resource struct {
+        wrapped_key vector<uint8>:MAX;
+    }) -> (resource struct {
+        secret vector<uint8>:MAX;
+    }) error zx.Status;
+
+    /// Evicts any key material previously programmed into hardware key `slot`.
+    strict EvictKeySlot(struct {
+        slot uint8;
+    }) -> () error zx.Status;
+
+    /// Re-imports all active hardware wrapped keys into the inline encryption engine after a
+    /// host controller power-down. Callers should check the `supports_restore_keys` field
+    /// first via `GetProperties` to ensure that the controller supports key restoration.
+    strict RestoreKeys() -> () error zx.Status;
+};
+
+/// A driver transport variant of the `Controller` protocol.
+@discoverable
+@transport("Driver")
+closed protocol DriverDevice {
+    compose Controller;
+};

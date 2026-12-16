@@ -1,0 +1,13 @@
+Name: glfw
+URL: https://github.com/glfw/glfw
+Version: 3.3.2
+Revision: 0a49ef0a00baa3ab520ddc452f0e3b1e099c5589
+Security Critical: no
+
+License: Apache-2.0, BSD-3-Clause, MIT, Zlib
+License File: src/LICENSE.md
+Generated Notice File: NOTICE.fuchsia
+
+Description:
+  Multi-platform library for OpenGL, OpenGL ES, and Vulkan application
+  development.

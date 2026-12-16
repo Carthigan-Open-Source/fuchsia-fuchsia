@@ -1,0 +1,105 @@
+#include <lib/fidl/cpp/features.h>
+
+#if __FIDL_SUPPORT_HANDLES
+
+#include <fidl/test.driverservice/cpp/driver/natural_messaging.h>
+#include <lib/fidl_driver/cpp/unknown_interactions.h>
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wshadow"
+
+::fidl::internal::NaturalEventDispatcher<::test_driverservice::SomeDriverProtocol>::NaturalEventDispatcher(::fidl::internal::NaturalEventHandlerInterface<::test_driverservice::SomeDriverProtocol>* event_handler)
+    : IncomingEventDispatcher(event_handler) {}
+
+::fidl::ProtocolHandler<::test_driverservice::SomeDriverProtocol> fdf::Server<::test_driverservice::SomeDriverProtocol>::bind_handler(fdf_dispatcher_t* dispatcher) {
+  return [impl = this, dispatcher = dispatcher](::fdf::ServerEnd<::test_driverservice::SomeDriverProtocol> request) {
+    (void)::fdf::BindServer(dispatcher, std::move(request), impl);
+  };
+}
+
+constexpr ::fidl::internal::MethodEntry fidl::internal::NaturalServerDispatcher<::test_driverservice::SomeDriverProtocol>::entries_[] = {};
+
+const ::fidl::internal::MethodEntry* fidl::internal::NaturalServerDispatcher<::test_driverservice::SomeDriverProtocol>::entries_end_ =
+    &entries_[0];
+
+void fidl::internal::NaturalServerDispatcher<::test_driverservice::SomeDriverProtocol>::Dispatch(::fdf::Server<::test_driverservice::SomeDriverProtocol>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                                                                                                 internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  ::fidl::internal::Dispatch(impl, msg, storage_view, txn, entries_, entries_end_, &unknown_method_handler_entry_);
+}
+
+void fdf::Server<::test_driverservice::SomeDriverProtocol>::dispatch_message(
+    ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+    ::fidl::internal::MessageStorageViewBase* storage_view) {
+  ::fidl::internal::NaturalServerDispatcher<::test_driverservice::SomeDriverProtocol>::Dispatch(this, std::move(msg), storage_view, txn);
+}
+
+::fidl::Status
+fidl::internal::NaturalEventDispatcher<::test_driverservice::AnotherDriverProtocol>::DispatchEvent(
+    ::fidl::IncomingHeaderAndMessage& msg,
+    ::fidl::internal::MessageStorageViewBase* storage_view) {
+  switch (msg.header()->ordinal) {
+    default:
+      auto* hdr = msg.header();
+      ::fidl::UnknownMethodType unknown_method_type =
+          ::fidl::internal::UnknownMethodTypeFromHeader(hdr);
+      bool is_flexible_interaction = ::fidl::IsFlexibleInteraction(hdr);
+      auto ordinal = hdr->ordinal;
+      std::move(msg).CloseHandles();
+      if (is_flexible_interaction &&
+          ::fidl::internal::CanHandleEvent(::test_driverservice::AnotherDriverProtocol::kOpenness, unknown_method_type)) {
+        if (event_handler()) {
+          ::fidl::UnknownEventMetadata<::test_driverservice::AnotherDriverProtocol> metadata{
+              .event_ordinal = ordinal,
+          };
+          event_handler()->handle_unknown_event(metadata);
+        }
+        return ::fidl::Status::Ok();
+      }
+      return ::fidl::Status::UnknownOrdinal();
+  }
+}
+
+::fidl::internal::NaturalEventDispatcher<::test_driverservice::AnotherDriverProtocol>::NaturalEventDispatcher(::fidl::internal::NaturalEventHandlerInterface<::test_driverservice::AnotherDriverProtocol>* event_handler)
+    : IncomingEventDispatcher(event_handler) {}
+
+::fidl::ProtocolHandler<::test_driverservice::AnotherDriverProtocol> fdf::Server<::test_driverservice::AnotherDriverProtocol>::bind_handler(fdf_dispatcher_t* dispatcher) {
+  return [impl = this, dispatcher = dispatcher](::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol> request) {
+    (void)::fdf::BindServer(dispatcher, std::move(request), impl);
+  };
+}
+
+constexpr ::fidl::internal::MethodEntry fidl::internal::NaturalServerDispatcher<::test_driverservice::AnotherDriverProtocol>::entries_[] = {};
+
+const ::fidl::internal::MethodEntry* fidl::internal::NaturalServerDispatcher<::test_driverservice::AnotherDriverProtocol>::entries_end_ =
+    &entries_[0];
+const ::fidl::internal::UnknownMethodHandlerEntry fidl::internal::NaturalServerDispatcher<::test_driverservice::AnotherDriverProtocol>::unknown_method_handler_entry_ = {
+    .openness = ::fidl::internal::Openness::kOpen,
+    .dispatch = [](void* interface, uint64_t method_ordinal,
+                   ::fidl::UnknownMethodType unknown_method_type, ::fidl::Transaction* txn) {
+      ::fidl::UnknownMethodCompleter::Sync completer(txn);
+      static_cast<::fdf::Server<::test_driverservice::AnotherDriverProtocol>*>(interface)->handle_unknown_method(
+          ::fidl::UnknownMethodMetadata<::test_driverservice::AnotherDriverProtocol>{
+              .method_ordinal = method_ordinal,
+
+              .unknown_method_type = unknown_method_type,
+
+          },
+          completer);
+    },
+    .send_reply = ::fidl::internal::SendDriverUnknownMethodReply,
+};
+
+void fidl::internal::NaturalServerDispatcher<::test_driverservice::AnotherDriverProtocol>::Dispatch(::fdf::Server<::test_driverservice::AnotherDriverProtocol>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                                                                                                    internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  ::fidl::internal::Dispatch(impl, msg, storage_view, txn, entries_, entries_end_, &unknown_method_handler_entry_);
+}
+
+void fdf::Server<::test_driverservice::AnotherDriverProtocol>::dispatch_message(
+    ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+    ::fidl::internal::MessageStorageViewBase* storage_view) {
+  ::fidl::internal::NaturalServerDispatcher<::test_driverservice::AnotherDriverProtocol>::Dispatch(this, std::move(msg), storage_view, txn);
+}
+
+#pragma clang diagnostic pop
+
+#endif  // __FIDL_SUPPORT_HANDLES

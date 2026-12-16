@@ -1,0 +1,550 @@
+// Copyright 2018 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "src/developer/debug/zxdb/symbols/index.h"
+
+#include <inttypes.h>
+#include <time.h>
+
+#include <ostream>
+#include <sstream>
+
+#include <gtest/gtest.h>
+
+#include "llvm/DebugInfo/DWARF/DWARFContext.h"
+#include "src/developer/debug/shared/string_util.h"
+#include "src/developer/debug/zxdb/symbols/dwarf_binary_impl.h"
+#include "src/developer/debug/zxdb/symbols/line_table.h"
+#include "src/developer/debug/zxdb/symbols/module_symbols_impl.h"
+#include "src/developer/debug/zxdb/symbols/symbol_factory.h"
+#include "src/developer/debug/zxdb/symbols/test_symbol_module.h"
+#include "src/lib/fxl/strings/split_string.h"
+
+namespace zxdb {
+
+// Generates the symbol index of our simple test app. This may get updated if we change things
+// but the important thing is that when this happens to check that the new index makes sense and
+// then add it.
+TEST(Index, IndexDump) {
+  TestSymbolModule setup(TestSymbolModule::kCheckedIn);
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+
+  // Symbol index.
+  std::ostringstream out;
+  index.root().Dump(out, setup.symbols()->GetSymbolFactory(), 0);
+  const char kExpected[] = R"(  Namespaces:
+    <<empty index string>>
+      Functions:
+        AnonNSFunction: {[0x14e0, 0x14ef)}
+        LineLookupTest<0>: {[0x1040, 0x104f)}
+        LineLookupTest<1>: {[0x1050, 0x105d)}
+    my_ns
+      Types:
+        Base1: 0x1b3
+        Base2: 0x1c3
+        MyClass: 0x664
+          Types:
+            Inner: 0x683
+              Functions:
+                MyMemberTwo: {[0x1400, 0x140b)}
+          Functions:
+            MyMemberOne: {[0x14d0, 0x14df)}
+          Variables:
+            kClassStatic: 0x65b
+        Struct: 0x154
+          Functions:
+            MyFunc: {[0x10f0, 0x1105)}
+          Variables:
+            kConstInt: 0x182
+            kConstLongDouble: 0x18b
+        StructMemberPtr: 0x287
+        TypeForUsing: 0x1d3
+      Functions:
+        DoStructCall: {[0x1120, 0x116c)}
+        GetStruct: {[0x10a0, 0x10c5)}
+        GetStructMemberPtr: {[0x10d0, 0x10e1)}
+        InlinedFunction: {}, {[0x12e0, 0x12e6)}
+        NamespaceFunction: {[0x1410, 0x141b)}
+        PassRValueRef: {[0x1110, 0x111a)}
+      Variables:
+        kGlobal: 0x64f
+    std
+      Types:
+        nullptr_t: 0x363
+  Types:
+    ClassInTest2: 0x741
+      Functions:
+        FunctionInTest2: {[0x14f0, 0x14fb)}
+    ForInline: 0x2b2
+      Functions:
+        ForInline: {[0x12b0, 0x12c4)}
+        InlinedFunction: {[0x126d, 0x1276)}
+    MyTemplate<my_ns::Struct, 42>: 0x124
+      Functions:
+        MyTemplate: {[0x11e0, 0x11f5)}
+    StructWithEnums: 0xce
+      Types:
+        RegularEnum: 0xdd
+        TypedEnum: 0x107
+    VirtualBase: 0x319
+      Functions:
+        DoIt: {}
+        VirtualBase: {[0x13e0, 0x13fc)}
+    VirtualDerived: 0x2e3
+      Functions:
+        DoIt: {}
+        VirtualDerived: {[0x13a0, 0x13df)}
+    __ARRAY_SIZE_TYPE__: 0x5df
+    char: 0x2ae
+    int: 0x9a
+    long double: 0x2a5
+    signed char: 0x120
+    unsigned int: 0x118
+  Functions:
+    CallInline: {[0x12d0, 0x12e8)}
+    CallInlineMember: {[0x1200, 0x12a5)}
+    DoLineLookupTest: {[0x1000, 0x1034)}
+    GetIntPtr: {[0x1060, 0x1068)}
+    GetNullPtrT: {[0x1320, 0x133f)}
+    GetString: {[0x1070, 0x1099)}
+    GetStructWithEnums: {[0x12f0, 0x131a)}
+    GetTemplate: {[0x11a0, 0x11e0)}
+    GetUsing: {[0x1340, 0x1359)}
+    GetVirtualDerived: {[0x1360, 0x1399)}
+    My2DArray: {[0x1170, 0x1193)}
+    MyFunction: {[0x1420, 0x14cd)}
+)";
+  EXPECT_EQ(kExpected, out.str());
+
+  // File index.
+  std::ostringstream files;
+  index.DumpFileIndex(files);
+  const char kExpectedFiles[] =
+      R"(line_lookup_symbol_test.cc -> ../../src/developer/debug/zxdb/symbols/test_data/line_lookup_symbol_test.cc -> 1 units
+type_test.cc -> ../../src/developer/debug/zxdb/symbols/test_data/type_test.cc -> 1 units
+zxdb_symbol_test.cc -> ../../src/developer/debug/zxdb/symbols/test_data/zxdb_symbol_test.cc -> 1 units
+zxdb_symbol_test2.cc -> ../../src/developer/debug/zxdb/symbols/test_data/zxdb_symbol_test2.cc -> 1 units
+)";
+  EXPECT_EQ(kExpectedFiles, files.str());
+
+  // Test that the slow indexing path produces the same result as the fast path.
+  Index slow_index;
+  slow_index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary, true);
+  out = std::ostringstream();
+  slow_index.root().Dump(out, setup.symbols()->GetSymbolFactory(), 0);
+  EXPECT_EQ(kExpected, out.str());
+}
+
+TEST(Index, FindExactFunction) {
+  TestSymbolModule setup(TestSymbolModule::kCheckedIn);
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+
+  // Standalone function search.
+  auto result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kMyFunctionName));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kMyFunctionName;
+
+  // Standalone function inside a named namespace.
+  result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kNamespaceFunctionName));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kNamespaceFunctionName;
+
+  // Standalone function inside an anonymous namespace. Currently this is indexed as if the
+  // anonymous namespace wasn't there, but this may need to change in the future.
+  result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kAnonNSFunctionName));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kAnonNSFunctionName;
+
+  // Namespace + class member function search.
+  result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kMyMemberOneName));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kMyMemberOneName;
+
+  // Same but in the 2nd compilation unit (tests unit-relative addressing).
+  result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kFunctionInTest2Name));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kFunctionInTest2Name;
+
+  // Namespace + class + struct with static member function search.
+  result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kMyMemberTwoName));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kMyMemberTwoName;
+
+  // Global variable.
+  result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kGlobalName));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kGlobalName;
+
+  // Class static variable.
+  result = index.FindExact(TestSymbolModule::SplitName(TestSymbolModule::kClassStaticName));
+  EXPECT_EQ(1u, result.size()) << "Symbol not found: " << TestSymbolModule::kClassStaticName;
+
+  // Something not found.
+  result = index.FindExact(TestSymbolModule::SplitName("my_ns::MyClass::NotFoundThing"));
+  EXPECT_TRUE(result.empty());
+}
+
+TEST(Index, FindFileMatches) {
+  TestSymbolModule setup(TestSymbolModule::kCheckedIn);
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+
+  // Simple filename-only query that succeeds.
+  std::vector<std::string> result = index.FindFileMatches("zxdb_symbol_test.cc");
+  ASSERT_EQ(1u, result.size());
+  EXPECT_TRUE(debug::StringEndsWith(result[0], "symbols/test_data/zxdb_symbol_test.cc"));
+
+  // Save the full path for later.
+  std::string full_path = result[0];
+
+  // Simple filename-only query that fails.
+  result = index.FindFileMatches("nonexistent.cc");
+  EXPECT_EQ(0u, result.size());
+
+  // Multiple path components.
+  result = index.FindFileMatches("symbols/test_data/zxdb_symbol_test.cc");
+  EXPECT_EQ(1u, result.size());
+
+  // Ends-with match but doesn't start on a slash boundary.
+  result = index.FindFileMatches("nt/test_data/zxdb_symbol_test.cc");
+  EXPECT_EQ(0u, result.size());
+
+  // Full path match.
+  result = index.FindFileMatches(full_path);
+  EXPECT_EQ(1u, result.size());
+
+  // More-than-full path match.
+  result = index.FindFileMatches("/a" + full_path);
+  EXPECT_EQ(0u, result.size());
+}
+
+TEST(Index, FindFilePrefixes) {
+  TestSymbolModule setup(TestSymbolModule::kCheckedIn);
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+
+  // Should find both files. Order not guaranteed.
+  std::vector<std::string> result = index.FindFilePrefixes("z");
+  ASSERT_EQ(2u, result.size());
+  EXPECT_NE(result.end(), std::find(result.begin(), result.end(), "zxdb_symbol_test.cc"));
+  EXPECT_NE(result.end(), std::find(result.begin(), result.end(), "zxdb_symbol_test2.cc"));
+}
+
+// Test for a single .dwo file generated by "debug fission". This file contains the isolated symbols
+// for just that compilation unit. The ELF sections have different names than in non-DWO files.
+TEST(Index, IndexDwo) {
+  std::string fission_data_dir = TestSymbolModule::GetTestDataDir() + "fission/";
+  TestSymbolModule setup(fission_data_dir + "main.dwo", "main.dwo");
+  ASSERT_TRUE(setup.Init(fission_data_dir, false).ok());
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+  std::ostringstream out;
+  index.root().Dump(out, setup.symbols()->GetSymbolFactory(), 0);
+
+  const char kExpected[] = R"(  Types:
+    char: 0x3d
+    int: 0x32
+    long int: 0x39
+    long unsigned int: 0x1a
+    short int: 0x2e
+    short unsigned int: 0x26
+    signed char: 0x2a
+    unsigned char: 0x22
+    unsigned int: 0x1e
+  Functions:
+    main: 0x47
+)";
+  EXPECT_EQ(kExpected, out.str());
+}
+
+// Tests that the main binary for "debug fission" symbols finds the references to the .dwo files.
+// Compare to the ModuleSymbols.IndexFission test which constructs the index for the merged symbols
+// for this binary.
+TEST(Index, Fission) {
+  std::string fission_data_dir = TestSymbolModule::GetTestDataDir() + "fission/";
+  TestSymbolModule setup(fission_data_dir + "fission", "fission");
+  ASSERT_TRUE(setup.Init(fission_data_dir, false).ok());
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+  std::ostringstream out;
+  index.root().Dump(out, setup.symbols()->GetSymbolFactory(), 0);
+
+  // In this binary there are no symbols, everything is in the .dwo files.
+  EXPECT_EQ("", out.str());
+
+  // There should be two .dwo refs.
+  ASSERT_EQ(2u, index.dwo_refs().size());
+  EXPECT_EQ("other.dwo", index.dwo_refs()[0].dwo_name);
+  EXPECT_EQ("main.dwo", index.dwo_refs()[1].dwo_name);
+}
+
+// Verifies that Index::CreateIndex evicts each compilation unit's decoded DIE array immediately
+// after indexing that unit rather than accumulating all units' DIE arrays in memory.
+TEST(Index, CreateIndexEvictsUnitCaches) {
+  TestSymbolModule setup(TestSymbolModule::kCheckedIn);
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  DwarfBinary* binary = setup.symbols()->binary();
+  ASSERT_GT(binary->GetNormalUnitCount(), 1u);
+
+  fxl::RefPtr<DwarfUnit> unit0 = binary->GetUnitAtIndex(UnitIndex(false, 0));
+  ASSERT_TRUE(unit0);
+
+  // Extracting the full unit DIE tree populates the underlying LLVM unit's DieArray so child DIEs
+  // are visible even when querying getUnitDIE with ExtractUnitDIEOnly = true.
+  ASSERT_TRUE(unit0->GetUnitDie().isValid());
+  EXPECT_TRUE(unit0->GetLLVMUnit()->getUnitDIE(true).getFirstChild().isValid());
+
+  Index index;
+  index.CreateIndex(*binary, IndexNode::SymbolRef::kMainBinary);
+
+  // After CreateIndex completes (without an explicit ClearLLVMCache call), every unit's non-root
+  // DIEs should have been evicted at the end of IndexCompileUnit.
+  for (const auto& llvm_unit : binary->GetLLVMContext()->normal_units()) {
+    ASSERT_TRUE(llvm_unit);
+    EXPECT_FALSE(llvm_unit->getUnitDIE(true).getFirstChild().isValid());
+  }
+
+  // Subsequent on-demand queries on the unit should lazily re-extract the DIEs and line table.
+  EXPECT_TRUE(unit0->GetUnitDie().getFirstChild().isValid());
+  EXPECT_GT(unit0->GetLineTable().GetNumFileNames(), 0u);
+}
+
+// Verifies that DwarfBinaryImpl::ClearLLVMCache drops cached DwarfUnit wrappers from unit_map_
+// without re-populating them while iterating, and that subsequent unit queries lazily re-create
+// the unit wrapper and re-parse its line table on demand.
+TEST(Index, ClearLLVMCacheEvictsUnitsAndLineTables) {
+  TestSymbolModule setup(TestSymbolModule::kCheckedIn);
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  DwarfBinary* binary = setup.symbols()->binary();
+  ASSERT_GT(binary->GetNormalUnitCount(), 1u);
+
+  // Obtain a weak pointer to unit 0 without keeping a local RefPtr so its lifetime is governed
+  // solely by DwarfBinaryImpl::unit_map_.
+  fxl::WeakPtr<DwarfUnit> weak_unit0 = binary->GetUnitAtIndex(UnitIndex(false, 0))->GetWeakPtr();
+  EXPECT_TRUE(weak_unit0);
+
+  // Populate unit 1's DIE array and line table before clearing the cache, then release the local
+  // RefPtr so only unit_map_ holds the wrapper.
+  fxl::WeakPtr<DwarfUnit> weak_unit1;
+  size_t initial_file_count = 0;
+  std::optional<std::string> initial_file;
+  {
+    fxl::RefPtr<DwarfUnit> unit1 = binary->GetUnitAtIndex(UnitIndex(false, 1));
+    ASSERT_TRUE(unit1);
+    weak_unit1 = unit1->GetWeakPtr();
+    ASSERT_TRUE(unit1->GetUnitDie().isValid());
+    const LineTable& line_table = unit1->GetLineTable();
+    initial_file_count = line_table.GetNumFileNames();
+    ASSERT_GT(initial_file_count, 0u);
+    initial_file = line_table.GetFileNameByIndex(1);
+    ASSERT_TRUE(initial_file.has_value());
+  }
+  EXPECT_TRUE(weak_unit1);
+
+  binary->ClearLLVMCache();
+
+  // Clearing the cache must evict unit_map_ entries and must not re-populate them while iterating.
+  EXPECT_FALSE(weak_unit0);
+  EXPECT_FALSE(weak_unit1);
+  for (const auto& llvm_unit : binary->GetLLVMContext()->normal_units()) {
+    ASSERT_TRUE(llvm_unit);
+    EXPECT_FALSE(llvm_unit->getUnitDIE(true).getFirstChild().isValid());
+  }
+
+  // Re-querying unit 1 after cache eviction must allocate a fresh DwarfUnit wrapper and re-parse
+  // the underlying LLVM line table on demand.
+  fxl::RefPtr<DwarfUnit> reloaded_unit1 = binary->GetUnitAtIndex(UnitIndex(false, 1));
+  ASSERT_TRUE(reloaded_unit1);
+  const LineTable& reloaded_line_table = reloaded_unit1->GetLineTable();
+  EXPECT_EQ(initial_file_count, reloaded_line_table.GetNumFileNames());
+  EXPECT_EQ(initial_file, reloaded_line_table.GetFileNameByIndex(1));
+  EXPECT_GT(reloaded_line_table.GetNumSequences(), 0u);
+}
+
+namespace {
+
+class LineTableOverrideUnit : public DwarfUnit {
+ public:
+  LineTableOverrideUnit(fxl::RefPtr<DwarfUnit> inner, llvm::DWARFDebugLine::LineTable line_table)
+      : inner_(std::move(inner)), line_table_(std::move(line_table)) {}
+
+  DwarfBinary* GetBinary() const override { return inner_->GetBinary(); }
+  llvm::DWARFUnit* GetLLVMUnit() const override { return inner_->GetLLVMUnit(); }
+  int GetDwarfVersion() const override { return inner_->GetDwarfVersion(); }
+  llvm::DWARFDie GetUnitDie() const override { return inner_->GetUnitDie(); }
+  LazySymbol FunctionForRelativeAddress(uint64_t relative_address) const override {
+    return inner_->FunctionForRelativeAddress(relative_address);
+  }
+  uint64_t GetOffset() const override { return inner_->GetOffset(); }
+  std::string GetCompilationDir() const override { return inner_->GetCompilationDir(); }
+  const LineTable& GetLineTable() const override { return inner_->GetLineTable(); }
+  const llvm::DWARFDebugLine::LineTable* GetLLVMLineTable() const override { return &line_table_; }
+  uint64_t GetDieCount() const override { return inner_->GetDieCount(); }
+  llvm::DWARFDie GetLLVMDieAtIndex(uint64_t index) const override {
+    return inner_->GetLLVMDieAtIndex(index);
+  }
+  llvm::DWARFDie GetLLVMDieAtOffset(DwarfDieRef die_ref) const override {
+    return inner_->GetLLVMDieAtOffset(die_ref);
+  }
+  uint64_t GetIndexForLLVMDie(const llvm::DWARFDie& die) const override {
+    return inner_->GetIndexForLLVMDie(die);
+  }
+  DwarfDieRef GetDieRef(uint64_t offset) const override { return inner_->GetDieRef(offset); }
+  DwarfDieRef GetDieRef(const llvm::DWARFDie& die) const override { return inner_->GetDieRef(die); }
+
+ private:
+  fxl::RefPtr<DwarfUnit> inner_;
+  llvm::DWARFDebugLine::LineTable line_table_;
+};
+
+class SingleUnitBinaryWrapper : public DwarfBinary {
+ public:
+  SingleUnitBinaryWrapper(DwarfBinary* inner, fxl::RefPtr<DwarfUnit> unit)
+      : inner_(inner), unit_(std::move(unit)) {}
+
+  std::string GetName() const override { return inner_->GetName(); }
+  std::string GetBuildID() const override { return inner_->GetBuildID(); }
+  std::time_t GetModificationTime() const override { return inner_->GetModificationTime(); }
+  const DwarfSymbolFactory* GetSymbolFactory() const override { return inner_->GetSymbolFactory(); }
+  bool HasBinary() const override { return inner_->HasBinary(); }
+  llvm::object::ObjectFile* GetLLVMObjectFile() override { return inner_->GetLLVMObjectFile(); }
+  llvm::DWARFContext* GetLLVMContext() const override { return inner_->GetLLVMContext(); }
+  uint64_t GetMappedLength() const override { return inner_->GetMappedLength(); }
+  const std::map<std::string, llvm::ELF::Elf64_Sym>& GetELFSymbols() const override {
+    return inner_->GetELFSymbols();
+  }
+  const std::map<std::string, uint64_t> GetPLTSymbols() const override {
+    return inner_->GetPLTSymbols();
+  }
+  uint32_t GetNormalUnitCount() const override { return 1; }
+  uint32_t GetDWOUnitCount() const override { return 0; }
+  fxl::RefPtr<DwarfUnit> GetUnitAtIndex(UnitIndex i) override {
+    return (!i.is_dwo && i.index == 0) ? unit_ : nullptr;
+  }
+  fxl::RefPtr<DwarfUnit> UnitForRelativeAddress(uint64_t relative_address) override {
+    return inner_->UnitForRelativeAddress(relative_address);
+  }
+  std::optional<uint64_t> GetDebugAddrEntry(uint64_t addr_base, uint64_t index) const override {
+    return inner_->GetDebugAddrEntry(addr_base, index);
+  }
+  llvm::DWARFDie GetLLVMDieAtOffset(DwarfDieRef die_ref) const override {
+    return inner_->GetLLVMDieAtOffset(die_ref);
+  }
+  DwarfDieRef GetDieRefForSignature(uint64_t signature) const override {
+    return inner_->GetDieRefForSignature(signature);
+  }
+  void ClearLLVMCache() override { inner_->ClearLLVMCache(); }
+
+ private:
+  DwarfBinary* inner_;
+  fxl::RefPtr<DwarfUnit> unit_;
+};
+
+TEST(Index, OutOfBoundsLineTableFileId) {
+  TestSymbolModule setup(TestSymbolModule::kCheckedIn);
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  DwarfBinary* binary = setup.symbols()->binary();
+  fxl::RefPtr<DwarfUnit> unit0 = binary->GetUnitAtIndex(UnitIndex(false, 0));
+  ASSERT_TRUE(unit0);
+
+  const llvm::DWARFDebugLine::LineTable* orig_table = unit0->GetLLVMLineTable();
+  ASSERT_TRUE(orig_table);
+  ASSERT_FALSE(orig_table->Rows.empty());
+
+  llvm::DWARFDebugLine::LineTable modified_table = *orig_table;
+  // Valid 1-based file indices are in [1, FileNames.size()], so FileNames.size() + 1 is the exact
+  // boundary one past the end of the file table.
+  llvm::DWARFDebugLine::Row boundary_row = modified_table.Rows.back();
+  boundary_row.File = static_cast<uint16_t>(modified_table.Prologue.FileNames.size() + 1);
+  modified_table.Rows.push_back(boundary_row);
+
+  llvm::DWARFDebugLine::Row past_end_row = modified_table.Rows.back();
+  past_end_row.File = static_cast<uint16_t>(modified_table.Prologue.FileNames.size() + 2);
+  modified_table.Rows.push_back(past_end_row);
+
+  auto wrapped_unit = fxl::MakeRefCounted<LineTableOverrideUnit>(unit0, std::move(modified_table));
+  SingleUnitBinaryWrapper wrapped_binary(binary, wrapped_unit);
+
+  Index baseline_index;
+  SingleUnitBinaryWrapper baseline_binary(binary, unit0);
+  baseline_index.CreateIndex(baseline_binary, IndexNode::SymbolRef::kMainBinary);
+
+  Index index;
+  index.CreateIndex(wrapped_binary, IndexNode::SymbolRef::kMainBinary);
+
+  std::ostringstream baseline_files;
+  baseline_index.DumpFileIndex(baseline_files);
+  std::ostringstream files;
+  index.DumpFileIndex(files);
+  EXPECT_EQ(baseline_files.str(), files.str());
+}
+
+}  // namespace
+
+// Enable and substitute a path on your system to dump the index for a DWARF file.
+#if 0
+TEST(Index, DumpIndex) {
+  TestSymbolModule setup("/path/to/symbol/file/goes.here", "test");
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+
+  std::cout << index.main_functions().size() << " main function(s) found.\n\n";
+
+  std::cout << "Symbol index dump:\n";
+  index.root().Dump(std::cout, setup.symbols()->symbol_factory(), 1);
+
+  std::cout << "File index dump:\n";
+  index.DumpFileIndex(std::cout);
+}
+#endif
+
+// Enable and substitute a path on your system for kFilename to run the
+// indexing benchmark.
+#if 0
+static int64_t GetTickMicroseconds() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+
+  constexpr int64_t kMicrosecondsPerSecond = 1000000;
+  constexpr int64_t kNanosecondsPerMicrosecond = 1000;
+
+  int64_t result = ts.tv_sec * kMicrosecondsPerSecond;
+  result += (ts.tv_nsec / kNanosecondsPerMicrosecond);
+  return result;
+}
+
+TEST(Index, BenchmarkIndexing) {
+  const char kFilename[] = "chrome";
+  int64_t begin_us = GetTickMicroseconds();
+
+  TestSymbolModule setup(kFilename, "");
+  ASSERT_TRUE(setup.Init("", false).ok());
+
+  int64_t load_complete_us = GetTickMicroseconds();
+
+  Index index;
+  index.CreateIndex(*setup.symbols()->binary(), IndexNode::SymbolRef::kMainBinary);
+
+  int64_t index_complete_us = GetTickMicroseconds();
+
+  printf("\nIndexing results for %s:\n   Load: %" PRId64
+         " µs\n  Index: %" PRId64 " µs\n\n",
+         kFilename, load_complete_us - begin_us,
+         index_complete_us - load_complete_us);
+
+  sleep(10);
+}
+#endif  // End indexing benchmark.
+
+}  // namespace zxdb

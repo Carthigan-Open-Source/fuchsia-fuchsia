@@ -1,0 +1,71 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    actions: [
+        {
+            type: "expect_pass",
+            matchers: [
+                "*",
+            ],
+        },
+        {
+            type: "expect_failure",
+            matchers: [
+                // TODO: https://fxbug.dev/398662840 - Support SELinux rootcontext= mount option on
+                // cgroupfs v2.
+                "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/RootContext",
+
+                // TODO: https://fxbug.dev/532921178 - io_uring memory accounting is not implemented
+                // in Starnix.
+                "IoUringTest.IoUringSetupMemlockLimitCumulative",
+                "IoUringTest.IoUringSetupMemlockLimit",
+
+                // TODO: https://fxbug.dev/334094811 - Reject SELinux mount options before a
+                // policy is loaded.
+                "MountTests/MountOptionValidationTest.RejectedBeforePolicyLoad/*",
+
+                // TODO: https://fxbug.dev/501038871 - Make (SE)Starnix match the (SE)Linux behavior
+                // regarding perf_event_open with invalid tracepoint ID.
+                "PerfEventTest.InvalidTracepointIdAndNoPermission",
+
+                // TODO: https://fxbug.dev/561468765 - Return EPERM when ptrace access check
+                // fails in sys_pidfd_getfd.
+                "PidFdTest/PidFdGetFdTest.PidFdGetFd/DeniedWithoutPtrace",
+
+                // TODO: Support reading pre-policy procattrs in Starnix.
+                "ProcAttrTest.PrePolicyAttrs",
+
+                // TODO: https://fxbug.dev/585154013 - Report the initial SID name via `SO_PEERSEC`
+                // before policy load.
+                "SocketPeerSecTest.PrePolicyLoad",
+
+                // TODO: https://fxbug.dev/568759264 - Cache tracer credentials at ptrace
+                // attachment time for capability checks on exec.
+                "PtraceTest.PtraceExecVanillaCapCheckUsesCachedCreds",
+                "PtraceTest.PtraceExecSelinuxCapCheckUsesCachedCreds",
+
+                // TODO: https://fxbug.dev/574857992 - Reject subsequent writes with EBUSY even if
+                // the initial write failed.
+                "SeLinuxFsContext.OneRequestPerInstanceFailedWrite",
+
+                // TODO: https://fxbug.dev/574857992 - Fix SELinuxFS API handling of unknown policy class Ids.
+                "SeLinuxFsCreate.InvalidComputeCreateClassId",
+                "SeLinuxFsAccess.UnknownClassIdIsAccepted",
+
+                // TODO: https://fxbug.dev/574857992 - Fix SELinuxFS API validation of fields.
+                "SeLinuxFsAccess.ClassIdMayHaveTrailingNonNumericData",
+                "SeLinuxFsAccess.FourthArgumentIsNotValidated",
+            ],
+        },
+        {
+            type: "skip",
+            matchers: [
+                // TODO: https://fxbug.dev/439799293 - Wait on `PTRACE_ATTACH` to finish.
+                "PtraceTest.PtraceAttachAllowed",
+                "PtraceTest.PtraceAttachThenExecDenied",
+                "PtraceTest.PtraceAttachThenExecAllowed",
+            ],
+        },
+    ],
+}

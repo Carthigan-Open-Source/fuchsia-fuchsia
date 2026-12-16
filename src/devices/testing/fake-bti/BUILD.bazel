@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_static_library_zx.bzl", "fx_cc_static_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_static_library_zx(
+    name = "fake-bti",
+    srcs = ["fake-bti.cc"],
+    hdrs = ["include/lib/fake-bti/bti.h"],
+    implementation_deps = [
+        "//sdk/lib/stdcompat",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/fdio",
+
+        # The following line is required in order to ensure that the metadata in the
+        # @internal_sdk contains the `fake-bti` --> `fake-object` dependency.
+        # Without it, use of this library in the Bazel SDK fails to find
+        # `fake_object::FakeHandleTable()` and others during linking.
+        "//src/devices/testing/fake-object",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
+)

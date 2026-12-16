@@ -1,0 +1,92 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "audio-stream-in.cc",
+        "audio-stream-in.h",
+    ],
+    visibility = ["//src/media/audio/drivers/aml-g12-pdm/test:__pkg__"],
+)
+
+dml_outputs(
+    name = "aml-g12-pdm-dml",
+    dml = "meta/aml-g12-pdm.dml",
+    driver_name = "aml-g12-pdm",
+)
+
+driver_bind_bytecode(
+    name = "aml_g12_pdm_bind",
+    bind_output = "aml-g12-pdm.bindbc",
+    dml = ":aml-g12-pdm-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-g12-pdm-driver",
+    srcs = [
+        "audio-stream-in.cc",
+        "audio-stream-in.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    output_name = "aml-g12-pdm",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/drivers/lib/audio-driver-proto",
+        "//src/media/audio/drivers/lib/audio-proto-utils",
+        "//src/media/audio/lib/simple-audio-stream",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-g12-pdm-component",
+    component_name = "aml-g12-pdm",
+    dml = ":aml-g12-pdm-dml",
+    deps = [
+        ":aml-g12-pdm-driver",
+        ":aml_g12_pdm_bind",
+    ],
+)
+
+# Prebuilt GN package wrapper for board_input_bundles; GN defines
+# fuchsia_driver_package("package") above the sentinel.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-g12-pdm",
+    archive = "@gn_targets//src/media/audio/drivers/aml-g12-pdm:package",
+    drivers = [
+        "meta/aml-g12-pdm.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)

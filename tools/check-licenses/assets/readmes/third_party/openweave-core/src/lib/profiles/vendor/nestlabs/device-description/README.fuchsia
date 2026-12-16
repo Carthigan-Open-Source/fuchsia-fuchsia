@@ -1,0 +1,7 @@
+Name: openweave-core src lib profiles vendor nestlabs device-description
+URL: https://fuchsia.googlesource.com/third_party/openweave-core
+Revision: ac451ed21f59d285b19f55c67ed65a3846fb1913
+Security Critical: yes
+
+Description:
+  OpenWeave Nest Labs device description profile.

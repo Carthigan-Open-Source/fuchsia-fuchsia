@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "MPL-2.0": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved MPL-2.0 license usage for chrome projects",
+                "paths": [
+                    "prebuilt/third_party/chromedriver_latest/linux-x64"
+                ]
+            }
+        ]
+    }
+}

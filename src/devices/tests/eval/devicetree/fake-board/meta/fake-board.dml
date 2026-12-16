@@ -1,0 +1,18 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake-board",
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        colocate: "true",
+        bind: {
+            service: "fuchsia.hardware.platform.bus.Service",
+            compat: "fuchsia,fake-board",
+        },
+    },
+    use: [
+        { protocol: "fuchsia.driver.framework.CompositeNodeManager" },
+        { service: "fuchsia.hardware.platform.bus.Service" },
+    ],
+}

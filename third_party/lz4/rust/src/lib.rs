@@ -1,0 +1,299 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use lz4_sys::{
+    LZ4_compress_HC, LZ4_compress_default, LZ4_compressBound, LZ4_decompress_safe,
+    LZ4_decompress_safe_partial, LZ4HC_CLEVEL_DEFAULT, LZ4HC_CLEVEL_MAX, LZ4HC_CLEVEL_MIN,
+    LZ4HC_CLEVEL_OPT_MIN,
+};
+use std::num::NonZero;
+use std::os::raw::{c_char, c_int};
+
+#[derive(thiserror::Error, Debug, Clone, PartialEq)]
+pub enum Error {
+    #[error("LZ4 only supports compressing up to 2016MiB")]
+    InputTooLarge,
+    #[error("LZ4 compression failed")]
+    CompressionFailed,
+    #[error("LZ4 decompression failed")]
+    DecompressionFailed,
+}
+
+fn compress_bound(input_size: c_int) -> Result<NonZero<c_int>, Error> {
+    // SAFETY: no unsafe parameters.
+    let bound = unsafe { LZ4_compressBound(input_size) };
+    NonZero::<c_int>::new(bound).ok_or(Error::InputTooLarge)
+}
+
+/// Compresses the given data using LZ4.
+pub fn compress(data: &[u8]) -> Vec<u8> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let src_size = data.len() as c_int;
+    let bound = unsafe { LZ4_compressBound(src_size) };
+    let mut compressed = vec![0u8; bound as usize];
+    let compressed_size = compress_into(data, &mut compressed).expect("LZ4 compression failed");
+    compressed.truncate(compressed_size);
+    compressed
+}
+
+/// Compresses the given data into `destination` using LZ4. The number of bytes written to
+/// `destination` is returned.
+pub fn compress_into(data: &[u8], destination: &mut [u8]) -> Result<usize, Error> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    if destination.is_empty() {
+        return Err(Error::CompressionFailed);
+    }
+    let result = unsafe {
+        LZ4_compress_default(
+            data.as_ptr() as *const c_char,
+            destination.as_mut_ptr() as *mut c_char,
+            data.len().try_into().map_err(|_| Error::InputTooLarge)?,
+            destination.len().try_into().unwrap_or(c_int::MAX),
+        )
+    };
+    if result <= 0 { Err(Error::CompressionFailed) } else { Ok(result as usize) }
+}
+
+/// Decompresses the given data using LZ4, expecting the given uncompressed size.
+pub fn decompress(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, i32> {
+    let mut decompressed = vec![0u8; uncompressed_size];
+    let bytes_written = decompress_into(data, &mut decompressed).map_err(|_| -1)?;
+    if bytes_written != uncompressed_size {
+        return Err(-1);
+    }
+    Ok(decompressed)
+}
+
+/// Decompresses the given data into `destination` using LZ4. The number of bytes written to
+/// `destination` is returned.
+pub fn decompress_into(data: &[u8], destination: &mut [u8]) -> Result<usize, Error> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    if destination.is_empty() {
+        // The pointer of an empty byte slice in rust points to 0x1. LZ4 subtracts some constants
+        // from the pointer before checking if the output size is 0. The subtraction causes an
+        // overflow which is undefined behaviour and gets caught by asan.
+        //
+        // `data` is not empty and `destination` is empty so LZ4 would return an error because not
+        // all of `data` could be decompressed into `destination`.
+        return Err(Error::DecompressionFailed);
+    }
+    let result = unsafe {
+        LZ4_decompress_safe(
+            data.as_ptr() as *const c_char,
+            destination.as_mut_ptr() as *mut c_char,
+            data.len().try_into().map_err(|_| Error::InputTooLarge)?,
+            destination.len().try_into().map_err(|_| Error::InputTooLarge)?,
+        )
+    };
+    if result < 0 { Err(Error::DecompressionFailed) } else { Ok(result as usize) }
+}
+
+/// Decompresses up to `destination.len()` bytes of LZ4 data from `data`, stopping once
+/// `destination.len()` bytes have been produced even if trailing padding bytes follow the
+/// compressed block.
+///
+/// When `data` contains trailing padding past the compressed block, `destination.len()` must be
+/// `<=` the block's actual decompressed size; otherwise `LZ4_decompress_safe_partial` continues
+/// decoding trailing bytes and can silently corrupt output or fail.
+///
+/// Returns the number of bytes written to `destination`, which may be less than
+/// `destination.len()` if the compressed block ends earlier or contains a truncated literal run.
+///
+/// Returns [`Error::InputTooLarge`] if `data.len()` or `destination.len()` exceeds `c_int::MAX`,
+/// or [`Error::DecompressionFailed`] if `destination` is empty (with non-empty `data`) or the
+/// stream is malformed.
+pub fn decompress_partial_into(data: &[u8], destination: &mut [u8]) -> Result<usize, Error> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    if destination.is_empty() {
+        // See `decompress_into`: avoid passing a dangling empty-slice pointer (0x1) to LZ4.
+        return Err(Error::DecompressionFailed);
+    }
+    let src_len: c_int = data.len().try_into().map_err(|_| Error::InputTooLarge)?;
+    let target_len: c_int = destination.len().try_into().map_err(|_| Error::InputTooLarge)?;
+    // SAFETY:
+    //  1. `u8` has the same size and alignment as `c_char`.
+    //  2. `data` and `destination` are non-empty slices valid for `src_len` reads and
+    //     `target_len` writes respectively, so their pointers are non-dangling and within bounds.
+    //  3. `targetOutputSize == dstCapacity == target_len`, and `LZ4_decompress_safe_partial`
+    //     never reads outside `src` or writes outside `dst`.
+    let result = unsafe {
+        LZ4_decompress_safe_partial(
+            data.as_ptr() as *const c_char,
+            destination.as_mut_ptr() as *mut c_char,
+            src_len,
+            target_len,
+            target_len,
+        )
+    };
+    if result < 0 { Err(Error::DecompressionFailed) } else { Ok(result as usize) }
+}
+
+/// The compression level to use with `compress_hc`.
+#[derive(Copy, Clone)]
+pub struct HcCompressionLevel(i32);
+
+impl HcCompressionLevel {
+    pub const MIN: Self = Self(LZ4HC_CLEVEL_MIN);
+    pub const DEFAULT: Self = Self(LZ4HC_CLEVEL_DEFAULT);
+    pub const OPT_MIN: Self = Self(LZ4HC_CLEVEL_OPT_MIN);
+    pub const MAX: Self = Self(LZ4HC_CLEVEL_MAX);
+
+    pub fn custom(level: i32) -> Self {
+        Self(level)
+    }
+}
+
+impl From<HcCompressionLevel> for i32 {
+    fn from(level: HcCompressionLevel) -> Self {
+        level.0
+    }
+}
+
+/// Compresses the given data using LZ4 HC.
+pub fn compress_hc(data: &[u8], compression_level: HcCompressionLevel) -> Result<Vec<u8>, Error> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let data_size = i32::try_from(data.len()).map_err(|_| Error::InputTooLarge)?;
+    let bound = compress_bound(data_size)?.get();
+    let mut compressed = Vec::with_capacity(bound as usize);
+    // SAFETY:
+    //  1. u8, and MaybeUninit<u8> have the same size and alignment as c_char which makes reading
+    //     from and writing to the casted pointers safe.
+    //  2. When compression succeeds, LZ4 will have initialized all of the bytes up to
+    //     `compressed_size` making the `set_len` call safe.
+    unsafe {
+        let dst = compressed.spare_capacity_mut()[0..bound as usize].as_mut_ptr().cast::<c_char>();
+        let src = data.as_ptr().cast::<c_char>();
+        let compressed_size = LZ4_compress_HC(src, dst, data_size, bound, compression_level.into());
+        // Compression is guaranteed to succeed when the size of the destination buffer is at least
+        // `LZ4_compressBound(src_size)`.
+        assert!(compressed_size > 0, "LZ4 compression failed");
+        compressed.set_len(compressed_size as usize);
+    }
+    Ok(compressed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_roundtrip() {
+        let data = b"Hello, world! LZ4 compression test.";
+        let compressed = compress(data);
+        let decompressed = decompress(&compressed, data.len()).unwrap();
+        assert_eq!(data.as_slice(), decompressed.as_slice());
+    }
+
+    #[test]
+    fn test_empty() {
+        let data = b"";
+        let compressed = compress(data);
+        let decompressed = decompress(&compressed, 0).unwrap();
+        assert_eq!(data.as_slice(), decompressed.as_slice());
+    }
+
+    #[test]
+    fn test_compress_bound() {
+        assert!(compress_bound(0).is_ok());
+        assert!(compress_bound(20).is_ok());
+        assert!(compress_bound(i32::MAX).is_err());
+        assert!(compress_bound(0x7E000000).is_ok());
+        assert!(compress_bound(0x7E000000 + 1).is_err());
+    }
+
+    #[test]
+    fn test_hc_roundtrip() {
+        let data = b"Hello, world! LZ4 compression test.";
+        let compressed = compress_hc(data, HcCompressionLevel::MAX).unwrap();
+        let decompressed = decompress(&compressed, data.len()).unwrap();
+        assert_eq!(data.as_slice(), decompressed.as_slice());
+    }
+
+    #[test]
+    fn test_hc_empty_roundtrip() {
+        let data = b"";
+        let compressed = compress_hc(data, HcCompressionLevel::MAX).unwrap();
+        let decompressed = decompress(&compressed, data.len()).unwrap();
+        assert_eq!(data.as_slice(), decompressed.as_slice());
+    }
+    #[test]
+    fn test_decompress_into_zero_buffer() {
+        let data = b"Hello, world! LZ4 compression test.";
+        let compressed = compress_hc(data, HcCompressionLevel::MAX).unwrap();
+        decompress_into(&compressed, &mut Vec::new()).expect_err("buf should be too small");
+    }
+
+    #[test]
+    fn test_decompress_into_buffer_too_small() {
+        let data = b"Hello, world! LZ4 compression test.";
+        let compressed = compress_hc(data, HcCompressionLevel::MAX).unwrap();
+        let mut buf = vec![0; data.len() - 1];
+        decompress_into(&compressed, &mut buf).expect_err("buf should be too small");
+    }
+
+    #[test]
+    fn test_decompress_into_large_buffer() {
+        let data = b"Hello, world! LZ4 compression test.";
+        let compressed = compress_hc(data, HcCompressionLevel::MAX).unwrap();
+        let mut buf = vec![0; data.len() + 1];
+        let bytes_written = decompress_into(&compressed, &mut buf).unwrap();
+        assert_eq!(data.as_slice(), &buf[0..bytes_written]);
+    }
+
+    #[test]
+    fn test_decompress_into_exact_sized_buffer() {
+        let data = b"Hello, world! LZ4 compression test.";
+        let compressed = compress_hc(data, HcCompressionLevel::MAX).unwrap();
+        let mut buf = vec![0; data.len()];
+        let bytes_written = decompress_into(&compressed, &mut buf).unwrap();
+        assert_eq!(data.len(), bytes_written);
+        assert_eq!(data.as_slice(), buf.as_slice());
+    }
+
+    #[test]
+    fn test_empty_decompress_into_large_buffer() {
+        let mut buf = vec![0; 100];
+        let decompressed_bytes =
+            decompress_into(&[], &mut buf).expect("decompression should succeed");
+        assert_eq!(decompressed_bytes, 0);
+    }
+
+    #[test]
+    fn test_compress_into() {
+        let data = b"Hello, world! Hello, world! Hello, world! LZ4 compression test.";
+        let mut buf = vec![0; 100];
+        let written = compress_into(data, &mut buf).expect("compression should succeed");
+        let decompressed = decompress(&buf[..written], data.len()).unwrap();
+        assert_eq!(data.as_slice(), decompressed.as_slice());
+
+        assert_eq!(compress_into(&[], &mut buf), Ok(0));
+        assert_eq!(compress_into(data, &mut []), Err(Error::CompressionFailed));
+        assert_eq!(compress_into(data, &mut buf[..5]), Err(Error::CompressionFailed));
+    }
+
+    #[test]
+    fn test_decompress_partial_into_ignores_trailing_padding() {
+        let data = b"Hello, world! Hello, world! LZ4 partial decompression test.";
+        let mut padded = compress(data);
+        padded.extend_from_slice(&[0xCCu8; 64]);
+        let mut out = vec![0u8; data.len()];
+        let written =
+            decompress_partial_into(&padded, &mut out).expect("partial decompression succeeded");
+        assert_eq!(written, data.len());
+        assert_eq!(out.as_slice(), data.as_slice());
+
+        assert_eq!(decompress_partial_into(&[], &mut out), Ok(0));
+        assert_eq!(decompress_partial_into(&padded, &mut []), Err(Error::DecompressionFailed));
+    }
+}

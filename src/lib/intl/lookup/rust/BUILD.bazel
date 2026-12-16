@@ -1,0 +1,104 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/icu:icu_rustc_staticlib.bzl", "icu_rustc_staticlib")
+load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load("//build/bazel/rules/intl:intl_strings.bzl", "intl_strings")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+icu_rustc_staticlib(
+    name = "lib",
+    srcs = ["src/lib.rs"],
+    crate_name = "intl_lookup",
+    edition = "2024",
+    icu_deps = [
+        "//src/lib/icu_data/rust/icu_data",
+        "//third_party/rust_crates/compat/icu:common",
+        "//third_party/rust_crates/compat/icu:sys",
+        "//third_party/rust_crates/compat/icu:uloc",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//src/lib/intl/model:lib",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    crate_name = "intl_lookup_lib_test",
+    data = [":l10n"],
+    edition = "2024",
+    tags = ["manual"],
+    deps = [
+        ":fuchsia.intl.test_rust",
+    ],
+)
+
+icu_source_set(
+    name = "lib_headers",
+    hdrs = ["lookup.h"],
+    icu_public_deps = [":lib"],
+    visibility = ["//src/lib/intl/lookup/cpp:__pkg__"],
+)
+
+intl_strings(
+    name = "l10n",
+    library = "fuchsia.intl.test",
+    output_locales = [
+        "en",
+        "fr",
+        "es",
+    ],
+    # Allow keeping files like strings_fr.xml in the same directory as
+    # strings.xml.  This is for testing only, we recommend not using this
+    # option and using a separate directory per locale instead.
+    same_dir_locales = True,
+    source = ":strings.xml",
+    source_locale = "en",
+)
+
+# Test asset resources preserve runtime data/assets/locales paths for
+# :intl-lookup-rust-tests (`intl_strings()` stages them under assets/locales).
+resource(
+    name = "l10n_en_asset",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = ":en/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/en/l10n.json
+    dest = "data/assets/locales/en/l10n.json",
+    deps = [":l10n"],
+)
+
+resource(
+    name = "l10n_fr_asset",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = ":fr/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/fr/l10n.json
+    dest = "data/assets/locales/fr/l10n.json",
+    deps = [":l10n"],
+)
+
+resource(
+    name = "l10n_es_asset",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = ":es/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/es/l10n.json
+    dest = "data/assets/locales/es/l10n.json",
+    deps = [":l10n"],
+)
+
+fx_unittest_package(
+    name = "intl-lookup-rust-tests",
+    resources = [
+        ":l10n_en_asset",
+        ":l10n_es_asset",
+        ":l10n_fr_asset",
+        "//src/intl:icudtl",
+    ],
+    unit_tests = [":lib_test"],
+)

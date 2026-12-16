@@ -1,0 +1,39 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "biotime",
+    srcs = ["biotime.cc"],
+    visibility = ["//src/devices/block/bin:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fit",
+        "//src/storage/lib/block_protocol:block_fifo",
+        "//zircon/system/public",
+        "//zircon/system/ulib/perftest",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "biotime-test",
+    srcs = ["biotime-test.cc"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/storage/lib/block_protocol:block_fifo",
+        "//src/storage/lib/ramdevice_client/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)

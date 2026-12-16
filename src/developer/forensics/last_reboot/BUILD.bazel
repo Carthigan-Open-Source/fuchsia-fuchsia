@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "last_reboot_info_provider",
+    srcs = ["last_reboot_info_provider.cc"],
+    hdrs = ["last_reboot_info_provider.h"],
+    # last_reboot_info_provider.h unguardedly includes <fidl/fuchsia.feedback/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/developer/forensics/feedback/reboot_log",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "reporter",
+    srcs = ["reporter.cc"],
+    hdrs = ["reporter.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/files",
+    ],
+    # reporter.h unguardedly includes <lib/zx/time.h> and Fuchsia-only feedback headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/crash_reports:crash_reporter_internal",
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)

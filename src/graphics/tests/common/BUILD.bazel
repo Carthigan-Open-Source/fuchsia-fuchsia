@@ -1,0 +1,109 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_component_manifest(
+    name = "config-manifest",
+    manifest = "meta/config.shard.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "config",
+    cm_label = ":config-manifest",
+)
+
+# LINT.IfChange(allow_deprecated_vulkan_hpp_constructors)
+# TODO(https://fxbug.dev/379153784): Remove this when the migration is done.
+# @bazel2gn:skip
+build_flags(
+    name = "allow_deprecated_vulkan_hpp_constructors",
+    cflags = ["-Wno-deprecated-declarations"],
+)
+# LINT.ThenChange(BUILD.gn:allow_deprecated_vulkan_hpp_constructors)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "utils.cc",
+        "vulkan_context.cc",
+    ],
+    hdrs = [
+        "utils.h",
+        "vulkan_context.h",
+    ],
+    build_flags = [":allow_deprecated_vulkan_hpp_constructors"],
+    visibility = ["//src/graphics/tests:__subpackages__"],
+    deps = [
+        "//src/lib/vulkan",
+        # TODO(https://fxbug.dev/584376026): In GN, :common is non-testonly
+        # (used by SDK test targets), while //third_party/googletest:gtest is
+        # testonly; preserve gtest_no_testonly until GN consumers migrate.
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest_no_testonly
+    ],
+    alwayslink = True,
+)
+
+# This target can set the gpu vendor ID from a config exactly matching the one
+# in meta/config.shard.cml.
+fx_cc_library(
+    name = "config_query",
+    srcs = ["config_query.cc"],
+    implementation_deps = [
+        ":common",
+        ":config",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/tests/benchmark:__pkg__",
+        "//src/graphics/tests/vkreadback:__pkg__",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "gtest_main",
+    srcs = ["gtest_main.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/examples/vkproto/driver-tests:__pkg__",
+        "//src/graphics/tests/vkconnect:__pkg__",
+        "//src/graphics/tests/vkext:__pkg__",
+        "//src/graphics/tests/vkloop:__pkg__",
+        "//src/graphics/tests/vkreadback:__pkg__",
+    ],
+    deps = [
+        # This library is used by code in the SDK, so it can't be testonly.
+        # TODO(https://fxbug.dev/584376026): Preserve gtest_no_testonly until
+        # GN consumers migrate.
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest_no_testonly
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "vkcontext_bin",
+    testonly = True,
+    srcs = ["test_vkcontext.cc"],
+    build_flags = [":allow_deprecated_vulkan_hpp_constructors"],
+    gn_output_name = "vkcontext",
+    deps = [
+        ":common",
+        "//src/lib/fxl/test:test_settings",
+        "//src/lib/vulkan",
+        "@com_google_googletest//:gtest",
+    ],
+)

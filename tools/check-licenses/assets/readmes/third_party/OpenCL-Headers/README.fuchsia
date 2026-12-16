@@ -1,0 +1,7 @@
+Name: OpenCL-Headers
+URL: https://github.com/KhronosGroup/OpenCL-Headers
+Revision: 755ae0abe204b1821117e61645c5a3579a4a0dcd
+Security Critical: yes
+
+License: Apache-2.0
+License File: LICENSE

@@ -1,0 +1,154 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "constants",
+    hdrs = ["constants.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/utils:storage_size",
+        "//src/developer/forensics/utils/cobalt",
+    ],
+    alwayslink = True,
+)
+
+# Uses Fuchsia FIDL C++ bindings (<fidl/...>) and Fuchsia-only headers.
+fx_cc_library(
+    name = "data_provider",
+    srcs = ["data_provider.cc"],
+    hdrs = ["data_provider.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:archive",
+        "//src/lib/uuid",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":inspect_budget",
+        ":metadata",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/vfs/cpp",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/fsl",
+        "//src/lib/timekeeper:system",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "errors",
+    hdrs = ["errors.h"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:errors",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "inspect_budget",
+    srcs = ["inspect_data_budget.cc"],
+    hdrs = ["inspect_data_budget.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/utils:archive",
+        "//src/developer/forensics/utils:inspect_node_manager",
+        "//src/developer/forensics/utils/cobalt",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+# Uses Fuchsia FIDL C++ bindings (<fidl/...>) and <lib/zx/time.h>.
+fx_cc_library(
+    name = "log_buffer",
+    srcs = ["log_buffer.cc"],
+    hdrs = ["log_buffer.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/utils:logs",
+        "//src/lib/fxl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/developer/forensics/utils/redact",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+# Uses Fuchsia FIDL C++ bindings (<fidl/...>) and fidl_log_message_parser.
+fx_cc_library(
+    name = "log_source",
+    srcs = ["log_source.cc"],
+    hdrs = ["log_source.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/diagnostics/fidl_log_message_parser",
+    ],
+    alwayslink = True,
+)
+
+# Uses Fuchsia-only headers (<lib/zx/...>) and Fuchsia-only deps.
+fx_cc_library(
+    name = "metadata",
+    srcs = ["metadata.cc"],
+    hdrs = [
+        "metadata.h",
+        "metadata_schema.h",
+    ],
+    implementation_deps = [
+        ":constants",
+        ":errors",
+        "//src/developer/forensics/utils:errors",
+        "//third_party/rapidjson",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils:utc_time_provider",
+        "//src/developer/forensics/utils/redact",
+    ],
+    alwayslink = True,
+)

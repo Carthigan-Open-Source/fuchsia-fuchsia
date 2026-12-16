@@ -1,0 +1,9 @@
+Name: web_engine_latest arch x64
+URL: https://chrome-infra-packages.appspot.com/p/chromium/fuchsia/web_engine/amd64/web_engine
+Version: version:160.0.8155.0
+Revision: version:160.0.8155.0
+Security Critical: yes
+
+License: Apache-2.0, Apache-2.0-with-LLVM-Exception, BSD-2-Clause, BSD-3-Clause, BSD-3-Clause-Clear, BSL-1.0, FFTPACK, HPND, ICU, IJG, ISC, LGPL-2.0, LGPL-2.1, LicenseRef-Takuya-Ooura, LicenseRef-uthash, MIT, MIT-0, MPL-2.0, NCSA, Unicode-DFS-2016, X11-Lucent, Zlib
+License File: LICENSE
+License File: LICENSE.spdx.json

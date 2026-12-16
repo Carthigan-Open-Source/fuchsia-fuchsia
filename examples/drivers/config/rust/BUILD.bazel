@@ -1,0 +1,64 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# [START manifest_declaration]
+dml_outputs(
+    name = "config_driver-dml",
+    component_name = "example_config_driver_rust",
+    dml = "meta/config_driver.dml",
+    driver_name = "config_driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "example_config_driver_rust.bindbc",
+    dml = ":config_driver-dml",
+    deps = ["//examples/drivers/bind/bindlib:gizmo.example"],
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "example-config-driver-config",
+    cm_label = ":config_driver-dml_manifest",
+)
+
+driver_component(
+    name = "component",
+    dml = ":config_driver-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+rust_driver(
+    name = "driver",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "example_config_driver_rust",
+    deps = [
+        ":example-config-driver-config",
+        "//sdk/lib/driver/component/rust",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+# [END manifest_declaration]
+
+fx_package(
+    name = "pkg",
+    package_name = "example_config_driver_rust",
+    components = [":component"],
+)

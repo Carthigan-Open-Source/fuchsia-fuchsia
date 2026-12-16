@@ -1,0 +1,10 @@
+Name: tzres
+URL: https://github.com/unicode-org/icu
+Version: version:2026f
+Security Critical: yes
+
+License: ICU, Unicode-DFS-2016
+License File: LICENSE
+
+Description:
+  ICU time zone resource files.

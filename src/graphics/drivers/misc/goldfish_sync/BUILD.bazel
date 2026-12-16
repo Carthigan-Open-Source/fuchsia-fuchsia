@@ -1,0 +1,137 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "goldfish_sync-dml",
+    dml = "meta/goldfish_sync.dml",
+    driver_name = "goldfish_sync",
+)
+
+driver_bind_bytecode(
+    name = "goldfish-sync-bind",
+    bind_output = "goldfish_sync.bindbc",
+    dml = ":goldfish_sync-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+fx_cc_library(
+    name = "common_deps",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/lib/acpi",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "goldfish_sync_driver-driver",
+    srcs = [
+        "sync_common_defs.h",
+        "sync_device.cc",
+        "sync_device.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "goldfish_sync",
+    deps = [
+        ":common_deps",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "goldfish_sync_driver",
+    component_name = "goldfish_sync",
+    dml = ":goldfish_sync-dml",
+    visibility = [
+        "//src/graphics/bundles:__pkg__",
+        "//src/graphics/drivers/misc:__pkg__",
+    ],
+    deps = [
+        ":goldfish-sync-bind",
+        ":goldfish_sync_driver-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "goldfish-sync-device-test",
+    srcs = [
+        "sync_common_defs.h",
+        "sync_device.cc",
+        "sync_device.h",
+        "sync_device_test.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    deps = [
+        ":common_deps",
+        "//src/devices/lib/acpi/mock:mock-acpi",
+        "//src/devices/testing/fake-bti",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/mmio-ptr",
+        "//zircon/system/ulib/mock-function",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "goldfish-sync-device-test-package",
+    package_name = "goldfish-sync-device-test",
+    # Matches GN group("tests"), which restricts this test to x64 because
+    # goldfish-sync-device-test is flaky on arm64 qemu (legacy bug 67872).
+    # @bazel2gn:skip
+    target_compatible_with = select({
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    unit_tests = [":goldfish-sync-device-test"],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "goldfish_sync",
+    archive = "@gn_targets//src/graphics/drivers/misc/goldfish_sync:goldfish_sync",
+    drivers = [
+        "meta/goldfish_sync.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)

@@ -1,0 +1,40 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "packed",
+    srcs = [
+        "src/lib.rs",
+        "src/packed_item.rs",
+        "src/packed_map.rs",
+        "src/packed_map_builder.rs",
+        "src/packed_vec.rs",
+    ],
+    edition = "2024",
+    test_deps = [
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+    visibility = ["//visibility:public"],
+    with_unit_tests = True,
+    deps = [
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "packed_host_test",
+    binary_name = "packed_test",
+)
+
+fx_unittest_package(
+    name = "packed-tests",
+    unit_tests = [":packed_test"],
+)

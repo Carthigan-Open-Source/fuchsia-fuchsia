@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mock-acpi",
+    srcs = ["mock-acpi.cc"],
+    hdrs = ["mock-acpi.h"],
+    implementation_deps = [
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/zx",
+    ],
+    # Depends on Fuchsia-only DFv1 driver and Zircon/FIDL libraries.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/devices:__subpackages__",
+        "//src/graphics:__subpackages__",
+        "//src/media:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        # mock-acpi.h includes "src/devices/lib/acpi/client.h", which was
+        # missing from GN public_deps.
+        "//src/devices/lib/acpi",
+    ],
+    alwayslink = True,
+)

@@ -1,0 +1,56 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-spi",
+    composite_name: "spi_0",
+    program: {
+        colocate: "true",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.spiimpl.Service" },
+        { service: "fuchsia.hardware.spi.businfo.SpiBusMetadata" },
+        { service: "fuchsia.scheduler.RoleName" },
+    ],
+    use: [
+        { service: "fuchsia.driver.compat.Service" },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        {
+            name: "gpio-cs-0",
+            service: "fuchsia.hardware.gpio.Service",
+            primary: true,
+        },
+        {
+            name: "reset",
+            service: "fuchsia.hardware.registers.Service",
+        },
+        {
+            name: "pdev",
+            bind: { compat: "amlogic,g12a-spi" },
+        },
+        { service: "fuchsia.hardware.platform.device.Service" },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.spiimpl.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.spi.businfo.SpiBusMetadata",
+            from: "self",
+        },
+        {
+            service: "fuchsia.scheduler.RoleName",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,16 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""A package in another directory, for testing that `fx_test()` rejects it."""
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_package(
+    name = "other_dir_package",
+    testonly = True,
+    test_components = ["//build/bazel/rules/packages/tests:example_test_component"],
+    visibility = ["//build/bazel/rules/packages/tests:__pkg__"],
+)

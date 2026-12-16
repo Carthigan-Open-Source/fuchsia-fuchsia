@@ -1,0 +1,212 @@
+#!/bin/bash
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+### Test expected behavior of fx serve
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../lib/fuchsia-mock.sh" || exit $?
+
+BT_FILE_DEPS=(
+  "scripts/fx"
+  "tools/devshell/lib/agent_session_ids.txt"
+  "tools/devshell/lib/agents.txt"
+  "tools/devshell/lib/fx-cmd-locator.sh"
+  "tools/devshell/lib/fx-optional-features.sh"
+  "tools/devshell/lib/generate-ssh-config.sh"
+  "tools/devshell/lib/is_invoked_by_agent.sh"
+  "tools/devshell/lib/platform.sh"
+  "tools/devshell/lib/updates.sh"
+  "tools/devshell/lib/vars.sh"
+  "tools/devshell/serve"
+)
+btf::add_fx_metadata_deps "tools/devshell/jq.fx" || exit $?
+
+BT_MOCKED_TOOLS=(
+  "tools/devshell/build"
+)
+
+declare fx ffx
+
+BT_SET_UP() {
+  unset FUCHSIA_NODENAME
+  unset FUCHSIA_DEVICE_ADDR
+  source "${BT_TEMP_DIR}/tools/devshell/lib/vars.sh"
+  source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
+  fx="$(btf::setup_fx)"
+  fx-config-read
+  ffx="$(btf::make_installed_hosttools_mock ffx)"
+
+  local repo_dir="${BT_TEMP_DIR}/out/default/amber-files"
+  mkdir -p "${repo_dir}/keys" "${repo_dir}/repository"
+  touch "${repo_dir}/keys/snapshot.json"
+  touch "${repo_dir}/keys/targets.json"
+  touch "${repo_dir}/keys/timestamp.json"
+  touch "${repo_dir}/repository/1.root.json"
+  touch "${repo_dir}/repository/root.json"
+}
+
+get_server_start_state_file() {
+  local f
+  for f in "${ffx}".mock_state*; do
+    if [[ -f "$f" ]]; then
+      if btf::does-mock-args-contain "$f" "repository" "server" "start"; then
+        echo "$f"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+# Verifies that `fx -t my-device serve` passes `--target my-device` to `ffx repository server start`.
+TEST_serve_with_target_flag() {
+  BT_EXPECT ${fx} -t my-device serve
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "--target" "my-device" "repository" "server" "start"
+}
+
+# Verifies that `FUCHSIA_NODENAME=my-device fx serve` passes `--target my-device` to `ffx repository server start`.
+TEST_serve_with_nodename_env() {
+  export FUCHSIA_NODENAME="my-device"
+  BT_EXPECT ${fx} serve
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "--target" "my-device" "repository" "server" "start"
+}
+
+# Verifies that `fx serve` without FUCHSIA_NODENAME does not pass `--target`.
+TEST_serve_without_target() {
+  unset FUCHSIA_NODENAME
+  BT_EXPECT ${fx} serve
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--target"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "repository" "server" "start"
+}
+
+# Verifies that `fx -t my-device serve --no-device` omits `--target` when `--no-device` is specified.
+TEST_serve_with_target_and_no_device() {
+  BT_EXPECT ${fx} -t my-device serve --no-device
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--target"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "repository" "server" "start"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "--no-device"
+}
+
+# Verifies that `fx -t my-device serve` overrides the device file if one exists.
+TEST_serve_with_target_overrides_device_file() {
+  echo "default-device" > "${BT_TEMP_DIR}/out/default.device"
+  export FUCHSIA_NODENAME_IS_FROM_FILE="true"
+  export FUCHSIA_NODENAME="default-device"
+  BT_EXPECT ${fx} -t my-device serve
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "--target" "my-device" "repository" "server" "start"
+}
+
+# Verifies that `fx --enable=incremental serve -C` stages only repository keys
+# and root metadata (`//build/images/updates:prepare_repository`) rather than
+# full publishing dependencies.
+TEST_serve_clean_prepares_repository() {
+  BT_EXPECT ${fx} --enable=incremental serve -C --no-device
+  local build_state="${BT_TEMP_DIR}/tools/devshell/build.mock_state"
+  BT_ASSERT_FILE_EXISTS "${build_state}"
+  BT_EXPECT btf::does-mock-args-contain "${build_state}" "//build/images/updates:prepare_repository"
+  BT_EXPECT btf::does-mock-args-not-contain "${build_state}" "//build/images/updates:prepare_publish"
+  BT_EXPECT btf::does-mock-args-not-contain "${build_state}" "build/images/updates:prepare_publish"
+}
+
+# Verifies that `fx serve` omits `--auto-publish` and warns when
+# `all_package_manifests.list` is absent (for example, after a targeted build).
+TEST_serve_omits_auto_publish_when_manifest_missing() {
+  local manifest_list="${BT_TEMP_DIR}/out/default/all_package_manifests.list"
+  rm -f "${manifest_list}"
+  local stderr_file="${BT_TEMP_DIR}/serve_missing_manifest.stderr"
+
+  BT_EXPECT ${fx} serve --no-device 2>"${stderr_file}"
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--auto-publish"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${stderr_file}" "${manifest_list}"
+}
+
+# Verifies that `fx serve` passes `--auto-publish` without warning when
+# incremental serving is enabled and `all_package_manifests.list` exists.
+TEST_serve_passes_auto_publish_when_manifest_exists() {
+  local manifest_list="${BT_TEMP_DIR}/out/default/all_package_manifests.list"
+  touch "${manifest_list}"
+  local stderr_file="${BT_TEMP_DIR}/serve_with_manifest.stderr"
+
+  BT_EXPECT ${fx} serve --no-device 2>"${stderr_file}"
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "--auto-publish" "${manifest_list}"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+}
+
+# Verifies that `fx --disable=incremental serve` does not pass `--auto-publish`
+# or warn whether `all_package_manifests.list` is present or absent.
+TEST_serve_omits_auto_publish_when_incremental_disabled() {
+  local manifest_list="${BT_TEMP_DIR}/out/default/all_package_manifests.list"
+  touch "${manifest_list}"
+  local stderr_file="${BT_TEMP_DIR}/serve_no_incremental.stderr"
+
+  BT_EXPECT ${fx} --disable=incremental serve --no-device 2>"${stderr_file}"
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--auto-publish"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+
+  rm -f "${manifest_list}" "${ffx}".mock_state*
+  stderr_file="${BT_TEMP_DIR}/serve_no_incremental_missing.stderr"
+  BT_EXPECT ${fx} --disable=incremental serve --no-device 2>"${stderr_file}"
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--auto-publish"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+}
+
+# Verifies that `fx serve` propagates the non-zero exit code from
+# `ffx repository server start` instead of exiting 0.
+TEST_serve_propagates_ffx_failure_exit_code() {
+  cat > "${ffx}.mock_side_effects" <<'EOF'
+if [[ "$*" == *"repository server start"* ]]; then
+  return 42
+fi
+return 0
+EOF
+
+  local rc=0
+  ${fx} serve --no-device || rc=$?
+  BT_EXPECT_EQ "${rc}" 42
+
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+}
+
+# Verifies that `fx serve` exits with the exit code of a failed
+# `//build/images/updates:prepare_repository` build and does not start the
+# repository server.
+TEST_serve_propagates_prepare_repository_failure_exit_code() {
+  echo "return 7" > "${BT_TEMP_DIR}/tools/devshell/build.mock_side_effects"
+
+  local rc=0
+  ${fx} --enable=incremental serve -C --no-device || rc=$?
+  BT_EXPECT_EQ "${rc}" 7
+  BT_EXPECT_FAIL get_server_start_state_file
+}
+
+BT_RUN_TESTS "$@"

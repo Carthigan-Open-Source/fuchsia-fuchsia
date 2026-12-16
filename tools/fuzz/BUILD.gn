@@ -1,0 +1,35 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_host_tool.gni")
+
+declare_args() {
+  # When true, CI builds package a standalone ClusterFuzz archive via
+  # artifactory.
+  build_clusterfuzz_bundle = false
+}
+
+if (is_host) {
+  bazel_host_tool("undercoat") {
+    bazel_target = ":undercoat"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/undercoat_/undercoat"
+    install_host_tool = true
+  }
+}
+
+# A forwarding target to the Bazel-built undercoat host tool and its runtime
+# host tool dependencies for infra/builders that request "//tools/fuzz".
+group("fuzz") {
+  deps = [
+    ":undercoat($host_toolchain)",
+    "//src/developer/ffx:host($host_toolchain)",
+    "//src/developer/ffx/plugins/fuzz($host_toolchain)",
+    "//src/storage/bin/fvm($host_toolchain)",
+    "//tools/symbolizer($host_toolchain)",
+    "//zircon/tools/zbi($host_toolchain)",
+  ]
+  if (host_os == "linux" && host_cpu == "x64") {
+    deps += [ "//build/prebuilt/third_party/qemu" ]
+  }
+}

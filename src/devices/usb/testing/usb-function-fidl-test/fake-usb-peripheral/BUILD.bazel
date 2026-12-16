@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_cpp_elf_lib")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fake-usb-peripheral-dml",
+    dml = "meta/fake-usb-peripheral.dml",
+    driver_name = "fake-usb-peripheral",
+)
+
+driver_bind_bytecode(
+    name = "fake-usb-peripheral-bind",
+    bind_output = "fake-usb-peripheral.bindbc",
+    dml = ":fake-usb-peripheral-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "fake-usb-peripheral-config",
+    cm_label = ":fake-usb-peripheral-dml_manifest",
+)
+
+cc_driver(
+    name = "fake-usb-peripheral-driver",
+    srcs = ["fake-usb-peripheral.cc"],
+    output_name = "fake-usb-peripheral",
+    deps = [
+        ":fake-usb-peripheral-config",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "fake-usb-peripheral",
+    testonly = True,
+    dml = ":fake-usb-peripheral-dml",
+    visibility = ["//src/devices/usb:__subpackages__"],
+    deps = [
+        ":fake-usb-peripheral-bind",
+        ":fake-usb-peripheral-driver",
+    ],
+)

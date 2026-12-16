@@ -1,0 +1,63 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/adapters.rs",
+        "src/fho_env.rs",
+        "src/from_env.rs",
+        "src/lib.rs",
+        "src/null_writer.rs",
+        "src/subtool.rs",
+        "src/subtool_suite.rs",
+        "src/try_from_env.rs",
+    ],
+    crate_name = "fho",
+    edition = "2024",
+    proc_macro_deps = [
+        "//src/developer/ffx/lib/fho/macro:lib",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//src/connectivity/network/net-cli/ffx:__pkg__",
+        "//src/connectivity/network/testing/network-test-realm/ffx:__pkg__",
+        "//src/developer/ffx:__subpackages__",
+        "//src/virtualization/ffx:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/developer/ffx/command:lib",
+        "//src/developer/ffx/command/error:lib",
+        "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/diagnostics/analytics/state:lib",
+        "//src/developer/ffx/lib/fho/metadata:lib",
+        "//src/developer/ffx/lib/traceable_error:lib",
+        "//src/developer/lib/writer:lib",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:async-lock",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+host_rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Only used by bazel2gn to set GN output_name and avoid host_x64/lib_test collisions.
+    crate_name = "fho_lib_test",
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)

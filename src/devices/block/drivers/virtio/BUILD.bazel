@@ -1,0 +1,230 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtio_block-dml",
+    dml = "meta/virtio_block.dml",
+    driver_name = "virtio_block",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "virtio_block_bind",
+    dml = ":virtio_block-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+# Includes headers from //zircon/system/ulib/virtio:virtio, which is not
+# visible to this target.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "block_lib",
+    srcs = ["block.cc"],
+    hdrs = ["block.h"],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/block/lib/common",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/listnode",
+        "//src/storage/lib/block_server:block_server_cc",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "virtio_block-driver",
+    srcs = ["block_driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "virtio_block",
+    deps = [
+        ":block_lib",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bus/lib/virtio",
+    ],
+)
+
+driver_component(
+    name = "virtio_block",
+    component_name = "virtio_block",
+    dml = ":virtio_block-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/devices/block:__pkg__",
+    ],
+    deps = [
+        ":virtio_block-driver",
+        ":virtio_block_bind",
+    ],
+)
+
+# Includes headers from //zircon/system/ulib/virtio:virtio, which is not
+# visible to this target.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_library(
+    name = "scsi_lib",
+    srcs = ["scsi.cc"],
+    hdrs = ["scsi.h"],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fit",
+        "//src/devices/block/lib/scsi",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    alwayslink = True,
+)
+
+dml_outputs(
+    name = "virtio_scsi-dml",
+    dml = "meta/virtio_scsi.dml",
+    driver_name = "virtio_scsi",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "virtio_scsi_bind",
+    dml = ":virtio_scsi-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+cc_driver(
+    name = "virtio_scsi-driver",
+    srcs = ["scsi_driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "virtio_scsi",
+    deps = [
+        ":scsi_lib",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bus/lib/virtio",
+    ],
+)
+
+driver_component(
+    name = "virtio_scsi",
+    component_name = "virtio_scsi",
+    dml = ":virtio_scsi-dml",
+    visibility = ["//src/devices/block:__pkg__"],
+    deps = [
+        ":virtio_scsi-driver",
+        ":virtio_scsi_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "virtio-block-test-bin",
+    srcs = ["block_test.cc"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    gn_output_name = "virtio-block-test",
+    tags = ["manual"],
+    deps = [
+        ":block_lib",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
+        "//sdk/lib/fit-promise",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/testing/fake-bti",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/storage/lib/block_client/cpp",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "virtio-scsi-test-bin",
+    srcs = ["scsi_test.cc"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    gn_output_name = "virtio-scsi-test",
+    tags = ["manual"],
+    deps = [
+        ":scsi_lib",
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/block/lib/scsi",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/testing/fake-bti",
+        "//src/storage/lib/block_client/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "virtio-block-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":virtio-block-test-bin"],
+)
+
+fx_unittest_package(
+    name = "virtio-scsi-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":virtio-scsi-test-bin"],
+)

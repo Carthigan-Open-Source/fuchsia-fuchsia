@@ -1,0 +1,327 @@
+[
+    {
+        "id": "cmd_clang_code_rules",
+        "comparison": "build_commands",
+        "match": {
+            "code": "build/beads/scripts/normalize_clang_args.py:_ARGS_TO_IGNORE,_ARG_PREFIXES_TO_IGNORE"
+        },
+        "reason": "Output, depfile, map-file, driver-mode, environment, RBE, crash-diagnostic and ThinLTO-cache flags differ by build system, not by what is built. Applied in code before comparing; never counted here.",
+        "source": "normalize_clang_args.py",
+        "fixture": null
+    },
+    {
+        "id": "cmd_clang_paths",
+        "comparison": "build_commands",
+        "match": {
+            "code": "build/beads/scripts/path_normalizer.py"
+        },
+        "reason": "GN build-dir and Bazel execroot/output paths are rewritten to common placeholders before comparing. Applied in code.",
+        "source": "path_normalizer.py",
+        "fixture": null
+    },
+    {
+        "id": "cmd_rustc_code_rules",
+        "comparison": "build_commands",
+        "match": {
+            "code": "build/beads/scripts/normalize_rustc_args.py:_ARGS_TO_IGNORE,_IGNORED_NATIVE_LIB_KINDS"
+        },
+        "reason": "Extern/-Ldependency, unmodified -l (dylib/static/framework), --emit, output, sysroot, RBE, API-level cfg, incremental, metadata, linker, extra-filename and internal staticlib flags differ by build system or toolchain and are normalized/ignored in code.",
+        "source": "normalize_rustc_args.py",
+        "fixture": null
+    },
+    {
+        "id": "cmd_include_paths",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-(I|isystem|iquote).*"
+        },
+        "reason": "Header search paths differ in layout (GN gen/ and fidling/ dirs vs Bazel _virtual_includes, -isystem for deps). A wrong or missing header fails the build instead of changing the binary.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "-I{SOURCE_ROOT}/sdk/lib/fit/include",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_sysroot_path",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "--sysroot=.*"
+        },
+        "reason": "GN uses gen/zircon/public/sysroot and Bazel the fuchsia_platform_sysroot repository; both are the same Fuchsia sysroot.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "--sysroot=gen/zircon/public/sysroot",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_driver_name",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "clang(\\+\\+)?"
+        },
+        "reason": "GN invokes clang++ and Bazel clang with --driver-mode=g++; the driver mode, not the binary name, decides C++ behavior.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "clang++",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_compilation_dir",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-ffile-compilation-dir=.*"
+        },
+        "reason": "Debug-info compilation directory placeholder; GN uses the build dir and Bazel the execroot. No runtime effect.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "-ffile-compilation-dir={BUILD_DIR}",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_random_seed",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-frandom-seed=.*"
+        },
+        "reason": "Bazel sets a per-output random seed for reproducible builds. No runtime effect.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "-frandom-seed=bazel-out/x/main.o",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
+        "id": "cmd_toolchain_version_define",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-DTOOLCHAIN_VERSION=.*"
+        },
+        "reason": "GN defines the toolchain version only to invalidate caches when the toolchain changes.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "-DTOOLCHAIN_VERSION=\"abc\"",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_crash_diagnostics",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-fcrash-diagnostics=.*"
+        },
+        "reason": "Only controls compiler crash reproducers.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "-fcrash-diagnostics=all",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_warnings",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-W(?!l,|a,|p,).*"
+        },
+        "reason": "Warning flags do not change generated code. Differences in warning sets are a lint concern, not a device one.",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_compile",
+            "item": "-Wconversion",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_link_library_spelling",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-L.*|-l.*|.*\\.so|@.*\\.rsp|-Wl,--(start|end)-group|-Wl,-(no-)?whole-archive",
+            "key": ".* cpp_link( \\w+)?"
+        },
+        "reason": "On C++ link lines GN passes link stubs and response files by path; Bazel passes -L/-l and whole-archive groups. The set of linked shared libraries is compared by the package content comparison (DT_NEEDED).",
+        "source": "replay of 0c6fb156878 (snapshot)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/snapshot cpp_link",
+            "item": "x64-shared/link_stub/libfdio.so",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_rust_sysroot_search_path",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "(-L(native=)? ?)?\\S*zircon/public/sysroot/lib"
+        },
+        "reason": "GN passes the Zircon sysroot library directory as a rustc -L search path; Bazel's toolchain provides the same sysroot. Search paths do not change the linked libraries, which the package content comparison compares (DT_NEEDED).",
+        "source": "live pilot of src/connectivity/policy/reachability",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/reachability rustc",
+            "item": "-L gen/zircon/public/sysroot/lib",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "cmd_rustc_link_library_flags",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-l((dylib|static|framework)=| ?)[A-Za-z0-9_.+-]+(:[A-Za-z0-9_.+-]+)?|-l",
+            "key": ".* rustc( \\w+)?"
+        },
+        "reason": "GN passes native libraries to rustc through the {{rustdeps}} response file (@shell:, ignored) and positional/-l -Clink-arg library flags (ignored); rules_rust puts -l[KIND=]NAME flags from CcInfo on the rustc command line. Only library names with the dylib, static or framework kind (or none) match: other kinds such as link-arg, and link modifiers such as +whole-archive, are still reported. The package content comparison compares the linked shared libraries (DT_NEEDED) only for the package's CPU (the build dir's CPU unless --package-arch), and static libraries are not compared. -Cdefault-linker-libraries is not covered.",
+        "source": "fxr/1983119 (src/connectivity/network/testing/netemul/runner)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/netemul_runner rustc",
+            "item": "-ldylib=trace-engine",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
+        "id": "cmd_bazel_zx_all_source_define",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-D_ALL_SOURCE"
+        },
+        "reason": "Bazel zx_library macros (build/bazel/rules/cc/private/zx_library_utils.bzl) put _ALL_SOURCE in defines so it propagates to dependents, while GN zx_library applies it only to the library itself (build/config/zircon/BUILD.gn). Only exposes extra libc header declarations.",
+        "source": "fxr/1980795 (src/recovery/factory_reset)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/factory_reset cpp_compile",
+            "item": "-D_ALL_SOURCE",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
+        "id": "cmd_fuchsia_link_pthread",
+        "comparison": "build_commands",
+        "match": {
+            "category": "cutover_diff_cmd_flags",
+            "item": "-pthread",
+            "key": ".* cpp_link( \\w+)?"
+        },
+        "reason": "Upstream Bazel targets such as @com_google_googletest//:gtest propagate linkopts = [\"-pthread\"]. On Fuchsia link lines Clang translates -pthread to -lpthread, which resolves to the sysroot's empty libpthread.so placeholder (pthreads is built into libc.so) and does not change DT_NEEDED or the output binary.",
+        "source": "fxr/1989115 (src/devices/bin/driver_playground)",
+        "fixture": {
+            "category": "cutover_diff_cmd_flags",
+            "key": "bin/unit_tests cpp_link",
+            "item": "-pthread",
+            "gn": "absent",
+            "bazel": "present"
+        }
+    },
+    {
+        "id": "pkg_cm_generated_manifest_path",
+        "comparison": "package_contents",
+        "match": {
+            "category": "cutover_diff_cm",
+            "section": "debug_info",
+            "item": "\\\"(obj|gen|bazel-out)/.*\\.cml\\\",?"
+        },
+        "reason": "GN (fuchsia_unittest_component, fuchsia_driver_dml) and Bazel (fx_unittest_component, dml_outputs) write generated .cml manifests under obj/ or gen/ vs bazel-out/; cmc records the input path in debug_info without affecting runtime component declarations.",
+        "source": "live pilot of src/connectivity/policy/reachability; fxr/2005543 (serial) and fxr/2002181 (spi)",
+        "fixture": {
+            "category": "cutover_diff_cm",
+            "key": "meta/reachability-bin-test.cm",
+            "section": "debug_info",
+            "item": "\"obj/src/connectivity/policy/reachability/reachability-bin-test_component_generated_manifest.cml\",",
+            "gn": "\"obj/src/connectivity/policy/reachability/reachability-bin-test_component_generated_manifest.cml\",",
+            "bazel": ""
+        }
+    },
+    {
+        "id": "pkg_dfv2_driver_gn_compat_so",
+        "comparison": "package_contents",
+        "match": {
+            "category": "cutover_diff_missing_blob",
+            "key": "driver/compat\\.so",
+            "gn": "present",
+            "bazel": "absent"
+        },
+        "reason": "GN fuchsia_driver_component() unconditionally adds //src/devices/misc/drivers/compat:driver to every driver package, whereas Bazel driver_component() (DFv2) omits driver/compat.so because only legacy DFv1 drivers load it. Guarded in apply_normalizations() so a missing driver/compat.so referenced by any .cm manifest is never dropped; shared libraries needed only by driver/compat.so (such as lib/libtrace-engine.so) are dropped transitively.",
+        "source": "fxr/2005543 (src/devices/serial/drivers/serial) and fxr/2002181 (src/devices/spi/drivers/spi)",
+        "fixture": {
+            "category": "cutover_diff_missing_blob",
+            "key": "driver/compat.so",
+            "gn": "present",
+            "bazel": "absent"
+        }
+    },
+    {
+        "id": "pkg_abi_revision_platform_daily",
+        "comparison": "package_contents",
+        "match": {
+            "category": "cutover_diff_abi_revision",
+            "gn": "^[0-9a-f]{12}01ff$",
+            "bazel": "^[0-9a-f]{12}01ff$"
+        },
+        "reason": "Both packages target the PLATFORM API level, whose ABI revision 0xFF01_YYYY_ZZZZZZZZ embeds the daily commit hash (YYYY) and day (ZZZZZZZZ) of the tree that built it (build/sdk/generate_version_history/__init__.py). The final phase compares a fresh Bazel build with the GN package recorded in phase 1, so a rebase in between changes only those bits. The value is the little-endian hex of meta/fuchsia.abi/abi-revision; a different kind of revision on either side is still reported.",
+        "source": "fxr/1983119 (src/connectivity/network/testing/netemul/runner)",
+        "fixture": {
+            "category": "cutover_diff_abi_revision",
+            "key": "meta/fuchsia.abi/abi-revision",
+            "gn": "614a0b00814101ff",
+            "bazel": "634a0b003a0a01ff"
+        }
+    },
+    {
+        "id": "pkg_abi_revision_unstable_daily",
+        "comparison": "package_contents",
+        "match": {
+            "category": "cutover_diff_abi_revision",
+            "gn": "^[0-9a-f]{12}00ff$",
+            "bazel": "^[0-9a-f]{12}00ff$"
+        },
+        "reason": "Both packages target the NEXT or HEAD API level, whose ABI revision 0xFF00_YYYY_ZZZZZZZZ embeds the daily commit hash (YYYY) and day (ZZZZZZZZ) of the tree that built it (build/sdk/generate_version_history/__init__.py). The final phase compares a fresh Bazel build with the GN package recorded in phase 1, so a rebase in between changes only those bits. The value is the little-endian hex of meta/fuchsia.abi/abi-revision; a different kind of revision on either side is still reported.",
+        "source": "fxr/1983119 (src/connectivity/network/testing/netemul/runner)",
+        "fixture": {
+            "category": "cutover_diff_abi_revision",
+            "key": "meta/fuchsia.abi/abi-revision",
+            "gn": "614a0b00814100ff",
+            "bazel": "634a0b003a0a00ff"
+        }
+    }
+]

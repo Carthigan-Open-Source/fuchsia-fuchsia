@@ -1,0 +1,121 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "pc-ps2-dml",
+    dml = "meta/pc-ps2.dml",
+    driver_name = "pc-ps2",
+)
+
+driver_bind_bytecode(
+    name = "i8042_bind",
+    dml = ":pc-ps2-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.acpi",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "i8042_bind_test",
+    bytecode = ":i8042_bind",
+    test_specification = "meta/bind_tests.json",
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "pc-ps2-driver",
+    srcs = [
+        "commands.h",
+        "controller.cc",
+        "controller.h",
+        "device.cc",
+        "device.h",
+        "keymap.h",
+        "registers.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    output_name = "pc-ps2",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.input:fuchsia.hardware.input_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/ui/input/lib/hid",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "pc-ps2",
+    dml = ":pc-ps2-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":i8042_bind",
+        ":pc-ps2-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "pc-ps2-tests-bin",
+    srcs = [
+        "commands.h",
+        "controller.cc",
+        "controller.h",
+        "device.cc",
+        "device.h",
+        "keymap.h",
+        "registers.h",
+        "unit-tests.cc",
+    ],
+    # TODO(https://fxbug.dev/42182222): remove this
+    defines = ["PS2_TEST"],
+    gn_output_name = "pc-ps2-tests",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.input:fuchsia.hardware.input_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/ui/input/lib/hid",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "pc-ps2-tests",
+    unit_tests = [":pc-ps2-tests-bin"],
+)

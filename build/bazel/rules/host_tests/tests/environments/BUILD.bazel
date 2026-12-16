@@ -1,0 +1,193 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Analysis-time tests of the E2E infra metadata of host_test(): `environments`,
+# `expects_ssh` and `product_bundle` in FuchsiaHostTestInfo. The host tests
+# below are only analyzed, never built or run.
+
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/testing:defs.bzl", "analysis_failure_test")
+load("//build/bazel/rules/testing:fx_test_environment.bzl", "fx_test_environment")
+load(":verify_host_test_info.bzl", "verify_host_test_info")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Both are built in the host configuration by
+# //build/bazel/rules/tests:quick_targets_to_build_in_host_configuration.
+test_suite(
+    name = "analysis_tests",
+    tests = [
+        ":host_test_product_bundle_with_host_environment_test",
+        ":host_test_product_bundle_without_environments_test",
+        ":host_test_required_environments_empty_test",
+        ":host_test_required_environments_host_only_test",
+        ":host_test_required_environments_select_empty_test",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":verify_host_test_with_custom_host_environment",
+        ":verify_host_test_with_environments",
+        ":verify_host_test_without_environments",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+py_binary(
+    name = "fake_test",
+    testonly = True,
+    srcs = ["fake_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test(
+    name = "host_test_without_environments",
+    binary = ":fake_test",
+    tags = ["manual"],
+)
+
+verify_host_test_info(
+    name = "verify_host_test_without_environments",
+    testonly = True,
+    expected_expects_ssh = False,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test = ":host_test_without_environments",
+)
+
+fx_test_environment(
+    name = "astro_copy_env",
+    dimensions = {"device_type": "Astro"},
+)
+
+host_test(
+    name = "host_test_with_environments",
+    binary = ":fake_test",
+    environments = [
+        "//build/testing/environments:astro_env",
+        # The same environment as `astro_env`, so it's listed once.
+        ":astro_copy_env",
+    ],
+    product_bundle = "fake.product_bundle",
+    tags = ["manual"],
+)
+
+verify_host_test_info(
+    name = "verify_host_test_with_environments",
+    testonly = True,
+    expected_environments = ["//build/testing/environments:astro_env"],
+    expected_expects_ssh = True,
+    expected_product_bundle = "fake.product_bundle",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test = ":host_test_with_environments",
+)
+
+host_test(
+    name = "host_test_product_bundle_without_environments",
+    binary = ":fake_test",
+    product_bundle = "fake.product_bundle",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "host_test_product_bundle_without_environments_test",
+    expected_message = "`product_bundle` requires a device environment",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":host_test_product_bundle_without_environments",
+)
+
+host_test(
+    name = "host_test_required_environments_empty",
+    binary = ":fake_test",
+    require_environments = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "host_test_required_environments_empty_test",
+    expected_message = "`environments` must include a device environment",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":host_test_required_environments_empty",
+)
+
+# A `select()` that picks no environments, which python_mobly_test() can't
+# check itself.
+host_test(
+    name = "host_test_required_environments_select_empty",
+    binary = ":fake_test",
+    environments = select({"//conditions:default": []}),
+    require_environments = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "host_test_required_environments_select_empty_test",
+    expected_message = "`environments` must include a device environment",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":host_test_required_environments_select_empty",
+)
+
+# A custom environment for host-only tests, without a `device_type`, like those
+# of some GN host tests (e.g. with tags or a service account).
+fx_test_environment(
+    name = "custom_host_env",
+    dimensions = {
+        "cpu": "x64",
+        "os": "Linux",
+    },
+    env_tags = ["custom-host"],
+)
+
+host_test(
+    name = "host_test_with_custom_host_environment",
+    binary = ":fake_test",
+    environments = [":custom_host_env"],
+    tags = ["manual"],
+)
+
+# Custom host environments are kept, but the test is still host-only.
+verify_host_test_info(
+    name = "verify_host_test_with_custom_host_environment",
+    testonly = True,
+    expected_environments = [":custom_host_env"],
+    expected_expects_ssh = False,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test = ":host_test_with_custom_host_environment",
+)
+
+host_test(
+    name = "host_test_product_bundle_with_host_environment",
+    binary = ":fake_test",
+    environments = [":custom_host_env"],
+    product_bundle = "fake.product_bundle",
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "host_test_product_bundle_with_host_environment_test",
+    expected_message = "`product_bundle` requires a device environment",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":host_test_product_bundle_with_host_environment",
+)
+
+host_test(
+    name = "host_test_required_environments_host_only",
+    binary = ":fake_test",
+    environments = [":custom_host_env"],
+    require_environments = True,
+    tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "host_test_required_environments_host_only_test",
+    expected_message = "`environments` must include a device environment",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":host_test_required_environments_host_only",
+)

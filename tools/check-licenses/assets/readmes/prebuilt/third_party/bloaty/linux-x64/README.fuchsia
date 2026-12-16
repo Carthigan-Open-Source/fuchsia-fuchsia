@@ -1,0 +1,7 @@
+Name: third_party bloaty linux-x64
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/3pp/bloaty/linux-amd64
+Revision: e2fef510fcdc3334ed05fee495b11c7bb8e80b71
+Security Critical: no
+
+License: Apache-2.0
+Generated Notice File: NOTICE.fuchsia

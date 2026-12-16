@@ -1,0 +1,19 @@
+# Suggest Sapphire's GWSQ review alias by default in Gerrit's "Suggest Owners"
+# UI. Human owners below are marked with #{LAST_RESORT_SUGGESTION} so they are
+# omitted from default suggestions while retaining full Code-Owner approval
+# rights (and can still be added manually).
+sapphire-review@google.com
+
+aniramakri@google.com #{LAST_RESORT_SUGGESTION}
+asnaider@google.com #{LAST_RESORT_SUGGESTION}
+benlawson@google.com #{LAST_RESORT_SUGGESTION}
+devanyu@google.com #{LAST_RESORT_SUGGESTION}
+fsareshwala@google.com #{LAST_RESORT_SUGGESTION}
+jamuraa@google.com #{LAST_RESORT_SUGGESTION}
+jgraff@google.com #{LAST_RESORT_SUGGESTION}
+joshconner@google.com #{LAST_RESORT_SUGGESTION}
+saeedali@google.com #{LAST_RESORT_SUGGESTION}
+sychiu@google.com #{LAST_RESORT_SUGGESTION}
+yenpuwang@google.com #{LAST_RESORT_SUGGESTION}
+
+vaas@google.com #{LAST_RESORT_SUGGESTION} gwsq: exclude

@@ -1,0 +1,98 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# AUTO-GENERATED - DO NOT EDIT!
+
+# Note: Many of the configuration definitions here may be amended
+# by the output of generate_invocation_bazelrc.py.
+
+# LINT.IfChange(bazel_remote_services_configs)
+# Enable gcert authentication, which will automatically refresh OAuth
+# tokens while gcert certificate (unrestricted) is still valid.
+# Use build/auth/select_auth_method.py to determine authentication type.
+#
+# Note: --config=gcertauth is appended by build/bazel/wrapper.bazel.sh when
+# FX_BUILD_RBE_AUTH_TYPE or FX_BUILD_RS_AUTH_TYPE is "loas". When running on GCE bots
+# or other machine-based environments where neither is "loas",
+# --config=gcertauth is omitted, and Bazel automatically falls back to using
+# GCE VM Metadata Server credentials via --google_default_credentials=true below.
+common:gcertauth --credential_helper=*.googleapis.com=/google/src/head/depot/google3/devtools/blaze/bazel/credhelper/credhelper
+
+# Configuration-affecting flags for remote execution (affecting Skyframe
+# analysis and `ST-<hash>` output paths) without activating RBE transport or
+# authentication.
+build:_remote_analysis --define=EXECUTOR=remote
+
+# Setup remote build (RBE)
+build:_remote_common --remote_instance_name={remote_instance_name}
+build:_remote_common --incompatible_strict_action_env=true
+# --google_default_credentials is a single global Bazel flag (default: false)
+# shared by both RBE (--config=_remote_common) and BES (--config=_bes_common).
+# When a service disables auth (auth_type="none"), we omit the flag instead of
+# emitting =false so a mixed build (e.g., unauthenticated RBE with Google
+# ResultStore via `--config=resultstore --config=remote`) does not clobber the
+# other service's =true depending on --config evaluation order.
+{rbe_google_default_credentials_config}# Only accept outputs from remote execution on the back-end (remote workers).
+build:_remote_common --noremote_upload_local_results
+# --remote_proxy may be passed at run time, with a pointer to a temporary socket.
+# Tell bazel to download (all,minimal,toplevel) remote build artifacts.
+build:_remote_common --remote_download_outputs={remote_download_outputs}
+# Note: Bazel's --tls_certificate replaces the JVM default trust store across
+# both RBE and BES; see build/rbe/profiles/README.md if combining with BES.
+{rbe_tls_ca_cert_config}
+# remote: will request remote execution on cache-misses
+build:remote --config=_remote_analysis
+build:remote --config=_remote_common
+build:remote --remote_executor={remote_executor}
+{rbe_remote_cache_override_config}# Bazel waits on a single Execute stream with no deadline. Without keepalive
+# pings, a connection that dies silently (e.g. GCE dropping an idle TCP
+# connection) leaves the action hanging until the build times out. This
+# matches the Bazel 9 default.
+build:remote --grpc_keepalive_time=60s
+
+# remote_cache_only: will lookup cache, but on cache-miss, only spawn local execution
+build:remote_cache_only --config=_remote_common
+build:remote_cache_only --remote_cache={remote_cache}
+
+# nocache: force cache-miss, re-execute remotely
+build:nocache --config=remote
+build:nocache --noremote_accept_cached
+
+# Build event protocol (BEP) streaming
+{bes_common_extra_config}build:_bes_common --bes_keywords=fuchsia
+
+# Start with a long retry delay to tolerate usage spikes that run into the (per-minute) quota.
+build:_bes_infra --experimental_build_event_upload_retry_minimum_delay=30s
+# --bes_proxy may be passed at run time, with a pointer to a temporary socket.
+
+# Reduce log text that is attributed to repetitive progress messages in a noninteractive scenario.
+build:_bes_infra --show_progress_rate_limit=5.0
+build:_bes_infra --noshow_loading_progress
+
+# Users and infra share the same service, but users are less patient, hence a smaller delay.
+build:_bes_user --experimental_build_event_upload_retry_minimum_delay=10s
+
+# Setup sponge (go/sponge-bazel)
+build:_sponge --config=_bes_common
+build:_sponge --bes_backend=buildeventservice-pa.googleapis.com
+build:_sponge --bes_results_url=http://sponge2/
+
+# This variant is suitable for developers.
+build:sponge --config=_sponge --config=_bes_user
+# This variant is suitable for infra.
+build:sponge_infra --config=_sponge --config=_bes_infra
+
+# Setup ResultStore
+build:_resultstore --config=_bes_common
+build:_resultstore --bes_backend={rs_bes_backend}
+{rs_bes_results_url_config}{rs_remote_instance_name_config}
+# This variant is suitable for developers.
+build:resultstore --config=_resultstore --config=_bes_user
+# This variant is suitable for infra.
+build:resultstore_infra --config=_resultstore --config=_bes_infra
+# LINT.ThenChange(//build/bazel/scripts/bazel_invocation.py:bazel_remote_services_configs)
+
+# RBE keeps CAS blobs far longer than Bazel's 3h default, after which Bazel
+# treats every remote output in its local action cache as expired.
+build:_remote_common --experimental_remote_cache_ttl=7d

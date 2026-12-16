@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "CC-BY-3.0": [
+            {
+                "bug": "b/585200385",
+                "description": "Dart dds external DAP spec license (CC-BY-3.0-US for documentation, MIT for code; tracked under CC-BY-3.0, distinct from CC-BY-3.0 Unported in docs/contribute/governance/policy/open-source-licensing-policies.md)",
+                "paths": [
+                    "third_party/dart-pkg/pub/dds"
+                ]
+            }
+        ]
+    }
+}

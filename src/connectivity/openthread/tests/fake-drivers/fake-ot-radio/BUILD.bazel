@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fake-ot-radio-dml",
+    component_name = "fake-ot-radio",
+    dml = "meta/fake-ot-radio-driver.dml",
+    driver_name = "fake-ot-radio-driver",
+)
+
+driver_bind_bytecode(
+    name = "fake_ot_radio_bind",
+    dml = ":fake-ot-radio-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "fake-ot-radio-driver-driver",
+    testonly = True,
+    srcs = [
+        "fake-ot-radio.cc",
+        "fake-ot-radio.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    output_name = "fake-ot-radio",
+    deps = [
+        "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "fake-ot-radio-driver",
+    testonly = True,
+    dml = ":fake-ot-radio-dml",
+    visibility = ["//src/connectivity/openthread:__subpackages__"],
+    deps = [
+        ":fake-ot-radio-driver-driver",
+        ":fake_ot_radio_bind",
+    ],
+)

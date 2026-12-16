@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Because Bazel does not automatically propagate `public_configs` `cflags`,
+# Bazel dependents (including transitive dependents through `deps`) must pass
+# `build_flags = ["//sdk/lib/c/dlfcn:dl_phdr_info.config"]` alongside
+# `deps = ["//sdk/lib/c/dlfcn:dl_phdr_info"]` (which supplies `dl_phdr_info.h`
+# in the compilation sandbox via `CcInfo`).
+fx_cc_library(
+    name = "dl_phdr_info",
+    hdrs = ["dl_phdr_info.h"],
+    public_configs = [":dl_phdr_info.config"],
+    visibility = ["//sdk/lib/c/dlfcn/dl:__subpackages__"],
+    alwayslink = True,
+)
+
+# LINT.IfChange(dl_phdr_info.config)
+# build_flags() definitions are hand-ported rather than synced by bazel2gn.
+# @bazel2gn:skip
+build_flags(
+    name = "dl_phdr_info.config",
+    cflags = [
+        "-include",
+        "sdk/lib/c/dlfcn/dl_phdr_info.h",
+    ],
+    visibility = ["//sdk/lib/c/dlfcn/dl:__subpackages__"],
+)
+# LINT.ThenChange(//sdk/lib/c/dlfcn/BUILD.gn:dl_phdr_info.config)
+
+fx_cc_library(
+    name = "dlfcn-abi",
+    hdrs = ["dlfcn-abi.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/c:weak",
+        "//sdk/lib/ld:headers",
+    ],
+    alwayslink = True,
+)

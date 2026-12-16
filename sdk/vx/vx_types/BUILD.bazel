@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
+load("//build/vx:zx_curry_library.bzl", "zx_curry_types_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+zx_curry_types_library(
+    name = "vx_types_gen",
+    crate_name = "vx_types_gen",
+)
+
+vx_rust_library(
+    name = "vx_types",
+    srcs = ["src/overlay.rs"],
+    crate_name = "vx_types",
+    crate_root = "src/overlay.rs",
+    proc_macro_deps = ["//sdk/vx/curry"],
+    visibility = [
+        "//build/vx:__subpackages__",
+        "//examples/components/routing/vx:__subpackages__",
+        "//sdk/vx:__subpackages__",
+        "//src/vx:__subpackages__",
+        "//tools/fidl/fidlgen_curry:__subpackages__",
+    ],
+    deps = [
+        ":vx_types_gen",
+        "//sdk/vx/curry:curry_abi",
+    ],
+)

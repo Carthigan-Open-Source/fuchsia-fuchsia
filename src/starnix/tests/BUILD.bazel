@@ -1,0 +1,102 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
+
+package(default_applicable_licenses = ["//:license"])
+
+_STARNIX_TEST_VISIBILITY = [
+    "//src/connectivity/network/tests/benchmarks/socket-loopback:__pkg__",
+    "//src/starnix:__subpackages__",
+    "//src/tests/microbenchmarks:__pkg__",
+    "//vendor/google:__subpackages__",
+]
+
+exports_files(
+    ["run_as_root.shard.cml"],
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+cml_shard(
+    name = "run_as_root.shard",
+    shard = "run_as_root.shard.cml",
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+cml_shard(
+    name = "starnix_test_common.shard",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+        "//sdk/lib/trace:offer.shard",
+        "//src/power/system-activity-governor:meta/no-suspending-token-for-test-sag.shard.cml",
+    ],
+    shard = "starnix_test_common.shard.cml",
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+cml_shard(
+    name = "starnix_test.shard",
+    includes = [
+        ":starnix_test_common.shard",
+        "//src/storage/fxfs/test-fxfs:meta/test-fxfs.shard.cml",
+    ],
+    shard = "starnix_test.shard.cml",
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+cml_shard(
+    name = "starnix_test_with_expectations.shard",
+    includes = [
+        ":starnix_test_common.shard",
+        "//src/lib/testing/expectation:meta/client.shard",
+        "//src/storage/fxfs/test-fxfs:meta/test-fxfs.shard.cml",
+    ],
+    shard = "starnix_test_with_expectations.shard.cml",
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+cml_shard(
+    name = "machina_test_with_expectations.shard",
+    includes = [
+        "//src/lib/testing/expectation:meta/client.shard",
+    ],
+    shard = "machina_test_with_expectations.shard.cml",
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+cml_shard(
+    name = "starnix_benchmark.shard",
+    includes = [
+        ":starnix_test_common.shard",
+    ],
+    shard = "starnix_benchmark.shard.cml",
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+# Tests that use starnix_test_runner should depend on one of these.
+expect_includes(
+    name = "starnix_test",
+    includes = [":starnix_test.shard"],
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+expect_includes(
+    name = "starnix_test_with_expectations",
+    includes = [":starnix_test_with_expectations.shard"],
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+expect_includes(
+    name = "machina_test_with_expectations",
+    includes = [":machina_test_with_expectations.shard"],
+    visibility = _STARNIX_TEST_VISIBILITY,
+)
+
+expect_includes(
+    name = "starnix_benchmark",
+    includes = [":starnix_benchmark.shard"],
+    visibility = _STARNIX_TEST_VISIBILITY,
+)

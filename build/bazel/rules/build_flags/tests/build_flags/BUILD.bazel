@@ -1,0 +1,585 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load("@fuchsia_rules_common//build_flags:toolchain.bzl", "rust_toolchain_with_build_flags")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_fuchsia//common/platforms:utils.bzl", "to_bazel_cpu_name")
+load(
+    ":host_tests.bzl",
+    "apply_rust_non_lto_optimize_swap_test",
+    "build_flags_info_test",
+    "default_optimize_without_lto_test",
+    "feature_flag_derivation_test",
+    "final_rust_build_flags_test",
+    "mock_rust_toolchain_provider",
+    "resolve_default_rust_build_flags_test",
+    "rust_toolchain_with_build_flags_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+build_flags(
+    name = "sub_flags_1",
+    cflags = ["-sub-cflag"],
+    defines = ["SUB_DEF=1"],
+    rustflags = ["--cfg=sub_cfg"],
+)
+
+compiler_build_flags(
+    name = "compiler_sub_1",
+    c_family_flags = ["-sub-c-family"],
+    rust_target_features = ["+sub-feat"],
+)
+
+build_flags(
+    name = "basic_build_flags",
+    cflags = ["-base-cflag"],
+    cflags_c = ["-only-c"],
+    cflags_cc = ["-only-cc"],
+    defines = ["FOO=1"],
+    include_dirs = ["inc/dir"],
+    ldflags = ["-base-ldflag"],
+    lib_dirs = ["lib/dir"],
+    rustenv = ["BAR=baz"],
+    rustflags = ["-Copt-level=2"],
+    subflags = [":sub_flags_1"],
+)
+
+build_flags_info_test(
+    name = "basic_build_flags_test",
+    expected_cflags = [
+        "-base-cflag",
+        "-sub-cflag",
+    ],
+    expected_cflags_c = ["-only-c"],
+    expected_cflags_cc = ["-only-cc"],
+    expected_defines = [
+        "FOO=1",
+        "SUB_DEF=1",
+    ],
+    expected_include_dirs = ["inc/dir"],
+    expected_ldflags = ["-base-ldflag"],
+    expected_lib_dirs = ["lib/dir"],
+    expected_rustenv = ["BAR=baz"],
+    expected_rustflags = [
+        "-Copt-level=2",
+        "--cfg=sub_cfg",
+    ],
+    target_under_test = ":basic_build_flags",
+)
+
+compiler_build_flags(
+    name = "compiler_flags_all",
+    c_family_flags = [
+        "-c-family-1",
+        "-c-family-2",
+    ],
+    cflags = ["-base-cflag"],
+    cflags_c = ["-only-c"],
+    cflags_cc = ["-only-cc"],
+    compiler_subflags = [":compiler_sub_1"],
+    defines = ["FOO=1"],
+    include_dirs = ["inc/dir"],
+    ldflags = ["-base-ldflag"],
+    lib_dirs = ["lib/dir"],
+    linker_flags = [
+        "--icf=all",
+        "--gc-sections",
+    ],
+    linker_llvm_flags = ["-lto-opt=1"],
+    llvm_flags = ["-llvm-common"],
+    rust_linker_flags = ["--rust-link-only"],
+    rust_linker_llvm_flags = ["-rust-lto-opt=2"],
+    rust_llvm_flags = ["-llvm-rust"],
+    rust_target_features = [
+        "+crt-static",
+        "-avx",
+    ],
+    rustenv = ["BAR=baz"],
+    rustflags = ["-Copt-level=2"],
+    subflags = [":sub_flags_1"],
+)
+
+build_flags_info_test(
+    name = "compiler_flags_all_test",
+    expected_cflags = [
+        "-base-cflag",
+        "-c-family-1",
+        "-c-family-2",
+        "-mllvm",
+        "-llvm-common",
+        "-sub-cflag",
+        "-sub-c-family",
+    ],
+    expected_cflags_c = ["-only-c"],
+    expected_cflags_cc = ["-only-cc"],
+    expected_defines = [
+        "FOO=1",
+        "SUB_DEF=1",
+    ],
+    expected_include_dirs = ["inc/dir"],
+    expected_ldflags = [
+        "-base-ldflag",
+        "-c-family-1",
+        "-c-family-2",
+        "-Wl,--icf=all,--gc-sections,--mllvm=-lto-opt=1",
+        "-sub-c-family",
+    ],
+    expected_lib_dirs = ["lib/dir"],
+    expected_rustenv = ["BAR=baz"],
+    expected_rustflags = [
+        "-Copt-level=2",
+        "-Cllvm-args=-llvm-common",
+        "-Cllvm-args=-llvm-rust",
+        "-Clink-arg=-Wl,--icf=all,--gc-sections,--rust-link-only,--mllvm=-lto-opt=1,--mllvm=-rust-lto-opt=2",
+        "-Ctarget-feature=+crt-static",
+        "-Ctarget-feature=-avx",
+        "--cfg=sub_cfg",
+        "-Ctarget-feature=+sub-feat",
+    ],
+    target_under_test = ":compiler_flags_all",
+)
+
+compiler_build_flags(
+    name = "compiler_flags_select",
+    c_family_flags = select({
+        "@platforms//os:fuchsia": ["-fuchsia-family"],
+        "//conditions:default": ["-host-family"],
+    }),
+    cflags = select({
+        "@platforms//os:fuchsia": ["-fuchsia-cflag"],
+        "//conditions:default": ["-host-cflag"],
+    }),
+    compiler_subflags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": [":compiler_sub_1"],
+    }),
+    linker_flags = select({
+        "@platforms//os:fuchsia": ["--fuchsia-link"],
+        "//conditions:default": ["--host-link"],
+    }),
+    linker_llvm_flags = select({
+        "@platforms//os:fuchsia": ["-fuchsia-lld-llvm"],
+        "//conditions:default": ["-host-lld-llvm"],
+    }),
+    llvm_flags = select({
+        "@platforms//os:fuchsia": ["-fuchsia-llvm"],
+        "//conditions:default": ["-host-llvm"],
+    }),
+    rust_linker_flags = select({
+        "@platforms//os:fuchsia": ["--fuchsia-rust-link"],
+        "//conditions:default": ["--host-rust-link"],
+    }),
+    rust_linker_llvm_flags = select({
+        "@platforms//os:fuchsia": ["-fuchsia-rust-lld-llvm"],
+        "//conditions:default": ["-host-rust-lld-llvm"],
+    }),
+    rust_llvm_flags = select({
+        "@platforms//os:fuchsia": ["-fuchsia-rust-llvm"],
+        "//conditions:default": ["-host-rust-llvm"],
+    }),
+    rust_target_features = select({
+        "@platforms//os:fuchsia": ["+fuchsia-feat"],
+        "//conditions:default": ["+host-feat"],
+    }),
+    subflags = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": [":sub_flags_1"],
+    }),
+)
+
+build_flags_info_test(
+    name = "compiler_flags_select_test",
+    expected_cflags = [
+        "-host-cflag",
+        "-host-family",
+        "-mllvm",
+        "-host-llvm",
+        "-sub-cflag",
+        "-sub-c-family",
+    ],
+    expected_defines = ["SUB_DEF=1"],
+    expected_ldflags = [
+        "-host-family",
+        "-Wl,--host-link,--mllvm=-host-lld-llvm",
+        "-sub-c-family",
+    ],
+    expected_rustflags = [
+        "-Cllvm-args=-host-llvm",
+        "-Cllvm-args=-host-rust-llvm",
+        "-Clink-arg=-Wl,--host-link,--host-rust-link,--mllvm=-host-lld-llvm,--mllvm=-host-rust-lld-llvm",
+        "-Ctarget-feature=+host-feat",
+        "--cfg=sub_cfg",
+        "-Ctarget-feature=+sub-feat",
+    ],
+    target_under_test = ":compiler_flags_select",
+)
+
+cc_library(
+    name = "dummy_link_dep",
+)
+
+cc_library(
+    name = "dummy_exec_link_dep",
+)
+
+extra_linker_flags(
+    name = "extra_link_flags_1",
+    executable_link_deps = [":dummy_exec_link_dep"],
+    ldflags = ["-Wl,-z,defs"],
+    link_deps = [":dummy_link_dep"],
+    link_inputs = ["BUILD.bazel"],
+)
+
+build_flags_info_test(
+    name = "extra_link_flags_1_test",
+    expected_executable_link_deps = [":dummy_exec_link_dep"],
+    expected_ldflags = ["-Wl,-z,defs"],
+    expected_link_deps = [":dummy_link_dep"],
+    expected_link_inputs = ["BUILD.bazel"],
+    target_under_test = ":extra_link_flags_1",
+)
+
+build_flags(
+    name = "build_flags_with_extra_link_subflags",
+    cflags = ["-O2"],
+    subflags = [":extra_link_flags_1"],
+)
+
+build_flags_info_test(
+    name = "build_flags_with_extra_link_subflags_test",
+    expected_cflags = ["-O2"],
+    expected_executable_link_deps = [":dummy_exec_link_dep"],
+    expected_ldflags = ["-Wl,-z,defs"],
+    expected_link_deps = [":dummy_link_dep"],
+    expected_link_inputs = ["BUILD.bazel"],
+    target_under_test = ":build_flags_with_extra_link_subflags",
+)
+
+platform(
+    name = "host_size_thinlto_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+        "--//build/bazel/config/variables:optimize=size_thinlto",
+        "--compilation_mode=opt",
+    ],
+    visibility = ["//build/bazel/rules/build_flags/tests:__subpackages__"],
+)
+
+platform(
+    name = "host_speed_lto_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+        "--//build/bazel/config/variables:optimize=speed_lto",
+        "--compilation_mode=opt",
+    ],
+    visibility = ["//build/bazel/rules/build_flags/tests:__subpackages__"],
+)
+
+platform(
+    name = "host_size_thinlto_clang_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+        "--//build/bazel/config/variables:optimize=size_thinlto_clang",
+        "--compilation_mode=opt",
+    ],
+    visibility = ["//build/bazel/rules/build_flags/tests:__subpackages__"],
+)
+
+default_optimize_without_lto_test(
+    name = "default_optimize_without_lto_size_thinlto_test",
+    default_optimize_under_test = "//build/config:default_optimize",
+    default_optimize_without_lto_under_test = "//build/config:default_optimize_without_lto",
+    expected_present_cflags = [
+        "-Os",
+    ],
+    expected_present_rustflags = [
+        "-Copt-level=s",
+        "-Clink-arg=-Wl,-O2",
+        "-Clink-arg=-Wl,--bp-compression-sort=function",
+    ],
+    expected_stripped_cflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_stripped_rustflags = [
+        "-Clto",
+        "-Clto=thin",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    expected_with_lto_cflags = [
+        "-Os",
+        "-flto=thin",
+    ],
+    expected_with_lto_rustflags = [
+        "-Copt-level=s",
+        "-Clto=thin",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    test_platform = ":host_size_thinlto_platform",
+)
+
+default_optimize_without_lto_test(
+    name = "default_optimize_without_lto_speed_lto_test",
+    default_optimize_under_test = "//build/config:default_optimize",
+    default_optimize_without_lto_under_test = "//build/config:default_optimize_without_lto",
+    expected_present_cflags = [
+        "-O3",
+    ],
+    expected_present_rustflags = [
+        "-Copt-level=3",
+        "-Clink-arg=-Wl,-O2",
+    ],
+    expected_stripped_cflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_stripped_rustflags = [
+        "-Clto",
+        "-Clto=thin",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    expected_with_lto_cflags = [
+        "-O3",
+        "-flto",
+    ],
+    expected_with_lto_rustflags = [
+        "-Copt-level=3",
+        "-Clto=fat",
+        "-Zdylib-lto",
+        "-Zsplit-lto-unit",
+        "-Clinker-plugin-lto",
+    ],
+    test_platform = ":host_speed_lto_platform",
+)
+
+default_optimize_without_lto_test(
+    name = "default_optimize_without_lto_size_thinlto_clang_test",
+    default_optimize_under_test = "//build/config:default_optimize",
+    default_optimize_without_lto_under_test = "//build/config:default_optimize_without_lto",
+    expected_present_cflags = [
+        "-Os",
+    ],
+    expected_present_ldflags = [
+        "-Os",
+        "-Wl,-O2",
+        "-Wl,--bp-compression-sort=function",
+    ],
+    expected_present_rustflags = [
+        "-Copt-level=s",
+        "-Clink-arg=-Wl,-O2",
+        "-Clink-arg=-Wl,--bp-compression-sort=function",
+    ],
+    expected_stripped_cflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_stripped_ldflags = [
+        "-flto",
+        "-flto=thin",
+    ],
+    expected_with_lto_cflags = [
+        "-Os",
+        "-flto=thin",
+    ],
+    expected_with_lto_ldflags = [
+        "-Os",
+        "-flto=thin",
+    ],
+    expected_with_lto_rustflags = [
+        "-Copt-level=s",
+    ],
+    test_platform = ":host_size_thinlto_clang_platform",
+)
+
+build_flags(
+    name = "swap_flag_a",
+    rustflags = ["-Cdebuginfo=1"],
+)
+
+build_flags(
+    name = "swap_source",
+    rustflags = ["-Clto=thin"],
+)
+
+build_flags(
+    name = "swap_target",
+    rustflags = ["-Copt-level=s"],
+)
+
+build_flags(
+    name = "swap_flag_b",
+    rustflags = ["-Dwarnings"],
+)
+
+apply_rust_non_lto_optimize_swap_test(
+    name = "apply_rust_non_lto_optimize_swap_test",
+    flag_a = ":swap_flag_a",
+    flag_b = ":swap_flag_b",
+    source = ":swap_source",
+    target = ":swap_target",
+)
+
+build_flags(
+    name = "resolve_common_flag",
+    rustflags = ["--cfg=common"],
+)
+
+build_flags(
+    name = "resolve_proc_macro_flag",
+    rustflags = ["--cfg=proc_macro"],
+)
+
+build_flags(
+    name = "resolve_shlib_flag",
+    rustflags = ["--cfg=shlib"],
+)
+
+build_flags(
+    name = "resolve_exec_flag",
+    rustflags = ["--cfg=exec"],
+)
+
+resolve_default_rust_build_flags_test(
+    name = "resolve_default_rust_build_flags_test",
+    common = ":resolve_common_flag",
+    executable = ":resolve_exec_flag",
+    extra = ":swap_flag_a",
+    proc_macro = ":resolve_proc_macro_flag",
+    shared_library = ":resolve_shlib_flag",
+    source = ":swap_source",
+    target = ":swap_target",
+)
+
+mock_rust_toolchain_provider(
+    name = "mock_base_rust_toolchain",
+    default_exec_rustc_flags_for_crate_types = {"proc-macro": ["--base-default-exec-pm-flag"]},
+    default_rustc_env = {"BASE_DEFAULT_VAR": "2"},
+    default_rustc_flags_for_crate_types = {"bin": ["--base-default-bin-flag"]},
+    env = {"BASE_VAR": "1"},
+    extra_exec_rustc_flags = ["--base-exec-extra"],
+    extra_exec_rustc_flags_for_crate_types = {"proc-macro": ["--base-exec-pm-flag"]},
+    extra_rustc_flags = ["--base-extra"],
+    extra_rustc_flags_for_crate_types = {"bin": ["--base-bin-flag"]},
+    tags = ["manual"],
+)
+
+rust_toolchain_with_build_flags(
+    name = "test_wrapped_rust_toolchain",
+    extra_rustc_flags = [
+        "--wrapper-extra",
+        "--remap-path-prefix==../..",
+    ],
+    tags = ["manual"],
+    toolchain = ":mock_base_rust_toolchain",
+)
+
+rust_toolchain_with_build_flags_test(
+    name = "rust_toolchain_with_build_flags_test",
+    expected_extra_exec_rustc_flags = [
+        "--wrapper-extra",
+        "--base-exec-extra",
+    ],
+    expected_extra_rustc_flags = [
+        "--wrapper-extra",
+        "--remap-path-prefix==../..",
+        "--base-extra",
+    ],
+    toolchain_under_test = ":test_wrapped_rust_toolchain",
+)
+
+platform(
+    name = "host_clean_platform",
+    constraint_values = [
+        build_config.host_platform_os_constraint,
+        build_config.host_platform_cpu_constraint,
+    ],
+    exec_properties = build_config.rbe_remote_exec_properties,
+    flags = [
+        "--cpu=" + to_bazel_cpu_name(build_config.host_arch),
+    ],
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_asan_derives_lsan_and_instrumented_test",
+    enabled_features = ["asan"],
+    expect_asan = True,
+    expect_instrumented = True,
+    expect_lsan = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_disable_asan_clears_derived_lsan_and_instrumented_test",
+    cli_features = ["-asan"],
+    enabled_features = ["asan"],
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_asan_explicit_disable_lsan_test",
+    cli_features = ["-lsan"],
+    enabled_features = ["asan"],
+    expect_asan = True,
+    expect_instrumented = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_hwasan_derives_lsan_and_instrumented_not_asan_test",
+    enabled_features = ["hwasan"],
+    expect_hwasan = True,
+    expect_instrumented = True,
+    expect_lsan = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_thinlto_derives_lto_test",
+    enabled_features = ["thinlto"],
+    expect_lto = True,
+    expect_thinlto = True,
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_disable_thinlto_clears_derived_lto_test",
+    cli_features = ["-thinlto"],
+    enabled_features = ["thinlto"],
+)
+
+feature_flag_derivation_test(
+    name = "feature_flag_cfi_derives_lto_test",
+    enabled_features = ["cfi"],
+    expect_cfi = True,
+    expect_lto = True,
+)
+
+final_rust_build_flags_test(
+    name = "final_rust_build_flags_test",
+    link_flag = ":extra_link_flags_1",
+    target_flag = ":resolve_common_flag",
+)

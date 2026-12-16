@@ -1,0 +1,73 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+idk_cc_source_library(
+    name = "cpp",
+    srcs = [
+        "globally-ordered-region.cc",
+        "region.cc",
+        "register.cc",
+    ],
+    hdrs = [
+        "globally-ordered-region.h",
+        "region.h",
+        "register.h",
+    ],
+    api_area = "Driver SDK",
+    category = "partner",
+    idk_name = "mock_mmio_cpp",
+    implementation_deps = ["//zircon/system/ulib/zx"],
+    include_base = "//sdk",
+    public_configs = ["//sdk/config"],
+    stable = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/stdcompat",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "region-test-bin",
+    srcs = ["tests/region-test.cc"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    gn_output_name = "mock-mmio-region-sdk-test",
+    tags = ["manual"],
+    deps = [
+        ":cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "globally-ordered-region-test-bin",
+    srcs = ["tests/globally-ordered-region-test.cc"],
+    gn_output_name = "globally-ordered-region-cpp-test",
+    tags = ["manual"],
+    deps = [
+        ":cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "mock-mmio-cpp-test",
+    unit_tests = [
+        ":globally-ordered-region-test-bin",
+        ":region-test-bin",
+    ],
+)

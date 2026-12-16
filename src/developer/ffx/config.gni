@@ -1,0 +1,8 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/host.gni")
+
+# The path within the build where test host tools live
+ffx_test_host_tools_out_dir = "${host_tools_dir}"

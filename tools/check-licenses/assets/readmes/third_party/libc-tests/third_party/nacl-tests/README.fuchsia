@@ -1,0 +1,4 @@
+Name: libc-tests third_party nacl-tests
+URL: https://fuchsia.googlesource.com/libc-tests
+Revision: 609fb1eea59b08f3e4549c91c89cdb796085a35c
+Security Critical: no

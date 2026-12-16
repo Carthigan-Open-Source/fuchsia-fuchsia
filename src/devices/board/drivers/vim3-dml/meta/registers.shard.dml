@@ -1,0 +1,70 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "a311d-hw.constants.dml" ],
+    children: [
+        {
+            name: "register-controller-1000",
+            url: "fuchsia-pkg://fuchsia.com/registers#meta/registers.cm",
+            compatible: "fuchsia,registers",
+        },
+        {
+            name: "register-controller-ff63c000",
+            url: "fuchsia-pkg://fuchsia.com/registers#meta/registers.cm",
+            compatible: "fuchsia,registers",
+        },
+        {
+            name: "register-controller-ff800000",
+            url: "fuchsia-pkg://fuchsia.com/registers#meta/registers.cm",
+            compatible: "fuchsia,registers",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#register-controller-1000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "registers",
+                        address: "a311d_hw.RESET_BASE",
+                        size: "a311d_hw.RESET_LENGTH",
+                    },
+                ],
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#register-controller-ff63c000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "registers",
+                        address: "a311d_hw.HIU_BASE",
+                        size: "a311d_hw.HIU_LENGTH",
+                    },
+                ],
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#register-controller-ff800000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "registers",
+                        address: "a311d_hw.POWER_DOMAIN_BASE",
+                        size: "a311d_hw.POWER_DOMAIN_LENGTH",
+                    },
+                ],
+            },
+        },
+    ],
+}

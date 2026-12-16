@@ -1,0 +1,141 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "hid-input-report-dml",
+    dml = "meta/hid-input-report.dml",
+    driver_name = "hid-input-report",
+)
+
+driver_bind_bytecode(
+    name = "hid_input_report_bind",
+    bind_output = "hid-input-report.bindbc",
+    dml = ":hid-input-report-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.hid",
+    ],
+)
+
+driver_bind_bytecode_test(
+    name = "hid_input_report_bind_test",
+    bytecode = ":hid_input_report_bind",
+    test_specification = "meta/bind_tests.json",
+)
+
+fx_cc_library(
+    name = "driver-internals",
+    srcs = [
+        "input-report.cc",
+        "input-reports-reader.cc",
+        "input-reports-reader-v2.cc",
+    ],
+    hdrs = [
+        "input-report.h",
+        "input-reports-reader.h",
+        "input-reports-reader-v2.h",
+    ],
+    build_flags = [
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
+    copts = ["-Wno-vla-cxx-extension"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.input:fuchsia.hardware.input_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/power/cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/ui/input/lib/hid",
+        "//src/ui/input/lib/hid-input-report",
+        "//src/ui/input/lib/hid-parser",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "hid-input-report-driver",
+    srcs = [
+        "driver.cc",
+        "driver.h",
+    ],
+    output_name = "hid-input-report",
+    deps = [
+        ":driver-internals",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "hid-input-report",
+    component_name = "hid-input-report",
+    dml = ":hid-input-report-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/ui/input/drivers:__pkg__",
+        "//src/ui/input/tests/hid:__pkg__",
+    ],
+    deps = [
+        ":hid-input-report-driver",
+        ":hid_input_report_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "hid-input-report",
+    components = [":hid-input-report"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "hid-input-report-test-bin",
+    srcs = [
+        "driver.cc",
+        "driver.h",
+        "test.cc",
+    ],
+    build_flags = [
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    deps = [
+        ":driver-internals",
+        "//sdk/fidl/fuchsia.hardware.input:fuchsia.hardware.input_cpp_testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+fx_unittest_package(
+    name = "hid-input-report-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":hid-input-report-test-bin"],
+)

@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "fake_driver-dml",
+    component_name = "driver-test-realm-fake-driver",
+    dml = "meta/fake_driver.dml",
+    driver_name = "fake_driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "fake_driver.bindbc",
+    dml = ":fake_driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver",
+    srcs = ["fake_driver.cc"],
+    output_name = "driver-test-realm-fake-driver",
+    deps = ["//src/lib/ddktl"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component",
+    dml = ":fake_driver-dml",
+    visibility = [
+        "//bundles/drivers:__pkg__",
+        "//sdk/lib/driver_test_realm:__pkg__",
+    ],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)
+
+fx_package(
+    name = "driver_package",
+    package_name = "driver-test-realm-fake-driver",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+)

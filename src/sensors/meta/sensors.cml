@@ -1,0 +1,37 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "//src/sensors/meta/sensors_common.shard.cml" ],
+    children: [
+        {
+            name: "sensors_playback",
+            url: "sensors_playback#meta/sensors_playback.cm",
+        },
+    ],
+    use: [
+        {
+            service: "fuchsia.hardware.sensors.Service",
+            from: "#sensors_playback",
+            path: "/svc/fuchsia.hardware.sensors.Service.Playback",
+        },
+        {
+            protocol: "fuchsia.hardware.sensors.Playback",
+            from: "#sensors_playback",
+        },
+
+        // Needed to open playback's exposed directory.
+        {
+            protocol: "fuchsia.component.Realm",
+            from: "framework",
+        },
+    ],
+    offer: [
+        {
+            directory: "data",
+            from: "void",
+            to: "#sensors_playback",
+            availability: "optional",
+        },
+    ],
+}

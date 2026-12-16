@@ -1,0 +1,172 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "buttons",
+    include: [],
+    capabilities: [
+        { service: "fuchsia.input.report.Service" },
+        {
+            driver_config: "fuchsia.buttons.GpioButtonsMetadata",
+            defs: {
+                DirectGpioButton: {
+                    type: "object",
+                    properties: {},
+                },
+                MatrixGpioButton: {
+                    type: "object",
+                    properties: {
+                        gpio_b_index: { type: "uint8" },
+                    },
+                },
+                GpioButtonType: {
+                    type: "object",
+                    properties: {
+                        direct: { ref: "#/DirectGpioButton" },
+                        matrix: { ref: "#/MatrixGpioButton" },
+                    },
+                    one_of: [
+                        [
+                            "direct",
+                            "matrix",
+                        ],
+                    ],
+                },
+                GpioButtonId: {
+                    type: "string",
+                    enum: [
+                        "CAM_MUTE",
+                        "FDR",
+                        "FUNCTION",
+                        "KEY_A",
+                        "KEY_M",
+                        "MIC_AND_CAM_MUTE",
+                        "MIC_MUTE",
+                        "PLAY_PAUSE",
+                        "POWER",
+                        "VOLUME_DOWN",
+                        "VOLUME_UP",
+                    ],
+                },
+                InterruptGpio: {
+                    type: "object",
+                    properties: {},
+                },
+                MatrixOutputGpio: {
+                    type: "object",
+                    properties: {
+                        output_value: { type: "uint8" },
+                    },
+                },
+                PollGpio: {
+                    type: "object",
+                    properties: {
+                        period: { type: "int64" },
+                    },
+                },
+                GpioType: {
+                    type: "object",
+                    properties: {
+                        interrupt: { ref: "#/InterruptGpio" },
+                        matrix_output: { ref: "#/MatrixOutputGpio" },
+                        poll: { ref: "#/PollGpio" },
+                    },
+                },
+                GpioFlag: {
+                    type: "bits",
+                    underlying_type: "uint32",
+                    bits: { INVERTED: 128 },
+                },
+                GpioButtonConfig: {
+                    type: "object",
+                    properties: {
+                        type: { ref: "#/GpioButtonType" },
+                        gpio_a_index: { type: "uint8" },
+                        gpio_delay: { type: "int64" },
+                        id: { ref: "#/GpioButtonId" },
+                    },
+                },
+                GpioConfig: {
+                    type: "object",
+                    properties: {
+                        type: { ref: "#/GpioType" },
+                        flags: { ref: "#/GpioFlag" },
+                    },
+                },
+            },
+            properties: {
+                buttons: {
+                    type: "vector",
+                    element: { ref: "#/GpioButtonConfig" },
+                    max_count: "MAX",
+                },
+                gpios: {
+                    type: "vector",
+                    element: { ref: "#/GpioConfig" },
+                    max_count: "MAX",
+                },
+            },
+        },
+    ],
+    use: [
+        { service: "fuchsia.driver.compat.Service" },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "fuchsia,gpio-buttons" },
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "mic-mute",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+        {
+            name: "volume-up",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+        {
+            name: "volume-down",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+        {
+            name: "volume-both",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+        {
+            name: "power",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "suspend_enabled",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+        {
+            protocol: "fuchsia.power.system.ActivityGovernor",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.input.report.Service",
+            from: "self",
+        },
+    ],
+}

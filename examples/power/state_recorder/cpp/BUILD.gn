@@ -1,0 +1,18 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# LINT.IfChange
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+# //examples/power/state_recorder still builds this package from GN.
+bazel_fuchsia_package("state_recorder_cpp_example") {
+  bazel_config = "fuchsia_platform"
+}
+
+# LINT.ThenChange(BUILD.bazel)
+
+group("cpp") {
+  testonly = true
+  deps = [ ":state_recorder_cpp_example" ]
+}

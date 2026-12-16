@@ -1,0 +1,18 @@
+# This file grants Bazel migration reviewers temporary power to approve changes
+# to BUILD.bazel and BUILD.gn files in Bazel migration CLs.
+# Ensure everyone listed understands the power that inclusion grants and are
+# careful to avoid unintended approval when publishing and CR+2'ing
+# non-migration CLs.
+#
+# TODO(jayzhuang): Remove this file after the majority of migration is done.
+
+file:/build/BUILD_OWNERS
+
+aniramakri@google.com
+brunodalbo@google.com
+haydennix@google.com
+lindkvist@google.com
+mjramos@google.com
+waynechou@google.com
+weijliao@google.com
+wittrock@google.com

@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.board.test",
+    testonly = True,
+    srcs = ["board.test.fidl"],
+    visibility = [
+        "//src/devices/testing/driver-integration-test-shim:__pkg__",
+        "//src/devices/tests/isolateddevmgr:__pkg__",
+    ],
+)
+
+dml_outputs(
+    name = "integration_test_dml",
+    testonly = True,
+    dml = "meta/integration-test.dml",
+    driver_name = "integration-test",
+    includes = ["//sdk/lib/driver/compat:compat.shard"],
+)
+
+driver_bind_bytecode(
+    name = "test_bus_bind",
+    testonly = True,
+    # The name in meta/integration-test.dml.
+    bind_output = "test-bus-bind.bindbc",
+    dml = ":integration_test_dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "integration_test_driver",
+    testonly = True,
+    srcs = ["test.cc"],
+    build_flags = ["//build/config:all_source"],
+    output_name = "integration-test",
+    deps = [
+        ":fuchsia.board.test_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+# The package's default target, so it keeps the directory name.
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "integration-test",
+    testonly = True,
+    dml = ":integration_test_dml",
+    # The GN targets that put the component in their packages. bazel2gn
+    # converts this list to the GN visibility.
+    visibility = [
+        "//src/bringup/bin/device-name-provider/tests:__pkg__",
+        "//src/bringup/bin/netsvc:__pkg__",
+        "//src/connectivity/ethernet/drivers:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/firmware/paver/test:__pkg__",
+        "//src/starnix/modules/usbfs:__pkg__",
+        "//src/ui/input/drivers/usb-hid:__pkg__",
+        "//vendor:__subpackages__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
+    deps = [
+        ":integration_test_driver",
+        ":test_bus_bind",
+    ],
+)

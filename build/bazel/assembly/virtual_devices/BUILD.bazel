@@ -1,0 +1,148 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "ARCH", "fuchsia_virtual_device")
+
+package(default_applicable_licenses = ["//:license"])
+
+fuchsia_virtual_device(
+    name = "x64-emu-recommended",
+    arch = ARCH.X64,
+    description = "Recommended configuration for running this product",
+    device_name = "x64-emu-recommended",
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "x64-emu-min",
+    arch = ARCH.X64,
+    description = "Minimum configuration for running this product",
+    device_name = "x64-emu-min",
+    memory_quantity = 2048,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "x64-emu-large",
+    arch = ARCH.X64,
+    description = "Large configuration for running this product",
+    device_name = "x64-emu-large",
+    storage_quantity = 10,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "x64-emu-extra-large",
+    arch = ARCH.X64,
+    cpu_count = 8,
+    description = "Large configuration for running this product",
+    device_name = "x64-emu-large",
+    memory_quantity = 28,
+    memory_unit = "gigabytes",
+    storage_quantity = 10,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "arm64-emu-recommended",
+    arch = ARCH.ARM64,
+    description = "Recommended configuration for running this product",
+    device_name = "arm64-emu-recommended",
+    visibility = [
+        "//examples/assembly/test_product_bundle:__pkg__",
+        "//products:__subpackages__",
+    ],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "arm64-emu-min",
+    arch = ARCH.ARM64,
+    description = "Minimum configuration for running this product",
+    device_name = "arm64-emu-min",
+    memory_quantity = 2048,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "arm64-emu-large",
+    arch = ARCH.ARM64,
+    description = "Large configuration for running this product",
+    device_name = "arm64-emu-large",
+    storage_quantity = 10,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "arm64-emu-extra-large",
+    arch = ARCH.ARM64,
+    cpu_count = 8,
+    description = "Large configuration for running this product",
+    device_name = "arm64-emu-large",
+    memory_quantity = 28,
+    memory_unit = "gigabytes",
+    storage_quantity = 10,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "riscv64-emu-recommended",
+    arch = ARCH.RISCV64,
+    description = "Recommended configuration for running this product",
+    device_name = "riscv64-emu-recommended",
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "riscv64-emu-min",
+    arch = ARCH.RISCV64,
+    description = "Minimum configuration for running this product",
+    device_name = "riscv64-emu-min",
+    memory_quantity = 2048,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "riscv64-emu-large",
+    arch = ARCH.RISCV64,
+    description = "Large configuration for running this product",
+    device_name = "riscv64-emu-large",
+    storage_quantity = 10,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)
+
+fuchsia_virtual_device(
+    name = "riscv64-emu-extra-large",
+    arch = ARCH.RISCV64,
+    cpu_count = 8,
+    description = "Large configuration for running this product",
+    device_name = "riscv64-emu-large",
+    memory_quantity = 28,
+    memory_unit = "gigabytes",
+    storage_quantity = 10,
+    visibility = ["//products:__subpackages__"],
+    window_height_px = 800,
+    window_width_px = 1280,
+)

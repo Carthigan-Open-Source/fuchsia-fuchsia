@@ -1,0 +1,924 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "transfer_request_processor.h"
+
+#include <lib/driver/logging/cpp/logger.h>
+#include <lib/fit/defer.h>
+#include <lib/memory_barriers/memory_barriers.h>
+#include <lib/trace/event.h>
+
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <span>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <safemath/checked_math.h>
+#include <safemath/safe_conversions.h>
+
+#include "src/devices/block/drivers/ufs/ufs.h"
+#include "src/devices/block/drivers/ufs/upiu/upiu_transactions.h"
+
+namespace ufs {
+
+namespace {
+
+// Writes a descriptor or PRDT entry to uncached DMA memory using sequential 32-bit volatile stores
+// to prevent uncached read-modify-write pipeline stalls and unaligned memory access penalties on
+// ARM64.
+template <typename T>
+void WriteToUncachedDescriptor(T *dest, const T &src) {
+  static_assert(std::is_trivially_copyable_v<T>);
+  volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(dest->dwords);
+  for (size_t i = 0; i < std::size(src.dwords); ++i) {
+    dst[i] = src.dwords[i];
+  }
+}
+
+void FillPrdt(PhysicalRegionDescriptionTableEntry *prdt,
+              std::span<const zx_paddr_t> buffer_physical_addresses, uint32_t prdt_count,
+              uint32_t data_length) {
+  ZX_ASSERT_MSG(buffer_physical_addresses.size() >= prdt_count,
+                ": Insufficient physical addresses (%zu) for PRDT entry count (%u)",
+                buffer_physical_addresses.size(), prdt_count);
+  for (uint32_t i = 0; i < prdt_count; ++i) {
+    // It only supports 4KB data buffers for each entry in the scatter-gather.
+    ZX_ASSERT(buffer_physical_addresses[i] != 0);
+    uint32_t byte_count = data_length < kPrdtEntryDataLength ? data_length : kPrdtEntryDataLength;
+    PhysicalRegionDescriptionTableEntry entry{};
+    entry.set_data_base_address(static_cast<uint32_t>(buffer_physical_addresses[i] & 0xffffffff));
+    entry.set_data_base_address_upper(static_cast<uint32_t>(buffer_physical_addresses[i] >> 32));
+    entry.set_data_byte_count(byte_count - 1);
+    WriteToUncachedDescriptor(prdt, entry);
+
+    ++prdt;
+    data_length -= byte_count;
+  }
+  ZX_DEBUG_ASSERT(data_length == 0);
+}
+}  // namespace
+
+template <>
+std::tuple<uint16_t, uint32_t> TransferRequestProcessor::PreparePrdt<ScsiCommandUpiu>(
+    ScsiCommandUpiu &request, const uint8_t lun, const uint8_t slot,
+    std::span<const zx_paddr_t> buffer_phys, const uint16_t response_offset,
+    const uint16_t response_length) {
+  const uint32_t data_transfer_length = std::min(request.GetTransferBytes(), kMaxPrdtDataLength);
+
+  request.GetHeader().lun = lun;
+  request.SetExpectedDataTransferLength(data_transfer_length);
+
+  // Prepare PRDT(physical region description table).
+  const uint32_t prdt_entry_count =
+      fbl::round_up(data_transfer_length, kPrdtEntryDataLength) / kPrdtEntryDataLength;
+  ZX_DEBUG_ASSERT(prdt_entry_count <= kMaxPrdtEntryCount);
+
+  uint16_t prdt_offset = response_offset + response_length;
+  uint32_t prdt_length_in_bytes = prdt_entry_count * sizeof(PhysicalRegionDescriptionTableEntry);
+  const size_t total_length = static_cast<size_t>(prdt_offset) + prdt_length_in_bytes;
+
+  ZX_DEBUG_ASSERT_MSG(total_length <= slots_.GetDescriptorBufferSize(slot),
+                      "Invalid UPIU size for prdt");
+  auto prdt = slots_.GetDescriptorBuffer<PhysicalRegionDescriptionTableEntry>(slot, prdt_offset);
+
+  FillPrdt(prdt, buffer_phys, prdt_entry_count, data_transfer_length);
+
+  return {prdt_offset, prdt_entry_count};
+}
+
+zx::result<> TransferRequestProcessor::Init() {
+  std::lock_guard<std::mutex> lock(slot_lock_);
+  zx_paddr_t paddr = slots_.GetRequestDescriptorPhysicalAddress<TransferRequestDescriptor>(0);
+  UtrListBaseAddressReg::Get().FromValue(paddr & 0xffffffff).WriteTo(&register_);
+  UtrListBaseAddressUpperReg::Get().FromValue(paddr >> 32).WriteTo(&register_);
+
+  if (!HostControllerStatusReg::Get().ReadFrom(&register_).utp_transfer_request_list_ready()) {
+    fdf::error("UTP transfer request list is not ready\n");
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+
+  if (UtrListDoorBellReg::Get().ReadFrom(&register_).door_bell() != 0) {
+    fdf::error("UTP transfer request list door bell is not ready\n");
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+
+  if (UtrListCompletionNotificationReg::Get().ReadFrom(&register_).notification() != 0) {
+    fdf::error("UTP transfer request list notification is not ready\n");
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+
+  // Start Utp Transfer Request list.
+  WriteDataMemoryBarrier();
+  UtrListRunStopReg::Get().FromValue(0).set_value(true).WriteTo(&register_);
+
+  return zx::ok();
+}
+
+zx::result<uint8_t> TransferRequestProcessor::ReserveAdminSlot() {
+  std::lock_guard<std::mutex> lock(slot_lock_);
+  ReclaimTimedOutSlotsLocked();
+  if ((allocated_slots_mask_ & (1u << kAdminCommandSlotNumber)) != 0) {
+    fdf::debug("Failed to reserve an admin request slot");
+    return zx::error(ZX_ERR_NO_RESOURCES);
+  }
+  allocated_slots_mask_ |= (1u << kAdminCommandSlotNumber);
+  slots_.GetSlot(kAdminCommandSlotNumber).Reset(SlotState::kReserved);
+  controller_.AcquireLinkActive();
+  return zx::ok(kAdminCommandSlotNumber);
+}
+
+zx::result<std::unique_ptr<ResponseUpiu>> TransferRequestProcessor::SendAdminScsiCmd(
+    ScsiCommandUpiu &request, uint8_t lun, zx::unowned_vmo data_vmo) {
+  if (request.GetTransferBytes() > 0 && !data_vmo->is_valid()) {
+    return zx::error(ZX_ERR_BAD_HANDLE);
+  }
+
+  uint64_t dma_length = data_vmo->is_valid()
+                            ? fbl::round_up(request.GetTransferBytes(), zx_system_get_page_size())
+                            : 0;
+  return SendRequestUpiu<ScsiCommandUpiu, ResponseUpiu>(request, lun, std::move(data_vmo), 0,
+                                                        dma_length);
+}
+
+void TransferRequestProcessor::SendIoScsiCmd(
+    ScsiCommandUpiu &request, uint8_t lun, uint8_t slot, zx::unowned_vmo data_vmo,
+    uint64_t dma_offset, uint64_t dma_length, fit::callback<void(zx_status_t)> completion_cb,
+    block_server::internal::InlineCryptoOptions inline_crypto) {
+  SendRequestUsingSlot<ScsiCommandUpiu>(request, lun, slot, std::move(data_vmo), dma_offset,
+                                        dma_length, std::move(completion_cb), inline_crypto);
+}
+
+template <class RequestType, class ResponseType>
+zx::result<std::unique_ptr<ResponseType>> TransferRequestProcessor::SendRequestUpiu(
+    RequestType &request, uint8_t lun, zx::unowned_vmo data_vmo, uint64_t dma_offset,
+    uint64_t dma_length) {
+  // TODO(https://fxbug.dev/42075643): Needs to be changed to be compatible with DFv2's dispatcher
+  // Since completions are handled by the worker dispatchers, submitting a synchronous command from
+  // either the I/O or admin worker thread will cause a deadlock.
+  fdf_dispatcher_t *current = fdf::Dispatcher::GetCurrent()->get();
+  fdf_dispatcher_t *io_disp = controller_.io_worker_dispatcher()->get();
+  fdf_dispatcher_t *admin_disp = controller_.admin_worker_dispatcher()->get();
+  if (current && ((io_disp && current == io_disp) || (admin_disp && current == admin_disp))) {
+    ZX_PANIC(
+        "Synchronous UFS request cannot be issued from inside IO or Admin worker dispatcher thread!");
+  }
+
+  std::lock_guard<std::mutex> lock(admin_slot_lock_);
+  // SuspendPower() holds admin_slot_lock_ while it stops the host controller and marks the
+  // hardware powered off, so checking here (under the lock) guarantees no admin UPIU is submitted
+  // to a controller whose power domain is gated.
+  if (controller_.IsHardwarePoweredOff()) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  zx::result<uint8_t> slot = ReserveAdminSlot();
+  if (slot.is_error()) {
+    return zx::error(ZX_ERR_NO_RESOURCES);
+  }
+
+  const uint8_t slot_num = slot.value();
+  struct SyncWaitContext {
+    sync_completion_t complete;
+    zx_status_t completion_status = ZX_OK;
+  };
+  auto wait_context = std::make_shared<SyncWaitContext>();
+  SendRequestUsingSlot<RequestType>(request, lun, slot_num, std::move(data_vmo), dma_offset,
+                                    dma_length, [wait_context](zx_status_t status) {
+                                      wait_context->completion_status = status;
+                                      sync_completion_signal(&wait_context->complete);
+                                    });
+
+  zx_time_t deadline = zx_deadline_after(GetTimeout().get());
+  zx_status_t status = sync_completion_wait_deadline(&wait_context->complete, deadline);
+  if (status != ZX_OK) {
+    std::lock_guard<std::mutex> lock(slot_lock_);
+    RequestSlot &request_slot = slots_.GetSlot(slot_num);
+    if (request_slot.state == SlotState::kScheduled) {
+      request_slot.completion_cb = nullptr;
+      // admin_slot_lock_ is held for the whole wait and StopHostControllerForPowerDown() runs
+      // under it, so the controller cannot have lost power here; keep the slot in
+      // SlotState::kTimeout with its PMT pinned while UTRLDBR[31] remains set.
+      uint32_t doorbell = controller_.IsHardwarePoweredOff() ? 0 : ReadDoorBellRegister();
+      if (doorbell & (1u << slot_num)) {
+        SetSlotStateLocked(slot_num, SlotState::kTimeout);
+      } else {
+        if (zx::result<> result = ClearSlotLocked(request_slot); result.is_error()) {
+          return result.take_error();
+        }
+      }
+      return zx::error(status);
+    }
+  }
+  // If the wait timed out just as ProcessCompletionOfAdminRequests() claimed the slot under
+  // slot_lock_, wait for it to finish invoking the completion callback outside slot_lock_.
+  sync_completion_wait(&wait_context->complete, ZX_TIME_INFINITE);
+  if (wait_context->completion_status != ZX_OK) {
+    return zx::error(wait_context->completion_status);
+  }
+
+  const uint16_t response_offset = request.GetResponseOffset();
+  void *response_buf = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(slot_lock_);
+    response_buf = slots_.GetDescriptorBuffer(slot_num, response_offset);
+  }
+  return zx::ok(std::make_unique<ResponseType>(response_buf));
+}
+
+zx::result<std::unique_ptr<QueryResponseUpiu>> TransferRequestProcessor::SendQueryRequestUpiu(
+    QueryRequestUpiu &request) {
+  auto response = SendRequestUpiu<QueryRequestUpiu, QueryResponseUpiu>(request);
+  if (response.is_error()) {
+    QueryOpcode query_opcode =
+        static_cast<QueryOpcode>(request.GetData<QueryRequestUpiuData>()->opcode);
+    uint8_t type = request.GetData<QueryRequestUpiuData>()->idn;
+    fdf::debug("Failed {}(type:0x{:x}) query request UPIU: {}", QueryOpcodeToString(query_opcode),
+               type, response.status_string());
+  }
+  return response;
+}
+
+template <class RequestType>
+void TransferRequestProcessor::SendRequestUsingSlot(
+    RequestType &request, uint8_t lun, uint8_t slot, zx::unowned_vmo data_vmo, uint64_t dma_offset,
+    uint64_t dma_length, fit::callback<void(zx_status_t)> completion_cb,
+    block_server::internal::InlineCryptoOptions inline_crypto) {
+  zx_status_t status = ZX_OK;
+  fit::callback<void(zx_status_t)> error_cb;
+  {
+    std::lock_guard<std::mutex> lock(slot_lock_);
+    RequestSlot &request_slot = slots_.GetSlot(slot);
+    if (request_slot.state != SlotState::kReserved || controller_.IsHardwarePoweredOff() ||
+        (slot != kAdminCommandSlotNumber && slot_allocation_blocked_)) {
+      error_cb = std::move(completion_cb);
+      status = ZX_ERR_CANCELED;
+    } else {
+      const uint16_t response_offset = request.GetResponseOffset();
+      const uint16_t response_length = request.GetResponseLength();
+
+      request_slot.completion_cb = std::move(completion_cb);
+      request_slot.data_vmo = std::move(data_vmo);
+      request_slot.dma_offset = dma_offset;
+      request_slot.dma_length = dma_length;
+      request_slot.is_read = (request.GetDataDirection() == DataDirection::kDeviceToHost);
+      request_slot.is_scsi_command = std::is_base_of_v<ScsiCommandUpiu, RequestType>;
+      if constexpr (std::is_base_of_v<ScsiCommandUpiu, RequestType>) {
+        request_slot.scsi_opcode = static_cast<uint8_t>(request.GetOpcode());
+      } else {
+        request_slot.scsi_opcode = 0;
+      }
+      request_slot.response_upiu_offset = response_offset;
+
+      constexpr size_t kStackPaddrCapacity = 32;
+      std::array<zx_paddr_t, kStackPaddrCapacity> stack_paddrs{};
+      std::vector<zx_paddr_t> heap_paddrs;
+      std::span<zx_paddr_t> data_paddrs;
+
+      if (dma_length > 0) {
+        if (!request_slot.data_vmo->is_valid()) {
+          fdf::error("Invalid data VMO for transfer of length {}", dma_length);
+          status = ZX_ERR_BAD_HANDLE;
+        } else {
+          // Assign physical addresses(pin) to data vmo. The return value is the physical address of
+          // the pinned memory.
+          const uint32_t kPageSize = zx_system_get_page_size();
+          uint32_t option = request_slot.is_read ? ZX_BTI_PERM_WRITE : ZX_BTI_PERM_READ;
+
+          ZX_DEBUG_ASSERT(dma_length % kPageSize == 0);
+
+          const size_t page_count = dma_length / kPageSize;
+          if (page_count <= kStackPaddrCapacity) {
+            data_paddrs = std::span<zx_paddr_t>(stack_paddrs.data(), page_count);
+          } else {
+            heap_paddrs.resize(page_count, 0);
+            data_paddrs = heap_paddrs;
+          }
+          if (zx_status_t pin_status =
+                  GetBti()->pin(option, *request_slot.data_vmo, dma_offset, dma_length,
+                                data_paddrs.data(), page_count, &request_slot.pmt);
+              pin_status != ZX_OK) {
+            fdf::error("Failed to pin IO buffer: {}", zx_status_get_string(pin_status));
+            status = pin_status;
+          } else {
+            request_slot.pinned_page_count = page_count;
+            // Ensure that any cached writes are written out to RAM before we issue the request.
+            // For writes, CLEAN is sufficient and cheaper. For reads, CLEAN_INVALIDATE ensures
+            // pending writes are flushed and cache lines are cleared before DMA.
+            uint32_t op =
+                request_slot.is_read ? ZX_VMO_OP_CACHE_CLEAN_INVALIDATE : ZX_VMO_OP_CACHE_CLEAN;
+            if (zx_status_t cache_status =
+                    request_slot.data_vmo->op_range(op, dma_offset, dma_length, nullptr, 0);
+                cache_status != ZX_OK) {
+              fdf::error("Failed to flush/invalidate cache for data VMO: {}",
+                         zx_status_get_string(cache_status));
+              status = cache_status;
+            }
+          }
+        }
+      }
+
+      if (status == ZX_OK) {
+        uint16_t prdt_offset = 0;
+        uint32_t prdt_entry_count = 0;
+        std::tie(prdt_offset, prdt_entry_count) = PreparePrdt<RequestType>(
+            request, lun, slot, data_paddrs, response_offset, response_length);
+
+        // Record the slot number to |task_tag| for debugging.
+        request.GetHeader().task_tag = slot;
+
+        // Copy request and prepare response.
+        const size_t length = static_cast<size_t>(response_offset) + response_length;
+        ZX_DEBUG_ASSERT_MSG(length <= slots_.GetDescriptorBufferSize(slot), "Invalid UPIU size");
+
+        CustomMemCpy(slots_.GetDescriptorBuffer(slot), request.GetData(), response_offset);
+        CustomMemSet(slots_.GetDescriptorBuffer<uint8_t>(slot) + response_offset, 0,
+                     response_length);
+
+        const bool reliable_write = (lun == std::to_underlying(WellKnownLuns::kRpmb) &&
+                                     request.GetDataDirection() == DataDirection::kHostToDevice);
+
+        if (zx::result<> result = FillDescriptorAndSendRequest(
+                slot, request.GetDataDirection(), response_offset, response_length, prdt_offset,
+                prdt_entry_count, reliable_write, inline_crypto);
+            result.is_error()) {
+          fdf::error("Failed to send upiu: {}", result);
+          status = result.status_value();
+        }
+      }
+    }
+
+    if (status != ZX_OK) {
+      if (!error_cb) {
+        error_cb = std::move(request_slot.completion_cb);
+      }
+      if (request_slot.state != SlotState::kFree) {
+        if (zx::result<> clear_res = ClearSlotLocked(request_slot); clear_res.is_error()) {
+          fdf::error("Failed to clear slot[{}]: {}", slot, clear_res);
+        }
+      }
+    }
+  }
+
+  // |completion_cb| is consumed once we've submitted the request; |error_cb| is populated on the
+  // failure path to ensure the callback is invoked outside |slot_lock_|.
+  if (error_cb) {
+    ZX_DEBUG_ASSERT(status != ZX_OK);
+    error_cb(status);
+  }
+}
+
+template void TransferRequestProcessor::SendRequestUsingSlot<QueryRequestUpiu>(
+    QueryRequestUpiu &request, uint8_t lun, uint8_t slot, zx::unowned_vmo data_vmo,
+    uint64_t dma_offset, uint64_t dma_length, fit::callback<void(zx_status_t)> completion_cb,
+    block_server::internal::InlineCryptoOptions inline_crypto);
+template void TransferRequestProcessor::SendRequestUsingSlot<ScsiCommandUpiu>(
+    ScsiCommandUpiu &request, uint8_t lun, uint8_t slot, zx::unowned_vmo data_vmo,
+    uint64_t dma_offset, uint64_t dma_length, fit::callback<void(zx_status_t)> completion_cb,
+    block_server::internal::InlineCryptoOptions inline_crypto);
+template void TransferRequestProcessor::SendRequestUsingSlot<NopOutUpiu>(
+    NopOutUpiu &request, uint8_t lun, uint8_t slot, zx::unowned_vmo data_vmo, uint64_t dma_offset,
+    uint64_t dma_length, fit::callback<void(zx_status_t)> completion_cb,
+    block_server::internal::InlineCryptoOptions inline_crypto);
+
+template zx::result<std::unique_ptr<QueryResponseUpiu>>
+TransferRequestProcessor::SendRequestUpiu<QueryRequestUpiu, QueryResponseUpiu>(
+    QueryRequestUpiu &request, uint8_t lun, zx::unowned_vmo data_vmo, uint64_t dma_offset,
+    uint64_t dma_length);
+template zx::result<std::unique_ptr<NopInUpiu>>
+TransferRequestProcessor::SendRequestUpiu<NopOutUpiu, NopInUpiu>(NopOutUpiu &request, uint8_t lun,
+                                                                 zx::unowned_vmo data_vmo,
+                                                                 uint64_t dma_offset,
+                                                                 uint64_t dma_length);
+template zx::result<std::unique_ptr<ResponseUpiu>>
+TransferRequestProcessor::SendRequestUpiu<ScsiCommandUpiu, ResponseUpiu>(ScsiCommandUpiu &request,
+                                                                         uint8_t lun,
+                                                                         zx::unowned_vmo data_vmo,
+                                                                         uint64_t dma_offset,
+                                                                         uint64_t dma_length);
+
+zx_status_t TransferRequestProcessor::UpiuCompletion(uint8_t slot_num, RequestSlot &request_slot,
+                                                     zx_status_t completion_status) {
+  TRACE_DURATION("ufs", "UpiuCompletion", "slot", slot_num);
+
+  scsi::StatusMessage status_message;
+  std::optional<std::reference_wrapper<scsi::FixedFormatSenseDataHeader>> sense_data = std::nullopt;
+
+  AbstractResponseUpiu response(
+      slots_.GetDescriptorBuffer<ResponseUpiu>(slot_num, request_slot.response_upiu_offset));
+
+  zx::result<> request_result = zx::ok();
+  if (completion_status != ZX_OK) {
+    request_result = zx::error(completion_status);
+  } else {
+    request_result = CheckResponse(slot_num, response);
+
+    if (request_slot.is_scsi_command) {
+      status_message = CheckScsiAndGetStatusMessage(slot_num, response);
+      uint16_t sense_data_len = betoh16(response.GetData<ResponseUpiuData>()->sense_data_len);
+      // Per the UFS specification (JESD220, Table 10.19 / Section 11.3.17), UFS-compliant devices
+      // return a fixed format data record of exactly 18 bytes when sense data is present (with
+      // additional_sense_length set to 10 / 0x0A), or 0 when no sense data is returned.
+      if (sense_data_len == sizeof(scsi::FixedFormatSenseDataHeader)) {
+        auto *header = reinterpret_cast<scsi::FixedFormatSenseDataHeader *>(
+            response.GetData<ResponseUpiuData>()->sense_data);
+        constexpr uint8_t kUfsFixedSenseDataAdditionalLength = 10;
+        if (header->additional_sense_length == kUfsFixedSenseDataAdditionalLength) {
+          sense_data = *header;
+        } else {
+          fdf::warn("UFS response returned invalid additional_sense_length: {} (expected 10)",
+                    header->additional_sense_length);
+          request_result = zx::error(ZX_ERR_BAD_STATE);
+        }
+      } else if (sense_data_len != 0) {
+        fdf::warn("UFS response returned invalid sense data length: {} (expected 18 or 0)",
+                  sense_data_len);
+        request_result = zx::error(ZX_ERR_BAD_STATE);
+      }
+    }
+  }
+
+  ZX_DEBUG_ASSERT_MSG(request_slot.completion_cb, "Slot has no completion callback");
+  if (slot_num != kAdminCommandSlotNumber && request_slot.is_scsi_command &&
+      request_result.is_ok()) {
+    // Until native UFS IO commands are defined by the UFS specification, we assume that only SCSI
+    // commands can be IO commands.
+    request_result = controller_.ScsiComplete(status_message, sense_data);
+  }
+
+  // Unpin data buffer before signalling request completion to the upper layer. This is
+  // necessary because the filesystem is allowed to transfer pages directly out of this
+  // buffer.
+  if (request_slot.pmt.is_valid()) {
+    if (zx_status_t unpin_status = request_slot.pmt.unpin(); unpin_status != ZX_OK) {
+      fdf::error("Failed to unpin IO buffer: {}", zx_status_get_string(unpin_status));
+      if (request_result.is_ok()) {
+        request_result = zx::error(unpin_status);
+      }
+    }
+    request_slot.pinned_page_count = 0;
+  }
+
+  if (completion_status == ZX_OK && response.GetHeader().event_alert()) {
+    if (zx::result result = controller_.GetDeviceManager().PostExceptionEventsTask();
+        result.is_error()) {
+      fdf::error("Failed to handle Exception Event slot[{}]: {}", slot_num, result.status_string());
+    }
+  }
+
+  return request_result.status_value();
+}
+
+TransferRequestProcessor::TimeoutRegisterSnapshot
+TransferRequestProcessor::CaptureTimeoutRegisters() {
+  if (controller_.IsHardwarePoweredOff()) {
+    return {};
+  }
+  // Note: UECPA..UECDME are hardware read-to-clear registers (UFSHCI 3.0 sections 5.3.5-5.3.9 /
+  // UFSHCI 4.0 sections 5.3.6-5.3.10), so each register is read once into a local variable here.
+  return TimeoutRegisterSnapshot{
+      .hcs = HostControllerStatusReg::Get().ReadFrom(&register_).reg_value(),
+      .is = InterruptStatusReg::Get().ReadFrom(&register_).reg_value(),
+      .utrldbr = UtrListDoorBellReg::Get().ReadFrom(&register_).reg_value(),
+      .uecpa = HostUicErrorCodePhyAdapterLayerReg::Get().ReadFrom(&register_).reg_value(),
+      .uecdl = HostUicErrorCodeDataLinkLayerReg::Get().ReadFrom(&register_).reg_value(),
+      .uecn = HostUicErrorCodeNetworkLayerReg::Get().ReadFrom(&register_).reg_value(),
+      .uect = HostUicErrorCodeTransportLayerReg::Get().ReadFrom(&register_).reg_value(),
+      .uecdme = HostUicErrorCodeReg::Get().ReadFrom(&register_).reg_value(),
+  };
+}
+
+void TransferRequestProcessor::RecordStallLocked(RequestSlot &request_slot) {
+  if (!request_slot.stalled) {
+    request_slot.stalled = true;
+    ++stalled_slot_count_;
+    controller_.RecordIoTimeout();
+  }
+}
+
+void TransferRequestProcessor::RequestCompletion(uint8_t slot_num, RequestSlot &request_slot,
+                                                 zx_status_t completion_status,
+                                                 fit::callback<void(zx_status_t)> &cb,
+                                                 zx_status_t &status) {
+  if (completion_status == ZX_OK && request_slot.data_vmo->is_valid() && request_slot.is_read &&
+      request_slot.dma_length > 0) {
+    // Clean and invalidate the cache so that the next CPU read picks up data written to main memory
+    // by the controller (discarding any speculative CPU prefetches during DMA).
+    completion_status =
+        request_slot.data_vmo->op_range(ZX_VMO_OP_CACHE_CLEAN_INVALIDATE, request_slot.dma_offset,
+                                        request_slot.dma_length, nullptr, 0);
+    if (completion_status != ZX_OK) {
+      fdf::error("Failed to invalidate cache for data VMO: {}",
+                 zx_status_get_string(completion_status));
+    }
+  }
+  // Check request response.
+  status = UpiuCompletion(slot_num, request_slot, completion_status);
+  if (status == ZX_ERR_UNAVAILABLE) {
+    fdf::warn(
+        "Unavailability reported for request, slot[{}] "
+        "(Possibly a UNIT_ATTENTION condition)",
+        slot_num);
+  } else if (status != ZX_OK) {
+    fdf::error("Failed to complete request, slot[{}]: {}", slot_num, zx_status_get_string(status));
+  }
+  request_slot.result = status;
+
+  cb = std::move(request_slot.completion_cb);
+
+  UtrListCompletionNotificationReg::Get()
+      .FromValue(0)
+      .set_notification(1u << slot_num)
+      .WriteTo(&register_);
+
+  if (zx::result result = ClearSlotLocked(request_slot); result.is_error()) {
+    fdf::error("Failed to clear slot[{}]: {}", slot_num, result);
+  }
+}
+
+bool TransferRequestProcessor::ProcessSlotCompletion(
+    uint8_t slot_num, uint32_t doorbell, fit::callback<void(zx_status_t)> &cb, zx_status_t &status,
+    std::optional<TimeoutRegisterSnapshot> *timeout_snapshot) {
+  RequestSlot &request_slot = slots_.GetSlot(slot_num);
+  if (request_slot.state != SlotState::kScheduled) {
+    return false;
+  }
+
+  auto descriptor = slots_.GetRequestDescriptor<TransferRequestDescriptor>(slot_num);
+  if (!(doorbell & (1u << slot_num))) {
+    // Hardware cleared doorbell; ensure descriptor DMA writes are visible before checking status.
+    // Tight spin-wait for DMA write-posting interconnect buffer settling (typically < 100ns).
+    // ReadDataMemoryBarrier() is a hardware load barrier (std::atomic_thread_fence only orders
+    // accesses within the C++ memory model, not against the controller's DMA writes).
+    for (uint32_t retry = 0; retry < kOverallCompletionRetries &&
+                             descriptor->overall_command_status() == OverallCommandStatus::kInvalid;
+         ++retry) {
+      ReadDataMemoryBarrier();
+    }
+    if (descriptor->overall_command_status() == OverallCommandStatus::kInvalid) {
+      if (zx_clock_get_monotonic() >= request_slot.deadline) {
+        fdf::error("Doorbell cleared for slot[{}] but OCS remained invalid past deadline",
+                   slot_num);
+        RequestCompletion(slot_num, request_slot, ZX_ERR_IO, cb, status);
+        return true;
+      }
+      return false;
+    }
+    ReadDataMemoryBarrier();
+    RequestCompletion(slot_num, request_slot, ZX_OK, cb, status);
+    return true;
+  }
+
+  if (slot_num != kAdminCommandSlotNumber) {
+    const zx_time_t now = zx_clock_get_monotonic();
+    if (now < request_slot.deadline) {
+      return false;
+    }
+    // An I/O slot is never aborted on elapsed time. UTRLDBR, SlotState::kScheduled, the pinned PMT
+    // and the client bio all stay intact for as long as the hardware holds the request:
+    // - Writing UTRLCLR and unpinning while the controller still owns the PRDT would let a late
+    //   completion DMA into pages that have been handed back to the filesystem.
+    // - Fxfs cannot absorb an I/O error (it would terminate its journal), whereas a wedged
+    //   transfer is diagnosed by the periodic log lines below and handled by the storage and
+    //   userpager watchdogs on eng/userdebug builds.
+    // A late hardware completion, however long it takes, still clears UTRLDBR and completes
+    // cleanly above.
+    ZX_DEBUG_ASSERT(timeout_snapshot != nullptr);
+    if (!timeout_snapshot->has_value()) {
+      timeout_snapshot->emplace(CaptureTimeoutRegisters());
+    }
+    const TimeoutRegisterSnapshot &regs = **timeout_snapshot;
+    RecordStallLocked(request_slot);
+    timeout_log_count_.fetch_add(1, std::memory_order_acq_rel);
+    fdf::error(
+        "UTP transfer slot[{}] (opcode=0x{:02x}) still scheduled past {}ms timeout; leaving "
+        "DMA pinned (HCS=0x{:08x} IS=0x{:08x} UTRLDBR=0x{:08x} UECPA=0x{:08x} UECDL=0x{:08x} "
+        "UECN=0x{:08x} UECT=0x{:08x} UECDME=0x{:08x})",
+        slot_num, request_slot.scsi_opcode, GetTimeout().to_msecs(), regs.hcs, regs.is,
+        regs.utrldbr, regs.uecpa, regs.uecdl, regs.uecn, regs.uect, regs.uecdme);
+    // Re-arm the deadline so the IoLoop timeout task logs again after another command timeout.
+    request_slot.deadline = zx_time_add_duration(now, GetTimeout().get());
+  }
+  return false;
+}
+
+void TransferRequestProcessor::QuarantineSlotPmtLocked(uint8_t slot_num,
+                                                       RequestSlot &request_slot) {
+  // HCE failed to clear, so hardware DMA may still be active; closing the PMT handle without
+  // calling unpin() leaves its physical pages quarantined by the kernel BTI so DMA cannot corrupt
+  // recycled physical pages even after the aborted bio completes on teardown.
+  const size_t pages = request_slot.pinned_page_count;
+  request_slot.pinned_page_count = 0;
+  request_slot.pmt.reset();
+  quarantined_pmt_count_.fetch_add(1, std::memory_order_acq_rel);
+  quarantined_page_count_.fetch_add(pages, std::memory_order_acq_rel);
+  fdf::error(
+      "Quarantining {} DMA page(s) for aborted UTP slot[{}] (opcode=0x{:02x}) because HCE failed "
+      "to clear",
+      pages, slot_num, request_slot.scsi_opcode);
+}
+
+uint32_t TransferRequestProcessor::ProcessCompletionOfAdminRequests() {
+  if (disable_completion_.load(std::memory_order_acquire) || controller_.IsHardwarePoweredOff()) {
+    return 0;
+  }
+  fit::callback<void(zx_status_t)> cb;
+  zx_status_t status = ZX_OK;
+  bool completed = false;
+  {
+    std::scoped_lock lock(slot_lock_);
+    if (controller_.IsHardwarePoweredOff() ||
+        slots_.GetSlot(kAdminCommandSlotNumber).state != SlotState::kScheduled) {
+      return 0;
+    }
+    completed = ProcessSlotCompletion(kAdminCommandSlotNumber, ReadDoorBellRegister(), cb, status);
+  }
+  if (cb) {
+    cb(status);
+  }
+  return completed ? 1 : 0;
+}
+
+uint32_t TransferRequestProcessor::ProcessCompletionOfIoRequests() {
+  // While powered off no I/O slot can be allocated (BlockSlotAllocation() closed the gate and
+  // drained the list before the controller was stopped), so this is normally unreachable with
+  // active slots; the check keeps the doorbell read below from ever hitting a gated register space
+  // regardless.
+  if (disable_completion_.load(std::memory_order_acquire) || controller_.IsHardwarePoweredOff()) {
+    return 0;
+  }
+
+  uint32_t active_slots = 0;
+  uint32_t doorbell = 0;
+  {
+    std::scoped_lock lock(slot_lock_);
+    if (controller_.IsHardwarePoweredOff()) {
+      return 0;
+    }
+    ForEachAllocatedSlotLocked(
+        [&](uint8_t slot_num, RequestSlot &request_slot) {
+          if (request_slot.state == SlotState::kScheduled) {
+            active_slots |= (1u << slot_num);
+          }
+        },
+        /*excluded_mask=*/(1u << kAdminCommandSlotNumber));
+    if (active_slots == 0) {
+      if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+        controller_.ClearIoTimeout();
+      }
+      return 0;
+    }
+    doorbell = ReadDoorBellRegister();
+  }
+
+  uint32_t completion_count = 0;
+  // UECPA..UECDME are read-to-clear, so the register snapshot is captured at most once per pass.
+  std::optional<TimeoutRegisterSnapshot> timeout_snapshot;
+  while (active_slots != 0) {
+    const uint8_t slot_num = static_cast<uint8_t>(std::countr_zero(active_slots));
+    active_slots &= active_slots - 1;
+    fit::callback<void(zx_status_t)> cb;
+    zx_status_t status = ZX_OK;
+    {
+      std::scoped_lock lock(slot_lock_);
+      if (controller_.IsHardwarePoweredOff()) {
+        if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+          controller_.ClearIoTimeout();
+        }
+        return completion_count;
+      }
+      if (ProcessSlotCompletion(slot_num, doorbell, cb, status, &timeout_snapshot)) {
+        completion_count++;
+      }
+    }
+    if (cb) {
+      cb(status);
+    }
+  }
+  {
+    std::scoped_lock lock(slot_lock_);
+    if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+      controller_.ClearIoTimeout();
+    }
+  }
+  return completion_count;
+}
+
+void TransferRequestProcessor::AbortInflightIoRequests(bool controller_stopped,
+                                                       zx_status_t abort_status) {
+  std::vector<fit::callback<void(zx_status_t)>> callbacks;
+  {
+    std::lock_guard<std::mutex> lock(slot_lock_);
+    ForEachAllocatedSlotLocked(
+        [&](uint8_t slot_num, RequestSlot &request_slot) TA_REQ(slot_lock_) {
+          if (request_slot.completion_cb) {
+            callbacks.push_back(std::move(request_slot.completion_cb));
+          }
+          if (!controller_stopped && request_slot.pmt.is_valid()) {
+            QuarantineSlotPmtLocked(slot_num, request_slot);
+          }
+          if (zx::result<> result = ClearSlotLocked(request_slot); result.is_error()) {
+            fdf::error("Failed to clear aborted I/O slot[{}]: {}", slot_num, result);
+          }
+        },
+        /*excluded_mask=*/(1u << kAdminCommandSlotNumber));
+    if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+      controller_.ClearIoTimeout();
+    }
+    RequestSlot &admin_slot = slots_.GetSlot(kAdminCommandSlotNumber);
+    if (admin_slot.state == SlotState::kTimeout) {
+      if (!controller_stopped && admin_slot.pmt.is_valid()) {
+        QuarantineSlotPmtLocked(kAdminCommandSlotNumber, admin_slot);
+      }
+      if (zx::result<> result = ClearSlotLocked(admin_slot); result.is_error()) {
+        fdf::error("Failed to clear timed-out admin slot: {}", result);
+      }
+    }
+  }
+  for (auto &cb : callbacks) {
+    cb(abort_status);
+  }
+}
+
+TransferRequestProcessor::IoSlotState TransferRequestProcessor::GetIoSlotState() {
+  std::scoped_lock lock(slot_lock_);
+  constexpr uint32_t kIoSlotsMask = (1u << kAdminCommandSlotNumber) - 1;
+  IoSlotState state;
+  state.has_allocated_slots = allocated_slots_mask_ != 0;
+  state.inflight_io_count =
+      static_cast<uint32_t>(std::popcount(allocated_slots_mask_ & kIoSlotsMask));
+  if (state.inflight_io_count != 0) {
+    ForEachAllocatedSlotLocked(
+        [&](uint8_t slot_num, RequestSlot &request_slot) {
+          if (request_slot.state == SlotState::kScheduled) {
+            state.earliest_timeout_deadline =
+                std::min(state.earliest_timeout_deadline, request_slot.deadline);
+          }
+        },
+        /*excluded_mask=*/(1u << kAdminCommandSlotNumber));
+  }
+  return state;
+}
+
+zx_time_t TransferRequestProcessor::GetEarliestTimeoutDeadline() {
+  std::lock_guard<std::mutex> lock(slot_lock_);
+  zx_time_t deadline = ZX_TIME_INFINITE;
+  ForEachAllocatedSlotLocked(
+      [&](uint8_t slot_num, RequestSlot &request_slot) {
+        if (request_slot.state == SlotState::kScheduled) {
+          deadline = std::min(deadline, request_slot.deadline);
+        }
+      },
+      /*excluded_mask=*/(1u << kAdminCommandSlotNumber));
+  return deadline;
+}
+
+zx::result<> TransferRequestProcessor::FillDescriptorAndSendRequest(
+    uint8_t slot, const DataDirection data_dir, const uint16_t response_offset,
+    const uint16_t response_length, const uint16_t prdt_offset, const uint32_t prdt_entry_count,
+    const bool reliable_write, const block_server::internal::InlineCryptoOptions inline_crypto) {
+  auto descriptor = slots_.GetRequestDescriptor<TransferRequestDescriptor>(slot);
+  RequestSlot &request_slot = slots_.GetSlot(slot);
+  constexpr uint16_t kDwordSize = 4;
+  request_slot.response_upiu_offset =
+      static_cast<uint16_t>(fbl::round_down(response_offset, kDwordSize));
+  zx_paddr_t paddr = request_slot.command_descriptor_io->phys();
+
+  // Fill up UTP Transfer Request Descriptor.
+  TransferRequestDescriptor local_descriptor{};
+  local_descriptor.set_interrupt(true);
+  local_descriptor.set_ru(reliable_write);
+  local_descriptor.set_data_direction(data_dir);
+  local_descriptor.set_command_type(kCommandTypeUfsStorage);
+  // If the command was successful, overwrite |overall_command_status| field with |kSuccess|.
+  local_descriptor.set_overall_command_status(OverallCommandStatus::kInvalid);
+  local_descriptor.set_utp_command_descriptor_base_address(
+      static_cast<uint32_t>(paddr & 0xffffffff));
+  local_descriptor.set_utp_command_descriptor_base_address_upper(
+      static_cast<uint32_t>(paddr >> 32));
+
+  local_descriptor.set_response_upiu_offset(response_offset / kDwordSize);
+  local_descriptor.set_response_upiu_length(response_length / kDwordSize);
+  local_descriptor.set_prdt_offset(prdt_entry_count > 0 ? (prdt_offset / kDwordSize) : 0);
+  local_descriptor.set_prdt_length(prdt_entry_count);
+
+  if (inline_crypto.is_enabled) {
+    local_descriptor.set_ce(1);
+    local_descriptor.set_cci(inline_crypto.slot);
+    local_descriptor.set_data_unit_number_lower(
+        static_cast<uint32_t>(inline_crypto.dun & 0xffffffff));
+    local_descriptor.set_data_unit_number_upper(static_cast<uint32_t>(inline_crypto.dun >> 32));
+  }
+
+  WriteToUncachedDescriptor(descriptor, local_descriptor);
+
+  TRACE_DURATION("ufs", "RingRequestDoorbell", "slot", slot);
+  if (zx::result<> result = controller_.Notify(NotifyEvent::kSetupTransferRequestList, slot);
+      result.is_error()) {
+    return result.take_error();
+  }
+  RingRequestDoorbellLocked(slot);
+  return zx::ok();
+}
+
+scsi::HostStatusCode TransferRequestProcessor::ScsiStatusToHostStatus(
+    scsi::StatusCode scsi_status) {
+  scsi::HostStatusCode host_status;
+  switch (scsi_status) {
+    case scsi::StatusCode::GOOD:
+    case scsi::StatusCode::CHECK_CONDITION:
+      host_status = scsi::HostStatusCode::kOk;
+      break;
+    case scsi::StatusCode::BUSY:
+    case scsi::StatusCode::TASK_SET_FULL:
+      host_status = scsi::HostStatusCode::kRequeue;
+      break;
+    case scsi::StatusCode::RESERVATION_CONFILCT:  // optional
+      host_status = scsi::HostStatusCode::kOk;
+      break;
+    default:
+      host_status = scsi::HostStatusCode::kError;
+      break;
+  }
+  return host_status;
+}
+
+scsi::HostStatusCode TransferRequestProcessor::GetScsiCommandHostStatus(
+    OverallCommandStatus ocs, UpiuHeaderResponseCode header_response,
+    scsi::StatusCode scsi_status) {
+  scsi::HostStatusCode host_status;
+  switch (ocs) {
+    case kSuccess:
+      if (header_response == UpiuHeaderResponseCode::kTargetSuccess) {
+        host_status = ScsiStatusToHostStatus(static_cast<scsi::StatusCode>(scsi_status));
+      } else {
+        host_status = scsi::HostStatusCode::kError;
+      }
+      break;
+    case kAborted:
+      host_status = scsi::HostStatusCode::kAbort;
+      break;
+    case kInvalid:
+      host_status = scsi::HostStatusCode::kRequeue;
+      break;
+    default:
+      host_status = scsi::HostStatusCode::kError;
+      break;
+  }
+  return host_status;
+}
+
+scsi::StatusMessage TransferRequestProcessor::CheckScsiAndGetStatusMessage(
+    uint8_t slot_num, AbstractResponseUpiu &response) {
+  auto descriptor = slots_.GetRequestDescriptor<TransferRequestDescriptor>(slot_num);
+  OverallCommandStatus ocs = descriptor->overall_command_status();
+  auto header_response = static_cast<UpiuHeaderResponseCode>(response.GetHeader().response);
+  auto scsi_status = static_cast<scsi::StatusCode>(response.GetHeader().status);
+
+  scsi::StatusMessage message;
+  message.host_status_code = GetScsiCommandHostStatus(ocs, header_response, scsi_status);
+  message.scsi_status_code = scsi_status;
+  return message;
+}
+
+zx::result<> TransferRequestProcessor::CheckResponse(uint8_t slot_num,
+                                                     AbstractResponseUpiu &response) {
+  auto transaction_type = static_cast<UpiuTransactionCodes>(response.GetHeader().trans_type);
+  auto descriptor = slots_.GetRequestDescriptor<TransferRequestDescriptor>(slot_num);
+  OverallCommandStatus ocs = descriptor->overall_command_status();
+  const uint8_t header_response = response.GetHeader().response;
+
+  switch (transaction_type) {
+    case UpiuTransactionCodes::kResponse:
+      if (response.GetHeader().command_set_type() != UpiuCommandSetType::kScsi) {
+        fdf::error(
+            "Unknown command(set type = 0x{:x}) response: ocs=0x{:x}, header_response=0x{:x}",
+            static_cast<uint32_t>(response.GetHeader().command_set_type()),
+            static_cast<uint32_t>(ocs), static_cast<uint32_t>(header_response));
+        return zx::error(ZX_ERR_BAD_STATE);
+      }
+      // For SCSI commands, check ocs and header_response in CheckScsiAndGetStatusMessage().
+      break;
+    case UpiuTransactionCodes::kQueryResponse:
+      if (ocs != OverallCommandStatus::kSuccess ||
+          header_response != static_cast<uint8_t>(QueryResponseCode::kSuccess)) {
+        fdf::error("Query request failure: ocs=0x{:x}, header_response=0x{:x}",
+                   static_cast<uint32_t>(ocs), static_cast<uint32_t>(header_response));
+        return zx::error(ZX_ERR_BAD_STATE);
+      }
+      break;
+    default:
+      if (ocs != OverallCommandStatus::kSuccess ||
+          header_response != UpiuHeaderResponseCode::kTargetSuccess) {
+        fdf::error("Generic request(transaction type = 0x{:x}) failure: ocs=0x{:x}",
+                   static_cast<uint32_t>(transaction_type), static_cast<uint32_t>(ocs));
+        return zx::error(ZX_ERR_BAD_STATE);
+      }
+      break;
+  }
+  return zx::ok();
+}
+
+}  // namespace ufs

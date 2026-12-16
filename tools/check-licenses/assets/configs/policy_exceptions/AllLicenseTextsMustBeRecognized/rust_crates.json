@@ -1,0 +1,31 @@
+{
+    "policy_exceptions": {
+        "AllLicenseTextsMustBeRecognized": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "third_party/rust_crates/ask2patch/aho-corasick/COPYING",
+                    "third_party/rust_crates/ask2patch/byteorder/COPYING",
+                    "third_party/rust_crates/ask2patch/csv-core/COPYING",
+                    "third_party/rust_crates/ask2patch/csv/COPYING",
+                    "third_party/rust_crates/ask2patch/memchr/COPYING",
+                    "third_party/rust_crates/ask2patch/same-file/COPYING",
+                    "third_party/rust_crates/ask2patch/termcolor/COPYING",
+                    "third_party/rust_crates/ask2patch/walkdir/COPYING",
+                    "third_party/rust_crates/vendor/hyper-rustls-0.27.10/LICENSE",
+                    "third_party/rust_crates/vendor/rustls-native-certs-0.8.5/LICENSE",
+                    "third_party/rust_crates/vendor/rustls-pemfile-2.2.0/LICENSE"
+                ]
+            },
+            {
+                "bug": "https://fxbug.dev/397749809",
+                "description": "LICENSE only contains the SPDX expression 'MIT OR Apache-2.0'; full license texts are in LICENSE-APACHE and LICENSE-MIT.",
+                "paths": [
+                    "third_party/rust_crates/vendor/half-2.7.1/LICENSE",
+                    "third_party/rust_crates/vendor/typenum-1.20.1/LICENSE"
+                ]
+            }
+        ]
+    }
+}

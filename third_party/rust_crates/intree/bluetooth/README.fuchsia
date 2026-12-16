@@ -1,0 +1,46 @@
+Name: bluetooth (Rust crates)
+URL: https://bluetooth.googlesource.com/bluetooth
+Revision: b341682dd99058baa9b5c4c1922f97bbf432ad95
+Security Critical: yes
+
+License: BSD-2-Clause
+License File: LICENSE
+License File: bt-bap/LICENSE
+License File: bt-bass/LICENSE
+License File: bt-broadcast-assistant/LICENSE
+License File: bt-common/LICENSE
+License File: bt-gatt/LICENSE
+License File: bt-pacs/LICENSE
+License File: bt-vcs/LICENSE
+
+Description:
+  Exposes the bt-* crates from the unmodified bluetooth.git checkout at
+  //third_party/bluetooth/src to the Rust third-party build.
+
+  Cargo.toml links to the upstream workspace manifest. Each crate directory
+  holds three links into the checkout (Cargo.toml, src and LICENSE) and the
+  BUILD.bazel that `fx update-rustc-third-party` generates. The directory is
+  real, not a single symlink, so that the generated files land in fuchsia.git
+  and not in the checkout.
+
+  Do not edit anything reached through the links. Change bluetooth.git and
+  roll the pin; see //third_party/bluetooth/README.fuchsia.
+
+  How to build another crate from the checkout:
+
+  1. Create the crate directory and its links, for example for bt-foo:
+       cd third_party/rust_crates/intree/bluetooth
+       mkdir bt-foo
+       ln -s ../../../../bluetooth/src/rust/bt-foo/Cargo.toml bt-foo/Cargo.toml
+       ln -s ../../../../bluetooth/src/rust/bt-foo/src bt-foo/src
+       ln -s ../../../../bluetooth/src/LICENSE bt-foo/LICENSE
+     Do the same for every bt-* crate that bt-foo depends on, and add a
+     `License File: bt-foo/LICENSE` line to this file for each new directory.
+  2. In //third_party/rust_crates/Cargo.toml:
+     - add `bt-foo = { path = "intree/bluetooth/bt-foo" }` to the in-tree
+       crates under [patch.crates-io],
+     - add bt-foo under [dependencies] if code outside this directory uses it.
+     The crate needs its own regular LICENSE file upstream. cargo-gnaw looks
+     for it in the checkout and does not follow symlinks.
+  3. Run `fx update-rustc-third-party` and commit the result, including the
+     new BUILD.bazel.

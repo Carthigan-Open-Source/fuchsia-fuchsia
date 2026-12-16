@@ -1,0 +1,39 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "a311d-hw.constants.dml",
+        "vim3-bti.constants.dml",
+    ],
+    children: [
+        {
+            name: "canvas-ff638000",
+            url: "fuchsia-pkg://fuchsia.com/aml-canvas#meta/aml-canvas.cm",
+            compatible: "amlogic,canvas",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#canvas-ff638000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "canvas",
+                        address: "a311d_hw.DMC_BASE",
+                        size: "a311d_hw.DMC_LENGTH",
+                    },
+                ],
+                btis: [
+                    {
+                        name: "canvas",
+                        id: "vim3_bti.CANVAS",
+                    },
+                ],
+            },
+        },
+    ],
+}

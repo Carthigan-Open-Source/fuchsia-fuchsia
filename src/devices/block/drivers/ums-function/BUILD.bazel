@@ -1,0 +1,108 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ums-function-dml",
+    dml = "meta/ums-function.dml",
+    driver_name = "ums-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "usb_ums_bind",
+    bind_output = "ums-function.bindbc",
+    dml = ":ums-function-dml",
+    deps = [
+        "//src/devices/bind/fuchsia.usb",
+    ],
+)
+
+fx_cc_library(
+    name = "ums-function-common",
+    srcs = ["ums-function.cc"],
+    hdrs = ["ums-function.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        # Required in Bazel because usb-fidl-dfv2-compat-logging headers
+        # include <lib/driver/compat/cpp/logging.h> without depending on :logging.
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/block/lib/common",
+        "//src/devices/block/lib/scsi",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:ums",
+        "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ums-function-driver",
+    output_name = "ums-function",
+    deps = [":ums-function-common"],
+)
+
+fx_cc_test_binary(
+    name = "ums-function-test-bin",
+    srcs = ["ums-function-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":ums-function-common",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_unittest_package(
+    name = "ums-function-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ums-function-test-bin"],
+)
+
+driver_component(
+    name = "ums-function",
+    dml = ":ums-function-dml",
+    visibility = [
+        "//src/devices/block:__subpackages__",
+        "//src/devices/bundles:__pkg__",
+    ],
+    deps = [
+        ":ums-function-driver",
+        ":usb_ums_bind",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "ums-function",
+    components = [":ums-function"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

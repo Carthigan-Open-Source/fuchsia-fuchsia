@@ -1,0 +1,79 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "syslog/client.shard.cml" ],
+    program: {
+        runner: "elf",
+        binary: "bin/bt_le_device_info_service",
+    },
+    use: [
+        {
+            protocol: [ "fuchsia.bluetooth.gatt2.Server" ],
+        },
+
+        // DIS characteristic values (all optional; empty strings are omitted).
+        {
+            config: "fuchsia.bluetooth.le.deviceinfo.ManufacturerName",
+            key: "manufacturer_name",
+            type: "string",
+            max_size: 128,
+            availability: "transitional",
+            default: "",
+        },
+        {
+            config: "fuchsia.bluetooth.le.deviceinfo.ModelNumber",
+            key: "model_number",
+            type: "string",
+            max_size: 128,
+            availability: "transitional",
+            default: "",
+        },
+
+        // Uniquely identifies this device to any peer allowed to read it.
+        {
+            config: "fuchsia.bluetooth.le.deviceinfo.SerialNumber",
+            key: "serial_number",
+            type: "string",
+            max_size: 128,
+            availability: "transitional",
+            default: "",
+        },
+        {
+            config: "fuchsia.bluetooth.le.deviceinfo.HardwareRevision",
+            key: "hardware_revision",
+            type: "string",
+            max_size: 128,
+            availability: "transitional",
+            default: "",
+        },
+        {
+            config: "fuchsia.bluetooth.le.deviceinfo.FirmwareRevision",
+            key: "firmware_revision",
+            type: "string",
+            max_size: 128,
+            availability: "transitional",
+            default: "",
+        },
+        {
+            config: "fuchsia.bluetooth.le.deviceinfo.SoftwareRevision",
+            key: "software_revision",
+            type: "string",
+            max_size: 128,
+            availability: "transitional",
+            default: "",
+        },
+
+        // Attribute permissions for reading the characteristics.
+        // Options: ["none", "enc", "auth"]
+        // Defaults to "none".
+        {
+            config: "fuchsia.bluetooth.le.deviceinfo.Security",
+            key: "security",
+            type: "string",
+            max_size: 4,
+            availability: "transitional",
+            default: "none",
+        },
+    ],
+}

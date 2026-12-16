@@ -1,0 +1,71 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(vulkan_no_nodiscard)
+# build_flags() definitions are hand-ported rather than synced by bazel2gn.
+# @bazel2gn:skip
+build_flags(
+    name = "vulkan_no_nodiscard",
+    testonly = True,
+    defines = ["VULKAN_HPP_NO_NODISCARD_WARNINGS"],
+)
+# LINT.ThenChange(BUILD.gn:vulkan_no_nodiscard)
+
+fx_cc_library(
+    name = "testing_deps",
+    testonly = True,
+    srcs = ["error_reporting_test.cc"],
+    hdrs = ["error_reporting_test.h"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fxl",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/scenic/util",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "unittests",
+    srcs = [
+        "check_is_on_thread_unittest.cc",
+        "dispatcher_holder_unittest.cc",
+        "escher_vulkan_smoke_test.cc",
+        "logging_unittest.cc",
+        "object_linker_unittest.cc",
+        "pmr_stack_arena_unittest.cc",
+        "pmr_stats_resource_unittest.cc",
+        "range_inclusive_unittest.cc",
+        "validate_eventpair_unittest.cc",
+    ],
+    build_flags = [
+        ":vulkan_no_nodiscard",
+        "//src/ui/scenic/lib/utils:pmr_stack_arena_config",
+    ],
+    gn_output_name = "scenic_utils_unittests",
+    deps = [
+        ":testing_deps",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/lib/escher/test/common:gtest_vulkan",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)

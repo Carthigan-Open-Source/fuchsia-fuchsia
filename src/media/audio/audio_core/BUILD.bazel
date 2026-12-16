@@ -1,0 +1,348 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/audio_core.core_shard.cml",
+        "meta/audio_core.core_shard.use_adc_device.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+exports_files(
+    [
+        "meta/audio_core.cml",
+        "meta/audio_core.shard.binary_with_prebuilt_coefficient_tables.cml",
+        "meta/audio_core.shard.ultrasound.cml",
+    ],
+    visibility = ["//src/media/audio/audio_core/test/api:__pkg__"],
+)
+
+# components
+fx_component_manifest(
+    name = "audio_core_pkg_config_manifest",
+    component_name = "audio_core_pkg_config",
+    manifest = "meta/audio_core_pkg_config.cml",
+)
+
+fx_component(
+    name = "audio_core_pkg_config",
+    compiled_manifest = ":audio_core_pkg_config_manifest",
+    # Hard-coded in the audio_core_package() template in package.gni, which
+    # any directory can instantiate.
+    visibility = ["//:__subpackages__"],
+)
+
+# executables
+fx_cc_binary(
+    name = "audio_core_bin",
+    gn_output_name = "audio_core",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":audio_core_main",
+        "//src/media/audio/lib/processing:empty_coefficient_tables",
+    ],
+)
+
+fx_cc_binary(
+    name = "audio_core_bin_with_prebuilt_coefficient_tables",
+    gn_output_name = "audio_core_with_prebuilt_coefficient_tables",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":audio_core_main",
+        "//src/media/audio/lib/processing:prebuilt_coefficient_tables",
+    ],
+)
+
+# source_sets
+fx_cc_library(
+    name = "audio_core_lib",
+    srcs = [
+        "activity_dispatcher.cc",
+        "audio_admin.cc",
+        "audio_capturer.cc",
+        "audio_core_impl.cc",
+        "audio_device.cc",
+        "audio_device_manager.cc",
+        "audio_device_settings.cc",
+        "audio_driver.cc",
+        "audio_input.cc",
+        "audio_output.cc",
+        "audio_renderer.cc",
+        "audio_tuner_impl.cc",
+        "base_capturer.cc",
+        "base_renderer.cc",
+        "capture_packet_queue.cc",
+        "context.cc",
+        "device_config.cc",
+        "device_id.cc",
+        "driver_output.cc",
+        "effects_controller_impl.cc",
+        "effects_stage_v1.cc",
+        "effects_stage_v2.cc",
+        "idle_policy.cc",
+        "link_matrix.cc",
+        "loudness_transform.cc",
+        "mix_stage.cc",
+        "output_pipeline.cc",
+        "packet.cc",
+        "packet_queue.cc",
+        "pending_flush_token.cc",
+        "pin_executable_memory.cc",
+        "pipeline_config.cc",
+        "plug_detector.cc",
+        "policy_loader.cc",
+        "process_config.cc",
+        "process_config_loader.cc",
+        "profile_acquirer.cc",
+        "profile_provider.cc",
+        "reporter.cc",
+        "reusable_buffer.cc",
+        "ring_buffer.cc",
+        "route_graph.cc",
+        "select_best_format.cc",
+        "silence_padding_stream.cc",
+        "stream.cc",
+        "stream_usage.cc",
+        "stream_volume_manager.cc",
+        "tap_stage.cc",
+        "thermal_watcher.cc",
+        "threading_model.cc",
+        "ultrasound_capturer.cc",
+        "ultrasound_factory.cc",
+        "ultrasound_renderer.cc",
+        "usage_gain_reporter_impl.cc",
+        "usage_reporter_impl.cc",
+        "usage_settings.cc",
+        "verbose_log.cc",
+        "volume_control.cc",
+        "volume_curve.cc",
+        "wakeup_event.cc",
+    ],
+    hdrs = [
+        "active_stream_count_reporter.h",
+        "activity_dispatcher.h",
+        "audio_admin.h",
+        "audio_capturer.h",
+        "audio_core_impl.h",
+        "audio_device.h",
+        "audio_device_manager.h",
+        "audio_device_settings.h",
+        "audio_driver.h",
+        "audio_impl.h",
+        "audio_input.h",
+        "audio_object.h",
+        "audio_output.h",
+        "audio_policy.h",
+        "audio_renderer.h",
+        "audio_tuner_impl.h",
+        "base_capturer.h",
+        "base_renderer.h",
+        "capture_packet_queue.h",
+        "channel_attributes.h",
+        "clock.h",
+        "context.h",
+        "device_config.h",
+        "device_id.h",
+        "device_lister.h",
+        "device_registry.h",
+        "driver_output.h",
+        "effects_controller_impl.h",
+        "effects_stage_v1.h",
+        "effects_stage_v2.h",
+        "idle_policy.h",
+        "link_matrix.h",
+        "logging_flags.h",
+        "loudness_transform.h",
+        "mix_profile_config.h",
+        "mix_stage.h",
+        "output_pipeline.h",
+        "packet.h",
+        "packet_queue.h",
+        "pending_flush_token.h",
+        "pin_executable_memory.h",
+        "pipeline_config.h",
+        "plug_detector.h",
+        "policy_loader.h",
+        "process_config.h",
+        "process_config_loader.h",
+        "profile_acquirer.h",
+        "profile_provider.h",
+        "reporter.h",
+        "reusable_buffer.h",
+        "ring_buffer.h",
+        "route_graph.h",
+        "select_best_format.h",
+        "silence_padding_stream.h",
+        "stage_metrics.h",
+        "stream.h",
+        "stream_usage.h",
+        "stream_volume_manager.h",
+        "tap_stage.h",
+        "thermal_config.h",
+        "thermal_watcher.h",
+        "threading_model.h",
+        "throttle_output.h",
+        "ultrasound_capturer.h",
+        "ultrasound_factory.h",
+        "ultrasound_renderer.h",
+        "usage_gain_reporter_impl.h",
+        "usage_reporter_impl.h",
+        "usage_settings.h",
+        "utils.h",
+        "verbose_log.h",
+        "versioned_timeline_function.h",
+        "volume_control.h",
+        "volume_curve.h",
+        "wakeup_event.h",
+    ],
+    implementation_deps = [
+        ":json_schema_headers",
+        ":media_metrics_registry",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/fidl/cpp:hlcpp_conversion",
+        "//sdk/lib/media/audio/cpp",
+        "//src/lib/fsl",
+        "//src/media/audio/drivers/lib/audio-proto-utils",
+    ],
+    visibility = [
+        "//src/media/audio/audio_core/config_validator:__pkg__",
+        "//src/media/audio/audio_core/test/api:__pkg__",
+        "//src/media/audio/audio_core/testing:__subpackages__",
+        "//src/media/audio/audio_core/tools/output_pipeline_benchmark:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.audio.device:fuchsia.audio.device_cpp",
+        "//sdk/fidl/fuchsia.audio.effects:fuchsia.audio.effects_cpp",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_hlcpp",
+        # stream_usage.h includes <fidl/fuchsia.media/cpp/hlcpp_conversion.h>,
+        # which GN got transitively.
+        "//sdk/fidl/fuchsia.media:fuchsia.media_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_hlcpp",
+        "//sdk/fidl/fuchsia.media.tuning:fuchsia.media.tuning_hlcpp",
+        "//sdk/fidl/fuchsia.mediastreams:fuchsia.mediastreams_hlcpp",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_hlcpp",
+        "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_hlcpp",
+        "//sdk/fidl/fuchsia.ultrasound:fuchsia.ultrasound_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//src/lib/fxl:fxl_cli",
+        "//src/media/audio/audio_core/metrics",
+        "//src/media/audio/audio_core/mixer",
+        "//src/media/audio/lib/analysis",
+        "//src/media/audio/lib/clock",
+        "//src/media/audio/lib/effects_loader",
+        "//src/media/audio/lib/format",
+        "//src/media/audio/lib/processing",
+        "//src/media/audio/lib/timeline",
+        "//src/media/audio/lib/wav",
+        "//third_party/rapidjson",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/ffl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest_prod",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "audio_core_main",
+    srcs = ["main.cc"],
+    implementation_deps = [
+        ":audio_core_lib",
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_hlcpp",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/trace-provider",
+    ],
+    alwayslink = True,
+)
+
+# other
+metrics_registry(
+    name = "media_metrics_registry",
+    generate_cc = True,
+    # This must match the ID of our Cobalt project as specified in:
+    # third_party/cobalt_config/projects.yaml
+    project_id = 3142410971,
+)
+
+# GN's action() sets `script` and `args` directly instead of running a shell `cmd`.
+# @bazel2gn:raw_attribute:script = "schema/make_schema_header.py"
+# @bazel2gn:raw_attribute:args = [ rebase_path("schema/audio_core_config_schema.jsx", root_build_dir), rebase_path("$target_gen_dir/schema/audio_core_config_schema.inl", root_build_dir) ]
+genrule(
+    name = "audio_core_config_schema_header",
+    srcs = ["schema/audio_core_config_schema.jsx"],
+    outs = [
+        # GN's action() requires outputs to reside under $target_gen_dir.
+        "schema/audio_core_config_schema.inl",  # @bazel2gn:path_overwrite:$target_gen_dir/schema/audio_core_config_schema.inl
+    ],
+    # Bazel runs the script with the hermetic prebuilt Python; GN uses
+    # `script` and `args` (set via raw_attribute above) instead of `cmd`.
+    cmd = "$(execpath @prebuilt_python//:python3) $(execpath :schema/make_schema_header.py) $< $@",  # @bazel2gn:skip
+    tools = [
+        ":schema/make_schema_header.py",
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+
+# GN's action() sets `script` and `args` directly instead of running a shell `cmd`.
+# @bazel2gn:raw_attribute:script = "schema/make_schema_header.py"
+# @bazel2gn:raw_attribute:args = [ rebase_path("schema/audio_policy_schema.jsx", root_build_dir), rebase_path("$target_gen_dir/schema/audio_policy_schema.inl", root_build_dir) ]
+genrule(
+    name = "audio_policy_schema_header",
+    srcs = ["schema/audio_policy_schema.jsx"],
+    outs = [
+        # GN's action() requires outputs to reside under $target_gen_dir.
+        "schema/audio_policy_schema.inl",  # @bazel2gn:path_overwrite:$target_gen_dir/schema/audio_policy_schema.inl
+    ],
+    # Bazel runs the script with the hermetic prebuilt Python; GN uses
+    # `script` and `args` (set via raw_attribute above) instead of `cmd`.
+    cmd = "$(execpath @prebuilt_python//:python3) $(execpath :schema/make_schema_header.py) $< $@",  # @bazel2gn:skip
+    tools = [
+        ":schema/make_schema_header.py",
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+
+# Bazel exposes generated .inl headers via hdrs; GN uses public_deps on the
+# underlying action() targets so dependents get the generated files.
+# @bazel2gn:raw_attribute:public_deps = [ ":audio_core_config_schema_header", ":audio_policy_schema_header" ]
+fx_cc_library(
+    name = "json_schema_headers",
+    # @bazel2gn:skip
+    hdrs = [
+        "schema/audio_core_config_schema.inl",
+        "schema/audio_policy_schema.inl",
+    ],
+    alwayslink = True,
+)

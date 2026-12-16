@@ -1,0 +1,12 @@
+Name: opus
+URL: https://fuchsia.googlesource.com/third_party/xiph/opus
+Revision: 512f42d7ea5dc3ef3f8da73a603b77d3d44b19e7
+Security Critical: yes
+
+License: BSD-2-Clause, BSD-3-Clause
+License File: COPYING
+Generated Notice File: NOTICE.fuchsia
+Non-License File: LICENSE_PLEASE_READ.txt
+
+Description:
+  Opus interactive audio codec.

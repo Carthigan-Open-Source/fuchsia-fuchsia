@@ -1,0 +1,150 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/benchmark.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    shard = "meta/benchmark.shard.cml",
+)
+
+rustc_binary(
+    name = "logging-bin",
+    srcs = ["src/logging.rs"],
+    binary_name = "archivist_logging_benchmarks",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate_root = "src/logging.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/rust/zx",
+        "//src/developer/fuchsia-criterion",
+        "//src/diagnostics/archivist:lib",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/diagnostics/log/encoding/rust",
+        "//src/lib/diagnostics/log/types",
+        "//src/lib/fuchsia-async",
+        "//src/sys/lib/moniker",
+    ],
+)
+
+rustc_binary(
+    name = "logging-e2e-bin",
+    testonly = True,
+    srcs = ["src/logging_e2e.rs"],
+    crate_name = "archivist_logging_e2e_benchmarks",
+    crate_root = "src/logging_e2e.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//src/developer/fuchsia-criterion",
+        "//src/lib/diagnostics/log/rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_binary(
+    name = "formatter-bin",
+    srcs = ["src/formatter.rs"],
+    binary_name = "archivist_formatter_benchmarks",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate_root = "src/formatter.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//src/developer/fuchsia-criterion",
+        "//src/diagnostics/archivist:lib",
+        "//src/lib/diagnostics/data/rust",
+        "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "logging-bin_packaged",
+    binary = ":logging-bin",
+    binary_name = "archivist_logging_benchmarks",
+)
+
+fx_packaged_binary(
+    name = "logging-e2e-bin_packaged",
+    testonly = True,
+    binary = ":logging-e2e-bin",
+    binary_name = "archivist_logging_e2e_benchmarks",
+)
+
+fx_packaged_binary(
+    name = "formatter-bin_packaged",
+    binary = ":formatter-bin",
+    binary_name = "archivist_formatter_benchmarks",
+)
+
+fx_component_manifest(
+    name = "formatter-benchmarks-component-manifest",
+    component_name = "formatter",
+    includes = [":meta/benchmark.shard"],
+    manifest = "meta/formatter.cml",
+)
+
+fx_component(
+    name = "formatter-benchmarks-component",
+    compiled_manifest = ":formatter-benchmarks-component-manifest",
+    deps = [":formatter-bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "logging-benchmarks-component-manifest",
+    component_name = "logging",
+    includes = [":meta/benchmark.shard"],
+    manifest = "meta/logging.cml",
+)
+
+fx_component(
+    name = "logging-benchmarks-component",
+    compiled_manifest = ":logging-benchmarks-component-manifest",
+    deps = [":logging-bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "logging-e2e-benchmarks-component-manifest",
+    testonly = True,
+    component_name = "logging_e2e",
+    includes = [
+        ":meta/benchmark.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+    ],
+    manifest = "meta/logging_e2e.cml",
+)
+
+fx_component(
+    name = "logging-e2e-benchmarks-component",
+    testonly = True,
+    compiled_manifest = ":logging-e2e-benchmarks-component-manifest",
+    deps = [":logging-e2e-bin_packaged"],
+)

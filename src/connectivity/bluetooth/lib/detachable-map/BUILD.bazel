@@ -1,0 +1,35 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "detachable-map",
+    srcs = ["src/lib.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    visibility = ["//src/connectivity/bluetooth:__subpackages__"],
+    deps = ["//src/lib/fuchsia-sync"],
+)
+
+rustc_test(
+    name = "detachable-map_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":detachable-map",
+)
+
+wrap_host_rust_test(
+    name = "detachable-map_host_test",
+    binary_name = "detachable-map_test",
+)
+
+fx_unittest_package(
+    name = "detachable-map-tests",
+    unit_tests = [":detachable-map_test"],
+)

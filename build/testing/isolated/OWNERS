@@ -1,0 +1,6 @@
+# An infrastructure team member must be consulted before enabling `isolated`
+# mode for a test.
+set noparent
+
+eakammer@google.com
+ihuh@google.com

@@ -1,0 +1,8 @@
+Name: zoneinfo
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/zoneinfo
+Version: version:2026f
+Revision: version:2026f
+Security Critical: yes
+
+License: BSD-3-Clause
+License File: LICENSE

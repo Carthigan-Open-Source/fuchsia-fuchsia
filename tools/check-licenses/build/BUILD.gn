@@ -1,0 +1,14 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("project_json.gni")
+
+project_json("always_generate_project_json") {
+  gen_output = "license/always_gen/project.json"
+  always_run_gn_desc = "true"
+}
+
+project_json("generate_project_json") {
+  gen_output = "license/gen/project.json"
+}

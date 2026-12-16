@@ -1,0 +1,42 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "a311d-hw.constants.dml" ],
+    children: [
+        {
+            name: "adc-9000",
+            url: "fuchsia-pkg://fuchsia.com/aml-saradc#meta/aml-saradc.cm",
+            compatible: "amlogic,meson-g12a-saradc",
+        },
+    ],
+    offer: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#adc-9000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "adc",
+                        address: "a311d_hw.SARADC_BASE",
+                        size: "a311d_hw.SARADC_LENGTH",
+                    },
+                    {
+                        name: "ao",
+                        address: "a311d_hw.AOBUS_BASE",
+                        size: 0x1000,
+                    },
+                ],
+                interrupts: [
+                    {
+                        name: "saradc",
+                        number: "a311d_hw.SARADC_IRQ",
+                        mode: "EdgeHigh",
+                    },
+                ],
+            },
+        },
+    ],
+}

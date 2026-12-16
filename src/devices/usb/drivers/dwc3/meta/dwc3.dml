@@ -1,0 +1,158 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "dwc3",
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        service_connect_validation: "true",
+    },
+    capabilities: [
+        { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
+        { service: "fuchsia.hardware.usb.dci.UsbDciService" },
+        { service: "fuchsia.boot.metadata.MacAddressMetadata" },
+        { service: "fuchsia.boot.metadata.SerialNumberMetadata" },
+        { service: "fuchsia.hardware.usb.policy.Service" },
+        {
+            driver_config: "fuchsia.hardware.usb.dwc3.Config",
+            properties: {
+                interrupt_moderation_us: {
+                    type: "uint32",
+                    description: "Device interrupt moderation interval in microseconds.",
+                    max_inclusive: 16383,
+                },
+                quirk_frame_length_adjustment: {
+                    type: "uint32",
+                    description: "GFLADJ frame length adjustment value; masked to 6 bits.",
+                },
+                gfladj_refclk_lpm_sel_quirk: {
+                    type: "bool",
+                    description: "Sets GFLADJ_REFCLK_LPM_SEL.",
+                },
+            },
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "snps,dwc3" },
+        },
+        {
+            config: "fuchsia.power.SuspendEnabled",
+            key: "enable_suspend",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
+            config: "fuchsia.usb.dwc3.BypassPlatformExtension",
+            key: "bypass_platform_extension",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        { protocol: "fuchsia.power.system.ActivityGovernor" },
+        { service: "fuchsia.hardware.clock.Service" },
+        {
+            name: "usb-ddr",
+            service: "fuchsia.hardware.interconnect.PathService",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.reset.Service" },
+        { service: "fuchsia.hardware.usb.phy.ConnectionWatcherService" },
+        {
+            service: "fuchsia.hardware.usb.phy.Metadata",
+            availability: "optional",
+        },
+        {
+            name: "dwc3-phy",
+            service: "fuchsia.hardware.usb.phy.Service",
+            availability: "optional",
+        },
+        { service: "fuchsia.hardware.vreg.Service" },
+        { service: "fuchsia.boot.metadata.MacAddressMetadata" },
+        { service: "fuchsia.boot.metadata.SerialNumberMetadata" },
+        {
+            name: "usb-ipa",
+            service: "fuchsia.hardware.interconnect.PathService",
+            availability: "optional",
+        },
+        {
+            name: "ddr-usb",
+            service: "fuchsia.hardware.interconnect.PathService",
+            availability: "optional",
+        },
+        {
+            name: "core-clk",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "iface-clk",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "bus-aggr-clk",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "xo",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "sleep-clk",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "utmi-clk",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.clock.Service" },
+        },
+        {
+            name: "core_reset",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.reset.Service" },
+        },
+        {
+            name: "dwc3-regulator",
+            availability: "optional",
+            bind: { service: "fuchsia.hardware.vreg.Service" },
+        },
+
+        // The interrupt controller providing the interrupt. Including this parent enables composite
+        // binding and ensures the interrupt controller starts before dwc3.
+        {
+            name: "interrupt-controller-0",
+            availability: "optional",
+            bind: { node_name: "interrupt-controller-0" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.usb.dci.UsbDciService",
+            from: "self",
+        },
+        {
+            protocol: "fuchsia.hardware.usb.endpoint.Endpoint",
+            from: "self",
+        },
+        {
+            service: "fuchsia.boot.metadata.MacAddressMetadata",
+            from: "self",
+        },
+        {
+            service: "fuchsia.boot.metadata.SerialNumberMetadata",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.usb.policy.Service",
+            from: "self",
+        },
+    ],
+}

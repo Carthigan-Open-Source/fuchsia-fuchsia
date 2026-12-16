@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "vmo-fifo",
+    srcs = [
+        "src/lib.rs",
+        "src/payload_allocator.rs",
+        "src/signal.rs",
+    ],
+    edition = "2024",
+    test_deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+    visibility = [
+        "//src/devices/block/drivers:__subpackages__",
+        "//src/storage:__subpackages__",
+    ],
+    with_unit_tests = True,
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/storage/lib/buddy_allocator",
+        "//src/storage/lib/ptr_slice",
+        "//src/storage/lib/units",
+        "//third_party/rust_crates/vendor:event-listener",
+        "//third_party/rust_crates/vendor:scopeguard",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+fx_unittest_package(
+    name = "vmo-fifo-tests",
+    unit_tests = [":vmo-fifo_test"],
+)

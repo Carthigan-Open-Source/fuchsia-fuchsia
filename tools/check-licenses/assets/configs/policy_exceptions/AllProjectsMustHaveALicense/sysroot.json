@@ -1,0 +1,22 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "prebuilt/third_party/sysroot/linux/etc/ld.so.conf.d",
+                    "prebuilt/third_party/sysroot/linux/lib",
+                    "prebuilt/third_party/sysroot/linux/lib64",
+                    "prebuilt/third_party/sysroot/linux/usr/bin",
+                    "prebuilt/third_party/sysroot/linux/usr/include",
+                    "prebuilt/third_party/sysroot/linux/usr/lib/aarch64-linux-gnu",
+                    "prebuilt/third_party/sysroot/linux/usr/lib/arm-linux-gnueabihf",
+                    "prebuilt/third_party/sysroot/linux/usr/lib/i386-linux-gnu",
+                    "prebuilt/third_party/sysroot/linux/usr/lib/x86_64-linux-gnu",
+                    "prebuilt/third_party/sysroot/linux/usr/share/pkgconfig"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "battery_manager_test",
+    srcs = ["battery_manager_test.py"],
+    # TODO(https://fxbug.dev/570694755): Fix pre-existing Pyrefly
+    # no-any-return-explicit errors in battery_manager_test.py and remove
+    # "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_args = ["-v"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_python",
+        "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)

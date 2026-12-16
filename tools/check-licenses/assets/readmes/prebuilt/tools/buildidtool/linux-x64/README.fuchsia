@@ -1,0 +1,9 @@
+Name: buildidtool
+URL: https://fuchsia.googlesource.com/fuchsia
+Version: 1.0
+Revision: 5e51d3e387006a1380b37c1392fc5ee0350ebc65
+Security Critical: no
+
+License: BSD-2-Clause
+License File: LICENSE
+Non-License File: README.fuchsia

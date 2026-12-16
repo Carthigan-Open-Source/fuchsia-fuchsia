@@ -1,0 +1,239 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "default.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/fuzz:default.shard",
+    ],
+    shard = "default.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+cml_shard(
+    name = "starnix.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/fuzz:starnix.shard",
+    ],
+    shard = "starnix.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+expect_includes(
+    name = "libfuzzer_includes",
+    includes = [":default.shard"],
+    visibility = ["//:__subpackages__"],
+)
+
+expect_includes(
+    name = "libfuzzer_starnix_includes",
+    includes = [":starnix.shard"],
+    visibility = ["//:__subpackages__"],
+)
+
+# The libFuzzer stats conversions are built separately to allow their use by
+# realmfuzzer et al.
+fx_cc_library(
+    name = "stats-lib",
+    testonly = True,
+    srcs = ["stats.cc"],
+    hdrs = ["stats.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/sys/fuzzing:__subpackages__"],
+    deps = [
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+        "//third_party/re2",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "engine-lib",
+    testonly = True,
+    srcs = ["runner.cc"],
+    hdrs = ["runner.h"],
+    implementation_deps = [
+        ":stats-lib",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+        "//third_party/boringssl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/sys/fuzzing/common",
+        "//src/sys/fuzzing/fidl:fuchsia.fuzzer_hlcpp",
+        "//third_party/re2",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "engine-bin",
+    testonly = True,
+    srcs = ["engine-main.cc"],
+    gn_output_name = "libfuzzer_engine",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":engine-lib"],
+)
+
+fx_packaged_binary(
+    name = "engine-bin_packaged_bin",
+    testonly = True,
+    binary = ":engine-bin",
+    binary_name = "libfuzzer_engine",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//build/bazel/rules/fuzzing:__pkg__",
+        "//src/sys/fuzzing/libfuzzer/tests:__pkg__",
+    ],
+)
+
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+fx_cc_test_binary(
+    name = "unittests-bin",
+    srcs = [
+        "runner-unittest.cc",
+        "stats-unittest.cc",
+    ],
+    gn_output_name = "libfuzzer_unittests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":engine-lib",
+        ":stats-lib",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/sys/fuzzing/common:runner-fatal-unittests",
+        "//src/sys/fuzzing/common:runner-unittests",
+        "//src/sys/fuzzing/common/testing",
+        "//src/sys/fuzzing/libfuzzer/testing:feedback",
+        "//src/sys/fuzzing/libfuzzer/testing:test.fuzzer_hlcpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "unittests-bin_packaged_bin",
+    testonly = True,
+    binary = ":unittests-bin",
+    binary_name = "libfuzzer_unittests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "test-relay-manifest",
+    testonly = True,
+    component_name = "test-relay",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test-relay.cml",
+)
+
+fx_component(
+    name = "test-relay",
+    testonly = True,
+    compiled_manifest = ":test-relay-manifest",
+    visibility = ["//visibility:private"],
+    deps = [
+        # GN packages the relay executable directly; Bazel wraps it in an
+        # fx_packaged_binary in the testing package.
+        "//src/sys/fuzzing/libfuzzer/testing:relay_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/fuzzing/libfuzzer/testing:relay
+    ],
+)
+
+fx_component_manifest(
+    name = "unittests-manifest",
+    testonly = True,
+    component_name = "unittests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/unittests.cml",
+)
+
+fx_component(
+    name = "unittests",
+    testonly = True,
+    compiled_manifest = ":unittests-manifest",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":unittests-bin_packaged_bin",
+        "//src/sys/fuzzing/libfuzzer/testing:data",
+        # GN packages the fuzzer executable directly; Bazel wraps it in an
+        # fx_packaged_binary in the testing package.
+        "//src/sys/fuzzing/libfuzzer/testing:fuzzer_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/fuzzing/libfuzzer/testing:fuzzer
+    ],
+)
+
+fx_component_manifest(
+    name = "test-realm-manifest",
+    testonly = True,
+    component_name = "test-realm",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/test-realm.cml",
+)
+
+fx_test_component(
+    name = "test-realm",
+    compiled_manifest = ":test-realm-manifest",
+    visibility = ["//visibility:private"],
+)
+
+fx_package(
+    name = "unittests-pkg",
+    package_name = "libfuzzer-unittests",
+    components = [
+        ":test-relay",
+        ":unittests",
+    ],
+    test_components = [":test-realm"],
+)
+
+fx_test(
+    name = "libfuzzer-unittests",
+    package = ":unittests-pkg",
+)

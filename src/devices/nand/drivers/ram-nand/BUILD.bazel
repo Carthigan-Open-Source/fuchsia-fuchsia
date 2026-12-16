@@ -1,0 +1,229 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ram-nand-dml",
+    dml = "meta/ram-nand.dml",
+    driver_name = "ram-nand",
+)
+
+driver_bind_bytecode(
+    name = "ram-nand-bind",
+    bind_output = "ram-nand.bindbc",
+    dml = ":ram-nand-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "ram-nand.cc",
+        "ram-nand-ctl.cc",
+    ],
+    hdrs = [
+        "ram-nand.h",
+        "ram-nand-ctl.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    implementation_deps = [
+        "//sdk/lib/zbi-format",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
+        "//src/lib/ddk",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ram-nand-driver",
+    output_name = "ram-nand",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "ram-nand",
+    component_name = "ram-nand",
+    dml = ":ram-nand-dml",
+    visibility = [
+        "//src/devices/block/drivers/ftl/tests:__pkg__",
+        "//src/devices/nand:__pkg__",
+        "//src/firmware/paver/test:__pkg__",
+        "//src/storage/testing:__pkg__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
+    deps = [
+        ":ram-nand-bind",
+        ":ram-nand-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "ram-nand-integration-test-bin",
+    srcs = ["test/ram-nand-integration-test.cc"],
+    gn_output_name = "ram-nand-integration-test",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.component.test:fuchsia.component.test_cpp",
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp_library",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/storage/lib/ramdevice_client/cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "ram-nand-integration-test-bin-packaged",
+    testonly = True,
+    binary = ":ram-nand-integration-test-bin",
+    binary_name = "ram-nand-integration-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "ram-nand-integration-test-manifest",
+    testonly = True,
+    component_name = "ram-nand-integration-test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/ram-nand-integration-test.cml",
+)
+
+fx_test_component(
+    name = "ram-nand-integration-test-component",
+    compiled_manifest = ":ram-nand-integration-test-manifest",
+    deps = [":ram-nand-integration-test-bin-packaged"],
+)
+
+fx_package(
+    name = "ram-nand-integration-test-pkg",
+    package_name = "ram-nand-integration-test",
+    testonly = True,
+    components = [
+        ":ram-nand",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/board/drivers/integration-test",
+        "//src/devices/bus/drivers/platform",
+        "//src/devices/nand/drivers/nand:nand-component",
+        "//src/devices/nand/drivers/nandpart:nandpart-component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":ram-nand-integration-test-component"],
+)
+
+fx_test(
+    name = "ram-nand-integration-test",
+    # There's expected error logs that happen due to the test not waiting for
+    # drivers to finish enumerating.
+    max_log_severity = "ERROR",
+    package = ":ram-nand-integration-test-pkg",
+)
+
+# Bazel @com_google_googletest//:gtest bundles gmock; expose :gmock in GN.
+# @bazel2gn:raw_attribute:deps += [ "//third_party/googletest:gmock" ]
+fx_cc_test_binary(
+    name = "ram-nand-test-bin",
+    srcs = ["test/ram-nand-test.cc"],
+    data = [":ram-nand"],
+    gn_output_name = "ram-nand-test",
+    deps = [
+        ":common",
+        "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fdio-caller",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/zbi-format",
+        "//src/lib/ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "ram-nand-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ram-nand-test-bin"],
+)

@@ -1,0 +1,213 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//packages:clang_package_resources.bzl", "get_variant_dest_select_map")
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_directory", "cipd_prebuilt_file")
+load(":prebuilt_ffmpeg.bzl", "prebuilt_ffmpeg")
+
+package(default_applicable_licenses = ["//:license"])
+
+cipd_prebuilt_file(
+    name = "license_text",
+    applicable_licenses = [],
+    # Starts with the contents of LICENSE.md and adds the notices of the
+    # bundled third-party code (see check-licenses' README.fuchsia).
+    path = "//prebuilt/third_party/ffmpeg/pkg/ffmpeg/docs/CREDITS.fuchsia",
+)
+
+license(
+    name = "license",
+    package_name = "ffmpeg",
+    license_kinds = [
+        "@rules_license//licenses/spdx:BSD-2-Clause",
+        "@rules_license//licenses/spdx:BSD-3-Clause",
+        "@rules_license//licenses/spdx:IJG",
+        "@rules_license//licenses/spdx:ISC",
+        "@rules_license//licenses/spdx:LGPL-2.1-or-later",
+        "@rules_license//licenses/spdx:MIT",
+    ],
+    license_text = ":license_text",
+    visibility = [":__pkg__"],
+)
+
+cipd_prebuilt_directory(
+    name = "include",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/pkg/ffmpeg/include",
+)
+
+# The `default` FFmpeg profile. The `smart_display` profile is intentionally
+# not exposed to Bazel (https://fxbug.dev/568150653).
+prebuilt_ffmpeg(
+    name = "ffmpeg_default",
+    applicable_licenses = [":license"],
+    cpu = select({
+        "@platforms//cpu:aarch64": "arm64",
+        "@platforms//cpu:x86_64": "x64",
+    }),
+    include_dir = ":include",
+    # Matches `lib/${toolchain_variant.libprefix}` in GN.
+    lib_dest = select(get_variant_dest_select_map("@prebuilt_clang//")),
+    profile = "default",
+    shared_library = select({
+        "@platforms//cpu:aarch64": ":libffmpeg_default_arm64",
+        "@platforms//cpu:x86_64": ":libffmpeg_default_x64",
+    }),
+    # Only Fuchsia x64 and arm64 prebuilts exist.
+    target_compatible_with = ["@platforms//os:fuchsia"] + select({
+        "@platforms//cpu:aarch64": [],
+        "@platforms//cpu:x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    visibility = ["//src/media/lib/ffmpeg:__pkg__"],
+)
+
+# Variant selection follows //src/media/lib/ffmpeg/BUILD.gn: use the
+# variant-specific `libffmpeg.so` when the active variant is listed in
+# `prebuilt_variants.golden.json` (a copy of the CIPD package's
+# `prebuilt_variants.json`), otherwise use the non-variant one. Bazel matches
+# variants by feature, so combinations GN treats as separate variants (such as
+# `asan-fuzzer` or `thinlto-cfi`) pick the closest listed variant instead of
+# the non-variant one. Keep the per-variant targets below in sync with that
+# list.
+alias(
+    name = "libffmpeg_default_x64",
+    actual = select({
+        "@prebuilt_clang//:asan-ubsan_variant": ":libffmpeg_default_x64_asan-ubsan",
+        "@prebuilt_clang//:asan_variant": ":libffmpeg_default_x64_asan",
+        "@prebuilt_clang//:profile_variant": ":libffmpeg_default_x64_profile",
+        "@prebuilt_clang//:ubsan_variant": ":libffmpeg_default_x64_ubsan",
+        "//conditions:default": ":libffmpeg_default_x64_no_sanitizer",
+    }),
+)
+
+# The `thinlto` feature also enables `lto`, so check it first.
+alias(
+    name = "libffmpeg_default_x64_no_sanitizer",
+    actual = select({
+        "//build/bazel/config/variant_features:thinlto_true": ":libffmpeg_default_x64_thinlto",
+        "//conditions:default": ":libffmpeg_default_x64_no_thinlto",
+    }),
+)
+
+alias(
+    name = "libffmpeg_default_x64_no_thinlto",
+    actual = select({
+        "//build/bazel/config/variant_features:lto_true": ":libffmpeg_default_x64_lto",
+        "//conditions:default": ":libffmpeg_default_x64_base",
+    }),
+)
+
+alias(
+    name = "libffmpeg_default_arm64",
+    actual = select({
+        "@prebuilt_clang//:asan-ubsan_variant": ":libffmpeg_default_arm64_asan-ubsan",
+        "@prebuilt_clang//:asan_variant": ":libffmpeg_default_arm64_asan",
+        "@prebuilt_clang//:profile_variant": ":libffmpeg_default_arm64_profile",
+        "@prebuilt_clang//:ubsan_variant": ":libffmpeg_default_arm64_ubsan",
+        "//conditions:default": ":libffmpeg_default_arm64_no_sanitizer",
+    }),
+)
+
+# The `thinlto` feature also enables `lto`, so check it first.
+alias(
+    name = "libffmpeg_default_arm64_no_sanitizer",
+    actual = select({
+        "//build/bazel/config/variant_features:thinlto_true": ":libffmpeg_default_arm64_thinlto",
+        "//conditions:default": ":libffmpeg_default_arm64_no_thinlto",
+    }),
+)
+
+alias(
+    name = "libffmpeg_default_arm64_no_thinlto",
+    actual = select({
+        "//build/bazel/config/variant_features:lto_true": ":libffmpeg_default_arm64_lto",
+        "//conditions:default": ":libffmpeg_default_arm64_base",
+    }),
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_x64_base",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/x64/lib/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_x64_asan",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/x64/lib/asan/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_x64_asan-ubsan",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/x64/lib/asan-ubsan/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_x64_lto",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/x64/lib/lto/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_x64_profile",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/x64/lib/profile/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_x64_thinlto",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/x64/lib/thinlto/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_x64_ubsan",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/x64/lib/ubsan/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_arm64_base",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/arm64/lib/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_arm64_asan",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/arm64/lib/asan/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_arm64_asan-ubsan",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/arm64/lib/asan-ubsan/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_arm64_lto",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/arm64/lib/lto/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_arm64_profile",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/arm64/lib/profile/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_arm64_thinlto",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/arm64/lib/thinlto/libffmpeg.so",
+)
+
+cipd_prebuilt_file(
+    name = "libffmpeg_default_arm64_ubsan",
+    applicable_licenses = [":license"],
+    path = "//prebuilt/third_party/ffmpeg/default/arm64/lib/ubsan/libffmpeg.so",
+)

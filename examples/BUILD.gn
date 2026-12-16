@@ -1,0 +1,73 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_test_suite.gni")
+
+group("examples") {
+  testonly = true
+  deps = [
+    ":tests",
+    "components",
+    "cowsay",
+    "diagnostics",
+    "drivers",
+    "fuzzers",
+    "hello_world",
+    "intl",
+    "power",
+    "rust",
+    "time",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  data_deps = [
+    # The hermetic tests.
+    ":hermetic_tests",
+
+    # All other tests.
+    "intl:tests",
+  ]
+}
+
+if (is_fuchsia) {
+  group("hermetic_tests") {
+    testonly = true
+    deps = [
+      ":bazel_target_tests",
+      "components:hermetic_tests",
+      "diagnostics:hermetic_tests",
+      "drivers:hermetic_tests",
+      "fuzzers:hermetic_tests",
+      "hello_world:hermetic_tests",
+      "power:hermetic_tests",
+      "rust:hermetic_tests",
+      "testing:hermetic_tests",
+    ]
+  }
+
+  # The Bazel device tests.
+  bazel_test_suite("bazel_target_tests") {
+    tests = [ "//examples/..." ]
+    exclude_tests = [
+      # Host tests, run by the :host_tests suite instead.
+      "//examples/fuzzers/cpp/...",
+      "//examples/fuzzers/rust/...",
+
+      # Not hermetic, so it runs from :tests through intl:tests instead.
+      "//examples/intl/tz_version_parrot/...",
+    ]
+  }
+}
+
+if (is_host) {
+  # The Bazel host tests.
+  bazel_test_suite("host_tests") {
+    tests = [
+      "//examples/fuzzers/cpp/...",
+      "//examples/fuzzers/rust/...",
+    ]
+  }
+}

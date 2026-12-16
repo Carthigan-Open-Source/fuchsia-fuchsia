@@ -1,0 +1,10 @@
+{
+  "version": "1",
+  "content": {
+    "files": {
+      "meta/vkext-test-child.cm": {
+        "hash": "d7233333fd1ffb3ed5e7bcd7527247d039281fbb12aea7d7e1ae2af2c6444fff"
+      }
+    }
+  }
+}

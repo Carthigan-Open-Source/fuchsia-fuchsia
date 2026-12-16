@@ -1,0 +1,119 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-nna-dml",
+    dml = "meta/aml-nna.dml",
+    driver_name = "aml-nna",
+)
+
+driver_bind_bytecode(
+    name = "aml_nna_bind",
+    bind_output = "aml-nna.bindbc",
+    dml = ":aml-nna-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "a5-nna-regs.h",
+        "aml-nna.cc",
+    ],
+    hdrs = [
+        "aml-nna.h",
+        "s905d3-nna-regs.h",
+        "t931-nna-regs.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//zircon/system/ulib/ddk-platform-defs",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+        "//sdk/fidl/fuchsia.hardware.vsi:fuchsia.hardware.vsi_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/registers/lib/registers-io",
+        "//zircon/system/public",
+        "//zircon/system/ulib/hwreg",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-nna-driver",
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "aml-nna",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "aml-nna-component",
+    component_name = "aml-nna",
+    dml = ":aml-nna-dml",
+    deps = [
+        ":aml-nna-driver",
+        ":aml_nna_bind",
+    ],
+)
+
+# GN keeps fuchsia_driver_package("package") above the sentinel; board_input_bundles consume this prebuilt wrapper.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-nna",
+    archive = "@gn_targets//src/devices/ml/drivers/aml-nna:package",
+    drivers = [
+        "meta/aml-nna.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-nna-test-bin",
+    srcs = ["aml-nna-test.cc"],
+    gn_output_name = "aml-nna-test",
+    deps = [
+        ":common",
+        "//sdk/lib/driver/fake-clock/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/registers/testing/fake-registers",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/ddk-platform-defs",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-nna-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-nna-test-bin"],
+)

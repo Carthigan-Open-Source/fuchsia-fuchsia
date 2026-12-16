@@ -1,0 +1,48 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+group("lib") {
+  deps = [
+    "blob_metadata",
+    "mapping",
+    "profile",
+    "ramdevice_client",
+    "storage_device",
+    "vfs/cpp",
+    "vfs/rust:vfs",
+  ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [
+    "background_loop:tests",
+    "blob_metadata:tests",
+    "blob_pager_and_verifier:tests",
+    "blob_writer:tests",
+    "block_client:tests",
+    "block_server:tests",
+    "buddy_allocator:tests",
+    "buffer:tests",
+    "dm_verity:tests",
+    "fs_management:tests",
+    "fscrypt:tests",
+    "fsverity-merkle:tests",
+    "ftl:tests",
+    "key-bag:tests",
+    "pseudo_fs:tests",
+    "ptr_slice:tests",
+    "ramdevice_client:tests",
+    "range:tests",
+    "sparse/rust:tests",
+    "storage_device:tests",
+    "storage_xts:tests",
+    "trace:tests",
+    "vfs/cpp:tests",
+    "vfs/rust:tests",
+    "vmo-blob:tests",
+    "vmo-fifo:tests",
+    "watchdog:tests",
+  ]
+}

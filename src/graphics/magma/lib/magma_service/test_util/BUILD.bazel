@@ -1,0 +1,114 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "gtest_printer",
+    testonly = True,
+    srcs = ["gtest_printer.cc"],
+    hdrs = ["gtest_printer.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = ["//src/graphics/drivers/msd-vsi-vip:__pkg__"],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:logger_header",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "platform_msd_device_helper",
+    hdrs = ["platform_msd_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers:__subpackages__",
+        "//src/graphics/magma/lib/magma_service/mock:__pkg__",
+        "//src/graphics/magma/tests/msd_conformance_tests:__pkg__",
+    ],
+    deps = ["//src/graphics/magma/lib/magma/util:macros"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "msd_stubs",
+    testonly = True,
+    hdrs = ["msd_stubs.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/tests/unit_tests:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip/tests/unit_tests:__pkg__",
+        "//src/graphics/magma/tests/msd_conformance_tests:__pkg__",
+    ],
+    deps = ["//src/graphics/magma:msd"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "platform_device_helper",
+    hdrs = ["platform_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali:__pkg__",
+        "//src/graphics/magma/lib/magma_service/sys_driver/tests:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "platform_pci_device_helper",
+    hdrs = ["platform_pci_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-intel-gen/tests/unit_tests:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "platform_device_helper_dfv2",
+    hdrs = ["platform_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-vsi-vip:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip/tests/unit_tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "pci_driver_gtest",
+    testonly = True,
+    srcs = ["pci_driver_test_gtest.cc"],
+    implementation_deps = [
+        ":platform_msd_device_helper",
+        ":platform_pci_device_helper",
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/graphics/drivers/msd-intel-gen:__pkg__"],
+    alwayslink = True,
+)

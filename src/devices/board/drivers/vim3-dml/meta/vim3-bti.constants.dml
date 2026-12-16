@@ -1,0 +1,24 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // VIM3 BTI IDs.
+    constants: {
+        vim3_bti: {
+            DWMAC: 0x1,
+            VDEC: 0x2,
+            AUDIO: 0x3,
+            DWC2: 0x4,
+            USB_PHY: 0x5,
+            XHCI: 0x6,
+            EMMC_A: 0x7,
+            EMMC_B: 0x8,
+            EMMC_C: 0x9,
+            MALI: 0xa,
+            NNA: 0xb,
+            CANVAS: 0xc,
+            DISPLAY: 0xd,
+            SYSMEM: 0xe,
+        },
+    },
+}

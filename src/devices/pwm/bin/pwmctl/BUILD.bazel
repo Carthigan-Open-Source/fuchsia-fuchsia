@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# configs += [ "//build/config:all_source" ]
+# @bazel2gn:raw_attribute:public = []
+fx_cc_binary(
+    name = "pwmctl",
+    srcs = [
+        "main.cc",
+        "pwmctl.cc",
+        "pwmctl.h",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/devices/lib/amlogic",
+    ],
+)
+
+# configs += [ "//build/config:all_source" ]
+# @bazel2gn:raw_attribute:public = []
+fx_cc_test_binary(
+    name = "pwmctl-test-bin",
+    srcs = [
+        "pwmctl.cc",
+        "pwmctl.h",
+        "pwmctl-test.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/devices/lib/amlogic",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "pwmctl-test",
+    unit_tests = [":pwmctl-test-bin"],
+)

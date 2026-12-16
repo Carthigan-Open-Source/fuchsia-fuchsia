@@ -1,0 +1,321 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""
+This is the top-level BUILD.bazel for the Fuchsia platform build.
+See //build/bazel/README.md for details about this file.
+"""
+
+load("@fuchsia_build_config//:defs.bzl", "build_config")
+load(
+    "@rules_fuchsia//fuchsia:defs.bzl",
+    "fuchsia_devicetree_toolchain_info",
+)
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/toolchains:linux_sysroot.bzl",
+    "linux_sysroot_headers",
+    "linux_sysroot_libs",
+)
+
+# This exclude is needed as there are files in the folder that have space
+# in the filename. Bazel does not support spaces in filename.
+_python_prebuilt_files = glob(
+    ["prebuilt/third_party/python3/%s/**/*" % build_config.host_tag],
+    exclude = ["**/* *"],
+)
+
+# Used by host_shac_test(), which runs shac checks hermetically.
+exports_files(
+    [
+        "prebuilt/tools/shac/shac",
+        "shac.textproto",
+    ],
+    visibility = ["//build/bazel/rules/host_tests:__pkg__"],
+)
+
+# Used by cipd_prebuilt_file() and cipd_prebuilt_directory() to invoke
+# `jiri fetch-package`.
+exports_files(
+    ["prebuilt/tools/jiri/jiri"],
+    visibility = ["//build/bazel/rules:__pkg__"],
+)
+
+# Used by pyrefly_aspect() to configure static Python type checking
+# hermetically, and by fidlgen_python to format generated FIDL bindings.
+exports_files(
+    ["pyproject.toml"],
+    visibility = [
+        "//build/bazel/aspects:__pkg__",
+        "//build/bazel/rules/fidl:__pkg__",
+    ],
+)
+
+# Executed by some shac tests, rather than mocked.
+exports_files(
+    glob(["prebuilt/third_party/keep-sorted/*/keep-sorted"]),
+    visibility = ["//scripts/shac/tests:__pkg__"],
+)
+
+exports_files(
+    # Export these files for the benefit of the //build/bazel/toolchains/clang package.
+    glob(["prebuilt/third_party/clang/**"]) + glob([
+        "prebuilt/third_party/sysroot/linux/**",
+    ]) +
+
+    # Used by code generators in vendor/google:
+    glob([
+        "prebuilt/third_party/gn/*/gn",
+    ]) + glob([
+        "prebuilt/third_party/buildifier/*/buildifier",
+    ]) +
+
+    # Used by //build/bazel/toolchains/python:
+    _python_prebuilt_files +
+
+    # vbmeta tools, keys and metadata.
+    [
+        "third_party/android/platform/external/avb/avbtool.py",
+        "third_party/android/platform/external/avb/test/data/testkey_atx_psk.pem",
+        "third_party/android/platform/external/avb/test/data/atx_metadata.bin",
+
+        # This test key is used for Verified Booting in the context of Android
+        # protected VMs, which do not support the ATX format.
+        "third_party/android/platform/external/avb/test/data/testkey_rsa4096.pem",
+    ] +
+    # Bootloader images used in partition configs for product bundles.
+    glob(
+        ["prebuilt/vendor/amlogic/*/firmware/**/*"],
+        allow_empty = True,  # This could be empty on some infra builders.
+    ) +
+
+    # OSPO license verification tool
+    glob(
+        ["prebuilt/third_party/ospo/licenseclassifier/*/identify_license"],
+        allow_empty = True,  # This could be empty on some infra builders.
+    ) +
+
+    # zoneinfo resources
+    glob([
+        "prebuilt/third_party/zoneinfo/**",
+    ]) +
+
+    # prebuilt drivers
+    glob(
+        ["prebuilt/vendor/google/drivers/**/*.far"],
+        allow_empty = True,  # This could be empty on some infra builders.
+    ) +
+
+    # mcu firmwares
+    glob(
+        ["prebuilt/mcu/firmware/**/*"],
+        allow_empty = True,  # This could be empty on some infra builders.
+    ) +
+
+    # prebuilt firmware
+    glob(
+        ["prebuilt/vendor/google_devices/*/prebuilts/firmware/**/*"],
+        allow_empty = True,  # This could be empty on some infra builders.
+    ) +
+
+    # audio config files
+    glob(
+        ["prebuilt/vendor/google_devices/*/prebuilts/audio/**/*"],
+        allow_empty = True,  # This could be empty on some infra builders.
+    ) +
+
+    # build/info
+    [
+        "fuchsia_build_generated/build_info_config.json",
+        "fuchsia_build_generated/git",
+        "fuchsia_build_generated/jiri_snapshot.xml",
+    ] + [
+        "fuchsia_build_generated/fuchsia_in_tree_idk.hash",
+    ] +
+
+    # ICU git commit info, compiled into //src/lib/assembly/config_schema.
+    [
+        "fuchsia_build_generated/icu_build_config.json",
+    ] +
+
+    # Format files for FIDL/Zither
+    [
+        ".clang-format",
+        "rustfmt.toml",
+    ] +
+
+    # MILESTONE file, used in //src/developer/ffx/lib/sdk.
+    [
+        "integration/MILESTONE",
+    ] +
+
+    # RobotoSlab font, compiled into //src/lib/ui/carnelian and
+    # //src/recovery/lib/recovery-ui with include_bytes!().
+    [
+        "prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf",
+    ] +
+
+    # RobotoMono font, compiled into //src/lib/ui/terminal with include_bytes!().
+    [
+        "prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf",
+    ] +
+
+    # end of list.
+    [
+    ],
+)
+
+linux_sysroot_headers(
+    name = "linux_sysroot_headers",
+)
+
+linux_sysroot_libs(
+    name = "linux_sysroot_libs_x64",
+    sysroot_arch = "x86_64",
+)
+
+linux_sysroot_libs(
+    name = "linux_sysroot_libs_arm64",
+    sysroot_arch = "aarch64",
+)
+
+filegroup(
+    name = "prebuilt_python_files",
+    srcs = _python_prebuilt_files,
+    visibility = [
+        "//build/bazel/toolchains/python:__pkg__",
+        # Used by host_shac_test() targets that execute Python-based shac
+        # checks, which invoke prebuilt/third_party/python3 directly via
+        # ctx.os.exec() rather than using a Bazel py_* rule.
+        "//scripts/shac/bazel_lint/checks/tests:__pkg__",
+        "//scripts/shac/tests:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "cobalt_config_files",
+    srcs = glob(["third_party/cobalt_config/**"]),
+    visibility = ["//visibility:public"],
+)
+
+# AVB tool and test data. third_party/android/platform/external/avb has no
+# BUILD.bazel file, so these targets give Bazel packages a root package label
+# without a slash.
+filegroup(
+    name = "avb_testkey_atx_psk",
+    srcs = ["third_party/android/platform/external/avb/test/data/testkey_atx_psk.pem"],
+    visibility = [
+        "//src/developer/ffx/lib/uefi_disk:__pkg__",
+        "//src/lib/assembly/test_keys:__pkg__",
+        "//src/sys/pkg/tests/system-tests:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "avb_atx_metadata",
+    srcs = ["third_party/android/platform/external/avb/test/data/atx_metadata.bin"],
+    visibility = [
+        "//src/developer/ffx/lib/uefi_disk:__pkg__",
+        "//src/sys/pkg/tests/system-tests:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "avbtool_py",
+    srcs = ["third_party/android/platform/external/avb/avbtool.py"],
+    visibility = [
+        "//src/sys/pkg/tests/system-tests:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+filegroup(
+    name = "avb_testkey_rsa4096",
+    srcs = ["third_party/android/platform/external/avb/test/data/testkey_rsa4096.pem"],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Bionic kernel UAPI headers used by //src/lib/android/bionic_compat.
+# third_party/android/platform/bionic has no BUILD.bazel file, so this target
+# is defined in the root package.
+fx_cc_library(
+    name = "bionic_uapi",
+    hdrs = glob([
+        "third_party/android/platform/bionic/libc/kernel/android/uapi/**/*.h",
+        "third_party/android/platform/bionic/libc/kernel/uapi/**/*.h",
+    ]),
+    includes = [
+        "third_party/android/platform/bionic/libc/kernel/android/uapi",
+        "third_party/android/platform/bionic/libc/kernel/uapi",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/lib/android/bionic_compat:__pkg__"],
+)
+
+fuchsia_devicetree_toolchain_info(
+    name = "fuchsia_devicetree_toolchain_info",
+    dtc = "//build/prebuilt/third_party/dtc",
+)
+
+toolchain(
+    name = "fuchsia_sdk_devicetree_toolchain",
+    toolchain = ":fuchsia_devicetree_toolchain_info",
+    toolchain_type = "@rules_fuchsia//fuchsia:devicetree_toolchain_type",
+)
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-2-Clause"],
+    license_text = "LICENSE",
+    visibility = ["//visibility:public"],
+)
+
+# libdivide is a header-only library, used by the 32-bit arm Starnix vDSO.
+filegroup(
+    name = "libdivide_headers",
+    srcs = [
+        "third_party/github.com/ridiculousfish/libdivide/include/libdivide.h",
+        "third_party/github.com/ridiculousfish/libdivide/src/libdivide.h",
+    ],
+    visibility = ["//src/starnix/kernel/vdso:__pkg__"],
+)
+
+# PCI ID database used by //src/devices/pci/bin/lspci.
+# third_party/pciids has no BUILD.bazel file, so this target gives Bazel
+# packages a root package label without a slash.
+filegroup(
+    name = "pci_ids",
+    srcs = ["third_party/pciids/pci.ids"],
+    visibility = ["//src/devices/pci/bin/lspci:__pkg__"],
+)
+
+# d3_v3 assets, compiled into //src/developer/ffx/plugins/assembly with include_str!().
+# scripts/third_party/d3_v3 has no BUILD.bazel file, so these targets give Bazel
+# packages root package labels without a slash.
+filegroup(
+    name = "d3_v3_js",
+    srcs = ["//scripts:third_party/d3_v3/d3.js"],
+    visibility = ["//src/developer/ffx/plugins/assembly:__pkg__"],
+)
+
+filegroup(
+    name = "d3_v3_license",
+    srcs = ["//scripts:third_party/d3_v3/LICENSE"],
+    visibility = ["//src/developer/ffx/plugins/assembly:__pkg__"],
+)
+
+# GLM header-only math library.
+# third_party/glm has no BUILD.bazel file, so this target is defined in the
+# root package.
+fx_cc_library(
+    name = "glm",
+    hdrs = glob([
+        "third_party/glm/glm/**/*.h",
+        "third_party/glm/glm/**/*.hpp",
+        "third_party/glm/glm/**/*.inl",
+    ]),
+    includes = ["third_party/glm"],
+    visibility = ["//:__subpackages__"],
+)

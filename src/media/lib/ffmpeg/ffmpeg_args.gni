@@ -1,0 +1,7 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Re-exported from //build/prebuilt/third_party/ffmpeg so //src/ consumers keep
+# a stable import path while respecting the inward dependency direction.
+import("//build/prebuilt/third_party/ffmpeg/ffmpeg_args.gni")

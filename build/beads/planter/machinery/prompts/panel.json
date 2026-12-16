@@ -1,0 +1,14 @@
+{
+    "version": 11,
+    "seats": [
+        {
+            "seat_id": "target_parity",
+            "name": "Semantic Migration & Parity Reviewer",
+            "responsibility": "Verifies semantic equivalence between BUILD.gn and BUILD.bazel (targets, sources, flags, conditions, dependency edges, test behavior including release/NDEBUG and shared-library runtime_deps parity, ffx_plugin vs standalone FHO subtool rustc_library decomposition, and dual-build sentinel sync where non-trivial) without re-litigating deterministic check rules.",
+            "prompt_file": "target_parity.md",
+            "allowed_tools": [
+                "find_rdeps"
+            ]
+        }
+    ]
+}

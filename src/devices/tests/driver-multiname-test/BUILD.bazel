@@ -1,0 +1,132 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "driver_multiname_test_bin",
+    srcs = ["test.rs"],
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    # Packaged device test using Zircon and Fuchsia-only driver test realm deps.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":driver.multiname.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+    ],
+)
+
+fx_unittest_component(
+    name = "driver_multiname_test_component",
+    binary = ":driver_multiname_test_bin",
+    component_name = "driver_multiname_test",
+)
+
+fx_package(
+    name = "package",
+    package_name = "driver_multiname_test",
+    testonly = True,
+    components = [
+        ":parent_device_component",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/bus/drivers/platform:platform-bus",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":driver_multiname_test_component"],
+)
+
+fx_test(
+    name = "driver-multiname-test-pkg",
+    max_log_severity = "ERROR",
+    package = ":package",
+)
+
+fidl_library(
+    name = "driver.multiname.test",
+    testonly = True,
+    srcs = ["multiname.test.fidl"],
+    excluded_checks = ["wrong-prefix-for-platform-source-library"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+dml_outputs(
+    name = "parent_device-dml",
+    testonly = True,
+    dml = "meta/parent_device.dml",
+    driver_name = "parent_device",
+)
+
+driver_bind_bytecode(
+    name = "parent_device_bind",
+    testonly = True,
+    bind_output = "parent_device.bindbc",
+    dml = ":parent_device-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "parent_device",
+    testonly = True,
+    srcs = [
+        "child_device.cc",
+        "child_device.h",
+        "parent_device.cc",
+        "parent_device.h",
+    ],
+    deps = [
+        ":driver.multiname.test_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "parent_device_component",
+    testonly = True,
+    component_name = "parent_device",
+    dml = ":parent_device-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":parent_device",
+        ":parent_device_bind",
+    ],
+)

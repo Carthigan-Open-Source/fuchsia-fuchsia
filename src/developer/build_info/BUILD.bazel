@@ -1,0 +1,165 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/build_info.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = ["build_info.cc"],
+    hdrs = ["build_info.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+    ],
+)
+
+fx_cc_binary(
+    name = "build_info",
+    srcs = ["main.cc"],
+    tags = ["manual"],
+    deps = [
+        ":lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "build_info_packaged_bin",
+    binary = ":build_info",
+    binary_name = "build_info",
+)
+
+fx_component_manifest(
+    name = "build-info-manifest",
+    component_name = "build-info",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/build_info.cml",
+)
+
+fx_component(
+    name = "build-info-component",
+    compiled_manifest = ":build-info-manifest",
+    visibility = [
+        # TODO(https://fxbug.dev/490178129): Remove this visibility when build-info-service package
+        # is added to the Bazel assembly.
+        "//build/bazel/rules/tests:__subpackages__",
+    ],
+    deps = [
+        ":build_info_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "build-info-service",
+    components = [
+        ":build-info-component",
+    ],
+    visibility = [
+        # TODO(https://fxbug.dev/490178129): Remove this visibility when build-info-service package
+        # is added to the Bazel assembly.
+        "//build/bazel/rules/tests:__subpackages__",
+        "//bundles/assembly:__subpackages__",
+    ],
+)
+
+rustc_binary(
+    name = "shell_bin",
+    srcs = ["shell.rs"],
+    binary_name = "build-info",
+    crate_root = "shell.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "shell_packaged_bin",
+    binary = ":shell_bin",
+    binary_name = "build-info",
+)
+
+fx_component_manifest(
+    name = "build-info-shell-manifest",
+    component_name = "build-info-shell",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/build_info_shell.cml",
+)
+
+fx_component(
+    name = "build-info-shell-component",
+    compiled_manifest = ":build-info-shell-manifest",
+    deps = [
+        ":shell_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "build-info-shell",
+    components = [
+        ":build-info-shell-component",
+    ],
+)
+
+fx_cc_binary(
+    name = "build_info_unittest_bin",
+    testonly = True,
+    srcs = ["build_info_unittest.cc"],
+    tags = ["manual"],
+    deps = [
+        ":lib",
+        "//sdk/lib/vfs/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_unittest_package(
+    name = "build-info-unittest",
+    # Tests may produce ERROR logs when validating behavior in scenarios where
+    # build-info is not present (e.g. not allowlisted).
+    max_log_severity = "ERROR",
+    unit_tests = [":build_info_unittest_bin"],
+)

@@ -1,0 +1,114 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "dw-spi",
+    include: [ "driver_component/power_managed_dispatchers.shard.cml" ],
+    program: {
+        default_dispatcher_scheduler_role: "fuchsia.devices.spi.drivers.spi.bus",
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.spiimpl.Service" },
+        { service: "fuchsia.hardware.spi.businfo.SpiBusMetadata" },
+        {
+            driver_config: "fuchsia.hardware.spi.businfo.SpiBusMetadata",
+            defs: {
+                SpiChannel: {
+                    type: "object",
+                    properties: {
+                        cs: { type: "uint32" },
+                        id: { type: "uint32" },
+                        max_frequency_hz: { type: "uint32" },
+                        cs_polarity_high: { type: "bool" },
+                        word_length_bits: { type: "uint8" },
+                        is_bus_controller: { type: "bool" },
+                        clock_polarity_high: { type: "bool" },
+                    },
+                    required: [ "cs" ],
+                },
+            },
+            properties: {
+                provider: { type: "uint32" },
+                channels: {
+                    type: "vector",
+                    element: { ref: "#/SpiChannel" },
+                    max_count: "MAX",
+                },
+            },
+            required: [ "channels" ],
+        },
+        {
+            driver_config: "fuchsia.hardware.spi.DwSpiConfig",
+            properties: {
+                dw_spi_rx_sample_delay_ns: { type: "uint64" },
+            },
+        },
+    ],
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "google,spi" },
+        },
+        {
+            name: "bus",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "registers",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "reset",
+            service: "fuchsia.hardware.reset.Service",
+        },
+        {
+            name: "power-domain",
+            service: "fuchsia.hardware.powerdomain.Service",
+        },
+        {
+            name: "cs-0",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "gpio-init-1",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+
+        // The interrupt controller providing the interrupt. Binding to this parent node
+        // guarantees correct suspend/resume order relative to the controller of the interrupt.
+        {
+            name: "interrupt-controller-0",
+            service: "fuchsia.interrupt.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-1",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.spiimpl.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.spi.businfo.SpiBusMetadata",
+            from: "self",
+        },
+    ],
+}

@@ -1,0 +1,37 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "input-report-reader",
+    srcs = [
+        "reader.cc",
+    ],
+    hdrs = [
+        "reader.h",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+            "//sdk/lib/stdcompat",
+            "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/trace",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+            "@fuchsia_sdk//pkg/fbl_deprecated",
+            "@fuchsia_sdk//pkg/stdcompat",
+            "@fuchsia_sdk//pkg/trace",
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)

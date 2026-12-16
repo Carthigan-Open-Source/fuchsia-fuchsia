@@ -1,0 +1,355 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/codec_factory.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+cml_shard(
+    name = "meta/include_codecfactory.shard",
+    shard = "meta/include_codecfactory.shard.cml",
+    visibility = [
+        "//src/connectivity/bluetooth/lib/fuchsia-audio-codec:__pkg__",
+        "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-loopback:__pkg__",
+        "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:__pkg__",
+    ],
+)
+
+cml_shard(
+    name = "meta/include_codecfactory_testonly.shard",
+    shard = "meta/include_codecfactory_testonly.shard.cml",
+    visibility = ["//src/connectivity/bluetooth/profiles/bt-hfp-audio-gateway:__pkg__"],
+)
+
+fx_cc_library(
+    name = "factory_source",
+    srcs = [
+        "codec_factory_app.cc",
+        "codec_factory_hw_policy.cc",
+        "codec_factory_impl.cc",
+        "codec_factory_policy.cc",
+        "codec_isolate.cc",
+        "codec_specifier.cc",
+    ],
+    hdrs = [
+        "codec_factory_app.h",
+        "codec_factory_hw_policy.h",
+        "codec_factory_impl.h",
+        "codec_factory_policy.h",
+        "codec_isolate.h",
+        "codec_specifier.h",
+    ],
+    implementation_deps = ["//sdk/lib/vfs/cpp"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_hlcpp",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_hlcpp",
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.mediacodec:fuchsia.hardware.mediacodec_cpp",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_hlcpp",
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_hlcpp",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_hlcpp",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/svc",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/trace-provider",
+    ],
+    alwayslink = True,
+)
+
+fx_component_manifest(
+    name = "codec_factory_manifest",
+    component_name = "codec_factory",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/codec_factory.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "codec_factory_config",
+    cm_label = ":codec_factory_manifest",
+)
+
+fx_cc_binary(
+    name = "codec_factory_bin",
+    srcs = ["main.cc"],
+    gn_output_name = "codec_factory",
+    deps = [
+        ":codec_factory_config",
+        ":factory_source",
+    ],
+)
+
+fx_packaged_binary(
+    name = "codec_factory_bin_packaged",
+    binary = ":codec_factory_bin",
+    binary_name = "codec_factory",
+)
+
+fx_component(
+    name = "codec_factory_component",
+    compiled_manifest = ":codec_factory_manifest",
+    visibility = ["//src/media/codec:__pkg__"],
+    deps = [":codec_factory_bin_packaged"],
+)
+
+fx_cc_test_binary(
+    name = "codec_detect_hw_encode_test_bin",
+    srcs = ["test/codec_detect_hw_encode_test.cc"],
+    gn_output_name = "codec_detect_hw_encode_test",
+    deps = [
+        ":factory_source",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_packaged_binary(
+    name = "codec_detect_hw_encode_test_bin_packaged",
+    testonly = True,
+    binary = ":codec_detect_hw_encode_test_bin",
+    binary_name = "codec_detect_hw_encode_test",
+)
+
+fx_cc_test_binary(
+    name = "codec_detect_hw_decode_test_bin",
+    srcs = ["test/codec_detect_hw_decode_test.cc"],
+    gn_output_name = "codec_detect_hw_decode_test",
+    deps = [
+        ":factory_source",
+        # TODO(https://fxbug.dev/42077218): Temporarily disable lsan for this target. Reenable once all leaks are fixed.
+        "//build/config/sanitizers:suppress-lsan.DO-NOT-USE-THIS",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_packaged_binary(
+    name = "codec_detect_hw_decode_test_bin_packaged",
+    testonly = True,
+    binary = ":codec_detect_hw_decode_test_bin",
+    binary_name = "codec_detect_hw_decode_test",
+)
+
+fx_component_manifest(
+    name = "codec_detect_hw_encode_manifest",
+    testonly = True,
+    component_name = "codec_detect_hw_encode",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/codec_detect_hw_encode_test.cml",
+)
+
+fx_test_component(
+    name = "codec_detect_hw_encode",
+    compiled_manifest = ":codec_detect_hw_encode_manifest",
+    test_type = "system",
+    deps = [":codec_detect_hw_encode_test_bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "codec_detect_hw_decode_manifest",
+    testonly = True,
+    component_name = "codec_detect_hw_decode",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/codec_detect_hw_decode_test.cml",
+)
+
+fx_test_component(
+    name = "codec_detect_hw_decode",
+    compiled_manifest = ":codec_detect_hw_decode_manifest",
+    test_type = "system",
+    deps = [":codec_detect_hw_decode_test_bin_packaged"],
+)
+
+fx_package(
+    name = "codec_detect_hw_decode_test",
+    testonly = True,
+    test_components = [":codec_detect_hw_decode"],
+)
+
+fx_test(
+    name = "codec_detect_hw_decode_test_test",
+    # test depends on hw decoder device being present
+    environments = [
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:vim3_env",
+    ],
+    package = ":codec_detect_hw_decode_test",
+)
+
+fx_package(
+    name = "codec_detect_hw_encode_test",
+    testonly = True,
+    test_components = [":codec_detect_hw_encode"],
+)
+
+fx_test(
+    name = "codec_detect_hw_encode_test_test",
+    # test depends on hw encoder device being present
+    environments = ["//build/testing/environments:sherlock_env"],
+    package = ":codec_detect_hw_encode_test",
+)
+
+fx_cc_test_binary(
+    name = "codec_factory_integration_test_exe",
+    srcs = ["test/codec_factory_integration_test.cc"],
+    gn_output_name = "codec_factory_integration_test",
+    deps = [
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.mediacodec:fuchsia.hardware.mediacodec_hlcpp",
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_hlcpp",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/vfs/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/storage/lib/vfs/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "codec_factory_integration_test_exe_packaged",
+    testonly = True,
+    binary = ":codec_factory_integration_test_exe",
+    binary_name = "codec_factory_integration_test",
+)
+
+fx_cc_binary(
+    name = "fake_codec_factory_bin",
+    testonly = True,
+    srcs = ["test/fake_codec_factory.cc"],
+    gn_output_name = "fake_codec_factory",
+    deps = [
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_hlcpp",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_hlcpp",
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl:fxl_cli",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_codec_factory_bin_packaged",
+    testonly = True,
+    binary = ":fake_codec_factory_bin",
+    binary_name = "fake_codec_factory",
+)
+
+fx_component_manifest(
+    name = "fake_codec_factory_manifest",
+    testonly = True,
+    component_name = "fake_codec_factory",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fake_codec_factory.cml",
+)
+
+fx_component(
+    name = "fake_codec_factory",
+    testonly = True,
+    compiled_manifest = ":fake_codec_factory_manifest",
+    deps = [":fake_codec_factory_bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "codec_factory_integration_test_manifest",
+    testonly = True,
+    component_name = "codec_factory_integration_test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/codec_factory_integration_test.cml",
+)
+
+fx_test_component(
+    name = "codec_factory_integration_test_component",
+    compiled_manifest = ":codec_factory_integration_test_manifest",
+    deps = [":codec_factory_integration_test_exe_packaged"],
+)
+
+fx_package(
+    name = "codec_factory_integration_test",
+    testonly = True,
+    components = [
+        ":codec_factory_component",
+        ":fake_codec_factory",
+        # In GN, realm_builder_server_component is pulled in transitively via
+        # //sdk/lib/sys/component/cpp/testing:cpp.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",  # @bazel2gn:skip
+    ],
+    test_components = [":codec_factory_integration_test_component"],
+)
+
+fx_test(
+    name = "codec_factory_integration_test_test",
+    package = ":codec_factory_integration_test",
+)
+
+fx_cc_test_binary(
+    name = "codec_isolate_unittest_bin",
+    srcs = ["test/codec_isolate_unittest.cc"],
+    gn_output_name = "codec_isolate_unittest",
+    deps = [
+        ":factory_source",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "codec_factory_unittests",
+    unit_tests = [":codec_isolate_unittest_bin"],
+)

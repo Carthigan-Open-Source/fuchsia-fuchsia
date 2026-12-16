@@ -1,0 +1,191 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# NOTE: Was not gated by `if (is_fuchsia)` in GN, but `magma.cc` includes
+# `<lib/magma/platform/platform_trace.h>` which requires Fuchsia-only
+# `<lib/trace/event.h>`.
+alias(
+    name = "libmagma",
+    actual = ":libmagma_static",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/graphics/drivers:__subpackages__",
+        "//src/graphics/magma:__subpackages__",
+        "//src/graphics/tests:__subpackages__",
+        "//src/power/testing/system-integration/msd-arm-mali:__pkg__",
+        "//third_party/gfxstream/src/guest:__pkg__",
+        "//third_party/github.com/ARM-software/HWCPipe:__pkg__",
+        "//third_party/intel/libva-utils:__pkg__",
+        "//third_party/intel/media-driver/fuchsia:__subpackages__",
+        "//third_party/mesa-migrating:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+# Like ":libmagma", but uses the shared libtrace-engine.so instead of the
+# static trace engine, for processes that already use libtrace-engine.so and
+# must not link a second engine. In particular, the Starnix kernel's trace
+# events would otherwise be attributed to the wrong process if they went to
+# the static engine.
+alias(
+    name = "libmagma_shared_engine",
+    actual = ":libmagma_static_shared_engine",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/starnix:__subpackages__"],
+)
+
+# LINT.IfChange(static_lib_config)
+# @bazel2gn:skip
+build_flags(
+    name = "static_lib_config",
+    # All functions should be declared in magma.h or magma_sysmem.h, so warn about
+    # unnecessary functions.
+    #
+    # TODO(https://fxbug.dev/450424760): TUs which would be part of a hermetic static library for magma
+    # should not be instrumented, hence we disable ASan here. Ideally, we should
+    # have build rules that ensure these sources and anything which link in
+    # libmagma_static would be excluded from instrumented builds. This is not a
+    # stable solution, but it prevents libmagma_static from having a mix of ASan-
+    # instrumented and non-asan instrumented libc++ functions.
+    cflags = [
+        "-Wmissing-prototypes",
+        "-fno-sanitize=address",
+    ],
+    defines = ['MAGMA_EXPORT=__attribute__((visibility("default")))'],
+)
+# LINT.ThenChange(BUILD.gn:static_lib_config)
+
+# NOTE: Was not gated by `if (is_fuchsia)` in GN, but `magma.cc` includes
+# `<lib/magma/platform/platform_trace.h>` which requires Fuchsia-only
+# `<lib/trace/event.h>`.
+fx_cc_library(
+    name = "libmagma_static",
+    srcs = [
+        "enumerator.cc",
+        "enumerator.h",
+        "magma.cc",
+    ],
+    build_flags = [":static_lib_config"],
+    implementation_deps = [
+        ":magma_sysmem",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//src/graphics/magma/lib/magma/platform:buffer",
+        "//src/graphics/magma/lib/magma/platform:connection_client",
+        "//src/graphics/magma/lib/magma/platform:device_client",
+        "//src/graphics/magma/lib/magma/platform:handle",
+        "//src/graphics/magma/lib/magma/platform:logger_impl",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/platform:thread",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/platform:trace_provider",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    # This allows the library to be used as a dependency by rust build rules.
+    public_configs = ["//build/config/fuchsia:static_cpp_standard_library"],
+    # Magma ICDs are only allowed to depend on (parts of) libc and libzircon, and no
+    # other shared libraries.
+    tags = [
+        "assert_no_deps=//sdk/lib/async-default",
+        "assert_no_deps=//sdk/lib/fdio",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/lib/magma_client:magma_headers"],
+)
+
+# Like ":libmagma_static", but uses the shared libtrace-engine.so instead of
+# the static trace engine. See ":libmagma_shared_engine".
+fx_cc_library(
+    name = "libmagma_static_shared_engine",
+    srcs = [
+        "enumerator.cc",
+        "enumerator.h",
+        "magma.cc",
+    ],
+    build_flags = [":static_lib_config"],
+    implementation_deps = [
+        ":magma_sysmem_shared_engine",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//src/graphics/magma/lib/magma/platform:buffer",
+        "//src/graphics/magma/lib/magma/platform:connection_client",
+        "//src/graphics/magma/lib/magma/platform:device_client",
+        "//src/graphics/magma/lib/magma/platform:handle",
+        "//src/graphics/magma/lib/magma/platform:logger_impl",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/platform:thread",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/platform:trace_provider_shared_engine",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+    ],
+    # This allows the library to be used as a dependency by rust build rules.
+    public_configs = ["//build/config/fuchsia:static_cpp_standard_library"],
+    # Unlike ":libmagma_static", this may depend on libfdio.so (through the
+    # shared engine's trace provider), as it isn't used by ICDs.
+    tags = ["assert_no_deps=//zircon/system/ulib/trace-engine:trace-engine-static"],
+    # NOTE: Was not gated by `if (is_fuchsia)` in GN, but depends on Fuchsia-only
+    # `:magma_sysmem_shared_engine` and `platform:trace_provider_shared_engine`.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # Preserves restricted GN package visibility via bazel2gn.
+    visibility = [":__pkg__"],
+    deps = ["//sdk/lib/magma_client:magma_headers"],
+)
+
+# Factored out from ":libmagma_static" in order to support Lavapipe. See
+# "visibility" labels.
+fx_cc_library(
+    name = "magma_sysmem",
+    srcs = ["magma_sysmem.cc"],
+    build_flags = [":static_lib_config"],
+    implementation_deps = [
+        "//src/graphics/magma/lib/magma/platform:sysmem_connection",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/trace:trace-with-static-engine",
+        "//zircon/system/ulib/trace-vthread:trace-vthread-with-static-engine",
+    ],
+    # This allows the library to be used as a dependency by rust build rules.
+    public_configs = ["//build/config/fuchsia:static_cpp_standard_library"],
+    # Magma ICDs are only allowed to depend on (parts of) libc and libzircon, and no
+    # other shared libraries.
+    tags = [
+        "assert_no_deps=//sdk/lib/async-default",
+        "assert_no_deps=//sdk/lib/fdio",
+    ],
+    # NOTE: Was not gated by `if (is_fuchsia)` in GN, but depends on Fuchsia-only
+    # `platform:sysmem_connection` and Zircon static trace libraries.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//third_party/mesa-migrating/build/src/gallium/frontends/lavapipe:__pkg__"],
+    alwayslink = True,
+)
+
+# Like ":magma_sysmem", but uses the shared libtrace-engine.so instead of the
+# static trace engine.
+fx_cc_library(
+    name = "magma_sysmem_shared_engine",
+    srcs = ["magma_sysmem.cc"],
+    build_flags = [":static_lib_config"],
+    implementation_deps = [
+        "//src/graphics/magma/lib/magma/platform:sysmem_connection",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-vthread",
+    ],
+    # This allows the library to be used as a dependency by rust build rules.
+    public_configs = ["//build/config/fuchsia:static_cpp_standard_library"],
+    # Magma ICDs are only allowed to depend on (parts of) libc and libzircon, and no
+    # other shared libraries.
+    tags = [
+        "assert_no_deps=//sdk/lib/async-default",
+        "assert_no_deps=//sdk/lib/fdio",
+    ],
+    # NOTE: Was not gated by `if (is_fuchsia)` in GN, but depends on Fuchsia-only
+    # `platform:sysmem_connection` and Zircon trace libraries.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # Preserves restricted GN package visibility via bazel2gn.
+    visibility = [":__pkg__"],
+    alwayslink = True,
+)

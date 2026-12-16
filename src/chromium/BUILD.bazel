@@ -1,0 +1,23 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:prebuilt_package.bzl", "prebuilt_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The 'canary' flavor of WebEngine, taken directly from the CIPD prebuilt.
+# See //manifests/third_party/chromium/chromium.
+prebuilt_package(
+    name = "web_engine_canary",
+    archive = select({
+        "//build/bazel/platforms:is_fuchsia_arm64": "//build/prebuilt/third_party/web_engine_latest:arm64",
+        "//build/bazel/platforms:is_fuchsia_x64": "//build/prebuilt/third_party/web_engine_latest:x64",
+    }),
+)
+
+alias(
+    name = "web_engine",
+    actual = ":web_engine_canary",
+    visibility = ["//products/core:__pkg__"],
+)

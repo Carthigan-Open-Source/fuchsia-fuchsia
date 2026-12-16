@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "exception-test",
+    srcs = [
+        "exception.cc",
+        "exception_to_string.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    deps = [
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/test-exceptions",
+        "//zircon/system/ulib/test-utils",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "exception-test-packaged",
+    testonly = True,
+    binary = ":exception-test",
+    binary_name = "exception-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "exception-test-manifest",
+    testonly = True,
+    component_name = "exception-tests",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:zxtest.shard.cml",
+    ],
+    manifest = "meta/exception-test.cml",
+)
+
+fx_test_component(
+    name = "exception-test-component",
+    compiled_manifest = ":exception-test-manifest",
+    deps = [":exception-test-packaged"],
+)
+
+fx_package(
+    name = "exception-tests-package",
+    package_name = "exception-tests",
+    test_components = [":exception-test-component"],
+)
+
+fx_test(
+    name = "exception-tests",
+    package = ":exception-tests-package",
+)
+
+fx_bootfs_test(
+    name = "exception-bootfs-test",
+    binary = ":exception-test",
+    test_name = "exception-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

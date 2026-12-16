@@ -1,0 +1,88 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "system_monitor.cc",
+        "system_monitor_renderer.cc",
+    ],
+    hdrs = [
+        "system_monitor.h",
+        "system_monitor_renderer.h",
+    ],
+    visibility = ["//src/ui/bin/system_monitor/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+        "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/json_parser",
+        "//src/lib/vulkan:vulkan_validation_layers",
+        "//src/lib/vulkan/swapchain:image_pipe_swapchain_layer",
+        "//src/ui/lib/escher",
+        "//src/ui/lib/escher:hack_filesystem",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "bin",
+    srcs = ["main.cc"],
+    gn_output_name = "system_monitor",
+    deps = [
+        ":lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "system_monitor",
+)
+
+fx_component_manifest(
+    name = "system_monitor_component_manifest",
+    component_name = "system_monitor",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+    ],
+    manifest = "meta/system_monitor.cml",
+)
+
+fx_component(
+    name = "system_monitor_component",
+    compiled_manifest = ":system_monitor_component_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "system_monitor_package",
+    components = [":system_monitor_component"],
+)

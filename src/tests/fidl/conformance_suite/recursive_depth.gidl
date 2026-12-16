@@ -1,0 +1,2488 @@
+// Copyright 2020 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+success("RecursiveOptionalStructUnderLimit") {
+    // gidl-format off
+    value = RecursiveOptionalStruct { // 0
+    inner: RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            repeat(0xff):256, // 0 - 31
+            repeat(0x00):8, // 32
+        ],
+    },
+}
+
+encode_failure("RecursiveOptionalStructExceedLimit") {
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveOptionalStruct { // 0
+    inner: RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+    inner: RecursiveOptionalStruct { // 33
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveOptionalStructExceedLimit") {
+    bindings_denylist = [rust_next],
+    type = RecursiveOptionalStruct,
+    bytes = {
+        v2 = [
+            repeat(0xff):264, // 0 - 32
+            repeat(0x00):8, // 32
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+success("RecursiveOptionalStructArrayWrapperUnderLimit") {
+    // gidl-format off
+    value = RecursiveOptionalStructArrayWrapper { // 0
+    arr: [ // 0
+    RecursiveOptionalStruct { // 0
+    inner: RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    ]
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            repeat(0xff):256, // 0 - 31
+            repeat(0x00):8, // 32
+        ],
+    },
+}
+
+encode_failure("RecursiveOptionalStructArrayWrapperExceedLimit") {
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveOptionalStructArrayWrapper { // 0
+    arr: [ // 0
+    RecursiveOptionalStruct { // 0
+    inner: RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+    inner: RecursiveOptionalStruct { // 33
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    ]
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveOptionalStructArrayWrapperExceedLimit") {
+    bindings_denylist = [rust_next],
+    type = RecursiveOptionalStructArrayWrapper,
+    bytes = {
+        v2 = [
+            repeat(0xff):264, // 0 - 32
+            repeat(0x00):8, // 32
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+success("RecursiveOptionalAndUnionUnderLimit") {
+    // gidl-format off
+    value = RecursiveOptionalAndUnionStruct { // 0
+    u: RecursiveOptionalAndUnion { // 0
+    recursive_optional: RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            num(1):4, padding:4, // ordinal, padding
+            num(256):4, num(0):2, num(0):2, // num bytes, num handles, inlined?
+            repeat(0xff):248, // 1 - 31
+            repeat(0x00):8, // 32
+        ],
+    },
+}
+
+encode_failure("RecursiveOptionalAndUnionExceedLimit") {
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveOptionalAndUnionStruct { // 0
+    u: RecursiveOptionalAndUnion { // 0
+    recursive_optional: RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+    inner: RecursiveOptionalStruct { // 33
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveOptionalAndUnionExceedLimit") {
+    bindings_denylist = [rust_next],
+    type = RecursiveOptionalAndUnionStruct,
+    bytes = {
+        v2 = [
+            num(1):4, padding:4, // ordinal, padding
+            num(264):4, num(0):2, num(0):2, // num bytes, num handles, inlined?
+            repeat(0xff):256, // 1 - 32
+            repeat(0x00):8, // 33
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+success("RecursiveOptionalAndTableUnderLimit") {
+    // gidl-format off
+    value = RecursiveOptionalAndTableStruct { // 0
+    t: RecursiveOptionalAndTable { // 0
+    recursive_optional: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            num(1):8, // table max ordinal
+            repeat(0xff):8, // table vector body
+            num(248):4, num(0):4, // num bytes, num handles
+            repeat(0xff):240, // 2 - 31
+            repeat(0x00):8, // 32
+        ],
+    },
+}
+
+encode_failure("RecursiveOptionalAndTableExceedLimit") {
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveOptionalAndTableStruct { // 0
+    t: RecursiveOptionalAndTable { // 0
+    recursive_optional: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+    inner: RecursiveOptionalStruct { // 33
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveOptionalAndTableExceedLimit") {
+    // TODO(https://fxbug.dev/42084096): Fix in C++.
+    bindings_denylist = [cpp, rust_next],
+    type = RecursiveOptionalAndTableStruct,
+    bytes = {
+        v2 = [
+            num(1):8, // table max ordinal
+            repeat(0xff):8, // table vector body
+            num(256):4, num(0):2, num(0):2, // envelope
+            repeat(0xff):248, // 2 - 32
+            repeat(0x00):8, // 33
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+success("RecursiveOptionalAndVectorUnderLimit") {
+    // gidl-format off
+    value = RecursiveOptionalAndVectorStruct { // 0
+    vec: [ RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    ]
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            num(1):8, // vector count
+            repeat(0xff):8, // vector data
+            repeat(0xff):248, // 1 - 31
+            repeat(0x00):8, // 32
+        ],
+    },
+}
+
+encode_failure("RecursiveOptionalAndVectorExceedLimit") {
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveOptionalAndVectorStruct { // 0
+    vec: [ RecursiveOptionalStruct { // 1
+    inner: RecursiveOptionalStruct { // 2
+    inner: RecursiveOptionalStruct { // 3
+    inner: RecursiveOptionalStruct { // 4
+    inner: RecursiveOptionalStruct { // 5
+    inner: RecursiveOptionalStruct { // 6
+    inner: RecursiveOptionalStruct { // 7
+    inner: RecursiveOptionalStruct { // 8
+    inner: RecursiveOptionalStruct { // 9
+    inner: RecursiveOptionalStruct { // 10
+    inner: RecursiveOptionalStruct { // 11
+    inner: RecursiveOptionalStruct { // 12
+    inner: RecursiveOptionalStruct { // 13
+    inner: RecursiveOptionalStruct { // 14
+    inner: RecursiveOptionalStruct { // 15
+    inner: RecursiveOptionalStruct { // 16
+    inner: RecursiveOptionalStruct { // 17
+    inner: RecursiveOptionalStruct { // 18
+    inner: RecursiveOptionalStruct { // 19
+    inner: RecursiveOptionalStruct { // 20
+    inner: RecursiveOptionalStruct { // 21
+    inner: RecursiveOptionalStruct { // 22
+    inner: RecursiveOptionalStruct { // 23
+    inner: RecursiveOptionalStruct { // 24
+    inner: RecursiveOptionalStruct { // 25
+    inner: RecursiveOptionalStruct { // 26
+    inner: RecursiveOptionalStruct { // 27
+    inner: RecursiveOptionalStruct { // 28
+    inner: RecursiveOptionalStruct { // 29
+    inner: RecursiveOptionalStruct { // 30
+    inner: RecursiveOptionalStruct { // 31
+    inner: RecursiveOptionalStruct { // 32
+    inner: RecursiveOptionalStruct { // 33
+        inner: null,
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    ]
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveOptionalAndVectorExceedLimit") {
+    bindings_denylist = [rust_next],
+    type = RecursiveOptionalAndVectorStruct,
+    bytes = {
+        v2 = [
+            num(1):8, // vector count
+            repeat(0xff):8, // vector data
+            repeat(0xff):256, // 1 - 32
+            repeat(0x00):8, // 33
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+success("RecursiveOptionalStructWithStringUnderLimit") {
+    // gidl-format off
+    value = RecursiveOptionalStructWithString { // 0
+    inner: RecursiveOptionalStructWithString { // 1
+    inner: RecursiveOptionalStructWithString { // 2
+    inner: RecursiveOptionalStructWithString { // 3
+    inner: RecursiveOptionalStructWithString { // 4
+    inner: RecursiveOptionalStructWithString { // 5
+    inner: RecursiveOptionalStructWithString { // 6
+    inner: RecursiveOptionalStructWithString { // 7
+    inner: RecursiveOptionalStructWithString { // 8
+    inner: RecursiveOptionalStructWithString { // 9
+    inner: RecursiveOptionalStructWithString { // 10
+    inner: RecursiveOptionalStructWithString { // 11
+    inner: RecursiveOptionalStructWithString { // 12
+    inner: RecursiveOptionalStructWithString { // 13
+    inner: RecursiveOptionalStructWithString { // 14
+    inner: RecursiveOptionalStructWithString { // 15
+    inner: RecursiveOptionalStructWithString { // 16
+    inner: RecursiveOptionalStructWithString { // 17
+    inner: RecursiveOptionalStructWithString { // 18
+    inner: RecursiveOptionalStructWithString { // 19
+    inner: RecursiveOptionalStructWithString { // 20
+    inner: RecursiveOptionalStructWithString { // 21
+    inner: RecursiveOptionalStructWithString { // 22
+    inner: RecursiveOptionalStructWithString { // 23
+    inner: RecursiveOptionalStructWithString { // 24
+    inner: RecursiveOptionalStructWithString { // 25
+    inner: RecursiveOptionalStructWithString { // 26
+    inner: RecursiveOptionalStructWithString { // 27
+    inner: RecursiveOptionalStructWithString { // 28
+    inner: RecursiveOptionalStructWithString { // 29
+    inner: RecursiveOptionalStructWithString { // 30
+    inner: RecursiveOptionalStructWithString { // 31
+    str: "X" // 32
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            // 0
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 1
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 2
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 3
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 4
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 5
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 6
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 7
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 8
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 9
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 10
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 11
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 12
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 13
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 14
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 15
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 16
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 17
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 18
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 19
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 20
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 21
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 22
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 23
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 24
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 25
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 26
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 27
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 28
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 29
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 30
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 31
+            repeat(0x00):8, // inner,
+            num(1):8, // string count
+            repeat(0xff):8, // string body
+            // 32
+            'X', padding:7,
+        ],
+    },
+}
+
+encode_failure("RecursiveOptionalStructWithStringExceedLimit") {
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveOptionalStructWithString { // 0
+    inner: RecursiveOptionalStructWithString { // 1
+    inner: RecursiveOptionalStructWithString { // 2
+    inner: RecursiveOptionalStructWithString { // 3
+    inner: RecursiveOptionalStructWithString { // 4
+    inner: RecursiveOptionalStructWithString { // 5
+    inner: RecursiveOptionalStructWithString { // 6
+    inner: RecursiveOptionalStructWithString { // 7
+    inner: RecursiveOptionalStructWithString { // 8
+    inner: RecursiveOptionalStructWithString { // 9
+    inner: RecursiveOptionalStructWithString { // 10
+    inner: RecursiveOptionalStructWithString { // 11
+    inner: RecursiveOptionalStructWithString { // 12
+    inner: RecursiveOptionalStructWithString { // 13
+    inner: RecursiveOptionalStructWithString { // 14
+    inner: RecursiveOptionalStructWithString { // 15
+    inner: RecursiveOptionalStructWithString { // 16
+    inner: RecursiveOptionalStructWithString { // 17
+    inner: RecursiveOptionalStructWithString { // 18
+    inner: RecursiveOptionalStructWithString { // 19
+    inner: RecursiveOptionalStructWithString { // 20
+    inner: RecursiveOptionalStructWithString { // 21
+    inner: RecursiveOptionalStructWithString { // 22
+    inner: RecursiveOptionalStructWithString { // 23
+    inner: RecursiveOptionalStructWithString { // 24
+    inner: RecursiveOptionalStructWithString { // 25
+    inner: RecursiveOptionalStructWithString { // 26
+    inner: RecursiveOptionalStructWithString { // 27
+    inner: RecursiveOptionalStructWithString { // 28
+    inner: RecursiveOptionalStructWithString { // 29
+    inner: RecursiveOptionalStructWithString { // 30
+    inner: RecursiveOptionalStructWithString { // 31
+    inner: RecursiveOptionalStructWithString { // 32
+    str: "X" // 33
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveOptionalStructWithStringExceedLimit") {
+    bindings_denylist = [rust_next],
+    type = RecursiveOptionalStructWithString,
+    bytes = {
+        v2 = [
+            // 0
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 1
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 2
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 3
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 4
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 5
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 6
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 7
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 8
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 9
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 10
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 11
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 12
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 13
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 14
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 15
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 16
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 17
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 18
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 19
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 20
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 21
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 22
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 23
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 24
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 25
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 26
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 27
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 28
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 29
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 30
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 31
+            repeat(0xff):8, // inner,
+            num(0):8, // string count
+            repeat(0x00):8, // string body
+            // 32
+            repeat(0x00):8, // inner,
+            num(1):8, // string count
+            repeat(0xff):8, // string body
+            // 33
+            'X', padding:7,
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+success("RecursiveOptionalWithInlineUnionUnderLimit") {
+    // gidl-format off
+    value = RecursiveOptionalWithInlineUnion { // 0
+    inner: RecursiveOptionalWithInlineUnion { // 1
+    inner: RecursiveOptionalWithInlineUnion { // 2
+    inner: RecursiveOptionalWithInlineUnion { // 3
+    inner: RecursiveOptionalWithInlineUnion { // 4
+    inner: RecursiveOptionalWithInlineUnion { // 5
+    inner: RecursiveOptionalWithInlineUnion { // 6
+    inner: RecursiveOptionalWithInlineUnion { // 7
+    inner: RecursiveOptionalWithInlineUnion { // 8
+    inner: RecursiveOptionalWithInlineUnion { // 9
+    inner: RecursiveOptionalWithInlineUnion { // 10
+    inner: RecursiveOptionalWithInlineUnion { // 11
+    inner: RecursiveOptionalWithInlineUnion { // 12
+    inner: RecursiveOptionalWithInlineUnion { // 13
+    inner: RecursiveOptionalWithInlineUnion { // 14
+    inner: RecursiveOptionalWithInlineUnion { // 15
+    inner: RecursiveOptionalWithInlineUnion { // 16
+    inner: RecursiveOptionalWithInlineUnion { // 17
+    inner: RecursiveOptionalWithInlineUnion { // 18
+    inner: RecursiveOptionalWithInlineUnion { // 19
+    inner: RecursiveOptionalWithInlineUnion { // 20
+    inner: RecursiveOptionalWithInlineUnion { // 21
+    inner: RecursiveOptionalWithInlineUnion { // 22
+    inner: RecursiveOptionalWithInlineUnion { // 23
+    inner: RecursiveOptionalWithInlineUnion { // 24
+    inner: RecursiveOptionalWithInlineUnion { // 25
+    inner: RecursiveOptionalWithInlineUnion { // 26
+    inner: RecursiveOptionalWithInlineUnion { // 27
+    inner: RecursiveOptionalWithInlineUnion { // 28
+    inner: RecursiveOptionalWithInlineUnion { // 29
+    inner: RecursiveOptionalWithInlineUnion { // 30
+    inner: RecursiveOptionalWithInlineUnion { // 31
+        inner: null,
+        u: InlineUint32Union { // 32
+            x: 42,
+        },
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            // 0
+            repeat(0xff):8, repeat(0x00):16,
+            // 1
+            repeat(0xff):8, repeat(0x00):16,
+            // 2
+            repeat(0xff):8, repeat(0x00):16,
+            // 3
+            repeat(0xff):8, repeat(0x00):16,
+            // 4
+            repeat(0xff):8, repeat(0x00):16,
+            // 5
+            repeat(0xff):8, repeat(0x00):16,
+            // 6
+            repeat(0xff):8, repeat(0x00):16,
+            // 7
+            repeat(0xff):8, repeat(0x00):16,
+            // 8
+            repeat(0xff):8, repeat(0x00):16,
+            // 9
+            repeat(0xff):8, repeat(0x00):16,
+            // 10
+            repeat(0xff):8, repeat(0x00):16,
+            // 11
+            repeat(0xff):8, repeat(0x00):16,
+            // 12
+            repeat(0xff):8, repeat(0x00):16,
+            // 13
+            repeat(0xff):8, repeat(0x00):16,
+            // 14
+            repeat(0xff):8, repeat(0x00):16,
+            // 15
+            repeat(0xff):8, repeat(0x00):16,
+            // 16
+            repeat(0xff):8, repeat(0x00):16,
+            // 17
+            repeat(0xff):8, repeat(0x00):16,
+            // 18
+            repeat(0xff):8, repeat(0x00):16,
+            // 19
+            repeat(0xff):8, repeat(0x00):16,
+            // 20
+            repeat(0xff):8, repeat(0x00):16,
+            // 21
+            repeat(0xff):8, repeat(0x00):16,
+            // 22
+            repeat(0xff):8, repeat(0x00):16,
+            // 23
+            repeat(0xff):8, repeat(0x00):16,
+            // 24
+            repeat(0xff):8, repeat(0x00):16,
+            // 25
+            repeat(0xff):8, repeat(0x00):16,
+            // 26
+            repeat(0xff):8, repeat(0x00):16,
+            // 27
+            repeat(0xff):8, repeat(0x00):16,
+            // 28
+            repeat(0xff):8, repeat(0x00):16,
+            // 29
+            repeat(0xff):8, repeat(0x00):16,
+            // 30
+            repeat(0xff):8, repeat(0x00):16,
+            // 31
+            repeat(0x00):8,
+            num(1):8, // ordinal 1
+            num(42):4, num(0):2, num(1):2, // inlined envelope
+        ],
+    },
+}
+
+encode_failure("RecursiveOptionalWithInlineUnionExceedLimit") {
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on encode in rust_next.
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveOptionalWithInlineUnion { // 0
+    inner: RecursiveOptionalWithInlineUnion { // 1
+    inner: RecursiveOptionalWithInlineUnion { // 2
+    inner: RecursiveOptionalWithInlineUnion { // 3
+    inner: RecursiveOptionalWithInlineUnion { // 4
+    inner: RecursiveOptionalWithInlineUnion { // 5
+    inner: RecursiveOptionalWithInlineUnion { // 6
+    inner: RecursiveOptionalWithInlineUnion { // 7
+    inner: RecursiveOptionalWithInlineUnion { // 8
+    inner: RecursiveOptionalWithInlineUnion { // 9
+    inner: RecursiveOptionalWithInlineUnion { // 10
+    inner: RecursiveOptionalWithInlineUnion { // 11
+    inner: RecursiveOptionalWithInlineUnion { // 12
+    inner: RecursiveOptionalWithInlineUnion { // 13
+    inner: RecursiveOptionalWithInlineUnion { // 14
+    inner: RecursiveOptionalWithInlineUnion { // 15
+    inner: RecursiveOptionalWithInlineUnion { // 16
+    inner: RecursiveOptionalWithInlineUnion { // 17
+    inner: RecursiveOptionalWithInlineUnion { // 18
+    inner: RecursiveOptionalWithInlineUnion { // 19
+    inner: RecursiveOptionalWithInlineUnion { // 20
+    inner: RecursiveOptionalWithInlineUnion { // 21
+    inner: RecursiveOptionalWithInlineUnion { // 22
+    inner: RecursiveOptionalWithInlineUnion { // 23
+    inner: RecursiveOptionalWithInlineUnion { // 24
+    inner: RecursiveOptionalWithInlineUnion { // 25
+    inner: RecursiveOptionalWithInlineUnion { // 26
+    inner: RecursiveOptionalWithInlineUnion { // 27
+    inner: RecursiveOptionalWithInlineUnion { // 28
+    inner: RecursiveOptionalWithInlineUnion { // 29
+    inner: RecursiveOptionalWithInlineUnion { // 30
+    inner: RecursiveOptionalWithInlineUnion { // 31
+    inner: RecursiveOptionalWithInlineUnion { // 32
+        inner: null,
+        u: InlineUint32Union { // 33
+            x: 42,
+        },
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveOptionalWithInlineUnionExceedLimit") {
+    // TODO(https://fxbug.dev/579582741): Increment recursion depth on inline envelopes in rust and rust_codec.
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on decode in rust_next.
+    bindings_denylist = [rust, rust_codec, rust_next],
+    type = RecursiveOptionalWithInlineUnion,
+    bytes = {
+        v2 = [
+            // 0
+            repeat(0xff):8, repeat(0x00):16,
+            // 1
+            repeat(0xff):8, repeat(0x00):16,
+            // 2
+            repeat(0xff):8, repeat(0x00):16,
+            // 3
+            repeat(0xff):8, repeat(0x00):16,
+            // 4
+            repeat(0xff):8, repeat(0x00):16,
+            // 5
+            repeat(0xff):8, repeat(0x00):16,
+            // 6
+            repeat(0xff):8, repeat(0x00):16,
+            // 7
+            repeat(0xff):8, repeat(0x00):16,
+            // 8
+            repeat(0xff):8, repeat(0x00):16,
+            // 9
+            repeat(0xff):8, repeat(0x00):16,
+            // 10
+            repeat(0xff):8, repeat(0x00):16,
+            // 11
+            repeat(0xff):8, repeat(0x00):16,
+            // 12
+            repeat(0xff):8, repeat(0x00):16,
+            // 13
+            repeat(0xff):8, repeat(0x00):16,
+            // 14
+            repeat(0xff):8, repeat(0x00):16,
+            // 15
+            repeat(0xff):8, repeat(0x00):16,
+            // 16
+            repeat(0xff):8, repeat(0x00):16,
+            // 17
+            repeat(0xff):8, repeat(0x00):16,
+            // 18
+            repeat(0xff):8, repeat(0x00):16,
+            // 19
+            repeat(0xff):8, repeat(0x00):16,
+            // 20
+            repeat(0xff):8, repeat(0x00):16,
+            // 21
+            repeat(0xff):8, repeat(0x00):16,
+            // 22
+            repeat(0xff):8, repeat(0x00):16,
+            // 23
+            repeat(0xff):8, repeat(0x00):16,
+            // 24
+            repeat(0xff):8, repeat(0x00):16,
+            // 25
+            repeat(0xff):8, repeat(0x00):16,
+            // 26
+            repeat(0xff):8, repeat(0x00):16,
+            // 27
+            repeat(0xff):8, repeat(0x00):16,
+            // 28
+            repeat(0xff):8, repeat(0x00):16,
+            // 29
+            repeat(0xff):8, repeat(0x00):16,
+            // 30
+            repeat(0xff):8, repeat(0x00):16,
+            // 31
+            repeat(0xff):8, repeat(0x00):16,
+            // 32
+            repeat(0x00):8,
+            num(1):8, // ordinal 1
+            num(42):4, num(0):2, num(1):2, // inlined envelope
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+success("RecursiveTableHolderAtLimit") {
+    // Each level of RecursiveTable -> s (out-of-line envelope) -> o (box) adds 3 to
+    // out-of-line depth; the final level with o: null adds 2.
+    // 10 * 3 + 2 = 32 (at the max out-of-line depth limit).
+    // gidl-format off
+    value = RecursiveTableHolder{
+    t: RecursiveTable{ // depth 1 (table vector), 2 (envelope s)
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 3
+    t: RecursiveTable{ // depth 4, 5
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 6
+    t: RecursiveTable{ // depth 7, 8
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 9
+    t: RecursiveTable{ // depth 10, 11
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 12
+    t: RecursiveTable{ // depth 13, 14
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 15
+    t: RecursiveTable{ // depth 16, 17
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 18
+    t: RecursiveTable{ // depth 19, 20
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 21
+    t: RecursiveTable{ // depth 22, 23
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 24
+    t: RecursiveTable{ // depth 25, 26
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 27
+    t: RecursiveTable{ // depth 28, 29
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 30
+    t: RecursiveTable{ // depth 31, 32
+    s: RecursiveTableOptionalHolder{
+        o: null,
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            num(1):8, repeat(0xff):8, num(328):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(296):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(264):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(232):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(200):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(168):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(136):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(104):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(72):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(40):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(8):4, num(0):2, num(0):2, repeat(0x00):8,
+        ],
+    },
+}
+
+encode_failure("RecursiveTableHolderExceedLimit") {
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on encode in rust_next.
+    bindings_denylist = [rust_next],
+    // gidl-format off
+    value = RecursiveTableHolder{
+    t: RecursiveTable{ // depth 1, 2
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 3
+    t: RecursiveTable{ // depth 4, 5
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 6
+    t: RecursiveTable{ // depth 7, 8
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 9
+    t: RecursiveTable{ // depth 10, 11
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 12
+    t: RecursiveTable{ // depth 13, 14
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 15
+    t: RecursiveTable{ // depth 16, 17
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 18
+    t: RecursiveTable{ // depth 19, 20
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 21
+    t: RecursiveTable{ // depth 22, 23
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 24
+    t: RecursiveTable{ // depth 25, 26
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 27
+    t: RecursiveTable{ // depth 28, 29
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 30
+    t: RecursiveTable{ // depth 31, 32
+    s: RecursiveTableOptionalHolder{
+    o: RecursiveTableHolder{ // depth 33 (exceeds limit)
+        t: RecursiveTable{},
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    },
+    // gidl-format on
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+decode_failure("RecursiveTableHolderExceedLimit") {
+    // TODO(https://fxbug.dev/42084096): Check recursion depth on table decode in cpp.
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on decode in rust_next.
+    bindings_denylist = [cpp, rust_next],
+    type = RecursiveTableHolder,
+    bytes = {
+        v2 = [
+            num(1):8, repeat(0xff):8, num(344):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(312):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(280):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(248):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(216):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(184):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(152):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(120):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(88):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(56):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(1):8, repeat(0xff):8, num(24):4, num(0):2, num(0):2, repeat(0xff):8,
+            num(0):8, repeat(0xff):8,
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+// 31 boxed structs (depth 1..31) plus an unknown out-of-line union envelope (depth 32).
+decode_success("RecursiveOptionalWithFlexibleUnionUnknownOutOfLineAtLimit") {
+    // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
+    // gidl-format off
+    value = RecursiveOptionalWithFlexibleUnion { // 0
+    inner: RecursiveOptionalWithFlexibleUnion { // 1
+    inner: RecursiveOptionalWithFlexibleUnion { // 2
+    inner: RecursiveOptionalWithFlexibleUnion { // 3
+    inner: RecursiveOptionalWithFlexibleUnion { // 4
+    inner: RecursiveOptionalWithFlexibleUnion { // 5
+    inner: RecursiveOptionalWithFlexibleUnion { // 6
+    inner: RecursiveOptionalWithFlexibleUnion { // 7
+    inner: RecursiveOptionalWithFlexibleUnion { // 8
+    inner: RecursiveOptionalWithFlexibleUnion { // 9
+    inner: RecursiveOptionalWithFlexibleUnion { // 10
+    inner: RecursiveOptionalWithFlexibleUnion { // 11
+    inner: RecursiveOptionalWithFlexibleUnion { // 12
+    inner: RecursiveOptionalWithFlexibleUnion { // 13
+    inner: RecursiveOptionalWithFlexibleUnion { // 14
+    inner: RecursiveOptionalWithFlexibleUnion { // 15
+    inner: RecursiveOptionalWithFlexibleUnion { // 16
+    inner: RecursiveOptionalWithFlexibleUnion { // 17
+    inner: RecursiveOptionalWithFlexibleUnion { // 18
+    inner: RecursiveOptionalWithFlexibleUnion { // 19
+    inner: RecursiveOptionalWithFlexibleUnion { // 20
+    inner: RecursiveOptionalWithFlexibleUnion { // 21
+    inner: RecursiveOptionalWithFlexibleUnion { // 22
+    inner: RecursiveOptionalWithFlexibleUnion { // 23
+    inner: RecursiveOptionalWithFlexibleUnion { // 24
+    inner: RecursiveOptionalWithFlexibleUnion { // 25
+    inner: RecursiveOptionalWithFlexibleUnion { // 26
+    inner: RecursiveOptionalWithFlexibleUnion { // 27
+    inner: RecursiveOptionalWithFlexibleUnion { // 28
+    inner: RecursiveOptionalWithFlexibleUnion { // 29
+    inner: RecursiveOptionalWithFlexibleUnion { // 30
+    inner: RecursiveOptionalWithFlexibleUnion { // 31
+        inner: null,
+        u: SampleUnion { // 32
+            99: null,
+        },
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            // 0..30 (31 levels of present box + absent optional union)
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            // 31
+            repeat(0x00):8,
+            num(99):8, // unknown ordinal
+            num(8):4, num(0):2, num(0):2, // out-of-line envelope (depth 32)
+            repeat(0xab):8,
+        ],
+    },
+}
+
+// 32 boxed structs (depth 1..32) plus an unknown out-of-line union envelope (depth 33).
+decode_failure("RecursiveOptionalWithFlexibleUnionUnknownOutOfLineExceedLimit") {
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on decode in rust_next.
+    bindings_denylist = [rust_next],
+    type = RecursiveOptionalWithFlexibleUnion,
+    bytes = {
+        v2 = [
+            // 0..31 (32 levels of present box + absent optional union)
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            // 32
+            repeat(0x00):8,
+            num(99):8, // unknown ordinal
+            num(8):4, num(0):2, num(0):2, // out-of-line envelope (depth 33)
+            repeat(0xab):8,
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+// 31 boxed structs (depth 1..31) plus an unknown inlined union envelope (depth 32).
+decode_success("RecursiveOptionalWithFlexibleUnionUnknownInlineAtLimit") {
+    // TODO(https://fxbug.dev/42166276): Support unknown union variants in remaining GIDL backends.
+    bindings_allowlist = [cpp, rust, rust_codec, rust_next],
+    // gidl-format off
+    value = RecursiveOptionalWithFlexibleUnion { // 0
+    inner: RecursiveOptionalWithFlexibleUnion { // 1
+    inner: RecursiveOptionalWithFlexibleUnion { // 2
+    inner: RecursiveOptionalWithFlexibleUnion { // 3
+    inner: RecursiveOptionalWithFlexibleUnion { // 4
+    inner: RecursiveOptionalWithFlexibleUnion { // 5
+    inner: RecursiveOptionalWithFlexibleUnion { // 6
+    inner: RecursiveOptionalWithFlexibleUnion { // 7
+    inner: RecursiveOptionalWithFlexibleUnion { // 8
+    inner: RecursiveOptionalWithFlexibleUnion { // 9
+    inner: RecursiveOptionalWithFlexibleUnion { // 10
+    inner: RecursiveOptionalWithFlexibleUnion { // 11
+    inner: RecursiveOptionalWithFlexibleUnion { // 12
+    inner: RecursiveOptionalWithFlexibleUnion { // 13
+    inner: RecursiveOptionalWithFlexibleUnion { // 14
+    inner: RecursiveOptionalWithFlexibleUnion { // 15
+    inner: RecursiveOptionalWithFlexibleUnion { // 16
+    inner: RecursiveOptionalWithFlexibleUnion { // 17
+    inner: RecursiveOptionalWithFlexibleUnion { // 18
+    inner: RecursiveOptionalWithFlexibleUnion { // 19
+    inner: RecursiveOptionalWithFlexibleUnion { // 20
+    inner: RecursiveOptionalWithFlexibleUnion { // 21
+    inner: RecursiveOptionalWithFlexibleUnion { // 22
+    inner: RecursiveOptionalWithFlexibleUnion { // 23
+    inner: RecursiveOptionalWithFlexibleUnion { // 24
+    inner: RecursiveOptionalWithFlexibleUnion { // 25
+    inner: RecursiveOptionalWithFlexibleUnion { // 26
+    inner: RecursiveOptionalWithFlexibleUnion { // 27
+    inner: RecursiveOptionalWithFlexibleUnion { // 28
+    inner: RecursiveOptionalWithFlexibleUnion { // 29
+    inner: RecursiveOptionalWithFlexibleUnion { // 30
+    inner: RecursiveOptionalWithFlexibleUnion { // 31
+        inner: null,
+        u: SampleUnion { // 32
+            99: null,
+        },
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            // 31
+            repeat(0x00):8,
+            num(99):8, // unknown ordinal
+            num(42):4, num(0):2, num(1):2, // inlined envelope (depth 32)
+        ],
+    },
+}
+
+// 32 boxed structs (depth 1..32) plus an unknown inlined union envelope (depth 33).
+decode_failure("RecursiveOptionalWithFlexibleUnionUnknownInlineExceedLimit") {
+    // TODO(https://fxbug.dev/579582741): Increment recursion depth on inline envelopes in rust.
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on decode in rust_next.
+    bindings_denylist = [rust, rust_next],
+    type = RecursiveOptionalWithFlexibleUnion,
+    bytes = {
+        v2 = [
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            repeat(0xff):8, repeat(0x00):16,
+            // 32
+            repeat(0x00):8,
+            num(99):8, // unknown ordinal
+            num(42):4, num(0):2, num(1):2, // inlined envelope (depth 33)
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+// 30 boxed structs (depth 1..30) plus a table envelope vector (depth 31)
+// containing an unknown out-of-line envelope (depth 32).
+decode_success("RecursiveOptionalWithTableUnknownOutOfLineAtLimit") {
+    // gidl-format off
+    value = RecursiveOptionalWithEmptyTable { // 0
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 1
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 2
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 3
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 4
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 5
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 6
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 7
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 8
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 9
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 10
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 11
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 12
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 13
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 14
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 15
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 16
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 17
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 18
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 19
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 20
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 21
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 22
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 23
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 24
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 25
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 26
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 27
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 28
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 29
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 30
+        inner: null,
+        t: TableFieldUnknown{}, // vector depth 31, unknown OOL envelope depth 32
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            // 0..29 (30 levels of present box + empty table)
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            // 30
+            repeat(0x00):8, // inner: null
+            num(1):8, repeat(0xff):8, // table header (depth 31)
+            num(8):4, num(0):2, num(0):2, // unknown OOL envelope (depth 32)
+            repeat(0xab):8,
+        ],
+    },
+}
+
+// 31 boxed structs (depth 1..31) plus a table envelope vector (depth 32)
+// containing an unknown out-of-line envelope (depth 33).
+decode_failure("RecursiveOptionalWithTableUnknownOutOfLineExceedLimit") {
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on decode in rust_next.
+    bindings_denylist = [rust_next],
+    type = RecursiveOptionalWithEmptyTable,
+    bytes = {
+        v2 = [
+            // 0..30 (31 levels of present box + empty table)
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            // 31
+            repeat(0x00):8, // inner: null
+            num(1):8, repeat(0xff):8, // table header (depth 32)
+            num(8):4, num(0):2, num(0):2, // unknown OOL envelope (depth 33)
+            repeat(0xab):8,
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}
+
+// 30 boxed structs (depth 1..30) plus a table envelope vector (depth 31)
+// containing an unknown inlined envelope (depth 32).
+decode_success("RecursiveOptionalWithTableUnknownInlineAtLimit") {
+    // gidl-format off
+    value = RecursiveOptionalWithEmptyTable { // 0
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 1
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 2
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 3
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 4
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 5
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 6
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 7
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 8
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 9
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 10
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 11
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 12
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 13
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 14
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 15
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 16
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 17
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 18
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 19
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 20
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 21
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 22
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 23
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 24
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 25
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 26
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 27
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 28
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 29
+    t: TableFieldUnknown{},
+    inner: RecursiveOptionalWithEmptyTable { // 30
+        inner: null,
+        t: TableFieldUnknown{}, // vector depth 31, unknown inline envelope depth 32
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    }
+    },
+    // gidl-format on
+    bytes = {
+        v2 = [
+            // 0..29 (30 levels of present box + empty table)
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            // 30
+            repeat(0x00):8,
+            num(1):8, repeat(0xff):8, // table header (depth 31)
+            num(42):4, num(0):2, num(1):2, // unknown inline envelope (depth 32)
+        ],
+    },
+}
+
+// 31 boxed structs (depth 1..31) plus a table envelope vector (depth 32)
+// containing an unknown inlined envelope (depth 33).
+decode_failure("RecursiveOptionalWithTableUnknownInlineExceedLimit") {
+    // TODO(https://fxbug.dev/579582741): Increment recursion depth on inline envelopes in rust.
+    // TODO(https://fxbug.dev/579582163): Check recursion depth on decode in rust_next.
+    bindings_denylist = [rust, rust_next],
+    type = RecursiveOptionalWithEmptyTable,
+    bytes = {
+        v2 = [
+            // 0..30 (31 levels)
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            repeat(0xff):8, num(0):8, repeat(0xff):8,
+            // 31
+            repeat(0x00):8,
+            num(1):8, repeat(0xff):8, // table header (depth 32)
+            num(42):4, num(0):2, num(1):2, // unknown inline envelope (depth 33)
+        ],
+    },
+    err = EXCEEDED_MAX_OUT_OF_LINE_DEPTH,
+}

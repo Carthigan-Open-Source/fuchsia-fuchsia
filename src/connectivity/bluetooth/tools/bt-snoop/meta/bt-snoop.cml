@@ -1,0 +1,83 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+        "trace/use.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/bt_snoop",
+    },
+    capabilities: [
+        {
+            protocol: [ "fuchsia.bluetooth.snoop.Snoop" ],
+        },
+    ],
+    use: [
+        { service: "fuchsia.hardware.bluetooth.Service" },
+        {
+            protocol: [
+                "fuchsia.feedback.CrashReporter",
+                "fuchsia.firmware.crash.Reporter",
+            ],
+            availability: "optional",
+        },
+
+        // Per-device packet storage buffer size in KiB after which packets start aging off.
+        // Must not exceed LogSizeHardKib when LogSizeHardKib is non-zero.
+        {
+            config: "fuchsia.bluetooth.snoop.LogSizeSoftKib",
+            key: "log_size_soft_kib",
+            type: "uint32",
+            availability: "transitional",
+            default: 32,
+        },
+
+        // Per-device hard maximum size in KiB of the buffer to store packets in.
+        // A value of 0 indicates no hard limit.
+        {
+            config: "fuchsia.bluetooth.snoop.LogSizeHardKib",
+            key: "log_size_hard_kib",
+            type: "uint32",
+            availability: "transitional",
+            default: 256,
+        },
+
+        // Per-device minimum time in seconds to store packets in a snoop log.
+        {
+            config: "fuchsia.bluetooth.snoop.LogTimeSeconds",
+            key: "log_time_seconds",
+            type: "uint64",
+            availability: "transitional",
+            default: 60,
+        },
+
+        // Maximum number of devices for which to store logs. Must be non-zero.
+        {
+            config: "fuchsia.bluetooth.snoop.MaxDeviceCount",
+            key: "max_device_count",
+            type: "uint32",
+            availability: "transitional",
+            default: 8,
+        },
+
+        // Maximum number of bytes to keep in the payload of incoming packets.
+        // A negative value disables truncation; 0 truncates payloads to 0 bytes.
+        {
+            config: "fuchsia.bluetooth.snoop.TruncatePayload",
+            key: "truncate_payload",
+            type: "int64",
+            availability: "transitional",
+            default: -1,
+        },
+    ],
+    expose: [
+        {
+            protocol: [ "fuchsia.bluetooth.snoop.Snoop" ],
+            from: "self",
+        },
+    ],
+}

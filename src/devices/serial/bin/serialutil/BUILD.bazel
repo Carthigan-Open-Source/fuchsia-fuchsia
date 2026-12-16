@@ -1,0 +1,72 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Common serialutil functionality.
+fx_cc_library(
+    name = "common",
+    srcs = ["serialutil.cc"],
+    hdrs = ["serialutil.h"],
+    implementation_deps = [
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+    ],
+    alwayslink = True,
+)
+
+# Definition for the `serialutil` binary.
+fx_cc_binary(
+    name = "serialutil",
+    srcs = ["main.cc"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+    ],
+)
+
+# Tests for the `serialutil` program.
+# Preserve GN `include_dirs = [ "../../drivers/serial" ]` for `#include "serial.h"`
+# since bazel2gn cannot convert Bazel `copts = ["-Isrc/..."]` into GN `include_dirs`.
+# @bazel2gn:raw_attribute:include_dirs = [ "../../drivers/serial" ]
+fx_cc_test_binary(
+    name = "serialutil-test-bin",
+    srcs = ["serialutil-test.cc"],
+    # Required in Bazel for `#include "serial.h"` from `//src/devices/serial/drivers/serial`.
+    # @bazel2gn:skip
+    copts = ["-Isrc/devices/serial/drivers/serial"],
+    gn_output_name = "serialutil-test",
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
+        "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/serial/drivers/serial:common",
+        "//src/devices/serial/drivers/serial:serial_config",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+# Package used for executing the `serialutil` tests.
+fx_unittest_package(
+    name = "serialutil-test",
+    max_log_severity = "INFO",
+    unit_tests = [":serialutil-test-bin"],
+)

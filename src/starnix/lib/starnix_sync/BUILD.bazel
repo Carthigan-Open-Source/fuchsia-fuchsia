@@ -1,0 +1,114 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@fuchsia_build_info//:args.bzl",
+    "starnix_sync_detect_lock_dep_cycles",
+)
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "starnix_sync",
+    srcs = [
+        "src/atomic_time.rs",
+        "src/condvar.rs",
+        "src/interruptible_event.rs",
+        "src/lib.rs",
+        "src/lock_dep_mutex.rs",
+        "src/lock_guarded.rs",
+        "src/lock_ordering.rs",
+        "src/lock_traits.rs",
+        "src/locks.rs",
+        "src/object_waiter.rs",
+        "src/port_event.rs",
+        "src/rcu_lock.rs",
+        "src/rw_seq_lock.rs",
+        "src/stack_cleaner.rs",
+        "src/thread_affinity.rs",
+    ],
+    crate_features = ["detect_lock_dep_cycles"] if starnix_sync_detect_lock_dep_cycles else [],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    proc_macro_deps = [
+        "//src/starnix/lib/starnix_sync/lock_ordering_macro",
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    visibility = [
+        "//src/starnix/kernel:__subpackages__",
+        "//src/starnix/lib:__subpackages__",
+        "//src/starnix/modules:__subpackages__",
+        "//src/starnix/psi_provider:__pkg__",
+        "//src/starnix/runner/lib/kernel_manager:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/derive",
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
+        "//src/lib/fuchsia-rcu",
+        "//src/lib/fuchsia-rcu-collections",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/starnix/lib/atomic_bitflags",
+        "//src/starnix/lib/starnix_stack",
+        "//third_party/rust_crates/vendor:lock_api",
+        "//third_party/rust_crates/vendor:scopeguard",
+        "//third_party/rust_crates/vendor:smallvec",
+    ],
+)
+
+# Declared as a separate rustc_test so `detect_lock_dep_cycles` is always
+# enabled for unit tests regardless of `starnix_sync_detect_lock_dep_cycles`
+# (matching GN `test_vars`).
+rustc_test(
+    name = "starnix_sync_lib_test",
+    srcs = [
+        "src/atomic_time.rs",
+        "src/condvar.rs",
+        "src/interruptible_event.rs",
+        "src/lib.rs",
+        "src/lock_dep_mutex.rs",
+        "src/lock_guarded.rs",
+        "src/lock_ordering.rs",
+        "src/lock_traits.rs",
+        "src/locks.rs",
+        "src/object_waiter.rs",
+        "src/port_event.rs",
+        "src/rcu_lock.rs",
+        "src/rw_seq_lock.rs",
+        "src/stack_cleaner.rs",
+        "src/thread_affinity.rs",
+    ],
+    crate_features = ["detect_lock_dep_cycles"],
+    edition = "2024",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    proc_macro_deps = [
+        "//src/starnix/lib/starnix_sync/lock_ordering_macro",
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/derive",
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-rcu",
+        "//src/lib/fuchsia-rcu-collections",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/starnix/lib/atomic_bitflags",
+        "//src/starnix/lib/starnix_stack",
+        "//third_party/rust_crates/vendor:lock_api",
+        "//third_party/rust_crates/vendor:scopeguard",
+        "//third_party/rust_crates/vendor:smallvec",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_unittest_package(
+    name = "starnix_sync-tests",
+    unit_tests = [":starnix_sync_lib_test"],
+)

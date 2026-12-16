@@ -1,0 +1,52 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "ebpf_loader_bin_bin",
+    testonly = True,
+    srcs = ["ebpf_loader.rs"],
+    crate_name = "ebpf_loader",
+    crate_root = "ebpf_loader.rs",
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    tags = ["manual"],
+    deps = [
+        "//src/starnix/lib/ebpf",
+        "//src/starnix/lib/linux_uapi",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+linux_resource(
+    name = "ebpf_loader_bin",
+    testonly = True,
+    src = ":ebpf_loader_bin_bin",
+    dest = "data/tests/ebpf_loader",
+)
+
+fx_component_manifest(
+    name = "ebpf_loader_manifest",
+    testonly = True,
+    component_name = "ebpf_loader",
+    manifest = "meta/ebpf_loader.cml",
+)
+
+fx_component(
+    name = "ebpf_loader",
+    testonly = True,
+    compiled_manifest = ":ebpf_loader_manifest",
+    visibility = ["//src/starnix/tests/iptables:__pkg__"],
+    deps = [":ebpf_loader_bin"],
+)

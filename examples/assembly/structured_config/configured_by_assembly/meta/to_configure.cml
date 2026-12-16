@@ -1,0 +1,22 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    program: {
+        runner: "elf",
+        binary: "bin/to_configure",
+    },
+
+    // [START config]
+    use: [
+        {
+            config: "fuchsia.example.EnableFoo",
+            key: "enable_foo",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+    ],
+
+    // [END config]
+}

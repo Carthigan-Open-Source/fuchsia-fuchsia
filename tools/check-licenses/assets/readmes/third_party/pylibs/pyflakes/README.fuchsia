@@ -1,0 +1,8 @@
+Name: pylibs pyflakes
+URL: https://fuchsia.googlesource.com/third_party/github.com/PyCQA/pyflakes
+Version: 3.4.0
+Revision: b66726b3e6f1787fa4221d760b355c615b6f7a92
+Security Critical: no
+
+License: MIT
+License File: src/LICENSE

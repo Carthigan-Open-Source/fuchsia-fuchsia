@@ -1,0 +1,1135 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "promise",
+    testonly = True,
+    srcs = ["utils/promise.cc"],
+    hdrs = ["utils/promise.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic/lib:__subpackages__"],
+    deps = [
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-testing",
+        "//src/lib/fidl/contrib/fpromise",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "common-deps-zxtest",
+    testonly = True,
+    srcs = [
+        "utils/blocking_present.cc",
+        "utils/scenic_ctf_test_base.cc",
+        "utils/scenic_ctf_test_environment.cc",
+        "utils/utils.cc",
+    ],
+    hdrs = [
+        "utils/blocking_present.h",
+        "utils/flatland_client_with_event_handler.h",
+        "utils/scenic_ctf_test_base.h",
+        "utils/scenic_ctf_test_environment.h",
+        "utils/simple_watcher_client.h",
+        "utils/utils.h",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.testing.harness:fuchsia.testing.harness_cpp",
+        "//sdk/fidl/fuchsia.ui.test.context:fuchsia.ui.test.context_cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/ui/testing/util:loop_fixture",
+        "//src/ui/testing/util:screenshot_helper",
+        "//zircon/system/ulib/zxtest",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "screen-capture-utils",
+    testonly = True,
+    srcs = ["utils/screen_capture_utils.cc"],
+    hdrs = ["utils/screen_capture_utils.h"],
+    implementation_deps = [
+        "//src/ui/scenic/lib/utils:helpers",
+        "//src/ui/testing/util:buffers_helper",
+        "//zircon/system/ulib/fbl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "flatland-allocation-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_allocation_test.cc",
+        "run_vk_tests.cc",
+    ],
+    gn_output_name = "flatland-allocation-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-allocation-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-allocation-test-validator-bin",
+    binary_name = "flatland-allocation-test-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-pixeltest-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_pixeltest.cc",
+        "run_vk_tests.cc",
+    ],
+    gn_output_name = "flatland-pixeltest-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//src/ui/scenic/lib/utils:pixel",
+        "//src/ui/testing/util:screenshot_helper",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-pixeltest-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-pixeltest-validator-bin",
+    binary_name = "flatland-pixeltest-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-pixeltest-exotic-srgb-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_pixeltest.cc",
+        "run_vk_tests.cc",
+    ],
+    gn_output_name = "flatland-pixeltest-exotic-srgb-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//src/ui/scenic/lib/utils:pixel",
+        "//src/ui/testing/util:screenshot_helper",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-pixeltest-exotic-srgb-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-pixeltest-exotic-srgb-validator-bin",
+    binary_name = "flatland-pixeltest-exotic-srgb-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-touch-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_touch_integration_test.cc",
+        "flatland_integration_tests/flatland_touch_local_hit_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "flatland-touch-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.pointer.augment:fuchsia.ui.pointer.augment_cpp",
+        "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+        "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-touch-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-touch-integration-test-validator-bin",
+    binary_name = "flatland-touch-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-focus-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_focus_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "flatland-focus-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-focus-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-focus-integration-test-validator-bin",
+    binary_name = "flatland-focus-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-mouse-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_mouse_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "flatland-mouse-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+        "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-mouse-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-mouse-integration-test-validator-bin",
+    binary_name = "flatland-mouse-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-view-ref-installed-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_view_ref_installed_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "flatland-view-ref-installed-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-view-ref-installed-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-view-ref-installed-integration-test-validator-bin",
+    binary_name = "flatland-view-ref-installed-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-view-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/flatland_view_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "flatland-view-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-view-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-view-integration-test-validator-bin",
+    binary_name = "flatland-view-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "null-renderer-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/null_renderer_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "null-renderer-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//src/ui/scenic/lib/utils:pixel",
+    ],
+)
+
+fx_packaged_binary(
+    name = "null-renderer-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":null-renderer-integration-test-validator-bin",
+    binary_name = "null-renderer-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "observer-registry-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "observer_integration_tests/observer_registry_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "observer-registry-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.test:fuchsia.ui.observation.test_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "observer-registry-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":observer-registry-integration-test-validator-bin",
+    binary_name = "observer-registry-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "scoped-observer-registry-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "observer_integration_tests/scoped_observer_registry_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "scoped-observer-registry-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.scope:fuchsia.ui.observation.scope_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "scoped-observer-registry-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":scoped-observer-registry-integration-test-validator-bin",
+    binary_name = "scoped-observer-registry-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "flatland-protected-memory-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/protected_memory_integration_test.cc",
+        "run_vk_tests.cc",
+    ],
+    gn_output_name = "flatland-protected-memory-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//src/ui/scenic/lib/utils:pixel",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "flatland-protected-memory-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":flatland-protected-memory-integration-test-validator-bin",
+    binary_name = "flatland-protected-memory-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "screen-capture-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/screen_capture_integration_test.cc",
+        "run_vk_tests.cc",
+    ],
+    gn_output_name = "screen-capture-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        ":screen-capture-utils",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//src/ui/testing/util:zxtest_helpers",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "screen-capture-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":screen-capture-integration-test-validator-bin",
+    binary_name = "screen-capture-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "screen-capture2-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/screen_capture2_integration_test.cc",
+        "run_vk_tests.cc",
+    ],
+    gn_output_name = "screen-capture2-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        ":screen-capture-utils",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "screen-capture2-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":screen-capture2-integration-test-validator-bin",
+    binary_name = "screen-capture2-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "display-ownership-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "display_ownership_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "display-ownership-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+        "//src/ui/scenic/lib/utils:helpers",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "display-ownership-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":display-ownership-integration-test-validator-bin",
+    binary_name = "display-ownership-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "singleton-display-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "singleton_display_integration_test.cc",
+    ],
+    gn_output_name = "singleton-display-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "singleton-display-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":singleton-display-integration-test-validator-bin",
+    binary_name = "singleton-display-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "vsync-source-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "run_vk_tests.cc",
+        "vsync_source_integration_test.cc",
+    ],
+    gn_output_name = "vsync-source-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_packaged_binary(
+    name = "vsync-source-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":vsync-source-integration-test-validator-bin",
+    binary_name = "vsync-source-integration-test-validator",
+)
+
+fx_cc_binary(
+    name = "trusted-flatland-factory-integration-test-validator-bin",
+    testonly = True,
+    srcs = [
+        "flatland_integration_tests/trusted_flatland_factory_integration_test.cc",
+        "run_non_graphical_tests.cc",
+    ],
+    gn_output_name = "trusted-flatland-factory-integration-test-validator",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":common-deps-zxtest",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "trusted-flatland-factory-integration-test-validator-bin_packaged",
+    testonly = True,
+    binary = ":trusted-flatland-factory-integration-test-validator-bin",
+    binary_name = "trusted-flatland-factory-integration-test-validator",
+)
+
+fx_component_manifest(
+    name = "flatland-allocation-test-validator_manifest",
+    testonly = True,
+    component_name = "flatland-allocation-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-allocation-test-validator.cml",
+)
+
+fx_component(
+    name = "flatland-allocation-test-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-allocation-test-validator_manifest",
+    deps = [":flatland-allocation-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-allocation-test-suite",
+    testonly = True,
+    components = [":flatland-allocation-test-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-touch-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "flatland-touch-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-touch-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "flatland-touch-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-touch-integration-test-validator_manifest",
+    deps = [":flatland-touch-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-touch-integration-test-suite",
+    testonly = True,
+    components = [":flatland-touch-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-focus-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "flatland-focus-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-focus-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "flatland-focus-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-focus-integration-test-validator_manifest",
+    deps = [":flatland-focus-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-focus-integration-test-suite",
+    testonly = True,
+    components = [":flatland-focus-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-view-ref-installed-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "flatland-view-ref-installed-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-view-ref-installed-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "flatland-view-ref-installed-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-view-ref-installed-integration-test-validator_manifest",
+    deps = [":flatland-view-ref-installed-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-view-ref-installed-integration-test-suite",
+    testonly = True,
+    components = [":flatland-view-ref-installed-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-view-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "flatland-view-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-view-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "flatland-view-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-view-integration-test-validator_manifest",
+    deps = [":flatland-view-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-view-integration-test-suite",
+    testonly = True,
+    components = [":flatland-view-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "null-renderer-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "null-renderer-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/null-renderer-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "null-renderer-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":null-renderer-integration-test-validator_manifest",
+    deps = [":null-renderer-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "null-renderer-integration-test-suite",
+    testonly = True,
+    components = [":null-renderer-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "observer-registry-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "observer-registry-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/observer-registry-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "observer-registry-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":observer-registry-integration-test-validator_manifest",
+    deps = [":observer-registry-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "observer-registry-integration-test-suite",
+    testonly = True,
+    components = [":observer-registry-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "scoped-observer-registry-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "scoped-observer-registry-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/scoped-observer-registry-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "scoped-observer-registry-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":scoped-observer-registry-integration-test-validator_manifest",
+    deps = [":scoped-observer-registry-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "scoped-observer-registry-integration-test-suite",
+    testonly = True,
+    components = [":scoped-observer-registry-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-protected-memory-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "flatland-protected-memory-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-protected-memory-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "flatland-protected-memory-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-protected-memory-integration-test-validator_manifest",
+    deps = [":flatland-protected-memory-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-protected-memory-integration-test-suite",
+    testonly = True,
+    components = [":flatland-protected-memory-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "screen-capture-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "screen-capture-integration-test-validator",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/screen-capture-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "screen-capture-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":screen-capture-integration-test-validator_manifest",
+    deps = [":screen-capture-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "screen-capture-integration-test-suite",
+    testonly = True,
+    components = [":screen-capture-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "screen-capture2-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "screen-capture2-integration-test-validator",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/screen-capture2-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "screen-capture2-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":screen-capture2-integration-test-validator_manifest",
+    deps = [":screen-capture2-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "screen-capture2-integration-test-suite",
+    testonly = True,
+    components = [":screen-capture2-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "display-ownership-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "display-ownership-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/display-ownership-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "display-ownership-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":display-ownership-integration-test-validator_manifest",
+    deps = [":display-ownership-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "display-ownership-integration-test-suite",
+    testonly = True,
+    components = [":display-ownership-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "singleton-display-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "singleton-display-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/singleton-display-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "singleton-display-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":singleton-display-integration-test-validator_manifest",
+    deps = [":singleton-display-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "singleton-display-integration-test-suite",
+    testonly = True,
+    components = [":singleton-display-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "vsync-source-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "vsync-source-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/vsync-source-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "vsync-source-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":vsync-source-integration-test-validator_manifest",
+    deps = [":vsync-source-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "vsync-source-integration-test-suite",
+    testonly = True,
+    components = [":vsync-source-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-mouse-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "flatland-mouse-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-mouse-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "flatland-mouse-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-mouse-integration-test-validator_manifest",
+    deps = [":flatland-mouse-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-mouse-integration-test-suite",
+    testonly = True,
+    components = [":flatland-mouse-integration-test-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-general-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-general-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-general-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-general-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-general-validator_manifest",
+    deps = [":flatland-pixeltest-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-general-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-general-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-srgb-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-srgb-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-srgb-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-srgb-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-srgb-validator_manifest",
+    deps = [":flatland-pixeltest-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-srgb-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-srgb-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-exotic-srgb-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-exotic-srgb-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-exotic-srgb-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-exotic-srgb-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-exotic-srgb-validator_manifest",
+    deps = [":flatland-pixeltest-exotic-srgb-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-exotic-srgb-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-exotic-srgb-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-flip-and-orientation-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-flip-and-orientation-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-flip-and-orientation-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-flip-and-orientation-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-flip-and-orientation-validator_manifest",
+    deps = [":flatland-pixeltest-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-flip-and-orientation-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-flip-and-orientation-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-flip-and-orientation-rgba-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-flip-and-orientation-rgba-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-flip-and-orientation-rgba-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-flip-and-orientation-rgba-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-flip-and-orientation-rgba-validator_manifest",
+    deps = [":flatland-pixeltest-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-flip-and-orientation-rgba-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-flip-and-orientation-rgba-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-opacity-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-opacity-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-opacity-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-opacity-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-opacity-validator_manifest",
+    deps = [":flatland-pixeltest-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-opacity-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-opacity-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-screenshot-format-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-screenshot-format-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-screenshot-format-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-screenshot-format-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-screenshot-format-validator_manifest",
+    deps = [":flatland-pixeltest-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-screenshot-format-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-screenshot-format-validator"],
+)
+
+fx_component_manifest(
+    name = "flatland-pixeltest-yuv-validator_manifest",
+    testonly = True,
+    component_name = "flatland-pixeltest-yuv-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/flatland-pixeltest-yuv-validator.cml",
+)
+
+fx_component(
+    name = "flatland-pixeltest-yuv-validator",
+    testonly = True,
+    compiled_manifest = ":flatland-pixeltest-yuv-validator_manifest",
+    deps = [":flatland-pixeltest-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "flatland-pixeltest-yuv-suite",
+    testonly = True,
+    components = [":flatland-pixeltest-yuv-validator"],
+)
+
+fx_component_manifest(
+    name = "trusted-flatland-factory-integration-test-validator_manifest",
+    testonly = True,
+    component_name = "trusted-flatland-factory-integration-test-validator",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/trusted-flatland-factory-integration-test-validator.cml",
+)
+
+fx_component(
+    name = "trusted-flatland-factory-integration-test-validator",
+    testonly = True,
+    compiled_manifest = ":trusted-flatland-factory-integration-test-validator_manifest",
+    deps = [":trusted-flatland-factory-integration-test-validator-bin_packaged"],
+)
+
+ctf_fx_package(
+    name = "trusted-flatland-factory-integration-test-suite",
+    testonly = True,
+    components = [":trusted-flatland-factory-integration-test-validator"],
+)

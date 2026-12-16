@@ -1,0 +1,4 @@
+Name: perfetto trace_processor_shell
+URL: https://chrome-infra-packages.appspot.com/p/perfetto/trace_processor_shell/linux-arm64
+Revision: git_tag:v59.1
+Security Critical: no

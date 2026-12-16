@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_source_library_zx.bzl", "fx_cc_source_library_zx")
+
+package(default_applicable_licenses = ["//:license"])
+
+# SDK library.
+# TODO(https://fxbug.dev/331991540): Determine an appropriate solution for building firmware SDK.
+# `idk_cc_source_library_zx()` only supports the `"partner"` category, so
+# `sdk_publishable = "firmware_sdk"` is emitted in GN via raw_attribute.
+# @bazel2gn:raw_attribute:sdk_publishable = "firmware_sdk"
+fx_cc_source_library_zx(
+    name = "zbi",
+    srcs = ["zbi.c"],
+    hdrs = ["include/lib/zbi/zbi.h"],
+    # `zx_library()` in GN always adds `"include"` to `include_dirs`, and its
+    # `zircon_toolchain != false` branch rejects `includes` as unused.
+    # TODO(https://fxbug.dev/456186319): Remove once `zx_library.gni` handles
+    # `includes` in `zircon_toolchain != false`.
+    # @bazel2gn:skip
+    includes = ["include"],
+    # Needed on host in Bazel for <zircon/compiler.h> (https://fxbug.dev/429377203).
+    # @bazel2gn:skip
+    non_fuchsia_deps = ["//zircon/system/public"],
+    visibility = [
+        "//sdk/firmware:__pkg__",
+        "//src/firmware/lib/zircon_boot:__pkg__",
+    ],
+    deps = ["//sdk/lib/zbi-format"],
+)
+
+# In-tree library.
+# This is necessary because in-tree targets use //zircon/system/public
+# as the sysroot dependency, which is not available to sdk_publishable
+# targets.
+# TODO(https://fxbug.dev/456186319): The kernel build is not yet supported in
+# Bazel, so the kernel-only `//zircon/kernel/lib/libc` dependency is emitted in
+# GN via raw_attribute.
+# @bazel2gn:raw_attribute:if (is_kernel) { public_deps += [ "//zircon/kernel/lib/libc" ] }
+fx_cc_source_library_zx(
+    name = "in_tree",
+    srcs = ["zbi.c"],
+    hdrs = ["include/lib/zbi/zbi.h"],
+    implementation_deps = ["//zircon/system/public"],
+    # `zx_library()` in GN always adds `"include"` to `include_dirs`, and its
+    # `zircon_toolchain != false` branch rejects `includes` as unused.
+    # TODO(https://fxbug.dev/456186319): Remove once `zx_library.gni` handles
+    # `includes` in `zircon_toolchain != false`.
+    # @bazel2gn:skip
+    includes = ["include"],
+    # Needed on host in Bazel for <zircon/compiler.h> (https://fxbug.dev/429377203).
+    # @bazel2gn:skip
+    non_fuchsia_deps = ["//zircon/system/public"],
+    visibility = [
+        "//src/firmware/gigaboot/cpp:__subpackages__",
+        "//src/firmware/lib/zbi/test:__pkg__",
+        "//src/firmware/lib/zircon_boot:__subpackages__",
+    ],
+    deps = ["//sdk/lib/zbi-format"],
+)

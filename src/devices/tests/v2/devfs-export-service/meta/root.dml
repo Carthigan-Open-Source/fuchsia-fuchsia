@@ -1,0 +1,23 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "root",
+    program: {
+        binary: "driver/devfs_services_root.so",
+    },
+    capabilities: [
+        { devfs_class: "devfs_service_test" },
+    ],
+
+    // This would be included for the driver to advertise the service itself
+    // capabilities: [
+    //     { service: "fuchsia.services.test.Device" },
+    // ],
+    // expose: [
+    //     {
+    //         service: "fuchsia.services.test.Device",
+    //         from: "self",
+    //     },
+    // ],
+}

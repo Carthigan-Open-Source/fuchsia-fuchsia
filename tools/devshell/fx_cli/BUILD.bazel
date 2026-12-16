@@ -1,0 +1,192 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host:defs.bzl", "fx_script_host_tool")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(runtime_files)
+_FX_BUILTINS_SRCS = [
+    "fx_builtins/__init__.py",
+    "fx_builtins/common.py",
+    "fx_builtins/help.py",
+    "fx_builtins/host_tool.py",
+    "fx_builtins/metrics_cmd.py",
+    "fx_builtins/use.py",
+    "fx_builtins/vendor.py",
+    "fx_builtins/workspace.py",
+]
+
+filegroup(
+    name = "runtime_files",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "helpdoc.py",
+        "locator.py",
+        "main.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "suggestions.py",
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ] + _FX_BUILTINS_SRCS,
+    visibility = [
+        "//scripts/shac:__pkg__",
+        "//tools/devshell:__subpackages__",
+    ],
+)
+# LINT.ThenChange(//tools/devshell/tests/lib/fuchsia-mock.sh:fx_cli_runtime_files)
+
+fx_script_host_tool(
+    name = "registry",
+    data = [":runtime_files"],
+    script = "registry.py",
+    verify_args = ["list"],
+    visibility = ["//tools/devshell:__subpackages__"],
+)
+
+host_py_test(
+    name = "registry_test",
+    srcs = [
+        "__init__.py",
+        "registry.py",
+        "registry_test.py",
+    ],
+    data = [":registry"],
+    imports = ["."],
+)
+
+host_py_test(
+    name = "locator_test",
+    srcs = [
+        "__init__.py",
+        "locator.py",
+        "locator_test.py",
+        "registry.py",
+    ],
+    imports = ["."],
+)
+
+host_py_test(
+    name = "builder_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "builder_test.py",
+        "locator.py",
+        "metadata.py",
+        "registry.py",
+        "test_utils.py",
+    ],
+    data = ["//tools/devshell/lib:platform.sh"],
+    imports = ["."],
+    deps = ["//build/scripts:lock_utils"],
+)
+
+host_py_test(
+    name = "metrics_test",
+    srcs = [
+        "__init__.py",
+        "metadata.py",
+        "metrics.py",
+        "metrics_test.py",
+        "test_utils.py",
+    ],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+    ],
+    imports = ["."],
+)
+
+host_py_test(
+    name = "fx_builtins_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "fx_builtins_test.py",
+        "locator.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "test_utils.py",
+    ] + _FX_BUILTINS_SRCS,
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    deps = ["//build/scripts:lock_utils"],
+)
+
+host_py_test(
+    name = "helpdoc_test",
+    srcs = [
+        "__init__.py",
+        "helpdoc.py",
+        "helpdoc_test.py",
+        "metadata.py",
+        "registry.py",
+    ],
+    data = [
+        "//tools/devshell:helpdoc",
+        "//tools/devshell/lib:fx-optional-features.sh",
+    ],
+    imports = ["."],
+)
+
+host_py_test(
+    name = "suggestions_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "locator.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "suggestions.py",
+        "suggestions_test.py",
+    ] + _FX_BUILTINS_SRCS,
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    deps = ["//build/scripts:lock_utils"],
+)
+
+host_py_test(
+    name = "main_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "locator.py",
+        "main.py",
+        "main_test.py",
+        "metadata.py",
+        "metrics.py",
+        "registry.py",
+        "suggestions.py",
+        "test_utils.py",
+    ] + _FX_BUILTINS_SRCS,
+    data = [
+        "//scripts:fx",
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    deps = ["//build/scripts:lock_utils"],
+)

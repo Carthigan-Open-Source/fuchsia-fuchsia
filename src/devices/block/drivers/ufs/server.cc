@@ -1,0 +1,483 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "server.h"
+
+#include <lib/driver/logging/cpp/logger.h>
+#include <zircon/rights.h>
+#include <zircon/syscalls/object.h>
+
+#include <utility>
+
+#include "src/devices/block/drivers/ufs/registers.h"
+#include "src/devices/block/drivers/ufs/uic/uic_commands.h"
+#include "src/devices/block/drivers/ufs/upiu/attributes.h"
+#include "src/devices/block/drivers/ufs/upiu/descriptors.h"
+#include "src/devices/block/drivers/ufs/upiu/flags.h"
+
+namespace ufs {
+
+template <typename ResponseUpiu>
+fit::result<QueryErrorCode, ResponseUpiu> UfsServer::HandleQueryRequestUpiu(
+    QueryRequestUpiu& request) {
+  if (controller_->WakeFromRuntimeSleep().is_error()) {
+    return fit::error(QueryErrorCode::kGeneralFailure);
+  }
+  auto response = controller_->GetTransferRequestProcessor().SendQueryRequestUpiu(request);
+  if (response.is_error()) {
+    return fit::error(QueryErrorCode::kGeneralFailure);
+  }
+  if (response->GetHeader().response != UpiuHeaderResponseCode::kTargetSuccess) {
+    return fit::error(QueryErrorCode(response->GetHeader().response));
+  }
+  return fit::ok(std::move(response->GetResponse<ResponseUpiu>()));
+}
+
+template fit::result<QueryErrorCode, DescriptorResponseUpiu>
+UfsServer::HandleQueryRequestUpiu<DescriptorResponseUpiu>(QueryRequestUpiu& request);
+
+template fit::result<QueryErrorCode, FlagResponseUpiu>
+UfsServer::HandleQueryRequestUpiu<FlagResponseUpiu>(QueryRequestUpiu& request);
+
+template fit::result<QueryErrorCode, AttributeResponseUpiu>
+UfsServer::HandleQueryRequestUpiu<AttributeResponseUpiu>(QueryRequestUpiu& request);
+
+namespace {
+template <typename InternalType>
+struct QueryIdentifier {
+  InternalType type;
+  uint8_t index = 0;
+  uint8_t selector = 0;
+};
+
+// Extracts the 'type' from the FIDL request object, converts it to an internal type,
+// and extracts the optional index and selector from 'identifier'.
+template <typename RequestView, typename InternalType>
+fit::result<QueryErrorCode, QueryIdentifier<InternalType>> GetInternalQueryIdentifier(
+    const RequestView& request, InternalType max_count) {
+  if (!request.has_type()) {
+    fdf::error("Invalid FIDL request: missing request type");
+    return fit::error(QueryErrorCode::kInvalidIdn);
+  }
+
+  // Since the DescriptorType, Flags, and Attributes enums are defined to have the same numeric
+  // values as those defined in the UFS Spec for each entry in the FIDL enums DescriptorType,
+  // FlagType, and AttributeType, we can convert between them by casting the underlying numeric
+  // value.
+  uint8_t value = fidl::ToUnderlying(request.type());
+  if (value >= static_cast<uint8_t>(max_count)) {
+    fdf::error("Cannot convert fidl type to internal Type");
+    return fit::error(QueryErrorCode::kGeneralFailure);
+  }
+  uint8_t index = 0;
+  uint8_t selector = 0;
+  if (request.has_identifier()) {
+    if (request.identifier().has_index()) {
+      index = request.identifier().index();
+    }
+    if (request.identifier().has_selector()) {
+      selector = request.identifier().selector();
+    }
+  }
+
+  return fit::ok(QueryIdentifier<InternalType>{
+      .type = static_cast<InternalType>(value),
+      .index = index,
+      .selector = selector,
+  });
+}
+
+// Validates SCSI READ BUFFER / WRITE BUFFER parameters before allocating a bounce buffer.
+// Matches the Rust UFS driver contract: valid LUN, 24-bit CDB fields, controller transfer limit,
+// VMO handle rights and size, and non-zero 4-byte PRDT dword alignment.
+zx_status_t ValidateBufferTransfer(uint16_t lun, const zx::vmo& data, uint32_t buffer_offset,
+                                   uint32_t length, uint32_t max_transfer_bytes, bool is_write) {
+  if (zx::result lun_id = Ufs::TranslateScsiLunToUfsLun(lun); lun_id.is_error()) {
+    return lun_id.status_value();
+  }
+  if (buffer_offset > fuchsia_hardware_scsi::wire::kU24Max ||
+      length > fuchsia_hardware_scsi::wire::kU24Max || length > max_transfer_bytes) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  zx_info_handle_basic_t info = {};
+  if (zx_status_t status =
+          data.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+      status != ZX_OK) {
+    return status;
+  }
+  const zx_rights_t required_right = is_write ? ZX_RIGHT_READ : ZX_RIGHT_WRITE;
+  if ((info.rights & required_right) == 0) {
+    return ZX_ERR_ACCESS_DENIED;
+  }
+  uint64_t size = 0;
+  if (zx_status_t status = data.get_size(&size); status != ZX_OK) {
+    return status;
+  }
+  if (size < length) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  if (length == 0 || length % 4 != 0) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  return ZX_OK;
+}
+
+}  // namespace
+
+void UfsServer::ReadDescriptor(ReadDescriptorRequestView request,
+                               ReadDescriptorCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Descriptor, DescriptorType>(
+      request->descriptor, DescriptorType::kDescriptorCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  ReadDescriptorUpiu read_desc_upiu(type, index, /*length=*/0, selector);
+  auto response = HandleQueryRequestUpiu<DescriptorResponseUpiu>(read_desc_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+
+  auto data = response.value().GetData<QueryResponseUpiuData>()->command_data;
+
+  fidl::Arena<> arena;
+  fidl::VectorView<uint8_t> desc_data(arena, data.begin(), data.end());
+
+  completer.ReplySuccess(desc_data);
+}
+
+void UfsServer::WriteDescriptor(WriteDescriptorRequestView request,
+                                WriteDescriptorCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Descriptor, DescriptorType>(
+      request->descriptor, DescriptorType::kDescriptorCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  // Configuration Descriptor controls per-LU bBootLunID (pre-vbmeta boot
+  // selection) and LU layout. Not needed by any current FIDL client.
+  if (type == DescriptorType::kConfiguration) {
+    fdf::error("WriteDescriptor: refusing provisioning descriptor IDN 0x{:x}",
+               std::to_underlying(type));
+    completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
+    return;
+  }
+  if (request->data.size() < GetDescriptorSize(type)) {
+    fdf::error(
+        "Invalid FIDL request: descriptor data length (%zu) is smaller than descriptor size (%zu)",
+        request->data.size(), GetDescriptorSize(type));
+    completer.Reply(fit::error(QueryErrorCode::kGeneralFailure));
+    return;
+  }
+  WriteDescriptorUpiu write_desc_upiu(type, request->data.data(), index, selector);
+  auto response = HandleQueryRequestUpiu<DescriptorResponseUpiu>(write_desc_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+
+  completer.ReplySuccess();
+}
+
+void UfsServer::ReadFlag(ReadFlagRequestView request, ReadFlagCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  ReadFlagUpiu read_flag_upiu(type, index, selector);
+  auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(read_flag_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+
+  completer.ReplySuccess(response.value().GetFlag());
+}
+
+void UfsServer::SetFlag(SetFlagRequestView request, SetFlagCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  if (IsClientWriteDenied(type)) {
+    fdf::error("SetFlag: refusing protected flag IDN 0x{:x}", std::to_underlying(type));
+    completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
+    return;
+  }
+  SetFlagUpiu set_flag_upiu(type, index, selector);
+  auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(set_flag_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+
+  completer.ReplySuccess(response.value().GetFlag());
+}
+
+void UfsServer::ClearFlag(ClearFlagRequestView request, ClearFlagCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  if (IsClientWriteDenied(type)) {
+    fdf::error("ClearFlag: refusing protected flag IDN 0x{:x}", std::to_underlying(type));
+    completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
+    return;
+  }
+  ClearFlagUpiu clear_flag_upiu(type, index, selector);
+  auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(clear_flag_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+
+  completer.ReplySuccess(response.value().GetFlag());
+}
+
+void UfsServer::ToggleFlag(ToggleFlagRequestView request, ToggleFlagCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  if (IsClientWriteDenied(type)) {
+    fdf::error("ToggleFlag: refusing protected flag IDN 0x{:x}", std::to_underlying(type));
+    completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
+    return;
+  }
+  ToggleFlagUpiu toggle_flag_upiu(type, index, selector);
+  auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(toggle_flag_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+
+  completer.ReplySuccess(response.value().GetFlag());
+}
+
+void UfsServer::ReadAttribute(ReadAttributeRequestView request,
+                              ReadAttributeCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Attribute, Attributes>(
+      request->attr, Attributes::kAttributeCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  ReadAttributeUpiu read_attr_upiu(type, index, selector);
+  auto response = HandleQueryRequestUpiu<AttributeResponseUpiu>(read_attr_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+  completer.ReplySuccess(response.value().GetAttribute());
+}
+
+void UfsServer::WriteAttribute(WriteAttributeRequestView request,
+                               WriteAttributeCompleter::Sync& completer) {
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Attribute, Attributes>(
+      request->attr, Attributes::kAttributeCount);
+  if (result.is_error()) {
+    completer.Reply(result.take_error());
+    return;
+  }
+
+  auto [type, index, selector] = result.value();
+  switch (type) {
+    case Attributes::bBootLunEn:
+      break;
+    default:
+      fdf::error("WriteAttribute: refusing unapproved attribute IDN 0x{:x}",
+                 std::to_underlying(type));
+      completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
+      return;
+  }
+  WriteAttributeUpiu write_attr_upiu(type, request->value, index, selector);
+  auto response = HandleQueryRequestUpiu<AttributeResponseUpiu>(write_attr_upiu);
+  if (response.is_error()) {
+    completer.Reply(response.take_error());
+    return;
+  }
+
+  completer.ReplySuccess();
+}
+
+void UfsServer::SendUicCommand(SendUicCommandRequestView request,
+                               SendUicCommandCompleter::Sync& completer) {
+  const auto opcode = static_cast<UicCommandOpcode>(fidl::ToUnderlying(request->opcode));
+
+  zx::result<std::optional<uint32_t>> result = DispatchUicCommand(opcode, request);
+  if (result.is_error()) {
+    fdf::error("Failed to send UicCommand Opcode: 0x{:x}", static_cast<uint32_t>(opcode));
+    completer.ReplyError(result.error_value());
+    return;
+  }
+  completer.ReplySuccess(result.value().value_or(0));
+}
+
+namespace {
+// External clients are non-driver components (paver, console-launcher) and must
+// not be able to drive arbitrary UniPro/M-PHY attributes. Restrict DME_SET /
+// DME_PEER_SET to a minimal read-mostly diagnostic allowlist; everything
+// else is rejected. Power-mode / lane / gear attributes are intentionally
+// excluded -- those must go through DeviceManager's UFSHCI 7.4 sequence.
+constexpr bool IsClientSettableAttribute(uint16_t attribute) {
+  constexpr uint16_t kAllowedAttributes[] = {PA_TActivate, PA_Granularity};
+  for (uint16_t allowed : kAllowedAttributes) {
+    if (attribute == allowed) {
+      return true;
+    }
+  }
+  return false;
+}
+
+zx::result<> ValidateSetCommand(uint16_t attribute, AttrSetType attr_set_type,
+                                std::string_view command_name) {
+  if (!IsClientSettableAttribute(attribute)) {
+    fdf::error("SendUicCommand: {} attribute 0x{:x} not in allowlist", command_name, attribute);
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+  if (attr_set_type != AttrSetType::kVolatile) {
+    fdf::error("SendUicCommand: {} attr_set_type 0x{:x} not supported (only volatile is allowed)",
+               command_name, static_cast<uint8_t>(attr_set_type));
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+  return zx::ok();
+}
+}  // namespace
+
+zx::result<std::optional<uint32_t>> UfsServer::DispatchUicCommand(
+    UicCommandOpcode opcode, SendUicCommandRequestView request) {
+  if (zx::result<> wake_res = controller_->WakeFromRuntimeSleep(); wake_res.is_error()) {
+    return wake_res.take_error();
+  }
+  Ufs::ScopedAutoHibernateDisable ah8_guard(*controller_);
+
+  const auto arg1 = UicCommandArgument1Reg::Get().FromValue(request->argument[0]);
+  const auto arg2 = UicCommandArgument2Reg::Get().FromValue(request->argument[1]);
+  const auto attribute = static_cast<uint16_t>(arg1.mib_attribute());
+  const auto gen_selector_index = static_cast<uint16_t>(arg1.gen_selector_index());
+  const AttrSetType attr_set_type = arg2.attr_set_type();
+  const uint32_t value = request->argument[2];
+
+  switch (opcode) {
+    case UicCommandOpcode::kDmeGet: {
+      DmeGetUicCommand command(*controller_, attribute, gen_selector_index);
+      return command.SendCommand();
+    }
+    case UicCommandOpcode::kDmePeerGet: {
+      DmePeerGetUicCommand command(*controller_, attribute, gen_selector_index);
+      return command.SendCommand();
+    }
+    case UicCommandOpcode::kDmeSet: {
+      if (zx::result status = ValidateSetCommand(attribute, attr_set_type, "DME_SET");
+          status.is_error()) {
+        return status.take_error();
+      }
+      DmeSetUicCommand command(*controller_, attribute, gen_selector_index, AttrSetType::kVolatile,
+                               value);
+      return command.SendCommand();
+    }
+    case UicCommandOpcode::kDmePeerSet: {
+      if (zx::result status = ValidateSetCommand(attribute, attr_set_type, "DME_PEER_SET");
+          status.is_error()) {
+        return status.take_error();
+      }
+      DmePeerSetUicCommand command(*controller_, attribute, gen_selector_index,
+                                   AttrSetType::kVolatile, value);
+      return command.SendCommand();
+    }
+    default:
+      fdf::error("Unsupported UIC command opcode: 0x{:x}", static_cast<uint32_t>(opcode));
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+}
+
+void UfsServer::ReadBuffer(ReadBufferRequestView request, ReadBufferCompleter::Sync& completer) {
+  if (zx_status_t status = ValidateBufferTransfer(
+          request->lun, request->data, request->buffer_offset, request->length,
+          controller_->max_transfer_bytes(), /*is_write=*/false);
+      status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+
+  std::vector<uint8_t> buf(request->length);
+  if (zx_status_t status = controller_->ReadBuffer(
+          kPlaceholderTarget, request->lun, static_cast<uint8_t>(request->mode), request->buffer_id,
+          request->buffer_offset, {.iov_base = buf.data(), .iov_len = request->length});
+      status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+
+  if (zx_status_t status = request->data.write(buf.data(), 0, request->length); status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+
+  completer.ReplySuccess();
+}
+
+void UfsServer::WriteBuffer(WriteBufferRequestView request, WriteBufferCompleter::Sync& completer) {
+  // External clients are only permitted to use standard data buffer modes.
+  // Microcode/firmware download (FFU) and vendor-specific modes are rejected; UFS firmware updates
+  // are applied by the bootloader.
+  switch (request->mode) {
+    case fuchsia_hardware_scsi::wire::WriteBufferMode::kData:
+      break;
+    default:
+      fdf::error("WriteBuffer: refusing unapproved mode 0x{:x}",
+                 static_cast<uint8_t>(request->mode));
+      completer.ReplyError(ZX_ERR_ACCESS_DENIED);
+      return;
+  }
+
+  if (zx_status_t status = ValidateBufferTransfer(
+          request->lun, request->data, request->buffer_offset, request->length,
+          controller_->max_transfer_bytes(), /*is_write=*/true);
+      status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+
+  std::vector<uint8_t> buf(request->length);
+  if (zx_status_t status = request->data.read(buf.data(), 0, request->length); status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+
+  if (zx_status_t status = controller_->WriteBuffer(
+          kPlaceholderTarget, request->lun, static_cast<uint8_t>(request->mode), request->buffer_id,
+          request->buffer_offset, {.iov_base = buf.data(), .iov_len = request->length});
+      status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
+  }
+
+  completer.ReplySuccess();
+}
+
+}  // namespace ufs

@@ -1,0 +1,287 @@
+# Copyright 2025 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/config/logging.gni")
+import("//build/bazel/remote_services.gni")
+import("//build/config/clang/clang.gni")
+import("//build/config/compiler.gni")
+import("//build/config/profile/config.gni")
+
+# Compute the list of `bazel build` arguments corresponding to the current
+# GN build configuration.
+#
+# NOTE: This file is evaluated in the context of
+# `fuchsia_default_variant_toolchain` and `host_default_variant_toolchain` (via
+# `//build/bazel:bazel_args_json`), rather than `default_toolchain` or the base
+# `host_toolchain`. As a result, `toolchain_variant.tags` (and other
+# toolchain-specific variables) reflect the active variant toolchain used to
+# build Fuchsia or host binaries.
+#
+# _common_args are the arguments used by all commands, including `query`
+# which does not accept configuration-related options.
+#
+# _build_args are the arguments used by all commands that require a build
+# configuration, this include "build", but also "cquery" and "aquery".
+#
+# IMPORTANT: Set every _build_args flag unconditionally. They become the flags
+# of the host and Fuchsia platforms, and a platform only overrides the flags it
+# lists, so a flag that one platform leaves out keeps the other platform's
+# value across a host <-> Fuchsia transition.
+#
+# _remote_build_args are arguments specifically related to remote builds.
+# They are separated from _build_args because they must always be passed
+# explicitly to our Bazel shell wrapper, which will detect them to setup
+# proxies for infra builds (see //build/bazel/template.bazel.sh).
+
+_common_args = []
+_build_args = []
+_remote_build_args = []
+
+if (bazel_execution_logs) {
+  _common_args += [ "--config=exec_log" ]
+}
+
+# LINT.IfChange(valid_optimize_values)
+
+_optimize_to_dbg = [ "debug" ]
+_optimize_to_fastbuild = [
+  "none",
+  "minimal",
+  "coverage",
+  "sanitizer",
+  "profile",
+]
+_optimize_to_opt = [
+  "moderate",
+  "moderate_lto",
+  "moderate_thinlto",
+  "size",
+  "size_lto",
+  "size_thinlto",
+  "speed",
+  "speed_lto",
+  "speed_thinlto",
+
+  # TODO(https://fxbug.dev/517626589): remove this when default is changed
+  "size_thinlto_clang",
+]
+
+_optimize_with_lto = [
+  "moderate_lto",
+  "moderate_thinlto",
+  "size_lto",
+  "size_thinlto",
+  "speed_lto",
+  "speed_thinlto",
+
+  # TODO(https://fxbug.dev/517626589): remove this when default is changed
+  "size_thinlto_clang",
+]
+
+# LINT.ThenChange(
+#   //build/bazel/config/select/optimize/BUILD.bazel:valid_optimize_values,
+#   //build/bazel/config/variables/BUILD.bazel:valid_optimize_values,
+#   //build/config/compilation_modes.gni:valid_optimize_values,
+#   //build/config/lto/BUILD.bazel:valid_optimize_values,
+# )
+
+_is_compilation_mode_dbg =
+    _optimize_to_dbg + [ optimize ] - [ optimize ] != _optimize_to_dbg
+_is_compilation_mode_fastbuild = _optimize_to_fastbuild + [ optimize ] -
+                                 [ optimize ] != _optimize_to_fastbuild
+_is_compilation_mode_opt =
+    _optimize_to_opt + [ optimize ] - [ optimize ] != _optimize_to_opt
+
+# Forward GN sanitizer configuration to Bazel.
+# Because this file is evaluated in {fuchsia,host}_default_variant_toolchain,
+# toolchain_variant.tags holds the active variant tags (equivalent to
+# fuchsia_toolchain_tags on Fuchsia and host_toolchain_tags on host).
+_tags = toolchain_variant.tags
+
+_has_lto_tag = _tags + [ "lto" ] - [ "lto" ] != _tags
+_has_lto = _has_lto_tag || _optimize_with_lto + [ optimize ] - [ optimize ] !=
+                           _optimize_with_lto
+
+_has_asan = _tags + [ "asan" ] - [ "asan" ] != _tags
+_has_hwasan = _tags + [ "hwasan" ] - [ "hwasan" ] != _tags
+_has_ubsan = _tags + [ "ubsan" ] - [ "ubsan" ] != _tags
+_has_lsan = _tags + [ "lsan" ] - [ "lsan" ] != _tags
+_has_tsan = _tags + [ "tsan" ] - [ "tsan" ] != _tags
+_has_msan = _tags + [ "msan" ] - [ "msan" ] != _tags
+_has_sancov = _tags + [ "sancov" ] - [ "sancov" ] != _tags
+
+_has_coverage_clang =
+    _tags + [ "coverage_clang" ] - [ "coverage_clang" ] != _tags
+_has_coverage_rust = _tags + [ "coverage_rust" ] - [ "coverage_rust" ] != _tags
+_configs = toolchain_variant.configs
+_has_profile = _configs + [ "//build/config/profile" ] -
+               [ "//build/config/profile" ] != _configs
+_has_profile_rust = _configs + [ "//build/config/profile:profile-rust" ] -
+                    [ "//build/config/profile:profile-rust" ] != _configs
+
+# Emit only leaf variant features into `enabled_features`. Composite features
+# (`instrumented`, `lto` implied by `thinlto`/`cfi`, and `lsan` implied by
+# `asan`/`hwasan`) are derived dynamically by `feature_flag()` so single-leaf
+# disable transitions (`["-thinlto"]`, `["-asan"]`) cannot leave stale
+# aggregate features active.
+#
+# In GN, `_hwasan_variant.tags` sets `"lsan"` (not `"asan"`), and
+# `_asan_variant.tags` also sets `"lsan"`; omit `"lsan"` when either `"asan"`
+# or `"hwasan"` is active so disabling ASan/HWASan cannot activate standalone
+# `-fsanitize=leak`.
+#
+# See //build/bazel/config/variant_features/README.md for how these Bazel
+# feature names map to combinations of GN toolchain_variant.tags and
+# toolchain_variant.configs. Every variant feature emitted here must be
+# registered as a feature(name = ...) in sanitizer.bzl or toolchain_utils.bzl.
+# NOTE: "thinlto" has no underscore so it does not trigger upstream
+# Bazel / @rules_cc / @rules_rust / @rules_go's built-in "thin_lto" LTO
+# indexing pipeline.
+#
+# Note that currently only C++ rules support all these features.
+# TODO(https://fxbug.dev/447095455): Support variant flags for Rust binaries.
+# TODO(https://fxbug.dev/447095534): Support variant flags for Go binaries.
+_enabled_features = []
+if (_has_hwasan) {
+  _enabled_features += [ "hwasan" ]
+} else if (_has_asan) {
+  _enabled_features += [ "asan" ]
+}
+if (_has_lsan && !_has_asan && !_has_hwasan) {
+  _enabled_features += [ "lsan" ]
+}
+if (_has_msan) {
+  _enabled_features += [ "msan" ]
+}
+if (_has_tsan) {
+  _enabled_features += [ "tsan" ]
+}
+if (_has_ubsan) {
+  _enabled_features += [ "ubsan" ]
+}
+if (_has_sancov) {
+  _enabled_features += [ "sancov" ]
+}
+_has_coverage_cts = _configs + [ "//build/config/profile:coverage-cts" ] -
+                    [ "//build/config/profile:coverage-cts" ] != _configs
+if (_has_coverage_cts) {
+  _enabled_features += [ "coverage-cts" ]
+} else if (_has_coverage_clang) {
+  _enabled_features += [ "coverage" ]
+  if (!profile_has_c_files) {
+    _enabled_features += [ "no_coverage_clang" ]
+  }
+}
+if (_has_coverage_rust) {
+  if (!_has_coverage_clang) {
+    _enabled_features += [ "coverage-rust" ]
+  }
+}
+if (_has_profile) {
+  _enabled_features += [ "profile" ]
+}
+if (_has_profile_rust) {
+  if (!_has_profile) {
+    _enabled_features += [ "profile-rust" ]
+  }
+}
+
+_has_profile_use = _configs + [ "//build/config/profile:profile-use" ] -
+                   [ "//build/config/profile:profile-use" ] != _configs
+if (_has_profile_use) {
+  _enabled_features += [ "profile-use" ]
+}
+
+_has_profile_use_rust =
+    _configs + [ "//build/config/profile:profile-use-rust" ] -
+    [ "//build/config/profile:profile-use-rust" ] != _configs
+if (_has_profile_use_rust) {
+  _enabled_features += [ "profile-use-rust" ]
+}
+
+if (pgo_profile_path != "") {
+  _enabled_features += [ "has_pgo_profile_path" ]
+}
+
+_has_fuzzer = _tags + [ "fuzzer" ] - [ "fuzzer" ] != _tags
+if (_has_fuzzer) {
+  _enabled_features += [ "fuzzer" ]
+}
+
+_has_heapdump = _tags + [ "heapdump" ] - [ "heapdump" ] != _tags
+if (_has_heapdump) {
+  _enabled_features += [ "heapdump" ]
+}
+
+_has_cfi = _tags + [ "cfi" ] - [ "cfi" ] != _tags
+if (_has_cfi) {
+  _enabled_features += [ "cfi" ]
+}
+
+_has_thinlto = _configs + [ "//build/config/lto:thinlto" ] -
+               [ "//build/config/lto:thinlto" ] != _configs
+if (_has_thinlto) {
+  _enabled_features += [ "thinlto" ]
+} else if (_has_lto_tag) {
+  _enabled_features += [ "lto" ]
+}
+
+# LINT.IfChange(dwarf_version)
+_build_args +=
+    [ "--//build/bazel/config/variables:dwarf_version=${dwarf_version}" ]
+
+# LINT.ThenChange(//build/config/compiler.gni:dwarf_version)
+
+# LINT.IfChange(compress_debuginfo)
+_build_args += [
+  "--//build/bazel/config/variables:compress_debuginfo=${compress_debuginfo}",
+]
+
+# LINT.ThenChange(//build/config/compiler.gni:compress_debuginfo)
+
+# LINT.IfChange(debuginfo)
+_build_args += [ "--//build/bazel/config/variables:debuginfo=${debuginfo}" ]
+
+# LINT.ThenChange(//build/config/compiler.gni:debuginfo)
+
+# Forward GN C/C++ compiler optimization configuration to Bazel
+
+_build_args += [ "--//build/bazel/config/variables:optimize=${optimize}" ]
+
+if (_is_compilation_mode_dbg) {
+  _build_args += [ "--compilation_mode=dbg" ]
+} else if (_is_compilation_mode_fastbuild) {
+  _build_args += [ "--compilation_mode=fastbuild" ]
+} else if (_is_compilation_mode_opt) {
+  _build_args += [ "--compilation_mode=opt" ]
+  if (clang_ml_inliner &&
+      (optimize == "size" || optimize == "size_lto" ||
+       optimize == "size_thinlto" || optimize == "size_thinlto_clang")) {
+    _enabled_features += [ "ml_inliner" ]
+  }
+} else {
+  assert(false, "Unsupported mode optimize = $optimize")
+}
+
+# To work around https://github.com/bazelbuild/bazel/issues/22453,
+# do not pass feature names with a series of `--features=<name>`
+# _build_args values. Instead, pass them in a build setting, which
+# is consumed by our C++ toolchain configuration to enable the
+# features from its values.
+#
+# This is set even when the list is empty. Otherwise a host test built with
+# `host_asan-ubsan` that packages Fuchsia binaries would build them with ASan
+# and UBSan too, even though Fuchsia has no variant selected.
+_build_args += [ "--@fuchsia_rules_common//build_flags:enabled_features=" +
+                 string_join(",", _enabled_features) ]
+
+# LINT.IfChange(bazel_args_json_schema)
+bazel_args = {
+  common = _common_args
+  build = _build_args
+  current_os = current_os
+  current_cpu = current_cpu
+  has_lto = _has_lto
+}
+# LINT.ThenChange(//build/bazel/scripts/workspace_utils.py:bazel_args_json_schema)

@@ -1,0 +1,145 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/hvdcp_opti.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_package(
+    name = "hvdcp_opti",
+    components = [
+        ":hvdcp_opti_component",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# Consumed only by the Bazel-only hvdcp_opti fx_package.
+# @bazel2gn:skip
+fx_component(
+    name = "hvdcp_opti_component",
+    compiled_manifest = ":hvdcp_opti_manifest",
+)
+
+fx_component_manifest(
+    name = "hvdcp_opti_manifest",
+    component_name = "hvdcp_opti",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/hvdcp_opti.cml",
+)
+
+rustc_library(
+    name = "hvdcp_opti_module",
+    srcs = [
+        "device.rs",
+        "iio_file.rs",
+        "lib.rs",
+        "qbg_battery_file.rs",
+        "qbg_file.rs",
+        "utils.rs",
+    ],
+    crate_name = "starnix_modules_hvdcp_opti",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = ["//src/starnix/modules:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.qcom.hvdcpopti:fuchsia.hardware.qcom.hvdcpopti_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_syscalls",
+        "//src/starnix/lib/starnix_uapi",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:futures-util",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "hvdcp_opti_module_test",
+    crate = ":hvdcp_opti_module",
+    # Matches program.binary in meta/starnix_hvdcp_opti_tests.cml for the generated GN test.
+    crate_name = "starnix_modules_hvdcp_opti_lib_test",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/storage/lib/vfs/rust:vfs",
+    ],
+)
+
+fx_packaged_binary(
+    name = "hvdcp_opti_module_test_packaged_bin",
+    testonly = True,
+    binary = ":hvdcp_opti_module_test",
+    binary_name = "starnix_modules_hvdcp_opti_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix-hvdcp-opti-tests-manifest",
+    testonly = True,
+    component_name = "starnix-hvdcp-opti-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_hvdcp_opti_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix-hvdcp-opti-tests-component",
+    compiled_manifest = ":starnix-hvdcp-opti-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":hvdcp_opti_module_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+    ],
+)
+
+fx_package(
+    name = "starnix-hvdcp-opti-tests-package",
+    package_name = "starnix-hvdcp-opti-tests",
+    test_components = [":starnix-hvdcp-opti-tests-component"],
+)
+
+fx_test(
+    name = "starnix-hvdcp-opti-tests",
+    max_log_severity = "ERROR",
+    package = ":starnix-hvdcp-opti-tests-package",
+)

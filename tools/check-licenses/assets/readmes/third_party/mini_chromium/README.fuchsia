@@ -1,0 +1,7 @@
+Name: mini_chromium
+URL: https://chromium.googlesource.com/chromium/mini_chromium
+Revision: c029983310e7b806aa4c75463d3a013c9558abde
+Security Critical: yes
+
+License: BSD-3-Clause
+License File: src/LICENSE

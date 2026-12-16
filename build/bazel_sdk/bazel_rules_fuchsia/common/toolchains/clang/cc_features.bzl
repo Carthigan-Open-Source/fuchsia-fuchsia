@@ -1,0 +1,720 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Clang C++ toolchain feature definitions."""
+
+load("@bazel_tools//tools/build_defs/cc:action_names.bzl", "ACTION_NAMES")
+load(
+    "@bazel_tools//tools/cpp:cc_toolchain_config_lib.bzl",
+    "feature",
+    "flag_group",
+    "flag_set",
+    "with_feature_set",
+)
+load(
+    "@fuchsia_rules_common//build_flags:default_flag_values.bzl",
+    "ARM64_BASELINE_C_FAMILY_FLAGS",
+    "DEFAULT_WARNINGS_CFLAGS",
+    "DEFAULT_WARNINGS_DEFINES",
+    "THREAD_SAFETY_CFLAGS",
+    "THREAD_SAFETY_DEFINES",
+    "X64_BASELINE_CFLAGS",
+    "X64_MITIGATE_SKYLAKE_JCC_CFLAGS",
+)
+
+_all_actions = [
+    ACTION_NAMES.assemble,
+    ACTION_NAMES.preprocess_assemble,
+    ACTION_NAMES.c_compile,
+    ACTION_NAMES.cpp_compile,
+    ACTION_NAMES.cpp_module_compile,
+    ACTION_NAMES.objc_compile,
+    ACTION_NAMES.objcpp_compile,
+    ACTION_NAMES.cpp_header_parsing,
+    ACTION_NAMES.clif_match,
+]
+
+_all_compile_actions = [
+    ACTION_NAMES.assemble,
+    ACTION_NAMES.preprocess_assemble,
+    ACTION_NAMES.linkstamp_compile,
+    ACTION_NAMES.c_compile,
+    ACTION_NAMES.cpp_compile,
+    ACTION_NAMES.cpp_header_parsing,
+    ACTION_NAMES.cpp_module_compile,
+    ACTION_NAMES.cpp_module_codegen,
+    ACTION_NAMES.lto_backend,
+    ACTION_NAMES.clif_match,
+]
+
+_all_conly_compile_actions = [
+    ACTION_NAMES.c_compile,
+    ACTION_NAMES.objc_compile,
+]
+
+_all_cpp_compile_actions = [
+    ACTION_NAMES.linkstamp_compile,
+    ACTION_NAMES.cpp_compile,
+    ACTION_NAMES.cpp_header_parsing,
+    ACTION_NAMES.cpp_module_compile,
+    ACTION_NAMES.cpp_module_codegen,
+    ACTION_NAMES.lto_backend,
+    ACTION_NAMES.clif_match,
+]
+
+_all_link_actions = [
+    ACTION_NAMES.cpp_link_executable,
+    ACTION_NAMES.cpp_link_dynamic_library,
+    ACTION_NAMES.cpp_link_nodeps_dynamic_library,
+]
+
+def _make_flag_config(
+        *,
+        cflags = [],
+        conlyflags = [],
+        ccflags = [],
+        ldflags = [],
+        combine_cflags_with_ldflags = True):
+    """ Create a struct holding all compiler and linker flags.
+
+    This struct can be seen as a GN config, grouping compiler and linker
+    flags together,
+
+    The method _iter_config_flags below can be used to extract the
+    corresponding flag_group() lists from an input list of struct values.
+
+    Args:
+       cflags (string list, optional): Common C and C++ compiler flags.
+       ccflags (string list, optional): C++ only compiler flags.
+       conlyflags (string list, optional): C compiler flags (omitted from C++ compilations).
+       ldflags (string list, optional): linker flags.
+
+       combine_cflags_with_ldflags (bool, optional): if True (the default), the values
+          in cflags will be prepended to ldflags as well.
+
+    Returns:
+       A new struct with cflags, ccflags, ldflags keys, and whose values are either None
+       of list of Bazel flag_group() values.
+    """
+
+    def _flag_group_or_none(flags):
+        return flag_group(flags = flags) if len(flags) > 0 else None
+
+    return struct(
+        cflags = _flag_group_or_none(cflags),
+        conlyflags = _flag_group_or_none(conlyflags),
+        ccflags = _flag_group_or_none(ccflags),
+        ldflags = _flag_group_or_none(
+            (cflags if combine_cflags_with_ldflags else []) + ldflags,
+        ),
+    )
+
+def _iter_config_flags(flag_name, flag_configs):
+    """ Iterate over a list of config structs, and return the values for a given named flag.
+
+    Args:
+       flag_name: A flag name (e.g. "cflags", "ccflags", etc).
+       flag_configs: A list of structs returned by _make_flag_config.
+    Returns:
+       A list of flag_group() values from the input configs's flag_name fields.
+    """
+    return [getattr(f, flag_name) for f in flag_configs if getattr(f, flag_name) != None]
+
+def _iter_cflags(flag_configs):
+    return _iter_config_flags("cflags", flag_configs)
+
+def _iter_ccflags(flag_configs):
+    return _iter_config_flags("ccflags", flag_configs)
+
+def _iter_conlyflags(flag_configs):
+    return _iter_config_flags("conlyflags", flag_configs)
+
+def _iter_ldflags(flag_configs):
+    return _iter_config_flags("ldflags", flag_configs)
+
+def _apply_if(feature):
+    """Generate `with_features` value that matches a given feature name.
+
+    This is useful to define flag_set() values that are only applied when a
+    specific feature is enabled. Example usage:
+
+        flag_set(
+            actions = _all_compile_actions,
+            flag_groups = [ ... ],
+            with_features = _apply_if("dbg"),
+        ),
+
+    Args:
+        feature (string): Feature flag name.
+    Returns:
+        A list of one with_feature_set() value matching |feature|.
+    """
+    return [with_feature_set(
+        features = [feature],
+    )]
+
+# A global struct providing various constant flag configs that
+# do not depend on either the host or target os/cpu values.
+_flag_configs = struct(
+    color_diagnostics = _make_flag_config(
+        cflags = ["-fcolor-diagnostics"],
+        ldflags = ["-Wl,--color-diagnostics"],
+    ),
+    language_c11 = _make_flag_config(
+        conlyflags = ["-std=c11"],
+        combine_cflags_with_ldflags = False,
+    ),
+    language_cxx17 = _make_flag_config(
+        ccflags = ["-std=c++17"],
+    ),
+    language_cxx20 = _make_flag_config(
+        ccflags = ["-std=c++20"],
+    ),
+    libcpp_remove_transitive_includes = _make_flag_config(
+        cflags = ["-D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES"],
+        combine_cflags_with_ldflags = False,
+    ),
+    no_template_backtrace_limit = _make_flag_config(
+        ccflags = ["-ftemplate-backtrace-limit=0"],
+        combine_cflags_with_ldflags = False,
+    ),
+    no_frame_pointers = _make_flag_config(
+        cflags = ["-fomit-frame-pointer"],
+    ),
+    linker_gc = _make_flag_config(
+        cflags = [
+            "-fdata-sections",
+            "-ffunction-sections",
+        ],
+        ldflags = ["-Wl,--gc-sections"],
+    ),
+    optimize_none = _make_flag_config(
+        cflags = ["-O0"],
+    ),
+    optimize_debug = _make_flag_config(
+        cflags = ["-Og"],
+    ),
+    optimize_default = _make_flag_config(
+        cflags = ["-O2"],
+    ),
+    optimize_size = _make_flag_config(
+        cflags = ["-Os"],
+        ldflags = [
+            "-Wl,-O2",
+        ],
+    ),
+    # LINT.IfChange
+    debuginfo = _make_flag_config(
+        cflags = [
+            "-g3",
+            "-gdwarf-5",
+            "-gpubnames",
+            "-gz=zstd",
+            "-Xclang",
+            "-debug-info-kind=constructor",
+        ],
+        ldflags = [
+            "-g3",
+            "-gdwarf-5",
+            "-gz=zstd",
+            "-Wl,--debug-names",
+        ],
+        combine_cflags_with_ldflags = False,
+    ),
+    # LINT.ThenChange(//build/bazel/debug_symbols/README.md)
+    default_warnings = _make_flag_config(
+        cflags = ["-D" + d for d in DEFAULT_WARNINGS_DEFINES] + DEFAULT_WARNINGS_CFLAGS,
+        combine_cflags_with_ldflags = False,
+    ),
+    werror = _make_flag_config(
+        cflags = [
+            "-Werror",
+            "-Wa,--fatal-warnings",
+        ],
+    ),
+    no_exceptions = _make_flag_config(
+        ccflags = ["-fno-exceptions"],
+        ldflags = ["-fno-exceptions"],
+    ),
+    no_rtti = _make_flag_config(
+        ccflags = ["-fno-rtti"],
+        ldflags = ["-fno-rtti"],
+    ),
+    symbol_visibility_hidden = _make_flag_config(
+        cflags = ["-fvisibility=hidden"],
+        ccflags = ["-fvisibility-inlines-hidden"],
+        combine_cflags_with_ldflags = False,
+    ),
+    release = _make_flag_config(
+        cflags = ["-DNDEBUG=1"],
+        combine_cflags_with_ldflags = False,
+    ),
+    link_zircon = _make_flag_config(
+        ldflags = ["-lzircon"],
+    ),
+    driver_mode = _make_flag_config(
+        ldflags = ["--driver-mode=g++"],
+    ),
+    symbol_no_undefined = _make_flag_config(
+        ldflags = ["-Wl,--no-undefined"],
+    ),
+    fatal_linker_warnings = _make_flag_config(
+        ldflags = ["-Wl,--fatal-warnings"],
+    ),
+    lto = _make_flag_config(
+        cflags = [
+            "-flto",
+            "-fwhole-program-vtables",
+            "-mllvm",
+            "-wholeprogramdevirt-branch-funnel-threshold=0",
+        ],
+        ldflags = [
+            "-flto",
+            "-fwhole-program-vtables",
+            "-Wl,-mllvm,--wholeprogramdevirt-branch-funnel-threshold=0",
+        ],
+        combine_cflags_with_ldflags = False,
+    ),
+    icf = _make_flag_config(
+        ldflags = ["-Wl,--icf=all"],
+    ),
+    ffp_contract_off = _make_flag_config(
+        cflags = ["-ffp-contract=off"],
+        combine_cflags_with_ldflags = False,
+    ),
+    auto_var_init = _make_flag_config(
+        cflags = ["-ftrivial-auto-var-init=pattern"],
+        combine_cflags_with_ldflags = False,
+    ),
+    relpath_debug_info = _make_flag_config(
+        # Relativize paths to source files and linker inputs to avoid
+        # leaking absolute paths, and ensure consistency
+        # between local and remote compiling/linking.
+        cflags = [
+            "-ffile-compilation-dir=.",
+            "-no-canonical-prefixes",
+        ],
+        ccflags = [
+            "-ffile-compilation-dir=.",
+            "-no-canonical-prefixes",
+        ],
+        ldflags = [
+            "-no-canonical-prefixes",
+        ],
+        combine_cflags_with_ldflags = False,
+    ),
+    thread_safety_annotations = _make_flag_config(
+        cflags = THREAD_SAFETY_CFLAGS + ["-D" + d for d in THREAD_SAFETY_DEFINES],
+        combine_cflags_with_ldflags = False,
+    ),
+    # The Fuchsia platform CPU baselines, see //build/config:cpu_baseline.
+    # The x64 flags are cflags only in GN, while the arm64 ones are
+    # c_family_flags, i.e. also passed to the linker.
+    cpu_baseline_fuchsia_x64 = _make_flag_config(
+        cflags = X64_BASELINE_CFLAGS + X64_MITIGATE_SKYLAKE_JCC_CFLAGS,
+        combine_cflags_with_ldflags = False,
+    ),
+    cpu_baseline_fuchsia_arm64 = _make_flag_config(
+        cflags = ARM64_BASELINE_C_FAMILY_FLAGS,
+    ),
+)
+
+# Maps a Fuchsia target_cpu value to the _flag_configs entry of the matching
+# Fuchsia platform CPU baseline.
+# TODO(https://fxbug.dev/565437401): Add riscv64.
+_FUCHSIA_CPU_BASELINES = {
+    "arm64": _flag_configs.cpu_baseline_fuchsia_arm64,
+    "x64": _flag_configs.cpu_baseline_fuchsia_x64,
+}
+
+#
+## Begin feature definitions
+#
+
+# This is a special feature in that Bazel will put all of these flags first
+def get_default_compile_flags_feature(
+        clang_info,
+        target_os,
+        target_cpu = "",
+        sysroot = "",
+        use_default_build_flags = False,
+        link_zircon = True):
+    """Compute the special "default_compile_flags" feature().
+
+    This feature is special because Bazel will place all its flags before all
+    others in corresponding actions.
+
+    Args:
+       clang_info: A ClangInfo provider value.
+       target_os: Target OS, following Fuchsia conventions.
+       target_cpu: Target CPU, following Fuchsia conventions. Used to
+           select the CPU baseline flags for Fuchsia targets.
+       sysroot: Optional path to sysroot to use.
+       use_default_build_flags: True when building in-tree with
+           @fuchsia_rules_common//build_flags:use_default_build_flags
+           enabled. When True, flags that are already provided by
+           @fuchsia_build_info//default_build_flags are omitted to prevent
+           duplicate/conflicting flags and allow disable_build_flags to work.
+       link_zircon: When True on Fuchsia targets, add `-lzircon` to default
+           link flags (used by SDK builds). Fuchsia platform toolchains set
+           this to False so targets link `//src/zircon/lib/zircon` explicitly
+           like GN.
+
+    Returns:
+       A new feature() value.
+    """
+    is_host = clang_info.fuchsia_host_os == target_os
+
+    default_cflags = []
+    default_conlyflags = []
+    default_ccflags = []
+    default_ldflags = []
+
+    if sysroot:
+        default_cflags.append(
+            "--sysroot={}".format(sysroot),
+        )
+        default_ldflags.append(
+            "--sysroot={}".format(sysroot),
+        )
+
+    default_system_flags = _make_flag_config(
+        cflags = default_cflags,
+        conlyflags = default_conlyflags,
+        ccflags = default_ccflags,
+        ldflags = default_ldflags,
+        combine_cflags_with_ldflags = False,
+    )
+
+    in_tree_remaining_cflags = [
+        default_system_flags,
+    ]
+
+    # The CPU baseline, only for Fuchsia targets, matching GN. Already in
+    # @fuchsia_build_info//default_build_flags (cpu_baseline, through
+    # //build/config:compiler).
+    cpu_baseline_flag_configs = (
+        [_FUCHSIA_CPU_BASELINES[target_cpu]] if (
+            target_os == "fuchsia" and target_cpu in _FUCHSIA_CPU_BASELINES
+        ) else []
+    )
+
+    # Already in @fuchsia_build_info//default_build_flags (auto_var_init,
+    # color_diagnostics, cpu_baseline, default_debuginfo, default_linker_gc,
+    # default_warnings, ffp_contract_off, libcpp_remove_transitive_includes,
+    # no_frame_pointers, relative_paths, symbol_visibility_hidden,
+    # thread_safety_annotations).
+    # NOTE: //build/config/fuchsia:zircon_asserts (ZX_ASSERT_LEVEL) is not
+    # supported OOT.
+    oot_only_cflags = [] if use_default_build_flags else [
+        _flag_configs.auto_var_init,
+        _flag_configs.color_diagnostics,
+        _flag_configs.debuginfo,
+        _flag_configs.default_warnings,
+        _flag_configs.ffp_contract_off,
+        _flag_configs.libcpp_remove_transitive_includes,
+        _flag_configs.linker_gc,
+        _flag_configs.no_frame_pointers,
+        _flag_configs.relpath_debug_info,
+        _flag_configs.symbol_visibility_hidden,
+        _flag_configs.thread_safety_annotations,
+    ] + cpu_baseline_flag_configs
+
+    in_tree_remaining_conlyflags = [
+        default_system_flags,
+    ]
+
+    # Already in @fuchsia_build_info//default_build_flags (language):
+    oot_only_conlyflags = [] if use_default_build_flags else [
+        _flag_configs.language_c11,
+    ]
+
+    in_tree_remaining_ccflags = [
+        default_system_flags,
+    ]
+
+    # Already in @fuchsia_build_info//default_build_flags (language, no_exceptions,
+    # no-template-backtrace-limit, relative_paths, symbol_visibility_hidden).
+    # no_rtti is applied conditionally in a separate OOT flag_set below so it
+    # is omitted when ubsan is active.
+    oot_only_ccflags = [] if use_default_build_flags else [
+        # NOTE: In-tree //build/config:language uses -std=c++23, but OOT keeps
+        # -std=c++20 to avoid breaking petals.
+        _flag_configs.language_cxx20,
+        _flag_configs.no_exceptions,
+        _flag_configs.no_template_backtrace_limit,
+        _flag_configs.relpath_debug_info,
+        _flag_configs.symbol_visibility_hidden,
+    ]
+
+    in_tree_remaining_ldflags = [
+        default_system_flags,
+        _flag_configs.driver_mode,
+    ]
+
+    # Already in @fuchsia_build_info//default_build_flags (color_diagnostics,
+    # cpu_baseline, default_debuginfo, default_linker_gc, no_exceptions,
+    # no_frame_pointers, icf, relative_paths, shared_library_config).
+    # no_rtti is applied conditionally in a separate OOT flag_set below so it
+    # is omitted when ubsan is active.
+    oot_only_ldflags = [] if use_default_build_flags else [
+        _flag_configs.color_diagnostics,
+        _flag_configs.debuginfo,
+        _flag_configs.linker_gc,
+        _flag_configs.no_exceptions,
+        _flag_configs.no_frame_pointers,
+        _flag_configs.icf,
+        _flag_configs.relpath_debug_info,
+    ] + cpu_baseline_flag_configs
+
+    return feature(
+        name = "default_compile_flags",
+        flag_sets = [
+            # These are cflags that will be added to all builds
+            flag_set(
+                actions = _all_compile_actions,
+                flag_groups = _iter_cflags(
+                    in_tree_remaining_cflags + oot_only_cflags + ([] if use_default_build_flags else (
+                        [
+                            # TODO(b/430020292): Re-enable werror for
+                            # strict-prototypes on host when we have a better
+                            # way to address Go SDK compilation failure.
+                            _make_flag_config(
+                                cflags = [
+                                    "-Wno-strict-prototypes",
+                                    "-Wno-call-graph-section-no-prototype",
+                                ],
+                            ),
+                        ] if is_host else [_flag_configs.werror]
+                    )),
+                ),
+            ),
+            # These are conlyflags that will be added to all builds
+            flag_set(
+                actions = _all_conly_compile_actions,
+                flag_groups = _iter_conlyflags(
+                    in_tree_remaining_conlyflags + oot_only_conlyflags,
+                ),
+            ),
+            # These are ccflags that will be added to all builds
+            flag_set(
+                actions = _all_cpp_compile_actions,
+                flag_groups = _iter_ccflags(
+                    in_tree_remaining_ccflags + oot_only_ccflags,
+                ),
+            ),
+            # LINT.IfChange(clang_defaults)
+            flag_set(
+                actions = [
+                    ACTION_NAMES.assemble,
+                    ACTION_NAMES.preprocess_assemble,
+                ],
+                flag_groups = [
+                    flag_group(flags = ["-Wa,--mrelax-relocations=yes"]),
+                ] if (target_cpu == "x64" and target_os in ("fuchsia", "linux")) else [],
+            ),
+            # LINT.ThenChange(//build/config/BUILD.gn:clang_defaults)
+        ] + ([] if use_default_build_flags else [
+            # Apply -fno-rtti unless ubsan is enabled (UBSan's vptr check
+            # requires RTTI; matches GN _ubsan_remove_common_configs and
+            # in-tree default_build_flags gating).
+            flag_set(
+                actions = _all_cpp_compile_actions,
+                flag_groups = _iter_ccflags([
+                    _flag_configs.no_rtti,
+                ]),
+                with_features = [with_feature_set(not_features = ["ubsan"])],
+            ),
+            # These are cflags that will be added to dbg builds
+            flag_set(
+                actions = _all_compile_actions,
+                flag_groups = _iter_cflags([
+                    _flag_configs.optimize_debug,
+                ]),
+                with_features = _apply_if("dbg"),
+            ),
+            # These are cflags that will be added to opt builds
+            flag_set(
+                actions = _all_compile_actions,
+                flag_groups = _iter_cflags([
+                    _flag_configs.optimize_size,
+                    _flag_configs.release,
+                    # TODO(b/299545705) turn on LTO for all opt builds
+                    # _flag_configs.lto,
+                ]),
+                with_features = _apply_if("opt"),
+            ),
+        ]) + [
+
+            # Begin link Actions:
+            # Note: The link actions must be added to the 'default_compile_flags' feature.
+            # Bazel will move all of these to the top of the command linke which makes it
+            # possible for users to override certain flags.
+
+            # These are ldflags that are applied to all builds
+            flag_set(
+                actions = _all_link_actions,
+                flag_groups = _iter_ldflags(
+                    in_tree_remaining_ldflags + oot_only_ldflags,
+                ) + (
+                    # Fuchsia platform toolchains pass `link_zircon = False` to
+                    # match GN by linking libzircon only via explicit deps, while
+                    # SDK toolchains keep implicit `-lzircon`.
+                    _iter_ldflags([
+                        _flag_configs.link_zircon,
+                    ]) if target_os == "fuchsia" and link_zircon else []
+                ),
+            ),
+        ] + ([] if use_default_build_flags else [
+            # Apply -fno-rtti to link actions unless ubsan is enabled.
+            flag_set(
+                actions = _all_link_actions,
+                flag_groups = _iter_ldflags([
+                    _flag_configs.no_rtti,
+                ]),
+                with_features = [with_feature_set(not_features = ["ubsan"])],
+            ),
+        ]) + [
+            # LINT.IfChange(symbol_no_undefined)
+            # This is subtle, normally all binaries (executables and
+            # shared libraries) should be linked with --no-undefined.
+            #
+            # However, on host platforms, sanitizer runtimes are normally
+            # linked statically to executables, and are *not* linked to
+            # shared libraries, expecting symbols like __asan_init() to
+            # be provided by the executable itself.
+            #
+            # This implies that shared library links cannot use --no-undefined
+            # when sanitizers are used, as linking them would always fail
+            # otherwise. The two following flag_set() deal with this special
+            # case.
+
+            # Apply --no-undefined to executables in OOT builds.
+            # In-tree, GN default_executable_configs does not include
+            # symbol_no_undefined, as ELF linkers already disallow undefined
+            # symbols in executables by default.
+            flag_set(
+                actions = [ACTION_NAMES.cpp_link_executable],
+                flag_groups = _iter_ldflags(
+                    [] if use_default_build_flags else [
+                        _flag_configs.symbol_no_undefined,
+                    ],
+                ),
+            ),
+            # In GN (BUILDCONFIG.gn), _sanitizer_host_only removes
+            # symbol_no_undefined for host asan, tsan, ubsan, and ubsan-sancov
+            # (all of which imply clang_sanitizer), while fuzzer removes it on
+            # both host and Fuchsia.
+            flag_set(
+                actions = [
+                    ACTION_NAMES.cpp_link_dynamic_library,
+                    ACTION_NAMES.cpp_link_nodeps_dynamic_library,
+                ],
+                flag_groups = _iter_ldflags([
+                    _flag_configs.symbol_no_undefined,
+                ]),
+                with_features = [
+                    with_feature_set(
+                        not_features = ["clang_sanitizer"] if is_host else ["fuzzer"],
+                    ),
+                ],
+            ),
+            # LINT.ThenChange(
+            #   //build/config/BUILD.bazel:symbol_no_undefined,
+            #   //build/config/BUILD.gn:symbol_no_undefined,
+            # )
+            # LINT.IfChange(fatal_linker_warnings)
+            flag_set(
+                actions = [ACTION_NAMES.cpp_link_executable],
+                flag_groups = _iter_ldflags(
+                    [] if (use_default_build_flags or target_os != "fuchsia") else [
+                        _flag_configs.fatal_linker_warnings,
+                    ],
+                ),
+            ),
+            # LINT.ThenChange(
+            #   //build/config/fuchsia/BUILD.bazel:fatal_linker_warnings,
+            #   //build/config/fuchsia/BUILD.gn:fatal_linker_warnings,
+            # )
+            # See https://fxbug.dev/542560456: Linking Rust binaries when
+            # Asan is enabled fails surprisingly with undefined symbols
+            # __cxa_begin_catch, std::terminate() and __gxx_personality_v0
+            # referenced from the host libclang_rt.asan_cxx.a library.
+            #
+            # These symbols are provided by libc++ which is normally an
+            # implicit dependency to all link actions when --driver-mode=g++
+            # is used. For some reason, this doesn't work, so add an explicit
+            # -lc++ here to work-around this.
+            flag_set(
+                actions = [
+                    ACTION_NAMES.cpp_link_executable,
+                    ACTION_NAMES.cpp_link_dynamic_library,
+                    ACTION_NAMES.cpp_link_nodeps_dynamic_library,
+                ],
+                flag_groups = [flag_group(flags = ["-lc++"])] if is_host else [],
+                with_features = [
+                    with_feature_set(
+                        features = ["clang_sanitizer"],
+                    ),
+                ],
+            ),
+        ] + ([] if use_default_build_flags else [
+            # These are ldflags that will be added to dbg builds
+            flag_set(
+                actions = _all_link_actions,
+                flag_groups = _iter_ldflags([
+                    _flag_configs.optimize_debug,
+                ]),
+                with_features = _apply_if("dbg"),
+            ),
+            # These are ldflags that will be added to opt builds
+            flag_set(
+                actions = _all_link_actions,
+                flag_groups = _iter_ldflags([
+                    _flag_configs.optimize_size,
+                    # TODO(b/299545705) turn on LTO for all opt builds
+                    # _flag_configs.lto,
+                ]),
+                with_features = _apply_if("opt"),
+            ),
+        ]),
+        enabled = True,
+        implies = [
+            # LINT.IfChange(target_system_name)
+            "target_system_name",
+            # LINT.ThenChange(toolchain_utils.bzl)
+        ],
+    )
+
+def get_fuchsia_api_level_feature(api_level):
+    """Creates a feature that adds the target Fuchsia API level flag.
+
+    Args:
+       api_level: The integer representation of the target Fuchsia API level.
+
+    Returns:
+       A feature() object.
+    """
+    return feature(
+        name = "fuchsia_api_level",
+        enabled = True,
+        flag_sets = [
+            flag_set(
+                actions = _all_compile_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = ["-ffuchsia-api-level={}".format(api_level)],
+                    ),
+                ],
+            ),
+        ],
+    )
+
+action_names = struct(
+    all_actions = _all_actions,
+    all_compile_actions = _all_compile_actions,
+    all_conly_compile_actions = _all_conly_compile_actions,
+    all_cpp_compile_actions = _all_cpp_compile_actions,
+    all_link_actions = _all_link_actions,
+)

@@ -1,0 +1,20 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    actions: [
+        {
+            type: "expect_pass",
+            matchers: [
+                "*",
+            ],
+        },
+        {
+            type: "expect_pass_with_err_logs",
+            matchers: [
+                "dhcp_server_persistence_mode_persistent",
+                "dhcp_server_persistence_mode_ephemeral",
+            ],
+        },
+    ],
+}

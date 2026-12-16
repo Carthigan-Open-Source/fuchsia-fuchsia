@@ -1,0 +1,117 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "clock-dml",
+    dml = "meta/clock.dml",
+    driver_name = "clock",
+)
+
+dml_parser_cc_library(
+    name = "clock-metadata",
+    dml = ":clock-dml",
+)
+
+driver_bind_bytecode(
+    name = "clock-bind",
+    bind_output = "clock.bindbc",
+    dml = ":clock-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = ["clock.cc"],
+    hdrs = ["clock.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        ":clock-metadata",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/ddk:ddk_metadata_only",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/resource-vote/cpp",
+        "//sdk/lib/power/state_recorder/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "clock-driver",
+    output_name = "clock",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "clock",
+    dml = ":clock-dml",
+    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+    deps = [
+        ":clock-bind",
+        ":clock-driver",
+    ],
+)
+
+# Included in the `bootstrap` Assembly Input Bundle.
+fx_package(
+    name = "package",
+    package_name = "clock",
+    components = [":clock"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "clock-test-bin",
+    srcs = ["clock-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/resource-vote/cpp:conformance",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "clock-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":clock-test-bin"],
+)

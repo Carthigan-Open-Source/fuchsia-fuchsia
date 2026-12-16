@@ -1,0 +1,10 @@
+Name: rules_pkg+
+URL: https://github.com/bazelbuild/rules_pkg
+Version: 1.0.1
+Security Critical: no
+
+License: Apache-2.0
+License File: LICENSE
+
+Description:
+  Archive and package creation rules for Bazel.

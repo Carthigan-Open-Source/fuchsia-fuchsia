@@ -1,0 +1,36 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+// This is a v2 component manifest.
+{
+    include: [
+        "inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/program_writing_inspect_bin",
+    },
+    use: [
+        {
+            config: "fuchsia.inspect.test.PublishInspector",
+            key: "publish_inspector",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+        {
+            config: "fuchsia.inspect.test.PublishVmo",
+            key: "publish_vmo",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
+    ],
+    expose: [
+        {
+            protocol: "fuchsia.component.Binder",
+            from: "framework",
+        },
+    ],
+}

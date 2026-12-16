@@ -1,0 +1,15 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/prebuilt/cipd_prebuilt.gni")
+
+cipd_prebuilt_license("license") {
+  public_package_name = "vim3"
+  paths = [ "//prebuilt/third_party/firmware/vim3/LICENSE" ]
+}
+
+cipd_prebuilt("u_boot") {
+  applicable_licenses = [ ":license" ]
+  paths = [ "//prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned" ]
+}

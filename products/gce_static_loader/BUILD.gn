@@ -1,0 +1,33 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/assembly/bazel_product_bundle.gni")
+
+assert(
+    is_fuchsia,
+    "Product definitions and assemblies should only be defined in the fuchsia toolchain")
+
+group("gce_static_loader") {
+  testonly = true
+  deps = []
+  if (current_cpu == "x64") {
+    deps += [ ":product_bundle.x64" ]
+  }
+}
+
+if (current_cpu == "x64") {
+  bazel_product_bundle("product_bundle.x64") {
+    testonly = true
+    product_bundle_name = "gce_static_loader.x64"
+    bazel_product_bundle_target = ":product_bundle.x64"
+    bazel_product_image_target = ":image.x64"
+    bazel_product_config_target = ":product_config"
+    bazel_product_config_name = "gce_static_loader"
+    bazel_inputs_from_gn = [ "//boards/x64:x64.bazel_input" ]
+    image_has_fxfs_blob = false
+    image_has_fvm = false
+    image_has_recovery = false
+    image_use_vbmeta = true
+  }
+}

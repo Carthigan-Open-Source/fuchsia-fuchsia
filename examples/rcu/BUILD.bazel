@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "rcu_examples_lib",
+    srcs = [
+        "src/lib.rs",
+        "src/rcu_arc_example.rs",
+        "src/rcu_hash_map_example.rs",
+    ],
+    edition = "2024",
+    with_unit_tests = True,
+    deps = [
+        "//src/lib/fuchsia-rcu",
+        "//src/starnix/lib/starnix_rcu",
+    ],
+)
+
+fx_unittest_package(
+    name = "rcu_examples_tests",
+    unit_tests = [":rcu_examples_lib_test"],
+)

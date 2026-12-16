@@ -1,0 +1,40 @@
+#![allow(non_snake_case)]
+
+use fidl_next_test_keywords as _;
+use fidl_test_keywords as _;
+
+pub fn keyword_enum_from_rust_next(
+    value: fidl_next_test_keywords::KeywordEnum,
+) -> fidl_test_keywords::KeywordEnum {
+    match value {
+        fidl_next_test_keywords::KeywordEnum::Default => fidl_test_keywords::KeywordEnum::Default,
+
+        fidl_next_test_keywords::KeywordEnum::Union => fidl_test_keywords::KeywordEnum::Union,
+
+        fidl_next_test_keywords::KeywordEnum::In => fidl_test_keywords::KeywordEnum::In,
+
+        fidl_next_test_keywords::KeywordEnum::Fn => fidl_test_keywords::KeywordEnum::Fn,
+
+        fidl_next_test_keywords::KeywordEnum::Ipv4 => fidl_test_keywords::KeywordEnum::Ipv4,
+
+        fidl_next_test_keywords::KeywordEnum::Ipv6 => fidl_test_keywords::KeywordEnum::Ipv6,
+    }
+}
+
+pub fn keyword_enum_into_rust_next(
+    value: fidl_test_keywords::KeywordEnum,
+) -> fidl_next_test_keywords::KeywordEnum {
+    match value {
+        fidl_test_keywords::KeywordEnum::Default => fidl_next_test_keywords::KeywordEnum::Default,
+
+        fidl_test_keywords::KeywordEnum::Union => fidl_next_test_keywords::KeywordEnum::Union,
+
+        fidl_test_keywords::KeywordEnum::In => fidl_next_test_keywords::KeywordEnum::In,
+
+        fidl_test_keywords::KeywordEnum::Fn => fidl_next_test_keywords::KeywordEnum::Fn,
+
+        fidl_test_keywords::KeywordEnum::Ipv4 => fidl_next_test_keywords::KeywordEnum::Ipv4,
+
+        fidl_test_keywords::KeywordEnum::Ipv6 => fidl_next_test_keywords::KeywordEnum::Ipv6,
+    }
+}

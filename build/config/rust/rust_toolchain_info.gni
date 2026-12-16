@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# This file should only be evaluated for `exec_script` in the default toolchain
+# context (via `//build/config/BUILDCONFIG.gn`). It defines a variable called
+# `rust_toolchain_info` that is passed to all other toolchains via
+# `toolchain_args` in `basic_toolchain()` and `variant_toolchain_suite()`.
+if (current_toolchain == default_toolchain) {
+  import("//build/config/python_interpreter.gni")
+  import("//build/config/rust/rust_prefix.gni")
+
+  _rust_toolchain_info_generator = "//build/config/rust/get_rustc_version.py"
+  _dep_files = [
+    _rust_toolchain_info_generator,
+    "${rustc_prefix}/bin/rustc",
+  ]
+  if (rustc_prefix == default_rustc_prefix) {
+    _dep_files += [ "${default_rustc_prefix}/.versions/rust.cipd_version" ]
+  }
+
+  # Probes `rustc --version` once in the default toolchain to expose structured
+  # compiler version metadata (minor, patch, channel, nightly date, and
+  # `version_expr_lines`) to GN across all toolchains.
+  _rust_toolchain_info =
+      exec_script(python_exe_src,
+                  [
+                    "-S",
+                    rebase_path(_rust_toolchain_info_generator, root_build_dir),
+                    "--rustc",
+                    "${rebased_rustc_prefix}/bin/rustc",
+                  ],
+                  "json",
+                  _dep_files)
+} else {
+  _rust_toolchain_info = {
+  }
+}
+
+declare_args() {
+  # A scope that contains information about the current Rust toolchain.
+  # This should never be set as a build argument.
+  rust_toolchain_info = _rust_toolchain_info
+}

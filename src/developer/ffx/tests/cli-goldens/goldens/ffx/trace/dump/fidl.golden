@@ -1,0 +1,28 @@
+{
+  "name": "fidl",
+  "description": "Print information about the FIDL messages in the trace",
+  "examples": [
+    "ffx trace dump fidl trace.fxt"
+  ],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    }
+  ],
+  "notes": [],
+  "commands": [],
+  "positionals": [
+    {
+      "name": "input",
+      "description": "trace file to inspect.",
+      "optionality": "required",
+      "hidden": false
+    }
+  ],
+  "error_codes": []
+}

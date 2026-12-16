@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_cc_test(
+    name = "firmware_abr_test",
+    srcs = ["libabr_test.cc"],
+    deps = [
+        "//src/firmware/lib/abr:in_tree",
+        "//zircon/system/ulib/zxtest",
+        "//zircon/third_party/ulib/cksum",
+    ],
+)

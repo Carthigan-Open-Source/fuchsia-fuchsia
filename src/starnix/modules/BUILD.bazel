@@ -1,0 +1,132 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "modules",
+    srcs = [
+        "lib.rs",
+        "soc.rs",
+    ],
+    crate_name = "starnix_modules",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = [
+        "//src/starnix/kernel:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":registry",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
+        "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_rust",
+        "//sdk/fidl/fuchsia.ui.input3:fuchsia.ui.input3_rust",
+        "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_rust",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component",
+        "//src/lib/ui/fuchsia-scenic",
+        "//src/starnix/kernel/core",
+        "//src/starnix/kernel/cpu_class",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_uapi",
+        "//src/starnix/modules/android_usb",
+        "//src/starnix/modules/ashmem",
+        "//src/starnix/modules/battery_manager",
+        "//src/starnix/modules/binderfs",
+        "//src/starnix/modules/boot",
+        "//src/starnix/modules/cgroupfs",
+        "//src/starnix/modules/consent_sync",
+        "//src/starnix/modules/debugfs",
+        "//src/starnix/modules/device_mapper",
+        "//src/starnix/modules/devpts",
+        "//src/starnix/modules/erofs",
+        "//src/starnix/modules/ext4",
+        "//src/starnix/modules/fastrpc",
+        "//src/starnix/modules/framebuffer",
+        "//src/starnix/modules/functionfs",
+        "//src/starnix/modules/fuse",
+        "//src/starnix/modules/goog_chip_info",
+        "//src/starnix/modules/gpu",
+        "//src/starnix/modules/gralloc",
+        "//src/starnix/modules/hvdcp_opti:hvdcp_opti_module",
+        "//src/starnix/modules/inotify",
+        "//src/starnix/modules/input",
+        "//src/starnix/modules/kgsl",
+        "//src/starnix/modules/layeredfs",
+        "//src/starnix/modules/loop",
+        "//src/starnix/modules/magma",
+        "//src/starnix/modules/mmcblk_stub",
+        "//src/starnix/modules/nanohub",
+        "//src/starnix/modules/nmfs",
+        "//src/starnix/modules/odpm",
+        "//src/starnix/modules/overlayfs",
+        "//src/starnix/modules/perfetto_consumer",
+        "//src/starnix/modules/power_residency",
+        "//src/starnix/modules/procfs",
+        "//src/starnix/modules/pstore",
+        "//src/starnix/modules/remote_block_device",
+        "//src/starnix/modules/remote_bundle",
+        "//src/starnix/modules/rtc",
+        "//src/starnix/modules/selinuxfs",
+        "//src/starnix/modules/system_mode",
+        "//src/starnix/modules/thermal",
+        "//src/starnix/modules/touch_power_policy",
+        "//src/starnix/modules/tracefs",
+        "//src/starnix/modules/tun",
+        "//src/starnix/modules/usbfs",
+        "//src/starnix/modules/wakeup_test",
+        "//src/starnix/modules/zram",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bstr",
+    ],
+)
+
+rustc_library(
+    name = "registry",
+    srcs = ["registry.rs"],
+    crate_name = "starnix_module_registry",
+    crate_root = "registry.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    version = "0.1.0",
+    visibility = [
+        "//src/starnix/kernel:__subpackages__",
+        "//src/starnix/modules:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/starnix/kernel/core",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bstr",
+    ],
+)
+
+rustc_test(
+    name = "registry_test",
+    crate = ":registry",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "starnix_module_registry-tests",
+    unit_tests = [":registry_test"],
+)

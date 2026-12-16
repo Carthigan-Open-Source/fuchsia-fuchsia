@@ -1,0 +1,13 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(":linux_resource_test.bzl", "linux_resource_test_suite")
+
+package(default_applicable_licenses = ["//:license"])
+
+linux_resource_test_suite(
+    name = "tests",
+    srcs = ["hello.rs"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

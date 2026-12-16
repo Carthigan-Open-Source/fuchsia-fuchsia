@@ -1,0 +1,707 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+"""
+Tests for starting a scheduled scan on an interface.
+"""
+
+import asyncio
+import logging
+import struct
+import time
+from datetime import timedelta
+from typing import Any, Iterator
+
+import fuchsia_wlan_base_test
+import wlanix_testing
+from common.utils.ies import read_ssid
+from honeydew.utils.deadline import Deadline
+from legacy_access_point.access_point import AccessPoint, setup_ap
+from legacy_access_point.ap_lib.hostapd_constants import (
+    AP_DEFAULT_CHANNEL_2G,
+    AP_DEFAULT_CHANNEL_5G,
+    AP_SSID_LENGTH_2G,
+)
+from legacy_access_point.ap_lib.hostapd_security import (
+    Security as DeprecatedSecurity,
+)
+from legacy_access_point.ap_lib.hostapd_security import (
+    SecurityMode,
+)
+from mobly import signals, test_runner
+from mobly.asserts import assert_equal, assert_true, fail
+from openwrt_access_point.lib.access_point_config import (
+    DEFAULT_2G_CHANNEL,
+    DEFAULT_5G_CHANNEL,
+    AccessPointConfig,
+    Band,
+    BssChannel,
+    BssSettings,
+    HtMode,
+    RadioConfig,
+    SecurityOpen,
+)
+from wlan_test_utils import odpm_utils
+from wlanix_testing import (
+    NL80211_ATTR_BSS,
+    NL80211_ATTR_IFINDEX,
+    NL80211_ATTR_SCAN_FREQUENCIES,
+    NL80211_ATTR_SCAN_SSIDS,
+    NL80211_ATTR_SCHED_SCAN_MATCH,
+    NL80211_ATTR_SCHED_SCAN_PLANS,
+    NL80211_BSS_INFORMATION_ELEMENTS,
+    NL80211_CMD_GET_SCAN,
+    NL80211_CMD_SCHED_SCAN_RESULTS,
+    NL80211_CMD_STOP_SCHED_SCAN,
+    NL80211_SCHED_SCAN_PLAN_INTERVAL,
+    NL80211_SCHED_SCAN_PLAN_ITERATIONS,
+    build_nla,
+    parse_netlink_attributes,
+)
+from wlanix_testing.sched_scan_utils import (
+    build_match_set,
+    build_start_sched_scan_payload,
+)
+
+logger = logging.getLogger(__name__)
+
+# Scheduled scans run every 10 s (DEFAULT_SCHED_SCAN_INTERVAL_MS), and drivers
+# may back off from there. 25 s leaves time for the scans at 0 s, 10 s and 20 s
+# to report a match.
+DEFAULT_MATCH_TIMEOUT_SEC = 25.0
+# Long enough for the scans at 0 s and 10 s to finish.
+NO_MATCH_TIMEOUT_SEC = 15.0
+
+
+class SchedScanTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
+    wlanix: wlanix_testing.Wlanix
+    chip: wlanix_testing.WifiChip
+    iface: wlanix_testing.StaIface
+
+    async def setup_class(self) -> None:
+        await super().setup_class()
+        if not self.openwrt_ap and not self.access_point:
+            raise signals.TestError("Requires at least one access point")
+        if isinstance(self.access_point, AccessPoint):
+            self.access_point.stop_all_aps()
+        self.wlanix = wlanix_testing.Wlanix(self.dut)
+        self.chip = await self.wlanix.ensure_single_chip()
+        (await self.chip.proxy.set_country_code(code=list(b"US"))).unwrap()
+
+    async def setup_test(self) -> None:
+        await super().setup_test()
+        await self.chip.destroy_all_sta_ifaces()
+        self.iface = await self.chip.create_sta_iface()
+        await self._stop_sched_scan()
+
+    async def teardown_test(self) -> None:
+        try:
+            await self._stop_sched_scan()
+            await self.chip.destroy_all_sta_ifaces()
+        finally:
+            if isinstance(self.access_point, AccessPoint):
+                self.access_point.stop_all_aps()
+            await super().teardown_test()
+
+    def _setup_ap(
+        self,
+        hidden: bool = False,
+        preset_ssid: str | None = None,
+        band: Any = Band.BAND_2G,
+    ) -> str:
+        ssid = (
+            preset_ssid
+            if preset_ssid
+            else AccessPointConfig.random_string(AP_SSID_LENGTH_2G)
+        )
+        security = DeprecatedSecurity(security_mode=SecurityMode.OPEN)
+        ap_channel = (
+            AP_DEFAULT_CHANNEL_2G
+            if band == Band.BAND_2G
+            else AP_DEFAULT_CHANNEL_5G
+        )
+
+        if self.openwrt_ap:
+            self.openwrt_ap.configure_wifi(
+                AccessPointConfig(
+                    radios=[
+                        RadioConfig(
+                            channel=BssChannel(
+                                band,
+                                ap_channel,
+                                HtMode(bw=20),
+                            ),
+                            bss_settings=[
+                                BssSettings(
+                                    ssid=ssid,
+                                    security=SecurityOpen(),
+                                    hidden=hidden,
+                                )
+                            ],
+                        )
+                    ]
+                )
+            )
+        elif isinstance(self.access_point, AccessPoint):
+            setup_ap(
+                access_point=self.access_point,
+                profile_name="whirlwind",
+                channel=ap_channel,
+                ssid=ssid,
+                security=security,
+                hidden=hidden,
+            )
+        logger.info(
+            "Setup %s AP with SSID: %s", "hidden" if hidden else "visible", ssid
+        )
+        return ssid
+
+    async def _stop_sched_scan(self) -> None:
+        try:
+            iface_index = await self.iface.get_iface_index()
+            payload = [
+                NL80211_CMD_STOP_SCHED_SCAN,  # Command
+                0x01,  # Version
+                0x00,
+                0x00,  # Reserved
+                *list(
+                    build_nla(
+                        NL80211_ATTR_IFINDEX, struct.pack("<I", iface_index)
+                    )
+                ),
+            ]
+            logger.info("Stopping any active scheduled scans")
+            await self.iface.nl80211.send_message(payload)
+        except Exception as e:
+            logger.warning(
+                "Failed to stop scheduled scan during teardown/setup: %s", e
+            )
+
+    async def _trigger_and_verify_sched_scan(
+        self,
+        iface_index: int,
+        payload: list[int],
+        expected_ssids: list[str],
+        timeout_seconds: float = DEFAULT_MATCH_TIMEOUT_SEC,
+    ) -> None:
+        logger.info("Sending start scheduled scan netlink message")
+        async with self.iface.nl80211.listen_multicast("scan") as scan_queue:
+            response_list = await self.iface.nl80211.send_message(payload)
+
+            # Verify acknowledgement
+            assert_equal(
+                len(response_list),
+                1,
+                "Response from start scheduled scan message should contain a single ack.",
+            )
+            assert_true(
+                response_list[0].ack is not None,
+                "Response from start scheduled scan message should have been an ack.",
+            )
+            logger.info("Received ack for start scheduled scan message")
+
+            # Poll for scan results
+            deadline = Deadline.from_timeout(timedelta(seconds=timeout_seconds))
+            delay = 0.5
+            expect_match = len(expected_ssids) > 0
+            while not deadline.is_due():
+                try:
+                    msg = scan_queue.get_nowait()
+                    if msg.message and msg.message.payload:
+                        cmd = msg.message.payload[0]
+                        if cmd == NL80211_CMD_SCHED_SCAN_RESULTS:
+                            if not expect_match:
+                                fail(
+                                    "Received unexpected scheduled scan results message."
+                                )
+
+                            logger.info(
+                                "Received scheduled scan results message."
+                            )
+                            # Send GET_SCAN to retrieve scan results
+                            logger.info(
+                                "Sending get scan netlink message to verify results"
+                            )
+                            get_scan_payload = [
+                                NL80211_CMD_GET_SCAN,  # Command: GetScan
+                                0x01,  # Version
+                                0x00,
+                                0x00,  # Reserved
+                                *list(
+                                    build_nla(
+                                        NL80211_ATTR_IFINDEX,
+                                        struct.pack("<I", iface_index),
+                                    )
+                                ),
+                            ]
+                            get_scan_response = (
+                                await self.iface.nl80211.send_message(
+                                    get_scan_payload
+                                )
+                            )
+
+                            def get_ssids_from_responses(
+                                responses: Any,
+                            ) -> Iterator[str]:
+                                for resp in responses:
+                                    if (
+                                        resp.done
+                                        or resp.message is None
+                                        or resp.message.payload is None
+                                    ):
+                                        continue
+                                    if resp.error is not None:
+                                        logger.warning(
+                                            f"Error in get scan response: {resp.error}"
+                                        )
+                                        continue
+
+                                    resp_attrs = parse_netlink_attributes(
+                                        bytes(resp.message.payload)
+                                    )
+                                    if NL80211_ATTR_BSS not in resp_attrs:
+                                        continue
+
+                                    bss_attrs = parse_netlink_attributes(
+                                        resp_attrs[NL80211_ATTR_BSS],
+                                        start_offset=0,
+                                    )
+                                    if (
+                                        NL80211_BSS_INFORMATION_ELEMENTS
+                                        not in bss_attrs
+                                    ):
+                                        continue
+
+                                    ssid_str = read_ssid(
+                                        bss_attrs[
+                                            NL80211_BSS_INFORMATION_ELEMENTS
+                                        ]
+                                    )
+                                    if ssid_str is not None:
+                                        yield ssid_str
+
+                            found_ssids = set(
+                                get_ssids_from_responses(get_scan_response)
+                            )
+                            for expected_ssid in expected_ssids:
+                                if expected_ssid in found_ssids:
+                                    logger.info(
+                                        f"Found expected SSID {expected_ssid} in scan results."
+                                    )
+                                else:
+                                    fail(
+                                        f"SSID {expected_ssid} not found in get scan response after scheduled scan results message."
+                                    )
+                            break
+                except asyncio.QueueEmpty:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 2.0)
+            else:
+                if expect_match:
+                    fail("Timed out waiting for scheduled scan results message")
+                else:
+                    logger.info(
+                        "Successfully timed out without receiving unexpected match."
+                    )
+
+    async def test_basic_sched_scan_2g(self) -> None:
+        ssid = self._setup_ap(hidden=False)
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH, build_match_set(ssid)
+        )
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+        )
+
+        await self._trigger_and_verify_sched_scan(
+            iface_index=iface_index,
+            payload=payload,
+            expected_ssids=[ssid],
+        )
+
+    async def test_basic_sched_scan_5g(self) -> None:
+        ssid = self._setup_ap(hidden=False, band=Band.BAND_5G)
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH, build_match_set(ssid)
+        )
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+        )
+
+        await self._trigger_and_verify_sched_scan(
+            iface_index=iface_index,
+            payload=payload,
+            expected_ssids=[ssid],
+        )
+
+    async def test_start_sched_scan_hidden_ssid(self) -> None:
+        ssid = self._setup_ap(hidden=True)
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH, build_match_set(ssid)
+        )
+        scan_ssids_attr = build_nla(
+            NL80211_ATTR_SCAN_SSIDS, build_nla(1, ssid.encode("ascii"))
+        )
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+            scan_ssids_attr=scan_ssids_attr,
+        )
+
+        await self._trigger_and_verify_sched_scan(
+            iface_index=iface_index,
+            payload=payload,
+            expected_ssids=[ssid],
+        )
+
+    async def test_start_sched_scan_with_frequency_filter_match(self) -> None:
+        ssid = self._setup_ap(hidden=False)
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH, build_match_set(ssid)
+        )
+        freq_nla = build_nla(1, struct.pack("<I", 2437))
+        freqs_attr = build_nla(NL80211_ATTR_SCAN_FREQUENCIES, freq_nla)
+
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+            freqs_attr=freqs_attr,
+        )
+
+        await self._trigger_and_verify_sched_scan(
+            iface_index=iface_index,
+            payload=payload,
+            expected_ssids=[ssid],
+        )
+
+    async def test_start_sched_scan_with_frequency_filter_no_match(
+        self,
+    ) -> None:
+        ssid = self._setup_ap(hidden=False)
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH, build_match_set(ssid)
+        )
+        freq_nla = build_nla(1, struct.pack("<I", 2412))
+        freqs_attr = build_nla(NL80211_ATTR_SCAN_FREQUENCIES, freq_nla)
+
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+            freqs_attr=freqs_attr,
+        )
+
+        async with odpm_utils.record_odpm_metrics(
+            self.dut.tracing,
+            test_case_path=self.test_case_path,
+            test_name=self.current_test_info.name,
+            ffx=self.dut.ffx,
+        ):
+            await self._trigger_and_verify_sched_scan(
+                iface_index=iface_index,
+                payload=payload,
+                expected_ssids=[],
+                timeout_seconds=NO_MATCH_TIMEOUT_SEC,
+            )
+
+    async def test_start_sched_scan_with_multiple_ssids(self) -> None:
+        ssid_a = AccessPointConfig.random_string(AP_SSID_LENGTH_2G)
+        ssid_b = AccessPointConfig.random_string(AP_SSID_LENGTH_2G)
+        logger.info(f"Setting up APs with SSIDs: {ssid_a} and {ssid_b}")
+        if self.openwrt_ap:
+            # Setup a 2.4GHz and 5GHz AP.
+            self.openwrt_ap.configure_wifi(
+                AccessPointConfig(
+                    radios=[
+                        RadioConfig(
+                            channel=DEFAULT_2G_CHANNEL,
+                            bss_settings=[
+                                BssSettings(
+                                    ssid=ssid_a, security=SecurityOpen()
+                                )
+                            ],
+                        ),
+                        RadioConfig(
+                            channel=DEFAULT_5G_CHANNEL,
+                            bss_settings=[
+                                BssSettings(
+                                    ssid=ssid_b, security=SecurityOpen()
+                                )
+                            ],
+                        ),
+                    ]
+                )
+            )
+        elif isinstance(self.access_point, AccessPoint):
+            # Whirlwind's setup_ap() manages hostapd per physical radio interface (wlan0 for 2.4GHz
+            # and wlan1 for 5GHz). Calling setup_ap() with 2.4GHz twice overwrites /tmp/hostapd-wlan0.conf,
+            # so we broadcast one SSID on 2.4GHz and the other on 5GHz to have both active simultaneously.
+            setup_ap(
+                access_point=self.access_point,
+                profile_name="whirlwind",
+                channel=AP_DEFAULT_CHANNEL_2G,
+                ssid=ssid_a,
+                security=DeprecatedSecurity(security_mode=SecurityMode.OPEN),
+            )
+            setup_ap(
+                access_point=self.access_point,
+                profile_name="whirlwind",
+                channel=AP_DEFAULT_CHANNEL_5G,
+                ssid=ssid_b,
+                security=DeprecatedSecurity(security_mode=SecurityMode.OPEN),
+            )
+
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH,
+            build_match_set(ssid_a, index=1) + build_match_set(ssid_b, index=2),
+        )
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+        )
+
+        await self._trigger_and_verify_sched_scan(
+            iface_index=iface_index,
+            payload=payload,
+            expected_ssids=[ssid_a, ssid_b],
+        )
+
+    async def test_start_sched_scan_with_rssi_threshold_match(self) -> None:
+        ssid = self._setup_ap(hidden=False)
+        iface_index = await self.iface.get_iface_index()
+
+        # Construct match attributes with a very permissive RSSI threshold (e.g. -100 dBm)
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH,
+            build_match_set(ssid, rssi=-100),
+        )
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+        )
+
+        await self._trigger_and_verify_sched_scan(
+            iface_index=iface_index,
+            payload=payload,
+            expected_ssids=[ssid],
+        )
+
+    async def test_start_sched_scan_with_rssi_threshold_no_match(self) -> None:
+        ssid = self._setup_ap(hidden=False)
+        iface_index = await self.iface.get_iface_index()
+
+        # Construct match attributes with a restrictive RSSI threshold (e.g. -10 dBm)
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH,
+            build_match_set(ssid, rssi=-10),
+        )
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+        )
+
+        await self._trigger_and_verify_sched_scan(
+            iface_index=iface_index,
+            payload=payload,
+            expected_ssids=[],
+            timeout_seconds=NO_MATCH_TIMEOUT_SEC,
+        )
+
+    async def test_start_sched_scan_with_scan_plans(self) -> None:
+        """Verify that scan plans execute at the requested multi-tiered intervals."""
+        ssid = AccessPointConfig.random_string(AP_SSID_LENGTH_2G)
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH, build_match_set(ssid)
+        )
+        freq_nla = build_nla(1, struct.pack("<I", 2437))
+        freqs_attr = build_nla(NL80211_ATTR_SCAN_FREQUENCIES, freq_nla)
+
+        # Drivers may reject scan intervals shorter than 10 s. The slow
+        # interval is long enough that a match from a scan at the fast
+        # interval, even one that kept running past its iterations, can't land
+        # in the expected window.
+        plan_1_interval_sec = 10
+        plan_1_iterations = 2
+        plan_2_interval_sec = 45
+
+        plan_1_interval = build_nla(
+            NL80211_SCHED_SCAN_PLAN_INTERVAL,
+            struct.pack("<I", plan_1_interval_sec),
+        )
+        plan_1_iter = build_nla(
+            NL80211_SCHED_SCAN_PLAN_ITERATIONS,
+            struct.pack("<I", plan_1_iterations),
+        )
+        plan_1 = build_nla(1, plan_1_interval + plan_1_iter)
+
+        plan_2_interval = build_nla(
+            NL80211_SCHED_SCAN_PLAN_INTERVAL,
+            struct.pack("<I", plan_2_interval_sec),
+        )
+        plan_2_iter = build_nla(
+            NL80211_SCHED_SCAN_PLAN_ITERATIONS, struct.pack("<I", 0)
+        )
+        plan_2 = build_nla(2, plan_2_interval + plan_2_iter)
+
+        plans_attr = build_nla(NL80211_ATTR_SCHED_SCAN_PLANS, plan_1 + plan_2)
+
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+            interval_ms=None,
+            freqs_attr=freqs_attr,
+            plans_attr=plans_attr,
+        )
+
+        async with odpm_utils.record_odpm_metrics(
+            self.dut.tracing,
+            test_case_path=self.test_case_path,
+            test_name=self.current_test_info.name,
+            ffx=self.dut.ffx,
+        ):
+            async with self.iface.nl80211.listen_multicast(
+                "scan"
+            ) as scan_queue:
+                start_time = time.time()
+
+                response_list = await self.iface.nl80211.send_message(payload)
+                assert_true(
+                    response_list and response_list[0].ack is not None,
+                    "Response should be an ack",
+                )
+
+                plan_1_duration_sec = plan_1_interval_sec * plan_1_iterations
+                sleep_duration_sec = plan_1_duration_sec + 2
+                logger.info(
+                    "Sent scheduled scan request. Ensuring AP is OFF for the first %d seconds.",
+                    sleep_duration_sec,
+                )
+                await asyncio.sleep(sleep_duration_sec)
+
+                expected_discovery_time_sec = (
+                    plan_1_interval_sec * (plan_1_iterations - 1)
+                    + plan_2_interval_sec
+                )
+                logger.info(
+                    "Bringing UP the AP. If the firmware is now on the %d-second interval, it should discover it roughly ~%d seconds after the start time.",
+                    plan_2_interval_sec,
+                    expected_discovery_time_sec,
+                )
+                self._setup_ap(preset_ssid=ssid)
+                ap_ready_elapsed = time.time() - start_time
+                logger.info(
+                    f"AP setup completed at {ap_ready_elapsed:.2f} seconds after PNO start."
+                )
+
+                event_received = False
+                elapsed_at_match = 0.0
+                while True:
+                    msg = await asyncio.wait_for(
+                        scan_queue.get(), timeout=plan_2_interval_sec + 5.0
+                    )
+                    if msg.message and msg.message.payload:
+                        cmd = msg.message.payload[0]
+                        if cmd == NL80211_CMD_SCHED_SCAN_RESULTS:
+                            event_received = True
+                            elapsed_at_match = time.time() - start_time
+                            break
+
+                assert_true(
+                    event_received, "Failed to receive scan match event"
+                )
+                logger.info(
+                    f"Match received at {elapsed_at_match:.2f} seconds after PNO start."
+                )
+                # The AP comes up after the fast scans, so scans that stayed
+                # at the fast interval would find it within 10 s, well before
+                # the expected window.
+                assert_true(
+                    expected_discovery_time_sec - 5.0
+                    < elapsed_at_match
+                    < expected_discovery_time_sec + 10.0,
+                    f"Elapsed time {elapsed_at_match:.2f}s implies the firmware didn't respect the multi-tier scan plans!",
+                )
+
+    async def test_pno_multiple_ssids_match(self) -> None:
+        """Verify that discovering a newly matched SSID triggers a scheduled scan event."""
+        ssid_a = AccessPointConfig.random_string(AP_SSID_LENGTH_2G)
+        ssid_b = AccessPointConfig.random_string(AP_SSID_LENGTH_2G)
+
+        # Setup SSID A
+        logger.info(f"Setting up initial AP with SSID: {ssid_a}")
+        self._setup_ap(preset_ssid=ssid_a)
+
+        iface_index = await self.iface.get_iface_index()
+
+        match_attr = build_nla(
+            NL80211_ATTR_SCHED_SCAN_MATCH,
+            build_match_set(ssid_a, index=1) + build_match_set(ssid_b, index=2),
+        )
+        payload = build_start_sched_scan_payload(
+            iface_index=iface_index,
+            match_attr=match_attr,
+        )
+
+        async with self.iface.nl80211.listen_multicast("scan") as scan_queue:
+            # Send command
+            response_list = await self.iface.nl80211.send_message(payload)
+            assert_true(
+                response_list and response_list[0].ack is not None,
+                "Response should be an ack",
+            )
+
+            logger.info("Waiting for first match event for SSID A...")
+            event_a_received = False
+            while True:
+                msg = await asyncio.wait_for(
+                    scan_queue.get(), timeout=DEFAULT_MATCH_TIMEOUT_SEC
+                )
+                if msg.message and msg.message.payload:
+                    cmd = msg.message.payload[0]
+                    if cmd == NL80211_CMD_SCHED_SCAN_RESULTS:
+                        event_a_received = True
+                        break
+
+            assert_true(event_a_received, "Failed to receive first match event")
+
+            # Setup AP with SSID B (replaces SSID A over the air)
+            logger.info(
+                f"Setting up AP with SSID B ({ssid_b}) to trigger second match event..."
+            )
+            self._setup_ap(preset_ssid=ssid_b)
+
+            logger.info("Waiting for second match event for SSID B...")
+            event_b_received = False
+            while True:
+                msg = await asyncio.wait_for(
+                    scan_queue.get(), timeout=DEFAULT_MATCH_TIMEOUT_SEC
+                )
+                if msg.message and msg.message.payload:
+                    cmd = msg.message.payload[0]
+                    if cmd == NL80211_CMD_SCHED_SCAN_RESULTS:
+                        event_b_received = True
+                        break
+
+            assert_true(
+                event_b_received,
+                "Failed to receive second match event after AP reconfiguration",
+            )
+
+
+if __name__ == "__main__":
+    test_runner.main()

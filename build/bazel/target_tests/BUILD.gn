@@ -1,0 +1,55 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_action.gni")
+
+bazel_action("target_tests") {
+  testonly = true
+  command = "build"
+
+  # LINT.IfChange(target_tests_bazel_target)
+  bazel_target = "//build/bazel/target_tests:target_tests_stamp"
+
+  # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:target_tests_bazel_target)
+  bazel_config = "fuchsia_platform"
+
+  # The tests are built as top-level Bazel targets, because they're typically
+  # private to their own package. `regenerator.py` writes this file (see
+  # `bazel_tests_utils.py`) rather than a GN `generated_file()`, so that it can
+  # list targets that are only known after querying Bazel.
+  # LINT.IfChange(test_targets_file)
+  extra_bazel_targets_file = "$root_build_dir/bazel_target_test_targets.txt"
+
+  # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:test_targets_files)
+
+  # Test packages have no `package_outputs` to request this, but their
+  # symbols are needed in `$root_build_dir/.build-id/` to symbolize test
+  # failures locally.
+  copy_debug_symbols = true
+
+  # Consumers of `bazel_test_packages.list` read the packages' manifests and
+  # blobs from the Ninja build directory, so export them there after
+  # building, while they're guaranteed to be on disk.
+  export_test_packages = true
+
+  copy_outputs = [
+    {
+      bazel = "{{BAZEL_TARGET_OUT_DIR}}/target_tests.stamp"
+      ninja = "target_tests.stamp"
+    },
+  ]
+}
+
+# Pretends to generate bazel_test_packages.list, which is actually written by
+# regenerator.py during `fx gen`, and depends on `:target_tests` so that the
+# exported package manifests and blobs listed in it exist on disk before any
+# consumer (such as //build/images/updates:all_package_manifests.list) reads
+# them.
+action("bazel_test_packages.list") {
+  testonly = true
+  script = "//build/scripts/no_op.sh"
+  outputs = [ "$root_build_dir/bazel_test_packages.list" ]
+  args = rebase_path(outputs, root_build_dir)
+  deps = [ ":target_tests" ]
+}

@@ -1,0 +1,44 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "tas58xx",
+    program: {
+        compat: "driver/tas58xx.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    capabilities: [
+        { service: "fuchsia.hardware.audio.CodecService" },
+    ],
+    use: [
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "gpio-fault",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+            primary: true,
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+        {
+            name: "pdev",
+            bind: { compat: "ti,tas58xx" },
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.hardware.audio.CodecService",
+            from: "self",
+        },
+    ],
+}

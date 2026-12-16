@@ -1,0 +1,250 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "fuchsia_package_resource_collection",
+    "resource",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_component_manifest(
+    name = "conformance_child_manifest",
+    component_name = "magma_conformance_tests",
+    includes = [":meta/magma_conformance_tests_child.shard"],
+    manifest = "meta/magma_conformance_tests_child.cml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "conformance-config",
+    cm_label = ":conformance_child_manifest",
+)
+
+fx_cc_test_binary(
+    name = "magma_conformance_tests",
+    testonly = True,
+    deps = [":test_magma_source"],
+)
+
+fx_cc_library(
+    name = "test_magma_source",
+    testonly = True,
+    srcs = [
+        "main.cc",
+        "test_magma.cc",
+        "test_magma.h",
+        "test_magma_c.c",
+        "test_magma_fidl.cc",
+    ],
+    implementation_deps = [
+        ":conformance-config",
+        ":fuchsia.gpu.magma.test_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/magma_client:magma_headers",
+        "//src/graphics/lib/magma/src/libmagma",
+        "//src/graphics/magma/lib/magma_client/test_util:magma_map_cpu",
+        "//src/lib/fsl",
+        "//src/lib/fxl:fxl_cli",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/trace",
+        # TODO(https://fxbug.dev/584376026): gtest_no_testonly is not yet migrated to Bazel.
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest_no_testonly
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+            "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+            "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+            "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_cpp",
+            "//sdk/lib/async-loop:async-loop-cpp",
+            "//sdk/lib/fdio",
+            "//src/graphics/magma/lib/magma/platform:logger",
+            "//src/graphics/magma/lib/magma/platform:logger_provider_header",
+            "//src/graphics/magma/lib/magma/platform:trace_provider",
+            "//src/lib/diagnostics/fake-log-sink/cpp",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fuchsia_package_resource_collection(
+    name = "test-device-resources",
+    resources = [
+        ":test-device-1",
+        ":test-device-2",
+    ],
+)
+
+resource(
+    name = "test-device-1",
+    srcs = ["resources/test-device"],
+    outputs = ["data/devices-for-enumeration-test/abcd1234"],
+)
+
+resource(
+    name = "test-device-2",
+    srcs = ["resources/test-device"],
+    outputs = ["data/devices-for-enumeration-test/slightly-longer-entry-name"],
+)
+
+fx_packaged_binary(
+    name = "magma_conformance_tests_packaged_bin",
+    testonly = True,
+    binary = ":magma_conformance_tests",
+    binary_name = "magma_conformance_tests",
+)
+
+fx_component(
+    name = "magma-conformance-tests-child-component",
+    testonly = True,
+    compiled_manifest = ":conformance_child_manifest",
+    deps = [":magma_conformance_tests_packaged_bin"],
+)
+
+#
+# This package is included as a subpackage for vendor-specific conformance
+# tests, similarly to how its included here for :magma-conformance-tests-generic
+#
+fx_package(
+    name = "magma-conformance-tests-child",
+    package_name = "test-magma",
+    testonly = True,
+    components = [":magma-conformance-tests-child-component"],
+    resources = [":test-device-resources"],
+    visibility = ["//src/graphics/drivers/msd-intel-gen/tests/conformance:__pkg__"],
+)
+
+# TODO(https://fxbug.dev/592360908): Kept hand-written above ## BAZEL2GN SENTINEL in BUILD.gn
+# because kept GN target magma-conformance-tests-generic-hermetic calls get_target_outputs() on it.
+# @bazel2gn:skip
+fx_component_manifest(
+    name = "magma-conformance-tests-generic-component-manifest",
+    testonly = True,
+    component_name = "magma-conformance-tests",
+    includes = [":meta/magma_conformance_tests.shard"],
+    manifest = "meta/magma_conformance_tests_generic.cml",
+)
+
+# TODO(https://fxbug.dev/592360908): Kept hand-written above ## BAZEL2GN SENTINEL in BUILD.gn
+# because kept GN target magma-conformance-tests-generic-hermetic calls get_target_outputs() on it.
+# @bazel2gn:skip
+fx_test_component(
+    name = "magma-conformance-tests-generic-component",
+    compiled_manifest = ":magma-conformance-tests-generic-component-manifest",
+    test_type = "system",
+)
+
+# TODO(https://fxbug.dev/592360908): Skipped in bazel2gn because
+# magma-conformance-tests-generic-component is kept above ## BAZEL2GN SENTINEL
+# for kept GN target magma-conformance-tests-generic-hermetic. The Bazel test is
+# selected by //src/graphics:bazel_tests.
+# @bazel2gn:skip
+fx_package(
+    name = "magma-conformance-tests-generic",
+    testonly = True,
+    components = [":vendor-helper-generic-component"],
+    subpackages = [":magma-conformance-tests-child"],
+    test_components = [":magma-conformance-tests-generic-component"],
+)
+
+fx_test(
+    name = "magma-conformance-tests-generic_test",
+    environments = ["//build/testing/environments:nuc11_env"],
+    max_log_severity = "ERROR",
+    package = ":magma-conformance-tests-generic",
+)
+
+fx_cc_library(
+    name = "vendor_helper_interface",
+    hdrs = ["vendor_helper_generic.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":fuchsia.gpu.magma.test_cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+# Server implementations should depend on :vendor_helper_interface
+fidl_library(
+    name = "fuchsia.gpu.magma.test",
+    srcs = ["test_magma.fidl"],
+    visibility = ["//visibility:private"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+cml_shard(
+    name = "meta/magma_conformance_tests_child.shard",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:zxtest.shard.cml",
+    ],
+    shard = "meta/magma_conformance_tests_child.shard.cml",
+)
+
+cml_shard(
+    name = "meta/magma_conformance_tests.shard",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    shard = "meta/magma_conformance_tests.shard.cml",
+    visibility = ["//src/graphics/drivers/msd-intel-gen/tests/conformance:__pkg__"],
+)
+
+# Conformance tests for generic vendor (runs only on devices with a
+# single magma device).
+fx_cc_binary(
+    name = "vendor-helper-generic",
+    testonly = True,
+    srcs = [
+        "vendor_helper_generic.cc",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":vendor_helper_interface",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "vendor-helper-generic_packaged_bin",
+    testonly = True,
+    binary = ":vendor-helper-generic",
+    binary_name = "vendor-helper-generic",
+)
+
+fx_component_manifest(
+    name = "vendor-helper-generic-component-manifest",
+    testonly = True,
+    component_name = "vendor-helper",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/vendor_helper.cml",
+)
+
+fx_component(
+    name = "vendor-helper-generic-component",
+    testonly = True,
+    compiled_manifest = ":vendor-helper-generic-component-manifest",
+    deps = [":vendor-helper-generic_packaged_bin"],
+)

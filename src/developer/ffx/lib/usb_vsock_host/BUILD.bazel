@@ -1,0 +1,35 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "usb_vsock_host",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/developer/ffx:__subpackages__"],
+    deps = [
+        "//sdk/lib/driver/dml:usb_constants_rust",
+        "//src/developer/lib/usb_vsock",
+        "//src/lib/fuchsia-async",
+        "//src/lib/usb_rs",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+host_rustc_test(
+    name = "lib_test",
+    crate = ":usb_vsock_host",
+    # Only used by bazel2gn to set GN output_name and avoid host_x64/lib_test collisions.
+    crate_name = "usb_vsock_host_lib_test",
+    deps = ["//src/lib/fuchsia"],
+)

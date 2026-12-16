@@ -1,0 +1,42 @@
+Name: Bazel
+URL: https://bazel.build
+CPEPrefix: cpe:/a:google:bazel
+Version: 8.5.1
+Upstream Git: https://github.com/bazelbuild/bazel
+Security Critical: no
+
+License: Apache-2.0, GPL-2.0
+License File: LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.base/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.compiler/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.instrument/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.logging/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.management/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.naming/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.security.sasl/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.sql/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.transaction.xa/LICENSE
+License File: install_base/embedded_tools/jdk/legal/java.xml/LICENSE
+License File: install_base/embedded_tools/jdk/legal/jdk.crypto.ec/LICENSE
+License File: install_base/embedded_tools/jdk/legal/jdk.management/LICENSE
+License File: install_base/embedded_tools/jdk/legal/jdk.unsupported/LICENSE
+Non-License File: install_base/embedded_tools/jdk/legal/java.compiler/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.instrument/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.logging/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.management/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.naming/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.security.sasl/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.sql/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.transaction.xa/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/java.xml/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/jdk.crypto.ec/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/jdk.management/ADDITIONAL_LICENSE_INFO
+Non-License File: install_base/embedded_tools/jdk/legal/jdk.unsupported/ADDITIONAL_LICENSE_INFO
+
+Description:
+  Bazel is an open-source build and test tool that scalably supports multi-language and multi-platform projects.
+
+Local Modifications:
+  This package includes the pre-extracted install_base from the binary,
+  as well as a wrapper script used to launch the program with it and its
+  own embedded JRE. See https://fxbug.dev/105083 for details.

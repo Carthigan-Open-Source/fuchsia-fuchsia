@@ -1,0 +1,40 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for FIDL C++ bindings."""
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Partner IDK source libraries (e.g. `//sdk/lib/driver/fake-*`) are non-testonly
+# and subclass `TestBase` / `WireTestBase` from Partner FIDL `_cpp_testing`
+# targets. Verify a non-testonly library can depend on a Partner `_cpp_testing`
+# target on Fuchsia.
+fx_cc_library(
+    name = "non_testonly_partner_fidl_testing_user",
+    hdrs = ["partner_testing_user.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing"],
+)
+
+fx_cc_binary(
+    name = "test_executable_using_fidl_cc",
+    testonly = True,
+    srcs = ["fidl_test.cc"],
+    visibility = ["//build/bazel/rules/fidl/tests:__pkg__"],
+    deps = [
+        "//examples/fidl/fuchsia.examples:fuchsia.examples_cpp",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+    ] + select(
+        {
+            "@platforms//os:fuchsia": [":non_testonly_partner_fidl_testing_user"],
+            "//conditions:default": [],
+        },
+    ),
+)

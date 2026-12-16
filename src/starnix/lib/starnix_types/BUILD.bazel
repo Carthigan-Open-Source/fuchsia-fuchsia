@@ -1,0 +1,70 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "starnix_types",
+    srcs = [
+        "src/atomic.rs",
+        "src/augmented.rs",
+        "src/convert.rs",
+        "src/errors.rs",
+        "src/futex_address.rs",
+        "src/lib.rs",
+        "src/math.rs",
+        "src/ownership.rs",
+        "src/stats.rs",
+        "src/string.rs",
+        "src/thread_start_info.rs",
+        "src/time.rs",
+        "src/user_buffer.rs",
+        "src/vfs.rs",
+    ],
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    visibility = [
+        "//src/starnix/kernel:__subpackages__",
+        "//src/starnix/lib:__subpackages__",
+        "//src/starnix/modules:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.starnix.binder:fuchsia.starnix.binder_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-rcu:fuchsia-rcu-traits",
+        "//src/starnix/lib/linux_uapi",
+        "//src/starnix/lib/starnix_uapi",
+        "//src/starnix/lib/syncio",
+        "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:memoffset",
+        "//third_party/rust_crates/vendor:smallvec",
+        "//third_party/rust_crates/vendor:static_assertions",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "starnix_types_test",
+    crate = ":starnix_types",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "starnix_types-tests",
+    # Tests exercise failure cases, so ERROR logs are expected.
+    max_log_severity = "ERROR",
+    unit_tests = [":starnix_types_test"],
+)

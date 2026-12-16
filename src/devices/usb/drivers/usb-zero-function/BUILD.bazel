@@ -1,0 +1,81 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-zero-function-dml",
+    dml = "meta/usb-zero-function.dml",
+    driver_name = "usb-zero-function",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "usb_zero_function_bind",
+    bind_output = "usb-zero-function.bindbc",
+    dml = ":usb-zero-function-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+rust_driver(
+    name = "usb-zero-function-driver",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    edition = "2024",
+    output_name = "usb-zero-function",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:enumn"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/devices/bind/fuchsia.usb:fuchsia.usb_rust",
+        "//src/devices/usb/lib/usb/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+driver_component(
+    name = "usb-zero-function",
+    dml = ":usb-zero-function-dml",
+    visibility = [
+        "//src/devices/usb:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":usb-zero-function-driver",
+        ":usb_zero_function_bind",
+    ],
+)
+
+rustc_test(
+    name = "usb-zero-function-driver_test",
+    crate = ":usb-zero-function-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "usb-zero-function-unittest-package",
+    package_name = "usb-zero-function-unittest",
+    unit_tests = [":usb-zero-function-driver_test"],
+)

@@ -1,0 +1,15 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "b/585200385",
+                "description": "Migrated from legacy _config.json",
+                "paths": [
+                    "third_party/cobalt/build/secondary/third_party/eigen",
+                    "third_party/cobalt/third_party",
+                    "third_party/cobalt/third_party/boringssl"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_packaged_binary(
+    name = "lsblk-binary",
+    testonly = True,
+    binary = "//src/devices/block/bin/lsblk",
+    binary_name = "lsblk",
+)
+
+fx_bootfs_files_package(
+    name = "lsblk_bootfs",
+    package_name = "qemu_ufs_test_lsblk.bootfs_files_package",
+    testonly = True,
+    resources = [":lsblk-binary"],
+)
+
+emulator_test_product_bundle(
+    name = "test_product_bundle",
+    bootfs_files_package = ":lsblk_bootfs",
+    product_config_json = {
+        "platform": {
+            "build_type": "eng",
+            "feature_set_level": "bootstrap",
+            "storage": {
+                "filesystems": {
+                    "image_mode": "no_image",
+                },
+            },
+        },
+    },
+)
+
+emulator_go_test(
+    name = "qemu_ufs_test",
+    srcs = ["qemu_ufs_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+        "//tools/virtual_device:proto",
+    ],
+)

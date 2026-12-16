@@ -1,0 +1,7 @@
+Name: Fuchsia libc tests
+URL: https://fuchsia.googlesource.com/libc-tests
+Revision: 609fb1eea59b08f3e4549c91c89cdb796085a35c
+Security Critical: no
+
+License: BSD-3-Clause
+License File: LICENSE

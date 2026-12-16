@@ -1,0 +1,119 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-cpu-dml",
+    dml = "meta/aml-cpu.dml",
+    driver_name = "aml-cpu",
+)
+
+driver_bind_bytecode(
+    name = "aml-cpu-bind",
+    bind_output = "aml-cpu.bindbc",
+    dml = ":aml-cpu-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-cpu.cc",
+        "aml-cpu-driver.cc",
+    ],
+    hdrs = [
+        "aml-cpu.h",
+        "aml-cpu-driver.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-engine",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/lib/amlogic",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-cpu-driver",
+    output_name = "aml-cpu",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "aml-cpu-component",
+    component_name = "aml-cpu",
+    dml = ":aml-cpu-dml",
+    deps = [
+        ":aml-cpu-bind",
+        ":aml-cpu-driver",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-cpu",
+    archive = "@gn_targets//src/devices/cpu/drivers/aml-cpu:package",
+    drivers = [
+        "meta/aml-cpu.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-cpu-test-bin",
+    srcs = ["aml-cpu-test.cc"],
+    gn_output_name = "aml-cpu-test",
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp_testing",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/testing/fake-mmio-reg",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-cpu-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-cpu-test-bin"],
+)

@@ -1,0 +1,346 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+
+# TODO(https://fxbug.dev/591792484): Remove direct @fuchsia_rules_common load
+# and switch `ld-stub.user` to `fx_packaged_binary()` once `fx_package()` lets
+# an explicit `dest` override runfiles-derived `lib/<basename>` entries.
+load(
+    "@fuchsia_rules_common//debug_symbols:debug_symbols.bzl",
+    "fuchsia_unstripped_binary",
+)
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This provides access to the <lib/ld/...> headers that specify the passive ABI
+# defined in the `ld::abi` C++ namespace.
+#
+# Allow GN dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+fx_cc_library_headers(
+    name = "abi-headers",
+    hdrs = [
+        "include/lib/ld/abi.h",
+        "include/lib/ld/module.h",
+        "include/lib/ld/tls.h",
+    ],
+    visibility = [
+        "//sdk/lib/c/dlfcn/dl:__subpackages__",
+        "//sdk/lib/c/ld:__pkg__",
+        "//sdk/lib/c/sanitizers:__pkg__",
+        "//sdk/lib/ld:__subpackages__",
+        "//src/devices/lib/driver-host-passive-abi:__pkg__",
+    ],
+    deps = ["//src/lib/elfldltl:headers"],
+)
+
+fx_cc_library_headers(
+    name = "ld-log-posix.headers",
+    hdrs = ["include/lib/ld/log-posix.h"],
+    visibility = ["//:__subpackages__"],
+)
+
+fx_cc_library(
+    name = "ld-log-posix",
+    srcs = ["log-posix.cc"],
+    visibility = ["//:__subpackages__"],
+    deps = [":ld-log-posix.headers"],
+)
+
+# Preserve GN `$_headers_dep` suffix (`:headers` in `zircon_toolchain`) so
+# header-only consumers do not transitively pull `libzircon`. Bazel
+# `//zircon/system/ulib/zx` has no `:headers` subtarget.
+# @bazel2gn:raw_attribute:public_deps = [ "//zircon/system/ulib/zx$_headers_dep" ]
+fx_cc_library_headers(
+    name = "ld-log-zircon.headers",
+    hdrs = ["include/lib/ld/log-zircon.h"],
+    visibility = ["//:__subpackages__"],
+    # Emitted with `$_headers_dep` in GN via raw_attribute above.
+    # @bazel2gn:skip
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+# Compiles Fuchsia-only Zircon syscalls (zx::debuglog, zx::socket).
+# TODO(https://fxbug.dev/592360908): Verify whether ld-log-zircon should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "ld-log-zircon",
+    srcs = ["log-zircon.cc"],
+    implementation_deps = [
+        "//zircon/system/public",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":ld-log-zircon.headers"],
+)
+
+# This provides the __tls_get_addr ABI symbol used by TLS GD accesses when
+# TLSDESC is not in use.  This implementation uses the passive ABI to resolve
+# references in the initial exec set's static TLS layout.  A different
+# implementation would be required to also support post-startup modules.
+fx_cc_library(
+    name = "static-tls-get-addr",
+    srcs = ["static-tls-get-addr.cc"],
+    implementation_deps = [
+        ":ld",
+        "//zircon/system/public",
+    ],
+    visibility = ["//:__subpackages__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "abi",
+    srcs = ["mutable-abi.cc"],
+    hdrs = ["mutable-abi.h"],
+    implementation_deps = [
+        ":headers",
+        "//zircon/system/public",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [":abi-headers"],
+    alwayslink = True,
+)
+
+fx_cc_library_headers(
+    name = "fuchsia-debugdata.headers",
+    hdrs = ["include/lib/ld/fuchsia-debugdata.h"],
+    visibility = ["//:__subpackages__"],
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+# Compiles Fuchsia-only Zircon syscalls (zx::channel, zx::eventpair, zx::vmo).
+# TODO(https://fxbug.dev/592360908): Verify whether fuchsia-debugdata should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_library(
+    name = "fuchsia-debugdata",
+    srcs = ["fuchsia-debugdata.cc"],
+    implementation_deps = [
+        "//sdk/lib/fidl_base",
+        "//zircon/system/ulib/zx",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [":fuchsia-debugdata.headers"],
+)
+
+fx_cc_library_headers(
+    name = "processargs",
+    hdrs = ["include/lib/ld/processargs.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/fdio:constants",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# Hand-maintained Bazel targets below correspond to the subset of //sdk/lib/ld
+# needed by userland Fuchsia and host consumers (such as driver_loader and
+# driver-host-passive-abi). Their GN counterparts above the bazel2gn sentinel in
+# BUILD.gn remain hand-maintained because they use Zircon/hermetic
+# multi-toolchain rules (user_basic_redirect, hermetic_source_set,
+# generated_ifs_file, loadable_module variant selection).
+
+# @bazel2gn:skip
+_ABI_SONAME = "ld.so.1"
+
+# @bazel2gn:skip
+_LD_VISIBILITY = [
+    "//sdk/lib:__subpackages__",
+    "//src:__subpackages__",
+    "//zircon:__subpackages__",
+]
+
+# LINT.IfChange(ld)
+# @bazel2gn:skip
+write_file(
+    name = "ld_ifs",
+    out = "ld.ifs",
+    content = [
+        "--- !ifs-v1",
+        "IfsVersion:      3.0",
+        "SoName:          " + _ABI_SONAME,
+        "Symbols:",
+        "  - { Name: _ld_abi, Type: Object }",
+        "  - { Name: _r_debug, Type: Object }",
+        "...",
+        "",
+    ],
+)
+
+# This is the linkable target for using the passive ABI.
+# It gives access to the passive ABI dynamic linkage symbols
+# and to the header files declaring the `ld::abi` namespace.
+# @bazel2gn:skip
+cc_link_stub_from_ifs_file(
+    name = "ld",
+    ifs_file = ":ld.ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = _LD_VISIBILITY,
+    deps = [":abi-headers"],
+)
+# LINT.ThenChange(BUILD.gn:ld)
+
+# LINT.IfChange(headers)
+# This provides access to additional <lib/ld/...> headers for support code in
+# the `ld` namespace, which isn't itself part of the passive ABI.
+# @bazel2gn:skip
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = [
+        "include/lib/ld/bootstrap.h",
+        "include/lib/ld/decoded-module.h",
+        "include/lib/ld/decoded-module-in-memory.h",
+        "include/lib/ld/diagnostics.h",
+        "include/lib/ld/dl-phdr-info.h",
+        "include/lib/ld/fetch.h",
+        "include/lib/ld/load.h",
+        "include/lib/ld/load-module.h",
+        "include/lib/ld/log-posix.h",
+        "include/lib/ld/memory.h",
+        "include/lib/ld/tlsdesc.h",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "include/lib/ld/remote-abi.h",
+            "include/lib/ld/remote-abi-heap.h",
+            "include/lib/ld/remote-abi-stub.h",
+            "include/lib/ld/remote-abi-transcriber.h",
+            "include/lib/ld/remote-decoded-module.h",
+            "include/lib/ld/remote-dynamic-linker.h",
+            "include/lib/ld/remote-load-module.h",
+            "include/lib/ld/remote-perfect-symbol-filter.h",
+            "include/lib/ld/remote-zygote.h",
+            "include/lib/ld/vmar.h",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = _LD_VISIBILITY,
+    deps = [
+        ":abi-headers",
+        "//sdk/lib/fit",
+        "//src/lib/symbolizer-markup",
+        "//zircon/kernel/lib/arch:headers",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//src/zircon/lib/zircon:headers",
+            "//zircon/system/ulib/fbl",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+# LINT.ThenChange(BUILD.gn:headers)
+
+# LINT.IfChange(ld-stub)
+# Stub dynamic linker image anchoring the passive ABI for remote dynamic
+# linking. Contains only the mutable ABI data definitions and leaf TLSDESC
+# runtime assembly hooks, with no standard library or instrumentation
+# dependencies.
+# TODO(https://fxbug.dev/591792484): Keep `ld-stub.so` free of
+# `DT_NEEDED: libzircon.so` (matching GN `ld-stub`) once
+# `//zircon/system/ulib/zx:headers` exists and `link_zircon` uses `--as-needed`
+# or is gated for `-nostdlib` targets.
+# @bazel2gn:skip
+fx_cc_binary(
+    name = "ld-stub.so",
+    srcs = [
+        "tlsdesc-runtime-static.S",
+        "tlsdesc-runtime-undefined-weak.S",
+    ],
+    disable_instrumentation = True,
+    linkopts = [
+        "-nostdlib",
+        "-Wl,-soname=" + _ABI_SONAME,
+    ],
+    linkshared = True,
+    local_defines = ["TLSDESC_RETAIN=R"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":abi",
+        ":headers",
+        "//zircon/kernel/lib/arch",
+    ],
+)
+
+# TODO(https://fxbug.dev/591792484): Switch `ld-stub.user` to
+# `fx_packaged_binary(binary = ":ld-stub.so", binary_name = select(...),
+# install_root = "lib/")` once `fx_package()` lets an explicit `dest` override
+# runfiles-derived `lib/<basename>` entries. Currently uses
+# `fuchsia_unstripped_binary()` so `DefaultInfo.files` stays empty and
+# `data = [":ld-stub.user"]` on `:remote` does not place `ld-stub.so` into
+# downstream `cc_binary` runfiles as an extra `lib/ld-stub.so` entry alongside
+# `lib/ld-stub-elf64le-<cpu>.so`.
+# Note: Because `:ld-stub.so` sets `disable_instrumentation = True`, it wraps
+# the inner `cc_binary` in a transition rule whose `DefaultInfo.files` is an
+# outer symlink, while `collect_debug_symbols_manifest_aspect` records the
+# inner `cc_binary` output—so `dest_path` is currently omitted for `ld-stub.so`
+# in `.debug_symbols.json`. Referencing `:ld-stub.so.actual/ld-stub.so` directly
+# is not viable because it is macro-private and would bypass the transition;
+# switching to `fx_packaged_binary()` (which reads `DebugPackageInfo`) will
+# resolve this.
+# @bazel2gn:skip
+fuchsia_unstripped_binary(
+    name = "ld-stub.user",
+    # Matches ld::RemoteAbiStub<...>::kFilename installed under lib/.
+    dest = select({
+        "@platforms//cpu:arm64": "lib/ld-stub-elf64le-arm64.so",
+        "@platforms//cpu:riscv64": "lib/ld-stub-elf64le-riscv64.so",
+        "@platforms//cpu:x86_64": "lib/ld-stub-elf64le-x64.so",
+    }),
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    unstripped_file = ":ld-stub.so",
+)
+# LINT.ThenChange(BUILD.gn:ld-stub)
+
+# LINT.IfChange(remote)
+# For users of <lib/ld/remote-dynamic-linker.h> and related APIs: provides
+# compile/link headers and propagates the packaged stub dynamic linker via data.
+# @bazel2gn:skip
+fx_cc_library(
+    name = "remote",
+    data = [":ld-stub.user"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = _LD_VISIBILITY,
+    deps = [":headers"],
+)
+# LINT.ThenChange(BUILD.gn:remote)
+
+# LINT.IfChange(fuchsia-ldsvc)
+# @bazel2gn:skip
+fx_cc_library_headers(
+    name = "fuchsia-ldsvc.headers",
+    hdrs = ["include/lib/ld/fuchsia-ldsvc.h"],
+    visibility = _LD_VISIBILITY,
+    deps = [
+        "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_cpp",
+        "//src/lib/elfldltl:headers",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# @bazel2gn:skip
+fx_cc_library(
+    name = "fuchsia-ldsvc",
+    srcs = ["fuchsia-ldsvc.cc"],
+    implementation_deps = [
+        "//sdk/lib/fidl_base:fidl_txn_header",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = _LD_VISIBILITY,
+    deps = [
+        ":fuchsia-ldsvc.headers",
+        "//zircon/system/ulib/zx",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:fuchsia-ldsvc)

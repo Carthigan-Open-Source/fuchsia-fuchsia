@@ -1,0 +1,27 @@
+# Copyright 2017 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+import("//build/testing/perf/test.gni")
+
+group("benchmarks") {
+  testonly = true
+  deps = [
+    ":kernel_boot_benchmarks",
+    "//src/tests/benchmarks/fidl:benchmarks",
+    "//src/tests/benchmarks/ipc/comparison:benchmarks",
+  ]
+}
+
+bazel_fuchsia_package("kernel-boot-benchmarks") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}
+
+fuchsia_component_perf_test("kernel_boot_benchmarks") {
+  package = ":kernel-boot-benchmarks"
+  component_name = "kernel-boot-benchmarks"
+  test_type = "system"
+  expected_metric_names_filepath = "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.kernel.boot.txt"
+}

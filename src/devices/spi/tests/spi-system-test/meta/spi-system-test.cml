@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "sys/testing/rust_test_runner.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        binary: "bin/spi_system_test",
+    },
+    use: [
+        { protocol: "fuchsia.driver.token.NodeBusTopology" },
+        { service: "fuchsia.hardware.spi.TestService" },
+    ],
+}

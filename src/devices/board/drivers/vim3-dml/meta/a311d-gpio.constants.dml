@@ -1,0 +1,153 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // A311D GPIO pin numbers and alternate functions from
+    // //src/devices/lib/amlogic/include/soc/aml-a311d/a311d-gpio.h.
+    constants: {
+        a311d_gpio: {
+            // GPIOZ bank (start = 0, count = 16)
+            GPIOZ_0: 0,
+            GPIOZ_1: 1,
+            GPIOZ_2: 2,
+            GPIOZ_3: 3,
+            GPIOZ_4: 4,
+            GPIOZ_5: 5,
+            GPIOZ_6: 6,
+            GPIOZ_7: 7,
+            GPIOZ_8: 8,
+            GPIOZ_9: 9,
+            GPIOZ_10: 10,
+            GPIOZ_11: 11,
+            GPIOZ_12: 12,
+            GPIOZ_13: 13,
+            GPIOZ_14: 14,
+
+            // GPIOA bank (start = 16, count = 16)
+            GPIOA_1: 17,
+            GPIOA_2: 18,
+            GPIOA_3: 19,
+            GPIOA_4: 20,
+            GPIOA_6: 22,
+            GPIOA_14: 30,
+            GPIOA_15: 31,
+
+            // GPIOBOOT bank (start = 32, count = 16)
+            GPIOBOOT_0: 32,
+            GPIOBOOT_1: 33,
+            GPIOBOOT_2: 34,
+            GPIOBOOT_3: 35,
+            GPIOBOOT_4: 36,
+            GPIOBOOT_5: 37,
+            GPIOBOOT_6: 38,
+            GPIOBOOT_7: 39,
+            GPIOBOOT_8: 40,
+            GPIOBOOT_10: 42,
+            GPIOBOOT_12: 44,
+            GPIOBOOT_13: 45,
+            GPIOBOOT_14: 46,
+
+            // GPIOC bank (start = 48, count = 8)
+            GPIOC_0: 48,
+            GPIOC_1: 49,
+            GPIOC_2: 50,
+            GPIOC_3: 51,
+            GPIOC_4: 52,
+            GPIOC_5: 53,
+
+            // GPIOX bank (start = 56, count = 20)
+            GPIOX_0: 56,
+            GPIOX_1: 57,
+            GPIOX_2: 58,
+            GPIOX_3: 59,
+            GPIOX_4: 60,
+            GPIOX_5: 61,
+            GPIOX_6: 62,
+            GPIOX_7: 63,
+            GPIOX_8: 64,
+            GPIOX_9: 65,
+            GPIOX_10: 66,
+            GPIOX_11: 67,
+            GPIOX_12: 68,
+            GPIOX_13: 69,
+            GPIOX_14: 70,
+            GPIOX_15: 71,
+            GPIOX_16: 72,
+            GPIOX_17: 73,
+
+            // GPIOH bank (start = 76, count = 9)
+            GPIOH_2: 78,
+            GPIOH_4: 80,
+
+            // GPIOAO bank (start = 85, count = 12)
+            GPIOAO_2: 87,
+            GPIOAO_3: 88,
+            GPIOAO_7: 92,
+            GPIOAO_8: 93,
+
+            // GPIOE bank (start = 97, count = 3)
+            GPIOE_1: 98,
+            GPIOE_2: 99,
+
+            // GPIOBOOT pin alternate functions
+            GPIOBOOT_0_EMMC_D0_FN: 1,
+            GPIOBOOT_1_EMMC_D1_FN: 1,
+            GPIOBOOT_2_EMMC_D2_FN: 1,
+            GPIOBOOT_3_EMMC_D3_FN: 1,
+            GPIOBOOT_4_EMMC_D4_FN: 1,
+            GPIOBOOT_5_EMMC_D5_FN: 1,
+            GPIOBOOT_6_EMMC_D6_FN: 1,
+            GPIOBOOT_7_EMMC_D7_FN: 1,
+            GPIOBOOT_8_EMMC_CLK_FN: 1,
+            GPIOBOOT_10_EMMC_CMD_FN: 1,
+            GPIOBOOT_13_EMMC_DS_FN: 1,
+
+            // GPIOA pin alternate functions
+            GPIOA_1_TDMB_SCLK_FN: 1,
+            GPIOA_2_TDMB_FS_FN: 1,
+            GPIOA_3_TDMB_D0_FN: 1,
+            GPIOA_14_I2C_EE_M3_SDA_FN: 2,
+            GPIOA_15_I2C_EE_M3_SCL_FN: 2,
+
+            // GPIOC pin alternate functions
+            GPIOC_0_SDCARD_D0_FN: 1,
+            GPIOC_1_SDCARD_D1_FN: 1,
+            GPIOC_2_SDCARD_D2_FN: 1,
+            GPIOC_3_SDCARD_D3_FN: 1,
+            GPIOC_4_SDCARD_CLK_FN: 1,
+            GPIOC_5_SDCARD_CMD_FN: 1,
+
+            // GPIOX pin alternate functions
+            GPIOX_0_SDIO_D0_FN: 1,
+            GPIOX_1_SDIO_D1_FN: 1,
+            GPIOX_2_SDIO_D2_FN: 1,
+            GPIOX_3_SDIO_D3_FN: 1,
+            GPIOX_4_SDIO_CLK_FN: 1,
+            GPIOX_5_SDIO_CMD_FN: 1,
+
+            // GPIOZ pin alternate functions
+            GPIOZ_0_ETH_MDIO_FN: 1,
+            GPIOZ_1_ETH_MDC_FN: 1,
+            GPIOZ_2_ETH_RX_CLK_FN: 1,
+            GPIOZ_3_ETH_RX_DV_FN: 1,
+            GPIOZ_4_ETH_RXD0_FN: 1,
+            GPIOZ_5_ETH_RXD1_FN: 1,
+            GPIOZ_6_ETH_RXD2_FN: 1,
+            GPIOZ_7_ETH_RXD3_FN: 1,
+            GPIOZ_8_ETH_TX_CLK_FN: 1,
+            GPIOZ_9_ETH_TX_EN_FN: 1,
+            GPIOZ_10_ETH_TXD0_FN: 1,
+            GPIOZ_11_ETH_TXD1_FN: 1,
+            GPIOZ_12_ETH_TXD2_FN: 1,
+            GPIOZ_13_ETH_TXD3_FN: 1,
+
+            // GPIOAO pin alternate functions
+            GPIOAO_2_M0_SCL_FN: 1,
+            GPIOAO_3_M0_SDA_FN: 1,
+
+            // GPIOE pin alternate functions
+            GPIOE_1_PWM_D_FN: 3,
+            GPIOE_2_PWM_D_FN: 3,
+        },
+    },
+}

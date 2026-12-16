@@ -1,0 +1,50 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "detect-stall",
+    srcs = [
+        "src/lib.rs",
+        "src/stream.rs",
+    ],
+    edition = "2024",
+    test_deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component/tests:fuchsia.component.client.test_rust",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+    # TODO(https://fxbug.dev/326626515): Avoid widely taking on users until we
+    # get some experience stopping some components.
+    visibility = [
+        "//src/bringup/bin/kernel-args-forwarder:__pkg__",
+        "//src/connectivity/policy/http-client:__pkg__",
+        "//src/devices/bin/driver-index:__pkg__",
+        "//src/hwinfo:__pkg__",
+        "//src/lib/fuchsia-component/server:__pkg__",
+        "//src/sys/component_manager/tests/stop_with_escrow:__pkg__",
+        "//src/sys/pkg/bin/null-update-checker:__pkg__",
+        "//src/sys/pkg/bin/system-update-committer:__pkg__",
+        "//src/sys/process-resolver:__pkg__",
+    ],
+    with_unit_tests = True,
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:pin-project-lite",
+    ],
+)
+
+fx_unittest_package(
+    name = "detect-stall-unittests",
+    unit_tests = [":detect-stall_test"],
+)

@@ -1,0 +1,27 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "escher_geometry",
+    hdrs = ["types.h"],
+    # TODO(https://fxbug.dev/570694755): In GN, GLM_FORCE_DEPTH_ZERO_TO_ONE is
+    # provided by //third_party/glm:force_depth_zero_to_one in public_configs.
+    # @bazel2gn:skip
+    defines = ["GLM_FORCE_DEPTH_ZERO_TO_ONE"],
+    public_configs = ["//third_party/glm:force_depth_zero_to_one"],
+    visibility = [
+        "//src/ui/lib/escher:__pkg__",
+        "//src/ui/scenic/lib/flatland/renderer:__pkg__",
+    ],
+    deps = [
+        "//:glm",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/lib/escher/util:escher_geometry_utils",
+    ],
+    alwayslink = True,
+)

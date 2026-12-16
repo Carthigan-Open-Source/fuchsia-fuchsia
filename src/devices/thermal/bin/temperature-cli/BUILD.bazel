@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+# In GN, temperature-cli includes //sdk/lib/fidl/cpp/wire headers directly;
+# Bazel visibility on //sdk/lib/fidl/cpp/wire is restricted.
+# @bazel2gn:raw_attribute:public = []
+# @bazel2gn:raw_attribute:deps += [ "//sdk/lib/fidl/cpp/wire" ]
+fx_cc_binary(
+    name = "temperature-cli",
+    srcs = [
+        "device_resolver.cc",
+        "device_resolver.h",
+        "main.cc",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.adc:fuchsia.hardware.adc_cpp",
+        "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
+        "//sdk/fidl/fuchsia.hardware.trippoint:fuchsia.hardware.trippoint_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)

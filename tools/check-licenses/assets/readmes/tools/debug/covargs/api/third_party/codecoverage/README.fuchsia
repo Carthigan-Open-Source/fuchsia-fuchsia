@@ -1,0 +1,8 @@
+Name: codecoverage
+URL: https://chromium.googlesource.com/infra/infra
+Version: git
+Revision: 437fa91ed059840deb1b9f61b179a9b9ed1bfbf0
+Security Critical: no
+
+License: BSD-3-Clause
+Generated Notice File: NOTICE.fuchsia

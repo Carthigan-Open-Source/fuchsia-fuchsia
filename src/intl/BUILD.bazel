@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+alias(
+    name = "icudtl",
+    actual = "//src/lib/icu:icudtl",
+    visibility = ["//:__subpackages__"],
+)
+
+alias(
+    name = "icudtl_root",
+    actual = "//src/lib/icu:icudtl_root",
+    visibility = ["//:__subpackages__"],
+)

@@ -1,0 +1,130 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "rust_bin",
+    srcs = ["rust/lib.rs"],
+    crate_name = "config_integration_test_rust",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/cm_rust",
+    ],
+)
+
+fx_packaged_binary(
+    name = "rust_bin_packaged",
+    testonly = True,
+    binary = ":rust_bin",
+    binary_name = "config_integration_test_rust",
+)
+
+fx_cc_test_binary(
+    name = "cpp_bin",
+    srcs = ["cpp/test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//examples/diagnostics/inspect/codelab/cpp/testing:inspect-cpp-codelab-testing",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_hlcpp",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)
+
+fx_packaged_binary(
+    name = "cpp_bin_packaged",
+    testonly = True,
+    binary = ":cpp_bin",
+    binary_name = "config_integration_test_cpp",
+)
+
+fx_component_manifest(
+    name = "rust_test_manifest",
+    testonly = True,
+    component_name = "config_integration_test_rust",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/config_integration_test_rust.cml",
+)
+
+fx_test_component(
+    name = "rust_test",
+    compiled_manifest = ":rust_test_manifest",
+    deps = [":rust_bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "cpp_test_manifest",
+    testonly = True,
+    component_name = "config_integration_test_cpp",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/config_integration_test_cpp.cml",
+)
+
+fx_test_component(
+    name = "cpp_test",
+    compiled_manifest = ":cpp_test_manifest",
+    deps = [":cpp_bin_packaged"],
+)
+
+fx_package(
+    name = "rust_config_integration_test",
+    testonly = True,
+    components = [
+        "//examples/components/config/rust:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":rust_test"],
+)
+
+fx_test(
+    name = "rust_config_integration_test_test",
+    package = ":rust_config_integration_test",
+)
+
+fx_package(
+    name = "cpp_config_integration_test",
+    testonly = True,
+    components = [
+        "//examples/components/config/cpp:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":cpp_test"],
+)
+
+fx_test(
+    name = "cpp_config_integration_test_test",
+    package = ":cpp_config_integration_test",
+)

@@ -1,0 +1,64 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "stub_adr",
+    testonly = True,
+    srcs = [
+        "stub_adr_server.cc",
+        "stub_control_creator_server.h",
+        "stub_provider_server.h",
+        "stub_registry_server.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.audio.device:fuchsia.audio.device_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/media/audio/services/common",
+        "//src/media/audio/services/device_registry:common",
+    ],
+)
+
+fx_packaged_binary(
+    name = "stub_adr_packaged_bin",
+    testonly = True,
+    binary = ":stub_adr",
+    binary_name = "stub_adr",
+)
+
+fx_component_manifest(
+    name = "stub_audio_device_registry_manifest",
+    testonly = True,
+    component_name = "stub_audio_device_registry",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/stub_audio_device_registry.cml",
+)
+
+fx_component(
+    name = "stub_audio_device_registry",
+    testonly = True,
+    compiled_manifest = ":stub_audio_device_registry_manifest",
+    deps = [":stub_adr_packaged_bin"],
+)
+
+fx_package(
+    name = "stub_adr_pkg",
+    testonly = True,
+    components = [":stub_audio_device_registry"],
+)

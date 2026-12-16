@@ -1,0 +1,8 @@
+Name: adb third_party
+URL: https://android.googlesource.com/platform/packages/modules/adb
+Version: android-13.0.0_r3
+Revision: 6b4bca8152b5aa75652a68e28da144a861d675f4
+Security Critical: yes
+
+License: Apache-2.0
+License File: LICENSE

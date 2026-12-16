@@ -1,0 +1,84 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Collect information about one or more Bazel test labels.
+#
+# This template does not build anything, it emits GN metadata, and targets using
+# this template should be in transitive dependencies of
+# //:ungrouped_bazel_tests to ensure that the Bazel tests they reference appear
+# in `tests.json` and thus are visible to `fx test` and infra builders.
+#
+# See //docs/development/build/bazel_concepts/tests.md and
+# //docs/development/languages/bazel/style/tests.md for details. In a
+# nutshell, each area has one bazel_test_suite() whose `tests` list holds a
+# recursive pattern, like "//src/foo/...", that covers the area. Use it as
+# follows:
+#
+# - Add a GN bazel_test_suite() target in the area's root BUILD.gn.
+# - Add it to `group("tests")` in the same BUILD.gn, so the existing GN
+#   test groups make it reachable from builders.
+#
+# Args:
+#   tests (required): A string list of Bazel host and device tests, in any mix of:
+#       - Recursive patterns, like "//src/foo/...", which match every
+#         `host_test()` and `fx_test()` in and below a directory, except those
+#         tagged "manual".
+#       - Test labels, like "//src/foo:bar_test". These must not be
+#         `test_suite()`s.
+#       `fx gen` fails if any entry matches no tests. Every entry must be in
+#       or below this target's directory, so that each test belongs to the
+#       suite in its own directory or a parent directory.
+#
+#   exclude_tests: A string list of recursive patterns and test labels, like
+#       in `tests`, for tests that `tests` matches but that shouldn't run.
+#       `fx gen` fails if any entry matches no tests.
+#       Like `tests`, every entry must be in or below this target's directory.
+#
+#   visibility: Usual meaning.
+#
+template("bazel_test_suite") {
+  assert(defined(invoker.tests), "tests must be defined")
+  assert(invoker.tests != [], "tests must not be empty")
+
+  _dir = get_label_info(":$target_name", "dir")
+  assert(_dir != "//.",
+         "bazel_test_suite() belongs in an area's BUILD.gn, not //BUILD.gn")
+  _own_dir_patterns = [
+    _dir,
+    "$_dir:*",
+    "$_dir/*",
+  ]
+  _outside = filter_exclude(invoker.tests, _own_dir_patterns)
+  assert(_outside == [],
+         "$_dir:$target_name: tests may only list tests in or below " +
+             "$_dir, but lists $_outside")
+  if (defined(invoker.exclude_tests)) {
+    _outside = filter_exclude(invoker.exclude_tests, _own_dir_patterns)
+    assert(_outside == [],
+           "$_dir:$target_name: exclude_tests may only list tests in or " +
+               "below $_dir, but lists $_outside")
+  }
+
+  group(target_name) {
+    forward_variables_from(invoker, [ "visibility" ])
+    testonly = true
+    metadata = {
+      # Used by //:ungrouped_bazel_tests and //:bazel_tests_to_build. Device
+      # tests, plain host tests (//build/bazel/host_tests), and host tests
+      # tagged "fuchsia:needs_assembly" (//build/bazel/assembly_host_tests) are
+      # split by rule kind and tags during `fx gen`.
+      bazel_tests = [
+        {
+          gn_label = get_label_info(":$target_name", "label_no_toolchain")
+          tests = invoker.tests
+          exclude_tests = []
+          if (defined(invoker.exclude_tests)) {
+            exclude_tests = invoker.exclude_tests
+          }
+        },
+      ]
+      bazel_tests_barrier = []
+    }
+  }
+}

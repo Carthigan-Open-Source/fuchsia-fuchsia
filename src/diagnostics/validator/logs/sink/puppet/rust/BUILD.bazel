@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "rust-puppet",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "sink_validator_rust_puppet",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    deps = [
+        "//sdk/rust/zx",
+        "//src/diagnostics/validator/logs/fidl:fuchsia.validate.logs_rust",
+        "//src/diagnostics/validator/logs/rust/utils",
+        "//src/lib/diagnostics/log/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "rust-puppet_packaged",
+    testonly = True,
+    binary = ":rust-puppet",
+    binary_name = "sink_validator_rust_puppet",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "puppet",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/puppet.cml",
+)
+
+fx_component(
+    name = "component",
+    testonly = True,
+    compiled_manifest = ":component_manifest",
+    visibility = ["//src/diagnostics/validator/logs/sink:__pkg__"],
+    deps = [":rust-puppet_packaged"],
+)

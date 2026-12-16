@@ -1,0 +1,23 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+import("//build/testing/perf/test.gni")
+
+bazel_fuchsia_package("resource-usage-benchmarks-netstack3") {
+  testonly = true
+  bazel_config = "fuchsia_platform"
+}
+
+fuchsia_component_perf_test("resource_usage_benchmarks_netstack3") {
+  package = ":resource-usage-benchmarks-netstack3"
+  component_name = "resource-usage-benchmark-netstack3"
+  test_component_args = [ "-p" ]
+  expected_metric_names_filepath = "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.netstack.resource_usage.netstack3.txt"
+}
+
+group("benchmarks") {
+  testonly = true
+  deps = [ ":resource_usage_benchmarks_netstack3" ]
+}

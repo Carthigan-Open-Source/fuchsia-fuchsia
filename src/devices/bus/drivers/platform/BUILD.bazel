@@ -1,0 +1,165 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+alias(
+    name = "platform",
+    actual = ":platform-bus",
+    visibility = [
+        "//examples/drivers/driver_test_realm/hermetic/rust:__pkg__",
+        "//sdk/lib/driver/devicetree/testing:__pkg__",
+        "//sdk/lib/driver_test_realm:__subpackages__",
+        "//src/bringup:__subpackages__",
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/factory:__subpackages__",
+        "//src/firmware:__subpackages__",
+        "//src/media:__subpackages__",
+        "//src/power:__subpackages__",
+        "//src/starnix:__subpackages__",
+        "//src/storage:__subpackages__",
+        "//src/ui:__subpackages__",
+        "//vendor/google:__subpackages__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
+)
+
+dml_outputs(
+    name = "platform-bus-dml",
+    disable_autobind = True,
+    dml = "meta/platform-bus.dml",
+    driver_name = "platform-bus",
+)
+
+driver_bind_bytecode(
+    name = "platform-bus-bind",
+    bind_output = "platform-bus.bindbc",
+    disable_autobind = True,
+    dml = ":platform-bus-dml",
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "platform-bus-config",
+    cm_label = ":platform-bus-dml_manifest",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "node-util.cc",
+        "platform-bus.cc",
+        "platform-device.cc",
+    ],
+    hdrs = [
+        "node-util.h",
+        "platform-bus.h",
+        "platform-device.h",
+    ],
+    deps = [
+        ":platform-bus-config",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.interrupt:fuchsia.hardware.interrupt_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
+        "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/zbi-format",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "platform-bus-driver",
+    output_name = "platform-bus",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "platform-bus",
+    dml = ":platform-bus-dml",
+    visibility = [
+        "//examples/drivers/driver_test_realm/hermetic/rust:__pkg__",
+        "//sdk/lib/driver/devicetree/testing:__pkg__",
+        "//sdk/lib/driver_test_realm:__subpackages__",
+        "//src/bringup:__subpackages__",
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/factory:__subpackages__",
+        "//src/firmware:__subpackages__",
+        "//src/media:__subpackages__",
+        "//src/power:__subpackages__",
+        "//src/starnix:__subpackages__",
+        "//src/storage:__subpackages__",
+        "//src/ui:__subpackages__",
+        "//vendor/google:__subpackages__",
+        "//zircon/system/ulib/sysconfig-client/test:__pkg__",
+    ],
+    deps = [
+        ":platform-bus-bind",
+        ":platform-bus-driver",
+    ],
+)
+
+# Includes headers from visibility-restricted //sdk/lib/driver/component/cpp:node and //src/lib/ddk:ddk_metadata_only.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
+fx_cc_test_binary(
+    name = "platform-bus-unittest",
+    srcs = ["platform-bus-unittest.cc"],
+    deps = [
+        ":common",
+        ":platform-bus-config",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.interrupt:fuchsia.hardware.interrupt_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/zbi-format",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/testing/fake-bti",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/ddk-platform-defs",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "platform-bus-unittest-package",
+    package_name = "platform-bus-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":platform-bus-unittest"],
+)

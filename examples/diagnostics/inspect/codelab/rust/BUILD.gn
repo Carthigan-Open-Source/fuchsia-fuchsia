@@ -1,0 +1,18 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+group("rust") {
+  deps = [ ":inspect_rust_codelab" ]
+}
+
+# //examples/diagnostics/inspect/codelab still exposes this package in GN.
+# LINT.IfChange
+bazel_fuchsia_package("inspect_rust_codelab") {
+  bazel_config = "fuchsia_platform"
+}
+# LINT.ThenChange(BUILD.bazel)

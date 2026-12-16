@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "bin",
+    srcs = ["src/lib.rs"],
+    crate_name = "tz_version_parrot_rust",
+    edition = "2024",
+    # [START icudata_library]
+    link_deps = ["//src/lib/icu:lib"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/icu_data/rust/icu_data",
+        # [END icudata_library]
+        # These deps don't need to appear in the documentation, so are factored out.
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:rust_icu_ucal",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "tz_version_parrot_rust",
+)
+
+fx_component_manifest(
+    name = "tz_version_parrot_rust_manifest",
+    testonly = True,
+    component_name = "tz_version_parrot_rust",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/tz_version_parrot.cml",
+)
+
+# Depends on `tzdata-icu-44-le` which is a system capability.
+fx_test_component(
+    name = "tz_version_parrot_rust",
+    compiled_manifest = ":tz_version_parrot_rust_manifest",
+    test_type = "system",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "tz-version-parrot-rust",
+    resources = [
+        "//examples/intl/tz_version_parrot:tz_version_parrot_resources",
+        # [START icudata_resource]
+        "//src/intl:icudtl",
+        # [END icudata_resource]
+    ],
+    test_components = [":tz_version_parrot_rust"],
+)
+
+fx_test(
+    name = "tz-version-parrot-rust_test",
+    package = ":tz-version-parrot-rust",
+)

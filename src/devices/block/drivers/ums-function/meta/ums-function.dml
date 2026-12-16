@@ -1,0 +1,24 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "ums-function",
+    include: [ "driver/dml/usb.constants.dml" ],
+    program: {
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.MASS_STORAGE",
+                subclass: "usb.MASS_STORAGE_SUBCLASS.SCSI",
+                protocol: "usb.MASS_STORAGE_PROTOCOL.BULK_ONLY",
+            },
+        },
+    },
+    use: [
+        { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
+        { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+}

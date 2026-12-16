@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "tas5707_dml",
+    dml = "meta/tas5707.dml",
+    driver_name = "tas5707",
+)
+
+driver_bind_bytecode(
+    name = "ti_tas5707-bind",
+    bind_output = "tas5707.bindbc",
+    dml = ":tas5707_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "tas5707-driver",
+    srcs = [
+        "tas5707.cc",
+        "tas5707.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    output_name = "tas5707",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.ti.metadata:fuchsia.hardware.ti.metadata_cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "tas5707",
+    cm_label = ":tas5707_dml_manifest",
+    visibility = ["//src/media/audio/drivers:__pkg__"],
+    deps = [
+        ":tas5707-driver",
+        ":ti_tas5707-bind",
+    ],
+)

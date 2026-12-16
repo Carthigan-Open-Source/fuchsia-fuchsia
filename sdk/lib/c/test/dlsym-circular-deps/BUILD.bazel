@@ -1,0 +1,119 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This test is mainly for ensuring we don't hit infinite recursion when calling
+# dlsym on DSOs that have a circular dependency. In the scenario we encountered,
+# (https://fxbug.dev/42175677), we check for a symbol in DSO 1, which depends on 2, which
+# depends on 3, which depends on 2 again (so the cycle is 1->2->3->2->3->...).
+
+# These IFS libraries are needed to prevent hitting the circular dependency in
+# Bazel. Rather than having shared_lib2 depend on shared_lib3 depend on
+# shared_lib2, we can have the shared_libs depend on each other's IFS files.
+# This also avoids propagating transitive cc_import link inputs across
+# cc_shared_library dynamic_deps (which would otherwise add a self-dependency
+# on libshared_lib2.so or an unintended direct dependency from shared_lib1.so
+# to libshared_lib3.so).
+cc_link_stub_from_ifs_file(
+    name = "shared_lib2_ifs",
+    testonly = True,
+    ifs_file = "shared_lib2.ifs",
+    stub_name = "libshared_lib2_ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+cc_link_stub_from_ifs_file(
+    name = "shared_lib3_ifs",
+    testonly = True,
+    ifs_file = "shared_lib3.ifs",
+    stub_name = "libshared_lib3_ifs",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# TODO(https://fxbug.dev/590592070): Evaluate whether `shared_lib*_lib` can be
+# collapsed directly into `fx_cc_shared_library()`.
+fx_cc_library(
+    name = "shared_lib1_lib",
+    testonly = True,
+    srcs = ["shared_lib1.c"],
+    # Uses Fuchsia-only <zircon/compiler.h> and Fuchsia IFS stub.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":shared_lib2_ifs"],
+    alwayslink = True,
+)
+
+fx_cc_shared_library(
+    name = "shared_lib1",
+    testonly = True,
+    shared_lib_name = "shared_lib1.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":shared_lib1_lib"],
+)
+
+fx_cc_library(
+    name = "shared_lib2_lib",
+    testonly = True,
+    srcs = ["shared_lib2.c"],
+    # Uses Fuchsia-only <zircon/compiler.h> and Fuchsia IFS stub.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":shared_lib3_ifs"],
+    alwayslink = True,
+)
+
+fx_cc_shared_library(
+    name = "shared_lib2",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":shared_lib2_lib"],
+)
+
+fx_cc_library(
+    name = "shared_lib3_lib",
+    testonly = True,
+    srcs = ["shared_lib3.c"],
+    # Uses Fuchsia-only <zircon/compiler.h> and Fuchsia IFS stub.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":shared_lib2_ifs"],
+    alwayslink = True,
+)
+
+# This should in theory have data = [":shared_lib2"] but doesn't to
+# avoid the circularity. ":shared_lib2" is packaged via
+# dlsym-circular-deps-test's data instead.
+fx_cc_shared_library(
+    name = "shared_lib3",
+    testonly = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":shared_lib3_lib"],
+)
+
+fx_cc_test_binary(
+    name = "dlsym-circular-deps-test",
+    srcs = ["dlsym-circular-deps.c"],
+    data = [
+        ":shared_lib1",
+        ":shared_lib2",
+        ":shared_lib3",
+    ],
+    deps = [
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+# TODO(https://fxbug.dev/407804528): This should be replaced in
+# dlfcn/dl/test.
+fx_unittest_package(
+    name = "dlsym-circular-deps-test-pkg",
+    package_name = "dlsym-circular-deps-test",
+    unit_tests = [":dlsym-circular-deps-test"],
+)

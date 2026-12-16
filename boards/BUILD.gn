@@ -1,0 +1,36 @@
+# Copyright 2020 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(current_toolchain == default_toolchain,
+       "Boards are only defined in the default toolchain")
+
+group("boards") {
+  deps = [ ":$target_cpu" ]
+}
+
+if (target_cpu == "x64") {
+  group("x64") {
+    deps = [
+      "//boards/pkvm:x64",
+      "//boards/x64",
+      "//boards/x64:reduced_perf_variation",
+      "//boards/x64:x64_bibs",
+    ]
+  }
+} else if (target_cpu == "arm64") {
+  group("arm64") {
+    deps = [
+      "//boards/arm64",
+      "//boards/arm64:arm64_bibs",
+      "//boards/pkvm:arm64",
+      "//boards/qemu-arm64",
+      "//boards/vim3",
+      "//boards/vim3:vim3_bibs",
+    ]
+  }
+} else if (target_cpu == "riscv64") {
+  group("riscv64") {
+    deps = [ "//boards/riscv64" ]
+  }
+}

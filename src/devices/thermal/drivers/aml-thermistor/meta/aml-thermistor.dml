@@ -1,0 +1,47 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // The DML name determines the bind program path (meta/bind/aml-aml-thermistor.bindbc).
+    name: "aml-aml-thermistor",
+    composite_name: "thermistor",
+    program: {
+        compat: "driver/aml-thermistor.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        { service: "fuchsia.hardware.adc.Service" },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: {
+                compat: [
+                    "google,astro-thermistor",
+                    "google,sherlock-thermistor",
+                    "google,nelson-thermistor",
+                ],
+            },
+        },
+        {
+            name: "adc-0",
+            service: "fuchsia.hardware.adc.Service",
+            availability: "optional",
+        },
+        {
+            name: "adc-1",
+            service: "fuchsia.hardware.adc.Service",
+            availability: "optional",
+        },
+        {
+            name: "adc-2",
+            service: "fuchsia.hardware.adc.Service",
+            availability: "optional",
+        },
+        {
+            name: "adc-3",
+            service: "fuchsia.hardware.adc.Service",
+            availability: "optional",
+        },
+    ],
+}

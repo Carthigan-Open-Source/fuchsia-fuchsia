@@ -1,0 +1,1674 @@
+// Copyright 2022 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <fcntl.h>
+#include <grp.h>
+#include <lib/fit/defer.h>
+#include <sched.h>
+#include <signal.h>
+#include <sys/fsuid.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <thread>
+
+#include <gtest/gtest.h>
+#include <linux/aio_abi.h>
+#include <linux/capability.h>
+#include <linux/prctl.h>
+#include <linux/securebits.h>
+
+#if defined(__x86_64__)
+#include <asm/prctl.h>
+#endif
+
+#include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
+
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+
+namespace {
+
+TEST(PrctlTest, SubReaperTest) {
+  // TODO(https://fxbug.dev/42080141): Find out why this test does not work on host in CQ
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "This test does not work on Linux in CQ";
+  }
+
+  test_helper::ForkHelper helper;
+
+  // Reap children.
+  ASSERT_THAT(prctl(PR_SET_CHILD_SUBREAPER, 1), SyscallSucceeds());
+
+  pid_t ancestor_pid = SAFE_SYSCALL(getpid());
+  ASSERT_NE(1, ancestor_pid);
+  pid_t parent_pid = SAFE_SYSCALL(getppid());
+  ASSERT_NE(0, parent_pid);
+  ASSERT_NE(ancestor_pid, parent_pid);
+
+  helper.RunInForkedProcess([&] {
+    // Fork again
+    helper.RunInForkedProcess([&] {
+      // Wait to be reparented.
+      while (SAFE_SYSCALL(getppid()) != ancestor_pid) {
+      }
+    });
+    // Parent returns and makes the child an orphan.
+  });
+
+  // Expect that both children end up being reaped by this process.
+  for (size_t i = 0; i < 2; ++i) {
+    EXPECT_THAT(wait(nullptr), SyscallSucceeds());
+  }
+}
+
+TEST(PrctlTest, SecureBits) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETPCAP}));
+
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_NOROOT), SyscallSucceeds());
+    ASSERT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(SECBIT_NOROOT));
+    ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS), SyscallSucceeds());
+    ASSERT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(SECBIT_KEEP_CAPS));
+  });
+}
+
+// Test that setreuid(-1,-1) does not spuriously update saved_uid.
+// Bug: Starnix compared prev.uid against the raw euid argument (u32::MAX)
+// instead of checking euid != -1 first, causing saved_uid to be set to
+// the current euid on every setreuid(-1,-1) call.
+TEST(PrctlTest, SetreuidNoopDoesNotCorruptSavedUid) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    // Setup: uid=1000, euid=0, saved_uid=1000 (like a setuid-root binary)
+    ASSERT_THAT(setresuid(1000, 0, 1000), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
+
+    // setreuid(-1, -1) should be a complete no-op
+    ASSERT_THAT(setreuid(-1, -1), SyscallSucceeds());
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u))
+        << "setreuid(-1,-1) should not change credentials";
+  });
+}
+
+// Full chain: setreuid(-1,-1) corrupts saved_uid → privilege escalation.
+// Scenario: setuid-root binary with uid=1000, euid=0, saved_uid=1000
+// calls setreuid(-1,-1) → saved_uid becomes 0 → drop euid → regain root.
+TEST(PrctlTest, SetreuidNoopToPrivilegeEscalation) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    // Step 1: Setuid-root binary state
+    ASSERT_THAT(setresuid(1000, 0, 1000), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
+
+    // Step 2: No-op call - should NOT corrupt saved_uid
+    ASSERT_THAT(setreuid(-1, -1), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 0u, 1000u));
+
+    // Step 3: Drop euid
+    ASSERT_THAT(seteuid(1000), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u));
+
+    // Step 4: Try to regain root - must fail
+    EXPECT_THAT(seteuid(0), SyscallFailsWithErrno(EPERM));
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u))
+        << "Should not regain root after privilege drop";
+  });
+}
+
+// Test that setreuid() does not allow ruid=saved_uid.
+// Per setreuid(2), unprivileged callers may only set the real user ID to the real user ID or the
+// effective user ID, deliberately excluding the saved set-user-ID. This prevents a process that
+// dropped privileges from regaining root via setreuid when setresuid would be required.
+TEST(PrctlTest, SetreuidRuidCannotUseSavedUid) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    // Setup: uid=1000, euid=1000, saved_uid=0
+    // Standard state after a setuid-root binary drops privileges
+    ASSERT_THAT(setresuid(1000, 1000, 0), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResUid(1000u, 1000u, 0u));
+
+    // setreuid(0, -1) - ruid=saved_uid. Linux denies this with EPERM.
+    EXPECT_THAT(setreuid(0, -1), SyscallFailsWithErrno(EPERM));
+
+    // Verify credentials are unchanged
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 0u));
+  });
+}
+
+// Same test for setregid: rgid=saved_gid should be denied.
+TEST(PrctlTest, SetregidRgidCannotUseSavedGid) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    // Set up GID state first while still privileged: gid=1000, egid=1000, saved_gid=0.
+    ASSERT_THAT(setresgid(1000, 1000, 0), SyscallSucceeds());
+
+    // Drop effective capabilities by transitioning euid from 0 to non-zero.
+    // This mirrors a setuid-root binary that has dropped privileges, and in
+    // particular clears CAP_SETGID so the setregid check below actually
+    // exercises the saved_gid rule rather than being short-circuited by caps.
+    ASSERT_THAT(setresuid(1000, 1000, 0), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResGid(1000u, 1000u, 0u));
+
+    // setregid(0, -1) - rgid=saved_gid. Linux denies this with EPERM.
+    EXPECT_THAT(setregid(0, -1), SyscallFailsWithErrno(EPERM));
+
+    // Verify credentials are unchanged
+    EXPECT_TRUE(test_helper::CheckResGid(1000u, 1000u, 0u));
+  });
+}
+
+// Permanently dropping saved_uid via setresuid() with euid == -1 must still
+// reset fsuid to the current euid, while adjusting capabilities via
+// cap_emulate_setxuid (LSM_SETID_RES) rather than LSM_SETID_FS.
+TEST(PrctlTest, SetresuidPrivilegeDropResetsFsuidAndCapabilities) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+
+  test_helper::ScopedTempFD root_secret;
+  ASSERT_TRUE(root_secret.is_valid());
+  ASSERT_THAT(fchown(root_secret.fd(), 0, 0), SyscallSucceeds());
+  ASSERT_THAT(fchmod(root_secret.fd(), 0600), SyscallSucceeds());
+
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+  ASSERT_THAT(chmod(temp_dir.path().c_str(), 0777), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+
+  // Case 1: Standard privilege drop without SECBIT_KEEP_CAPS.
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresuid(1000, 1000, 0), SyscallSucceeds());
+    EXPECT_EQ(setfsuid(-1), 1000);
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+
+    // Elevate fsuid to 0 using saved_uid == 0.
+    EXPECT_EQ(setfsuid(0), 1000);
+    ASSERT_EQ(setfsuid(-1), 0);
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+    {
+      fbl::unique_fd fd(open(root_secret.name().c_str(), O_RDONLY));
+      EXPECT_TRUE(fd.is_valid()) << strerror(errno);
+    }
+
+    // Permanently drop saved_uid while leaving ruid/euid as -1.
+    ASSERT_THAT(setresuid(-1, -1, 1000), SyscallSucceeds());
+
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u));
+
+    // fsuid must have been reset to euid (1000), and cannot be raised back to 0.
+    EXPECT_EQ(setfsuid(-1), 1000);
+    EXPECT_EQ(setfsuid(0), 1000);
+    EXPECT_EQ(setfsuid(-1), 1000);
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+    EXPECT_FALSE(test_helper::HasCapabilityPermitted(CAP_DAC_OVERRIDE));
+    EXPECT_THAT(open(root_secret.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+
+  // Case 2: With PR_SET_KEEPCAPS and euid already nonzero, dropping saved_uid
+  // resets fsuid to 1000 (and prevents raising it back to 0), while
+  // cap_emulate_setxuid preserves both permitted and effective capabilities.
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1), SyscallSucceeds());
+    ASSERT_THAT(setresuid(1000, 1000, 0), SyscallSucceeds());
+    EXPECT_EQ(setfsuid(0), 1000);
+    ASSERT_EQ(setfsuid(-1), 0);
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+
+    std::string before_drop = temp_dir.path() + "/before_setresuid_keepcaps";
+    fbl::unique_fd before_fd(open(before_drop.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_TRUE(before_fd.is_valid()) << strerror(errno);
+    struct stat st = {};
+    ASSERT_THAT(fstat(before_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, 0u);
+
+    ASSERT_THAT(setresuid(-1, -1, 1000), SyscallSucceeds());
+    EXPECT_EQ(setfsuid(-1), 1000);
+    EXPECT_EQ(setfsuid(0), 1000);
+    EXPECT_EQ(setfsuid(-1), 1000);
+    EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_DAC_OVERRIDE));
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+
+    std::string after_drop = temp_dir.path() + "/after_setresuid_keepcaps";
+    fbl::unique_fd after_fd(open(after_drop.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_TRUE(after_fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(fstat(after_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, 1000u);
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Linux's __sys_setreuid() unconditionally sets fsuid = euid even when the euid
+// argument is -1.
+TEST(PrctlTest, SetreuidResetsFsuidWhenEuidUnchanged) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+
+  test_helper::ScopedTempFD root_secret;
+  ASSERT_TRUE(root_secret.is_valid());
+  ASSERT_THAT(fchown(root_secret.fd(), 0, 0), SyscallSucceeds());
+  ASSERT_THAT(fchmod(root_secret.fd(), 0600), SyscallSucceeds());
+
+  test_helper::ScopedTempFD other_secret;
+  ASSERT_TRUE(other_secret.is_valid());
+  ASSERT_THAT(fchown(other_secret.fd(), 2000, 2000), SyscallSucceeds());
+  ASSERT_THAT(fchmod(other_secret.fd(), 0600), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+
+  // Dropping saved_uid via setreuid(1000, -1) after setfsuid(0) must reset fsuid to 1000.
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresuid(1000, 1000, 0), SyscallSucceeds());
+    EXPECT_EQ(setfsuid(0), 1000);
+    ASSERT_EQ(setfsuid(-1), 0);
+
+    ASSERT_THAT(setreuid(1000, -1), SyscallSucceeds());
+
+    EXPECT_TRUE(test_helper::CheckResUid(1000u, 1000u, 1000u));
+    EXPECT_EQ(setfsuid(-1), 1000);
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+    EXPECT_THAT(open(root_secret.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+
+  // setreuid(-1, -1) also unconditionally resets fsuid to the current euid (0),
+  // without re-raising LSM_SETID_FS capabilities when euid is unchanged.
+  helper.RunInForkedProcess([&] {
+    EXPECT_EQ(setfsuid(1000), 0);
+    ASSERT_EQ(setfsuid(-1), 1000);
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+    EXPECT_THAT(open(root_secret.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open(other_secret.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+
+    ASSERT_THAT(setreuid(-1, -1), SyscallSucceeds());
+    EXPECT_EQ(setfsuid(-1), 0);
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+    {
+      fbl::unique_fd fd(open(root_secret.name().c_str(), O_RDONLY));
+      EXPECT_TRUE(fd.is_valid()) << strerror(errno);
+    }
+    EXPECT_THAT(open(other_secret.name().c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Permanently dropping saved_gid via setresgid() or setregid() with egid == -1
+// must reset fsgid to the current egid.
+TEST(PrctlTest, SetresgidAndSetregidPrivilegeDropResetsFsgid) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+  ASSERT_THAT(chmod(temp_dir.path().c_str(), 0777), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+
+  // Subcase 1: setresgid(-1, -1, 1000) after setfsgid(0).
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(1000, 1000, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(1000, 1000, 1000), SyscallSucceeds());
+    EXPECT_EQ(setfsgid(-1), 1000);
+
+    EXPECT_EQ(setfsgid(0), 1000);
+    ASSERT_EQ(setfsgid(-1), 0);
+
+    std::string before_drop = temp_dir.path() + "/before_setresgid";
+    fbl::unique_fd before_fd(open(before_drop.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_TRUE(before_fd.is_valid()) << strerror(errno);
+    struct stat st = {};
+    ASSERT_THAT(fstat(before_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_gid, 0u);
+    ASSERT_THAT(fchmod(before_fd.get(), S_ISGID | 0750), SyscallSucceeds());
+    ASSERT_THAT(fstat(before_fd.get(), &st), SyscallSucceeds());
+    EXPECT_NE(st.st_mode & S_ISGID, 0u);
+
+    ASSERT_THAT(setresgid(-1, -1, 1000), SyscallSucceeds());
+
+    EXPECT_TRUE(test_helper::CheckResGid(1000u, 1000u, 1000u));
+    EXPECT_EQ(setfsgid(-1), 1000);
+    EXPECT_EQ(setfsgid(0), 1000);
+    EXPECT_EQ(setfsgid(-1), 1000);
+
+    std::string after_drop = temp_dir.path() + "/after_setresgid";
+    fbl::unique_fd after_fd(open(after_drop.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_TRUE(after_fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(fstat(after_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_gid, 1000u);
+    ASSERT_THAT(fchmod(before_fd.get(), S_ISGID | 0750), SyscallSucceeds());
+    ASSERT_THAT(fstat(before_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & S_ISGID, 0u);
+  });
+
+  // Subcase 2: setregid(1000, -1) after setfsgid(0).
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(setresgid(1000, 1000, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(1000, 1000, 1000), SyscallSucceeds());
+
+    EXPECT_EQ(setfsgid(0), 1000);
+    ASSERT_EQ(setfsgid(-1), 0);
+
+    ASSERT_THAT(setregid(1000, -1), SyscallSucceeds());
+
+    EXPECT_TRUE(test_helper::CheckResGid(1000u, 1000u, 1000u));
+    EXPECT_EQ(setfsgid(-1), 1000);
+
+    std::string after_drop = temp_dir.path() + "/after_setregid";
+    fbl::unique_fd after_fd(open(after_drop.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_TRUE(after_fd.is_valid()) << strerror(errno);
+    struct stat st = {};
+    ASSERT_THAT(fstat(after_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_gid, 1000u);
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Verify Linux 6.3+ parity: pure no-op setresuid/setresgid calls preserve
+// fsuid/fsgid, whereas passing an explicit euid/egid that differs from
+// fsuid/fsgid resets fsuid/fsgid.
+TEST(PrctlTest, SetresuidAndSetresgidNoopPreservesFsIds) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+
+  utsname uts = {};
+  ASSERT_THAT(uname(&uts), SyscallSucceeds());
+  char *end = nullptr;
+  int64_t major = std::strtol(uts.release, &end, 10);
+  ASSERT_NE(end, uts.release);
+  ASSERT_EQ(*end, '.');
+  const char *minor_start = end + 1;
+  int64_t minor = std::strtol(minor_start, &end, 10);
+  ASSERT_NE(end, minor_start);
+  if (major < 6 || (major == 6 && minor < 3)) {
+    GTEST_SKIP() << "Linux >= 6.3 required for setresuid/setresgid no-op fsuid preservation";
+  }
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+#ifdef SYS_setresuid32
+    constexpr int kSysSetresuid = SYS_setresuid32;
+#else
+    constexpr int kSysSetresuid = SYS_setresuid;
+#endif
+#ifdef SYS_setresgid32
+    constexpr int kSysSetresgid = SYS_setresgid32;
+#else
+    constexpr int kSysSetresgid = SYS_setresgid;
+#endif
+    constexpr uid_t kUnchangedUid = static_cast<uid_t>(-1);
+    constexpr gid_t kUnchangedGid = static_cast<gid_t>(-1);
+
+    EXPECT_EQ(setfsuid(1000), 0);
+    EXPECT_EQ(setfsgid(1000), 0);
+    ASSERT_EQ(setfsuid(-1), 1000);
+    ASSERT_EQ(setfsgid(-1), 1000);
+
+    // True no-ops leave fsuid/fsgid untouched (both raw syscall and libc wrapper).
+    ASSERT_THAT(syscall(kSysSetresuid, kUnchangedUid, kUnchangedUid, kUnchangedUid),
+                SyscallSucceeds());
+    ASSERT_THAT(syscall(kSysSetresgid, kUnchangedGid, kUnchangedGid, kUnchangedGid),
+                SyscallSucceeds());
+    ASSERT_THAT(setresuid(-1, -1, -1), SyscallSucceeds());
+    ASSERT_THAT(setresgid(-1, -1, -1), SyscallSucceeds());
+    EXPECT_EQ(setfsuid(-1), 1000);
+    EXPECT_EQ(setfsgid(-1), 1000);
+
+    // Passing explicit euid/egid != fsuid/fsgid is not a no-op and resets them.
+    ASSERT_THAT(syscall(kSysSetresuid, kUnchangedUid, static_cast<uid_t>(0), kUnchangedUid),
+                SyscallSucceeds());
+    ASSERT_THAT(syscall(kSysSetresgid, kUnchangedGid, static_cast<gid_t>(0), kUnchangedGid),
+                SyscallSucceeds());
+    EXPECT_EQ(setfsuid(-1), 0);
+    EXPECT_EQ(setfsgid(-1), 0);
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+  });
+
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, Argv0SniffingIsUndetectableInUserspace) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    std::ifstream cmdline_file("/proc/self/cmdline");
+    ASSERT_TRUE(cmdline_file.is_open());
+    std::string argv0;
+    std::getline(cmdline_file, argv0, '\0');
+
+    std::string argv0Basename = argv0;
+    argv0Basename.erase(argv0Basename.begin(),
+                        argv0Basename.begin() + argv0Basename.find_last_of('/') + 1);
+
+    char name[16];
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_GET_NAME, name)), 0);
+    ASSERT_EQ(std::string(name), "starnix_prctl_t");
+    // The comm should be a truncation of argv[0] to start
+    ASSERT_THAT(argv0Basename, ::testing::StartsWith(name));
+
+    // Set the comm to a suffix of argv0, this will cause Starnix's sniffing to use the full
+    // argv[0] as the Fuchsia-side name.
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_SET_NAME, "prctl_test")), 0);
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_GET_NAME, name)), 0);
+    // Userspace should still observe just the infix even if the Fuchsia-side has the full string.
+    ASSERT_EQ(std::string(name), "prctl_test");
+    ASSERT_THAT(argv0Basename, ::testing::HasSubstr(name));
+  });
+}
+
+TEST(PrctlTest, DropCapabilities) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SETPCAP}));
+
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAPBSET_READ, CAP_DAC_OVERRIDE)), true);
+    ASSERT_THAT(prctl(PR_CAPBSET_DROP, CAP_DAC_OVERRIDE), SyscallSucceeds());
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAPBSET_READ, CAP_DAC_OVERRIDE)), false);
+  });
+}
+
+TEST(PrctlTest, AmbientCapabilitiesBasicOperations) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasPermittedCapabilities({CAP_CHOWN}));
+
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    test_helper::SetCapabilityInheritable(CAP_CHOWN);
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, CAP_CHOWN, 0, 0)), 0);
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0)), 0);
+
+    ASSERT_THAT(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_CHOWN, 0, 0), SyscallSucceeds());
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0)), 1);
+
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)), 0);
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0)), 0);
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_AUDIT_CONTROL, 0, 0)),
+              0);
+    ASSERT_EQ(SAFE_SYSCALL(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_DAC_OVERRIDE, 0, 0)),
+              0);
+  });
+}
+
+struct PrctlCapInvalidArgCase {
+  const char *name;
+  int option;
+  unsigned long arg2;
+  unsigned long arg3;
+  unsigned long arg4;
+  unsigned long arg5;
+};
+
+class PrctlCapInvalidArgTest : public ::testing::TestWithParam<PrctlCapInvalidArgCase> {};
+
+TEST_P(PrctlCapInvalidArgTest, FailsWithEinval) {
+  const PrctlCapInvalidArgCase &param = GetParam();
+  EXPECT_THAT(prctl(param.option, param.arg2, param.arg3, param.arg4, param.arg5),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+constexpr PrctlCapInvalidArgCase kPrctlCapInvalidArgCases[] = {
+    {"AmbientClearAllNonZeroArg3", PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 1, 0, 0},
+    {"AmbientClearAllNonZeroArg4", PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 1, 0},
+    {"AmbientClearAllNonZeroArg5", PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 1},
+#if defined(__LP64__)
+    {"AmbientHighOpBits", PR_CAP_AMBIENT, (1UL << 32) | PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0},
+    {"AmbientHighCapBits", PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, (1UL << 32) | CAP_CHOWN, 0, 0},
+    {"CapbsetReadHighCapBits", PR_CAPBSET_READ, (1UL << 32) | CAP_CHOWN, 0, 0, 0},
+#endif  // defined(__LP64__)
+};
+
+INSTANTIATE_TEST_SUITE_P(PrctlTest, PrctlCapInvalidArgTest,
+                         ::testing::ValuesIn(kPrctlCapInvalidArgCases),
+                         [](const ::testing::TestParamInfo<PrctlCapInvalidArgCase> &info) {
+                           return info.param.name;
+                         });
+
+TEST(PrctlTest, Dumpable) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    // PR_SET_DUMPABLE accepts 0 (disable) or 1 (user).
+    EXPECT_THAT(prctl(PR_SET_DUMPABLE, 0), SyscallSucceedsWithValue(0));
+    EXPECT_THAT(prctl(PR_GET_DUMPABLE), SyscallSucceedsWithValue(0));
+
+    EXPECT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceedsWithValue(0));
+    EXPECT_THAT(prctl(PR_GET_DUMPABLE), SyscallSucceedsWithValue(1));
+  });
+}
+
+TEST(PrctlTest, KeepCaps) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    // Initial keepcaps should be 0.
+    EXPECT_THAT(prctl(PR_GET_KEEPCAPS), SyscallSucceedsWithValue(0));
+
+    // Setting keepcaps to 1 should update both PR_GET_KEEPCAPS and PR_GET_SECUREBITS.
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 1), SyscallSucceedsWithValue(0));
+    EXPECT_THAT(prctl(PR_GET_KEEPCAPS), SyscallSucceedsWithValue(1));
+    int securebits = SAFE_SYSCALL(prctl(PR_GET_SECUREBITS));
+    EXPECT_TRUE(securebits & SECBIT_KEEP_CAPS);
+
+    // Setting keepcaps to 0 should clear it.
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 0), SyscallSucceedsWithValue(0));
+    EXPECT_THAT(prctl(PR_GET_KEEPCAPS), SyscallSucceedsWithValue(0));
+    securebits = SAFE_SYSCALL(prctl(PR_GET_SECUREBITS));
+    EXPECT_FALSE(securebits & SECBIT_KEEP_CAPS);
+
+    // Any value other than 0 or 1 should fail with EINVAL.
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 2), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, -1), SyscallFailsWithErrno(EINVAL));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, KeepCapsLocked) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  test_helper::ForkHelper helper;
+
+  // When SECBIT_KEEP_CAPS_LOCKED is set, PR_SET_KEEPCAPS fails with EPERM
+  // regardless of whether SECBIT_KEEP_CAPS is changing or staying the same.
+  helper.RunInForkedProcess([&] {
+    SAFE_SYSCALL(setresuid(0, 0, 0));
+    test_helper::SetCapabilityEffective(CAP_SETPCAP);
+
+    ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS_LOCKED), SyscallSucceeds());
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 1), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 2), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(prctl(PR_GET_KEEPCAPS), SyscallSucceedsWithValue(0));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  helper.RunInForkedProcess([&] {
+    SAFE_SYSCALL(setresuid(0, 0, 0));
+    test_helper::SetCapabilityEffective(CAP_SETPCAP);
+
+    ASSERT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS | SECBIT_KEEP_CAPS_LOCKED),
+                SyscallSucceeds());
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 1), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(prctl(PR_GET_KEEPCAPS), SyscallSucceedsWithValue(1));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, NoNewPrivs) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    // Initially no_new_privs is not enabled.
+    EXPECT_THAT(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), SyscallSucceedsWithValue(0));
+
+    // PR_GET_NO_NEW_PRIVS with non-zero extra arguments should return EINVAL.
+    EXPECT_THAT(prctl(PR_GET_NO_NEW_PRIVS, 1, 0, 0, 0), SyscallFailsWithErrno(EINVAL));
+
+    // PR_SET_NO_NEW_PRIVS with arg2 != 1 should fail with EINVAL.
+    EXPECT_THAT(prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(prctl(PR_SET_NO_NEW_PRIVS, 2, 0, 0, 0), SyscallFailsWithErrno(EINVAL));
+
+    // PR_SET_NO_NEW_PRIVS with extra non-zero arguments should fail with EINVAL.
+    EXPECT_THAT(prctl(PR_SET_NO_NEW_PRIVS, 1, 1, 0, 0), SyscallFailsWithErrno(EINVAL));
+
+    // Successfully enable no_new_privs.
+    EXPECT_THAT(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), SyscallSucceedsWithValue(0));
+    EXPECT_THAT(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0), SyscallSucceedsWithValue(1));
+  });
+}
+
+class CapGetSetTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    memset(&header_, 0, sizeof(header_));
+    memset(&caps_, 0, sizeof(caps_));
+  }
+
+  __user_cap_header_struct header_;
+  __user_cap_data_struct caps_[_LINUX_CAPABILITY_U32S_3];
+};
+
+/// `capget` should succeed when the header is valid and the target
+/// thread is the caller.
+TEST_F(CapGetSetTest, CapGet) {
+  // The calling process can be referenced using either a header
+  // `pid` value of 0, or the caller's PID.
+  header_.version = _LINUX_CAPABILITY_VERSION_3;
+  header_.pid = 0;
+  EXPECT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallSucceeds());
+
+  header_.pid = getpid();
+  EXPECT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallSucceeds());
+}
+
+/// `capget` should succeed when the header is valid and the target
+/// thread is different from the caller.
+TEST_F(CapGetSetTest, CapGetDifferentPid) {
+  test_helper::ForkHelper helper;
+
+  pid_t parent_pid = getpid();
+
+  helper.RunInForkedProcess([&parent_pid, this] {
+    header_.version = _LINUX_CAPABILITY_VERSION_3;
+    header_.pid = parent_pid;
+    EXPECT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallSucceeds());
+  });
+}
+
+/// `capget` populates the header version field with the preferred capability
+/// version and fails with EINVAL when the header contains an invalid capability
+/// version and the pointer to the capability data struct is non-null.
+TEST_F(CapGetSetTest, CapGetInvalidCapabilityVersion) {
+  EXPECT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallFailsWithErrno(EINVAL));
+  EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+}
+
+/// `capget` fails with EINVAL when the header contains an invalid pid
+/// and the pointer to the capability data struct is non-null.
+TEST_F(CapGetSetTest, CapGetInvalidPid) {
+  header_.version = _LINUX_CAPABILITY_VERSION_3;
+  header_.pid = -1;
+  EXPECT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallFailsWithErrno(EINVAL));
+}
+
+/// `capget` fails with EINVAL when the header contains an invalid pid
+/// and version, and the pointer to the capability data struct is non-null.
+/// The header is updated with the preferred capability version.
+/// TODO(https://fxbug.dev/452426191): Modify the header on Starnix in this case.
+TEST_F(CapGetSetTest, CapGetInvalidVersionAndPid) {
+  header_.pid = -1;
+  EXPECT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallFailsWithErrno(EINVAL));
+  EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+}
+
+/// `capget` fails with EFAULT when the pointer to the header argument is null,
+/// whether or not the pointer to the capability data struct is non-null.
+TEST_F(CapGetSetTest, CapGetNullHeader) {
+  EXPECT_THAT(syscall(SYS_capget, NULL, &caps_), SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_capget, NULL, NULL), SyscallFailsWithErrno(EFAULT));
+}
+
+/// `capget` succeeds and does not modify the header's version field when
+/// the provided header contains a valid but non-preferred capability version.
+TEST_F(CapGetSetTest, CapGetNonPreferredHeaderVersion) {
+  header_.version = _LINUX_CAPABILITY_VERSION_1;
+  EXPECT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallSucceeds());
+  EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_1));
+}
+
+/// `capget` succeeds and does not modify the header's version field when
+/// the provided header contains a valid version and the pointer to the
+/// capability data struct is null.
+/// TODO(https://fxbug.dev/452426191): Don't modify the header on Starnix.
+TEST_F(CapGetSetTest, CapGetNullUserDataAndValidHeaderVersion) {
+  header_.version = _LINUX_CAPABILITY_VERSION_1;
+  EXPECT_THAT(syscall(SYS_capget, &header_, NULL), SyscallSucceeds());
+  EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_1));
+}
+
+/// `capget` succeeds and populates the header's version field with the
+/// preferred capability version when the header contains an invalid version
+/// and a valid pid, and the pointer to the capability data struct is null.
+TEST_F(CapGetSetTest, CapGetNullUserDataAndInvalidHeaderVersion) {
+  EXPECT_THAT(syscall(SYS_capget, &header_, NULL), SyscallSucceeds());
+  EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+}
+
+/// `capget` succeeds and populates the header's version field with the
+/// preferred capability version when the header contains an invalid version
+/// and an invalid pid, and the pointer to the capability data struct is null.
+TEST_F(CapGetSetTest, CapGetNullUserDataAndInvalidHeaderVersionAndPid) {
+  header_.pid = -1;
+  EXPECT_THAT(syscall(SYS_capget, &header_, NULL), SyscallSucceeds());
+  EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+}
+
+/// `capset` should succeed when the target PID is the same as the caller's,
+/// the header version is valid, and the new capability set is consistent
+/// with the rules described in https://man7.org/linux/man-pages/man2/capget.2.html.
+TEST_F(CapGetSetTest, CapSet) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([this] {
+    header_.version = _LINUX_CAPABILITY_VERSION_3;
+
+    header_.pid = 0;
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallSucceeds());
+
+    header_.pid = getpid();
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallSucceeds());
+  });
+}
+
+// Attempting to set capabilities on a thread other than the caller should
+// cause `capset` to fail with `EPERM`. For kernels that support file capabilities,
+// this is true whether or not the caller has the `CAP_SETPCAP` capability;
+// otherwise, callers with `CAP_SETPCAP` may set capabilities for other threads.
+// A negative PID should result in either success (in the case that file caps are
+// not supported, and assuming sufficient privilege) or `EPERM`.
+//
+// TODO(https://fxbug.dev/453731091): Include a test involving `CAP_SETPCAP`
+// once we have decided which behavior we need, and test success cases for negative
+// PIDs if file caps are not supported.
+TEST_F(CapGetSetTest, CapSetDifferentPid) {
+  test_helper::ForkHelper helper;
+
+  pid_t parent_pid = getpid();
+
+  helper.RunInForkedProcess([&parent_pid, this] {
+    header_.version = _LINUX_CAPABILITY_VERSION_3;
+    header_.pid = parent_pid;
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallFailsWithErrno(EPERM));
+
+    header_.pid = -1;
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallFailsWithErrno(EPERM));
+  });
+}
+
+/// `capset` populates the header version field with the preferred capability
+/// version and fails with EINVAL when the header contains an invalid capability
+/// version and the pointer to the capability data struct is non-null.
+TEST_F(CapGetSetTest, CapSetInvalidCapabilityVersion) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([this] {
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallFailsWithErrno(EINVAL));
+    EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+  });
+}
+
+/// `capset` populates the header version field with the preferred capability
+/// version and fails with EINVAL when the header contains an invalid capability
+/// version and the target PID is different from the caller's PID.
+/// TODO(https://fxbug.dev/452426191): Modify the header on Starnix in this case.
+TEST_F(CapGetSetTest, CapSetInvalidCapabilityVersionAndDifferentPid) {
+  test_helper::ForkHelper helper;
+
+  pid_t parent_pid = getpid();
+
+  helper.RunInForkedProcess([&parent_pid, this] {
+    header_.pid = parent_pid;
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallFailsWithErrno(EINVAL));
+    EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+  });
+}
+
+/// `capset` fails with `EFAULT` when the provided header is valid and the
+/// pointer to the capability data is null.
+TEST_F(CapGetSetTest, CapSetNullData) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([this] {
+    header_.version = _LINUX_CAPABILITY_VERSION_3;
+    EXPECT_THAT(syscall(SYS_capset, &header_, NULL), SyscallFailsWithErrno(EFAULT));
+  });
+}
+
+/// `capset` fails with `EINVAL` when the provided header has an invalid
+/// capability version and the pointer to the capability data is null.
+/// The header version is set to the preferred capability version.
+TEST_F(CapGetSetTest, CapSetInvalidCapabilityVersionAndNullData) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([this] {
+    EXPECT_THAT(syscall(SYS_capset, &header_, NULL), SyscallFailsWithErrno(EINVAL));
+    EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+  });
+}
+
+/// `capset` fails with `EINVAL` when the provided header has a non-permitted
+/// target PID and the pointer to the capability data is null.
+TEST_F(CapGetSetTest, CapSetDifferentPidAndNullData) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([this] {
+    header_.version = _LINUX_CAPABILITY_VERSION_3;
+    header_.pid = -1;
+    EXPECT_THAT(syscall(SYS_capset, &header_, NULL), SyscallFailsWithErrno(EPERM));
+  });
+}
+
+// `capset` should fail with `EPERM` on attempts to add a new capability to the
+// permitted set.
+TEST_F(CapGetSetTest, CapSetExpandPermittedSet) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([this] {
+    header_.version = _LINUX_CAPABILITY_VERSION_3;
+    ASSERT_THAT(syscall(SYS_capget, &header_, &caps_), SyscallSucceeds());
+
+    // Drop the `CAP_SYS_ADMIN` capability from the effective and permitted sets.
+    caps_[CAP_TO_INDEX(CAP_SYS_ADMIN)].effective &= ~CAP_TO_MASK(CAP_SYS_ADMIN);
+    caps_[CAP_TO_INDEX(CAP_SYS_ADMIN)].permitted &= ~CAP_TO_MASK(CAP_SYS_ADMIN);
+    ASSERT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallSucceeds());
+
+    // Attempt to add the `CAP_SYS_ADMIN` capability back to the permitted set.
+    caps_[CAP_TO_INDEX(CAP_SYS_ADMIN)].permitted |= CAP_TO_MASK(CAP_SYS_ADMIN);
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallFailsWithErrno(EPERM));
+
+    // The same request with an invalid `version` field in the header should
+    // result in failure with `EINVAL`.
+    header_.version = 0;
+    EXPECT_THAT(syscall(SYS_capset, &header_, &caps_), SyscallFailsWithErrno(EINVAL));
+    EXPECT_EQ(header_.version, static_cast<__u32>(_LINUX_CAPABILITY_VERSION_3));
+  });
+}
+
+TEST(PrctlTest, SecurebitNoCapAmbientRaisePreventsRaisingAmbientCaps) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&]() {
+    SAFE_SYSCALL(setresuid(0, 0, 0));
+
+    test_helper::SetCapabilityEffective(CAP_SETPCAP);
+    test_helper::SetCapabilityInheritable(CAP_AUDIT_READ);
+    test_helper::SetCapabilityPermitted(CAP_AUDIT_READ);
+
+    SAFE_SYSCALL(prctl(PR_SET_SECUREBITS, SECBIT_NO_CAP_AMBIENT_RAISE));
+
+    EXPECT_THAT(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_AUDIT_READ, 0, 0),
+                SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+struct SecurebitParam {
+  int bit;
+  int lock_bit;
+  const char *name;
+};
+
+class SecurebitsLockedTest : public ::testing::TestWithParam<SecurebitParam> {};
+
+TEST_P(SecurebitsLockedTest, LockedBitPreventsSettingBit) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  SecurebitParam param = GetParam();
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&]() {
+    SAFE_SYSCALL(setresuid(0, 0, 0));
+    test_helper::SetCapabilityEffective(CAP_SETPCAP);
+
+    SAFE_SYSCALL(prctl(PR_SET_SECUREBITS, param.lock_bit));
+
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, param.lock_bit | param.bit), SyscallFailsWithErrno(EPERM));
+
+    EXPECT_EQ(SAFE_SYSCALL(prctl(PR_GET_SECUREBITS)), param.lock_bit);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_P(SecurebitsLockedTest, LockedBitPreventsClearingBit) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  SecurebitParam param = GetParam();
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&]() {
+    SAFE_SYSCALL(setresuid(0, 0, 0));
+    test_helper::SetCapabilityEffective(CAP_SETPCAP);
+
+    SAFE_SYSCALL(prctl(PR_SET_SECUREBITS, param.bit));
+    SAFE_SYSCALL(prctl(PR_SET_SECUREBITS, param.bit | param.lock_bit));
+
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, param.lock_bit), SyscallFailsWithErrno(EPERM));
+
+    EXPECT_EQ(SAFE_SYSCALL(prctl(PR_GET_SECUREBITS)), param.bit | param.lock_bit);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_P(SecurebitsLockedTest, LockedBitCannotBeCleared) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  SecurebitParam param = GetParam();
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&]() {
+    SAFE_SYSCALL(setresuid(0, 0, 0));
+    test_helper::SetCapabilityEffective(CAP_SETPCAP);
+
+    SAFE_SYSCALL(prctl(PR_SET_SECUREBITS, param.lock_bit));
+
+    // Setting the same locked value again succeeds.
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, param.lock_bit), SyscallSucceeds());
+
+    // Try to clear the lock bit (by setting securebits to 0).
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, 0), SyscallFailsWithErrno(EPERM));
+
+    // Verify the lock bit is still set.
+    EXPECT_EQ(SAFE_SYSCALL(prctl(PR_GET_SECUREBITS)), param.lock_bit);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllBits, SecurebitsLockedTest,
+    ::testing::Values(SecurebitParam{SECBIT_NOROOT, SECBIT_NOROOT_LOCKED, "NOROOT"},
+                      SecurebitParam{SECBIT_NO_SETUID_FIXUP, SECBIT_NO_SETUID_FIXUP_LOCKED,
+                                     "NO_SETUID_FIXUP"},
+                      SecurebitParam{SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED, "KEEP_CAPS"},
+                      SecurebitParam{SECBIT_NO_CAP_AMBIENT_RAISE,
+                                     SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED, "NO_CAP_AMBIENT_RAISE"}),
+    [](const ::testing::TestParamInfo<SecurebitsLockedTest::ParamType> &info) {
+      return info.param.name;
+    });
+
+TEST(PrctlTest, SecurebitsInvalidFlagsAndCapabilities) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running as root";
+  }
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&]() {
+    SAFE_SYSCALL(setresuid(0, 0, 0));
+    test_helper::SetCapabilityEffective(CAP_SETPCAP);
+
+    // Unrecognized bits in the lower 32 bits fail with EPERM.
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, 1UL << 30, 0, 0, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(0));
+
+    // Unrecognized bits in the upper 32 bits (with valid lower 32 bits) must not be
+    // truncated to 32 bits on 64-bit platforms and must fail with EPERM.
+    if (sizeof(unsigned long) > 4) {
+      unsigned long high_bit = static_cast<unsigned long>(1ULL << 32);
+      EXPECT_THAT(prctl(PR_SET_SECUREBITS, high_bit | SECBIT_KEEP_CAPS, 0, 0, 0),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(0));
+    }
+
+    // Extra arguments to PR_SET_SECUREBITS and PR_GET_SECUREBITS are ignored.
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS, 1, 2, 3), SyscallSucceeds());
+    EXPECT_THAT(prctl(PR_GET_SECUREBITS, 1, 2, 3, 4), SyscallSucceedsWithValue(SECBIT_KEEP_CAPS));
+
+    // Without CAP_SETPCAP, PR_SET_SECUREBITS fails with EPERM even when setting to the
+    // current value or toggling SECBIT_KEEP_CAPS.
+    test_helper::UnsetCapabilityEffective(CAP_SETPCAP);
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS, 0, 0, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, 0, 0, 0, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_NOROOT, 0, 0, 0), SyscallFailsWithErrno(EPERM));
+
+    // PR_GET_SECUREBITS and PR_SET_KEEPCAPS still succeed without CAP_SETPCAP.
+    EXPECT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(SECBIT_KEEP_CAPS));
+    EXPECT_THAT(prctl(PR_SET_KEEPCAPS, 0), SyscallSucceeds());
+    EXPECT_THAT(prctl(PR_GET_SECUREBITS), SyscallSucceedsWithValue(0));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, PDeathSigGetSetAndFork) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    int pdeathsig = -1;
+    // PR_GET_PDEATHSIG initially returns 0.
+    ASSERT_THAT(prctl(PR_GET_PDEATHSIG, &pdeathsig), SyscallSucceeds());
+    EXPECT_EQ(pdeathsig, 0);
+
+    // Setting an invalid signal fails with EINVAL.
+    EXPECT_THAT(prctl(PR_SET_PDEATHSIG, -1), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(prctl(PR_SET_PDEATHSIG, 1024), SyscallFailsWithErrno(EINVAL));
+
+    // Set a valid parent death signal (SIGUSR1).
+    ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
+    ASSERT_THAT(prctl(PR_GET_PDEATHSIG, &pdeathsig), SyscallSucceeds());
+    EXPECT_EQ(pdeathsig, SIGUSR1);
+
+    // Newly created child process does not inherit the parent death signal.
+    test_helper::ForkHelper child_helper;
+    child_helper.RunInForkedProcess([] {
+      int child_pdeathsig = -1;
+      ASSERT_THAT(prctl(PR_GET_PDEATHSIG, &child_pdeathsig), SyscallSucceeds());
+      EXPECT_EQ(child_pdeathsig, 0);
+    });
+    EXPECT_TRUE(child_helper.WaitForChildren());
+
+    // Setting 0 clears the parent death signal.
+    ASSERT_THAT(prctl(PR_SET_PDEATHSIG, 0), SyscallSucceeds());
+    ASSERT_THAT(prctl(PR_GET_PDEATHSIG, &pdeathsig), SyscallSucceeds());
+    EXPECT_EQ(pdeathsig, 0);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, PDeathSigOnParentAndSubreaperExit) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    auto child_ready = test_helper::MakeRendezvous();
+    auto parent_signal_received = test_helper::MakeRendezvous();
+
+    helper.RunInForkedProcess([&] {
+      // ForkHelper's constructor enables PR_SET_CHILD_SUBREAPER on this process.
+      // Only wait for the direct child (`parent`) so that the reparented grandchild remains
+      // alive when this subreaper process exits.
+      test_helper::ForkHelper subreaper_helper;
+      subreaper_helper.OnlyWaitForForkedChildren();
+      pid_t subreaper_pid = getpid();
+
+      subreaper_helper.RunInForkedProcess([&] {
+        pid_t current_parent_pid = getpid();
+        helper.RunInForkedProcess([&] {
+          test_helper::SignalMaskHelper sigmask;
+          sigmask.blockSignal(SIGUSR1);
+          ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
+
+          // Signal the parent process that PR_SET_PDEATHSIG is configured.
+          child_ready.poker.poke();
+
+          // Expect SIGUSR1 from the original parent process when it exits.
+          siginfo_t info = {};
+          EXPECT_EQ(sigmask.timedWaitForSignal(SIGUSR1, 5000, &info), SIGUSR1);
+          EXPECT_EQ(info.si_pid, current_parent_pid);
+
+          // Signal the subreaper process to exit and verify a second SIGUSR1 from the subreaper.
+          parent_signal_received.poker.poke();
+
+          info = {};
+          EXPECT_EQ(sigmask.timedWaitForSignal(SIGUSR1, 5000, &info), SIGUSR1);
+          EXPECT_EQ(info.si_pid, subreaper_pid);
+        });
+
+        child_ready.holder.hold();
+      });
+
+      parent_signal_received.holder.hold();
+      EXPECT_TRUE(subreaper_helper.WaitForChildren());
+    });
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, PDeathSigOnCreatorThreadExit) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::ForkHelper thread_fork_helper;
+    auto child_ready = test_helper::MakeRendezvous();
+    pid_t parent_pid = getpid();
+
+    std::thread creator_thread([&] {
+      thread_fork_helper.RunInForkedProcess([&] {
+        test_helper::SignalMaskHelper sigmask;
+        sigmask.blockSignal(SIGUSR1);
+        ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
+
+        child_ready.poker.poke();
+
+        siginfo_t info = {};
+        EXPECT_EQ(sigmask.timedWaitForSignal(SIGUSR1, 5000, &info), SIGUSR1);
+        EXPECT_EQ(info.si_pid, parent_pid);
+      });
+      child_ready.holder.hold();
+    });
+    creator_thread.join();
+
+    EXPECT_TRUE(thread_fork_helper.WaitForChildren());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, PDeathSigClearedOnCredentialChange) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
+  }
+
+  constexpr uid_t kUser1Uid = 65533;
+  constexpr gid_t kUser1Gid = 65534;
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(prctl(PR_SET_PDEATHSIG, SIGUSR1), SyscallSucceeds());
+
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser1Uid, kUser1Gid));
+
+    int pdeathsig = -1;
+    ASSERT_THAT(prctl(PR_GET_PDEATHSIG, &pdeathsig), SyscallSucceeds());
+    EXPECT_EQ(pdeathsig, 0);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, PDeathSigExec) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
+  }
+
+  std::string helper_binary = test_helper::GetTestResourcePath("print_helper");
+  test_helper::ScopedTempDir temp_dir;
+  auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs"));
+
+  constexpr int kDirPerms = S_IRWXU | S_IXGRP | S_IXOTH;
+  SAFE_SYSCALL(chmod(temp_dir.path().c_str(), kDirPerms));
+
+  std::string normal_binary = temp_dir.path() + "/normal_print_helper";
+  std::string suid_binary = temp_dir.path() + "/suid_print_helper";
+  std::filesystem::copy_file(helper_binary, normal_binary);
+  std::filesystem::copy_file(helper_binary, suid_binary);
+
+  constexpr uid_t kRootUid = 0;
+  constexpr gid_t kRootGid = 0;
+  constexpr uid_t kUser1Uid = 65533;
+  constexpr gid_t kUser1Gid = 65534;
+
+  SAFE_SYSCALL(chown(normal_binary.c_str(), kRootUid, kRootGid));
+  SAFE_SYSCALL(chmod(normal_binary.c_str(), S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH));
+
+  SAFE_SYSCALL(chown(suid_binary.c_str(), kRootUid, kRootGid));
+  SAFE_SYSCALL(
+      chmod(suid_binary.c_str(), S_ISUID | S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH));
+
+  auto run_exec_and_read_pdeathsig = [&](const std::string &binary_path) -> int {
+    fbl::unique_fd out_fd(SAFE_SYSCALL(test_helper::MemFdCreate("pdeathsig_out", O_RDWR)));
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      SAFE_SYSCALL(dup2(out_fd.get(), STDOUT_FILENO));
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser1Uid, kUser1Gid));
+      SAFE_SYSCALL(prctl(PR_SET_PDEATHSIG, SIGUSR1));
+
+      char *const argv[] = {
+          const_cast<char *>(binary_path.c_str()),
+          const_cast<char *>("pdeathsig"),
+          nullptr,
+      };
+      char *const envp[] = {nullptr};
+      SAFE_SYSCALL(execve(binary_path.c_str(), argv, envp));
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+
+    SAFE_SYSCALL(lseek(out_fd.get(), 0, SEEK_SET));
+    char buf[32] = {};
+    ssize_t bytes_read = SAFE_SYSCALL(read(out_fd.get(), buf, sizeof(buf) - 1));
+    EXPECT_GT(bytes_read, 0);
+    char *end = nullptr;
+    int observed_pdeathsig = static_cast<int>(strtol(buf, &end, 10));
+    EXPECT_EQ(*end, '\n');
+    return observed_pdeathsig;
+  };
+
+  // Non-secure execve(2) preserves the parent death signal.
+  EXPECT_EQ(run_exec_and_read_pdeathsig(normal_binary), SIGUSR1);
+
+  // Set-user-ID execve(2) clears the parent death signal.
+  EXPECT_EQ(run_exec_and_read_pdeathsig(suid_binary), 0);
+}
+
+#if defined(__x86_64__)
+
+TEST(ArchPrctlTest, GetSetFs) {
+  constexpr uintptr_t kNonCanonicalFsBase = 0x4141414142424242;
+  constexpr uintptr_t kCustomFsBase = 0x12345678;
+
+  uintptr_t orig_fs = 0;
+  ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_FS, &orig_fs), SyscallSucceeds());
+  EXPECT_NE(orig_fs, 0u);
+
+  // On x86_64 ELF ABI, %fs:0 holds the thread pointer itself.
+  uintptr_t tls_self = 0;
+  __asm__ volatile("movq %%fs:0, %0" : "=r"(tls_self));
+  EXPECT_EQ(orig_fs, tls_self);
+
+  // Temporarily set FS to a custom value, read it back with ARCH_GET_FS, and restore orig_fs
+  // inside a single asm block so the compiler cannot emit %fs-relative loads in between.
+  uintptr_t read_custom_fs = 0;
+  int64_t set_res = -1;
+  int64_t get_res = -1;
+  int64_t restore_res = -1;
+  __asm__ volatile(
+      "movq %[sys_nr], %%rax\n\t"
+      "movq %[set_fs], %%rdi\n\t"
+      "movq %[custom_fs], %%rsi\n\t"
+      "syscall\n\t"
+      "movq %%rax, %[set_res]\n\t"
+      "movq %[sys_nr], %%rax\n\t"
+      "movq %[get_fs], %%rdi\n\t"
+      "movq %[read_ptr], %%rsi\n\t"
+      "syscall\n\t"
+      "movq %%rax, %[get_res]\n\t"
+      "movq %[sys_nr], %%rax\n\t"
+      "movq %[set_fs], %%rdi\n\t"
+      "movq %[orig_fs], %%rsi\n\t"
+      "syscall\n\t"
+      : [set_res] "=&r"(set_res), [get_res] "=&r"(get_res), [restore_res] "=&a"(restore_res)
+      : [sys_nr] "i"(SYS_arch_prctl), [set_fs] "i"(ARCH_SET_FS), [get_fs] "i"(ARCH_GET_FS),
+        [custom_fs] "r"(kCustomFsBase), [read_ptr] "r"(&read_custom_fs), [orig_fs] "r"(orig_fs)
+      : "rdi", "rsi", "rcx", "r11", "memory");
+  EXPECT_EQ(set_res, 0);
+  EXPECT_EQ(get_res, 0);
+  EXPECT_EQ(restore_res, 0);
+  EXPECT_EQ(read_custom_fs, kCustomFsBase);
+
+  // Setting FS to a non-canonical address should fail with EPERM and leave FS unchanged.
+  EXPECT_THAT(syscall(SYS_arch_prctl, ARCH_SET_FS, kNonCanonicalFsBase),
+              SyscallFailsWithErrno(EPERM));
+
+  uintptr_t current_fs = 0;
+  ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_FS, &current_fs), SyscallSucceeds());
+  EXPECT_EQ(current_fs, orig_fs);
+
+  // Passing an invalid user pointer to ARCH_GET_FS should fail with EFAULT.
+  EXPECT_THAT(syscall(SYS_arch_prctl, ARCH_GET_FS, nullptr), SyscallFailsWithErrno(EFAULT));
+
+  // Verify that a newly spawned thread has a distinct non-zero FS base.
+  uintptr_t thread_fs = 0;
+  std::thread worker([&thread_fs] {
+    EXPECT_THAT(syscall(SYS_arch_prctl, ARCH_GET_FS, &thread_fs), SyscallSucceeds());
+  });
+  worker.join();
+  EXPECT_NE(thread_fs, 0u);
+  EXPECT_NE(thread_fs, orig_fs);
+}
+
+TEST(ArchPrctlTest, GetSetGs) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    constexpr uintptr_t kNonCanonicalGsBase = 0x4141414142424242;
+    constexpr uint64_t kMagicValue = 0xdeadbeefcafebabeULL;
+
+    uintptr_t orig_gs = 0;
+    ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_GS, &orig_gs), SyscallSucceeds());
+
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(getpagesize(), PROT_READ | PROT_WRITE));
+    *mapping.as<uint64_t>() = kMagicValue;
+
+    uintptr_t new_gs = mapping.address();
+    ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_SET_GS, new_gs), SyscallSucceeds());
+
+    uintptr_t read_gs = 0;
+    ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_GS, &read_gs), SyscallSucceeds());
+    EXPECT_EQ(read_gs, new_gs);
+
+    uint64_t gs_val = 0;
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(gs_val));
+    EXPECT_EQ(gs_val, kMagicValue);
+
+    // Setting GS to a non-canonical address should fail with EPERM and leave GS unchanged.
+    EXPECT_THAT(syscall(SYS_arch_prctl, ARCH_SET_GS, kNonCanonicalGsBase),
+                SyscallFailsWithErrno(EPERM));
+
+    read_gs = 0;
+    ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_GS, &read_gs), SyscallSucceeds());
+    EXPECT_EQ(read_gs, new_gs);
+
+    // Passing an invalid user pointer to ARCH_GET_GS should fail with EFAULT.
+    EXPECT_THAT(syscall(SYS_arch_prctl, ARCH_GET_GS, nullptr), SyscallFailsWithErrno(EFAULT));
+
+    // Restore original GS base.
+    ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_SET_GS, orig_gs), SyscallSucceeds());
+    ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_GS, &read_gs), SyscallSucceeds());
+    EXPECT_EQ(read_gs, orig_gs);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+#endif  // defined(__x86_64__)
+
+class PrSetVmaAnonNameTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    page_size_ = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    auto probe = ASSERT_RESULT_SUCCESS_AND_RETURN(Map(1));
+    const int result = SetName(probe.mapping(), page_size_, "probe");
+    const int error = errno;
+    if (!test_helper::IsStarnix() && result != 0 && error == EINVAL) {
+      GTEST_SKIP() << "PR_SET_VMA_ANON_NAME needs CONFIG_ANON_VMA_NAME.";
+    }
+    ASSERT_EQ(result, 0) << strerror(error);
+  }
+
+  static int SetName(void *addr, size_t length, const char *name) {
+    return prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, length, name);
+  }
+
+  // Returns the /proc/self/maps entry that contains `addr`.
+  static std::optional<test_helper::MemoryMapping> MapsEntryAt(const void *addr) {
+    std::string maps;
+    if (!files::ReadFileToString("/proc/self/maps", &maps)) {
+      return std::nullopt;
+    }
+    return test_helper::find_memory_mapping(reinterpret_cast<uintptr_t>(addr), maps);
+  }
+
+  fit::result<int, test_helper::ScopedMMap> Map(size_t pages) const {
+    return test_helper::ScopedMMap::MMap(nullptr, pages * page_size_, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  }
+
+  size_t page_size() const { return page_size_; }
+
+  // Returns the address `pages` pages after `base`.
+  uint8_t *PageAt(uint8_t *base, size_t pages) const { return base + (pages * page_size_); }
+
+ private:
+  size_t page_size_ = 0;
+};
+
+TEST_F(PrSetVmaAnonNameTest, NamingPartOfMappingSplitsIt) {
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(Map(4));
+  auto *base = static_cast<uint8_t *>(mapping.mapping());
+  ASSERT_EQ(SetName(PageAt(base, 1), 2 * page_size(), "split_test"), 0) << strerror(errno);
+
+  std::optional<test_helper::MemoryMapping> named = MapsEntryAt(PageAt(base, 1));
+  ASSERT_TRUE(named.has_value());
+  EXPECT_EQ(named->start, reinterpret_cast<uintptr_t>(PageAt(base, 1)));
+  EXPECT_EQ(named->end, reinterpret_cast<uintptr_t>(PageAt(base, 3)));
+  EXPECT_EQ(named->pathname, "[anon:split_test]");
+
+  std::optional<test_helper::MemoryMapping> before = MapsEntryAt(base);
+  ASSERT_TRUE(before.has_value());
+  EXPECT_EQ(before->end, reinterpret_cast<uintptr_t>(PageAt(base, 1)));
+  EXPECT_EQ(before->pathname, "");
+
+  std::optional<test_helper::MemoryMapping> after = MapsEntryAt(PageAt(base, 3));
+  ASSERT_TRUE(after.has_value());
+  EXPECT_EQ(after->start, reinterpret_cast<uintptr_t>(PageAt(base, 3)));
+  EXPECT_EQ(after->pathname, "");
+}
+
+TEST_F(PrSetVmaAnonNameTest, RenamingWholeMappingReplacesName) {
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(Map(2));
+  auto *base = static_cast<uint8_t *>(mapping.mapping());
+  ASSERT_EQ(SetName(base, 2 * page_size(), "first_name"), 0) << strerror(errno);
+  ASSERT_EQ(SetName(base, 2 * page_size(), "second_name"), 0) << strerror(errno);
+
+  std::optional<test_helper::MemoryMapping> entry = MapsEntryAt(base);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->start, reinterpret_cast<uintptr_t>(base));
+  EXPECT_EQ(entry->end, reinterpret_cast<uintptr_t>(PageAt(base, 2)));
+  EXPECT_EQ(entry->pathname, "[anon:second_name]");
+}
+
+TEST_F(PrSetVmaAnonNameTest, RenamingToSameNameDoesNotSplitMapping) {
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(Map(2));
+  auto *base = static_cast<uint8_t *>(mapping.mapping());
+  ASSERT_EQ(SetName(base, 2 * page_size(), "same_name"), 0) << strerror(errno);
+  ASSERT_EQ(SetName(base, 2 * page_size(), "same_name"), 0) << strerror(errno);
+  // Renaming a sub-range to the same name keeps a single mapping.
+  ASSERT_EQ(SetName(base, page_size(), "same_name"), 0) << strerror(errno);
+
+  std::optional<test_helper::MemoryMapping> entry = MapsEntryAt(base);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->start, reinterpret_cast<uintptr_t>(base));
+  EXPECT_EQ(entry->end, reinterpret_cast<uintptr_t>(PageAt(base, 2)));
+  EXPECT_EQ(entry->pathname, "[anon:same_name]");
+}
+
+TEST_F(PrSetVmaAnonNameTest, ClearingNameRemovesIt) {
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(Map(2));
+  auto *base = static_cast<uint8_t *>(mapping.mapping());
+  ASSERT_EQ(SetName(base, 2 * page_size(), "cleared_name"), 0) << strerror(errno);
+  ASSERT_EQ(SetName(base, 2 * page_size(), nullptr), 0) << strerror(errno);
+
+  std::optional<test_helper::MemoryMapping> entry = MapsEntryAt(base);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->pathname, "");
+}
+
+TEST_F(PrSetVmaAnonNameTest, InvalidRangesFail) {
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(Map(3));
+  auto *base = static_cast<uint8_t *>(mapping.mapping());
+
+  // The start address must be page-aligned.
+  EXPECT_EQ(SetName(base + 1, page_size(), "unaligned"), -1);
+  EXPECT_EQ(errno, EINVAL);
+
+  // Every page in the range must be mapped. Linux still names the mapped parts before returning
+  // ENOMEM, so side effects on mapping names are intentionally not checked here.
+  ASSERT_EQ(munmap(PageAt(base, 1), page_size()), 0);
+  EXPECT_EQ(SetName(base, 3 * page_size(), "hole_in_middle"), -1);
+  EXPECT_EQ(errno, ENOMEM);
+  EXPECT_EQ(SetName(PageAt(base, 1), 2 * page_size(), "hole_at_start"), -1);
+  EXPECT_EQ(errno, ENOMEM);
+}
+
+TEST_F(PrSetVmaAnonNameTest, FileMappingCannotBeNamed) {
+  // Use a regular file. Recent Linux kernels allow naming memfd mappings.
+  test_helper::ScopedTempFD file;
+  ASSERT_TRUE(file.is_valid());
+  ASSERT_EQ(ftruncate(file.fd(), static_cast<off_t>(page_size())), 0) << strerror(errno);
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size(), PROT_READ | PROT_WRITE, MAP_PRIVATE, file.fd(), 0));
+
+  EXPECT_EQ(SetName(mapping.mapping(), page_size(), "file"), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(PrSetVmaAnonNameTest, AioMappingCannotBeNamed) {
+  aio_context_t aio_ctx = 0;
+  if (syscall(SYS_io_setup, 1, &aio_ctx) != 0) {
+    if (!test_helper::IsStarnix() && errno == ENOSYS) {
+      GTEST_SKIP() << "io_setup is not supported on this kernel.";
+    }
+    FAIL() << "io_setup failed: " << strerror(errno);
+  }
+  auto cleanup_aio =
+      fit::defer([&] { EXPECT_THAT(syscall(SYS_io_destroy, aio_ctx), SyscallSucceeds()); });
+
+  std::optional<test_helper::MemoryMapping> initial_entry =
+      MapsEntryAt(reinterpret_cast<void *>(aio_ctx));
+  ASSERT_TRUE(initial_entry.has_value());
+
+  EXPECT_THAT(SetName(reinterpret_cast<void *>(aio_ctx), page_size(), "aio_renamed"),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(SetName(reinterpret_cast<void *>(aio_ctx), page_size(), nullptr),
+              SyscallFailsWithErrno(EBADF));
+
+  std::optional<test_helper::MemoryMapping> entry = MapsEntryAt(reinterpret_cast<void *>(aio_ctx));
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->pathname, initial_entry->pathname);
+}
+
+TEST_F(PrSetVmaAnonNameTest, VdsoAndVvarPreserveNames) {
+  // Full `[vdso]` and `[vvar]` ranges succeed while preserving their names in `/proc/self/maps`;
+  // partial subranges of multi-page `[vdso]`/`[vvar]` fail with `EINVAL`.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    std::string child_maps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/maps", &child_maps));
+
+    for (const char *special_name : {"[vdso]", "[vvar]"}) {
+      SCOPED_TRACE(special_name);
+      auto mapping = test_helper::find_memory_mapping(
+          [&](const test_helper::MemoryMapping &m) { return m.pathname == special_name; },
+          child_maps);
+      if (!mapping.has_value()) {
+        continue;
+      }
+      void *start = reinterpret_cast<void *>(mapping->start);
+      const size_t len = mapping->end - mapping->start;
+      EXPECT_THAT(SetName(start, len, "custom_name"), SyscallSucceeds());
+      if (len > page_size()) {
+        EXPECT_THAT(SetName(start, page_size(), "partial_name"), SyscallFailsWithErrno(EINVAL));
+      }
+
+      std::optional<test_helper::MemoryMapping> after = MapsEntryAt(start);
+      ASSERT_TRUE(after.has_value());
+      EXPECT_EQ(after->pathname, special_name);
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+std::string ReadCommFile(const std::string &path) {
+  std::string comm;
+  if (!files::ReadFileToString(path, &comm)) {
+    ADD_FAILURE() << "Failed to read " << path << ": " << strerror(errno);
+    return "";
+  }
+  if (!comm.empty() && comm.back() == '\n') {
+    comm.pop_back();
+  } else {
+    ADD_FAILURE() << "Expected trailing newline in " << path << ": " << comm;
+  }
+  return comm;
+}
+
+std::string GetCurrentThreadPrctlName() {
+  char name[16] = {};
+  EXPECT_THAT(prctl(PR_GET_NAME, name), SyscallSucceeds());
+  return std::string(name);
+}
+
+int GetCurrentThreadNiceness() {
+  errno = 0;
+  int prio = getpriority(PRIO_PROCESS, 0);
+  EXPECT_EQ(errno, 0);
+  return prio;
+}
+
+TEST(PrctlTest, ForkInheritsCommAndPriority) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(prctl(PR_SET_NAME, "RenderThread"), SyscallSucceeds());
+    ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 5), SyscallSucceeds());
+
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "RenderThread");
+    EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_OTHER));
+    EXPECT_EQ(GetCurrentThreadNiceness(), 5);
+
+    test_helper::ForkHelper child_helper;
+    child_helper.RunInForkedProcess([] {
+      // A forked child that has not called execve(2) or prctl(PR_SET_NAME)
+      // inherits its parent thread's comm and scheduler priority.
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      EXPECT_EQ(ReadCommFile("/proc/self/comm"), "RenderThread");
+      EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_OTHER));
+      EXPECT_EQ(GetCurrentThreadNiceness(), 5);
+
+      // Updating niceness in the child without renaming updates its priority
+      // while preserving the inherited comm.
+      ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 10), SyscallSucceeds());
+      EXPECT_EQ(GetCurrentThreadNiceness(), 10);
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+
+      // Renaming the child updates only the child's comm.
+      ASSERT_THAT(prctl(PR_SET_NAME, "WorkerProc"), SyscallSucceeds());
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "WorkerProc");
+      EXPECT_EQ(ReadCommFile("/proc/self/comm"), "WorkerProc");
+    });
+    EXPECT_TRUE(child_helper.WaitForChildren());
+
+    // Parent's comm and niceness are unaffected by the child's changes.
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "RenderThread");
+    EXPECT_EQ(GetCurrentThreadNiceness(), 5);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(PrctlTest, ClonedThreadInheritsCommAndPriority) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    ASSERT_THAT(prctl(PR_SET_NAME, "surfaceflinger"), SyscallSucceeds());
+    ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 4), SyscallSucceeds());
+
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "surfaceflinger");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+    EXPECT_EQ(GetCurrentThreadNiceness(), 4);
+
+    std::thread creator_thread([] {
+      // Initially inherits the main thread's comm and priority.
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "surfaceflinger");
+      EXPECT_EQ(GetCurrentThreadNiceness(), 4);
+
+      // Rename creator thread to "RenderThread" and adjust its niceness.
+      ASSERT_THAT(prctl(PR_SET_NAME, "RenderThread"), SyscallSucceeds());
+      ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 6), SyscallSucceeds());
+
+      pid_t creator_tid = static_cast<pid_t>(syscall(SYS_gettid));
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      EXPECT_EQ(ReadCommFile("/proc/self/task/" + std::to_string(creator_tid) + "/comm"),
+                "RenderThread");
+      // Process comm (/proc/self/comm) still reflects the thread group leader.
+      EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+      EXPECT_EQ(GetCurrentThreadNiceness(), 6);
+
+      // Spawn a child thread from "RenderThread" that does not rename itself.
+      std::thread unnamed_child_thread([] {
+        pid_t child_tid = static_cast<pid_t>(syscall(SYS_gettid));
+
+        // Inherits comm ("RenderThread") and niceness (6) from its creator thread,
+        // NOT from the thread group leader ("surfaceflinger", niceness 4).
+        EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+        EXPECT_EQ(ReadCommFile("/proc/self/task/" + std::to_string(child_tid) + "/comm"),
+                  "RenderThread");
+        EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+        EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_OTHER));
+        EXPECT_EQ(GetCurrentThreadNiceness(), 6);
+
+        // Lowering priority via setpriority(2) without renaming updates niceness.
+        ASSERT_THAT(setpriority(PRIO_PROCESS, 0, 10), SyscallSucceeds());
+        EXPECT_EQ(GetCurrentThreadNiceness(), 10);
+        EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      });
+      unnamed_child_thread.join();
+
+      // Creator thread's comm and niceness remain intact.
+      EXPECT_EQ(GetCurrentThreadPrctlName(), "RenderThread");
+      EXPECT_EQ(GetCurrentThreadNiceness(), 6);
+    });
+    creator_thread.join();
+
+    // Main thread's comm and niceness remain intact.
+    EXPECT_EQ(GetCurrentThreadPrctlName(), "surfaceflinger");
+    EXPECT_EQ(ReadCommFile("/proc/self/comm"), "surfaceflinger");
+    EXPECT_EQ(GetCurrentThreadNiceness(), 4);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+}  // namespace

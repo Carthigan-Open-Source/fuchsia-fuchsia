@@ -1,0 +1,15 @@
+Name: Mbed TLS
+URL: https://github.com/ARMmbed/mbedtls/releases/tag/mbedtls-3.6.0
+CPEPrefix: cpe:/a:arm:mbed_tls
+Version: 3.6.0
+Security Critical: yes
+
+License: Apache-2.0, BSD-3-Clause
+License File: repo/LICENSE
+Generated Notice File: NOTICE.fuchsia
+
+Description:
+  Mbed TLS cryptographic and SSL/TLS library bundled with OpenThread.
+
+Local Modifications:
+  Added BUILD.gn, BUILD.bazel, and mbedtls-config.h for Fuchsia.

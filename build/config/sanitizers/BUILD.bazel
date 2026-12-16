@@ -1,0 +1,270 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load(
+    "//build/config/sanitizers:sanitizer_default_options.bzl",
+    "extra_options_for_all_sanitizers",
+    "sanitizer_default_options",
+    "sanitizer_extra_options",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "sanitizer_default_options.c",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
+selects.config_setting_group(
+    name = "is_asan_fuzzer",
+    match_all = [
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:fuzzer_true",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
+# LINT.IfChange(asan_and_lsan_options)
+sanitizer_default_options(
+    name = "asan_default_options",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":lsan_default_options",
+        ":ubsan_default_options",
+    ],
+)
+
+sanitizer_default_options(
+    name = "lsan_default_options",
+    visibility = ["//:__subpackages__"],
+)
+
+sanitizer_extra_options(
+    name = "suppress-lsan.DO-NOT-USE-THIS",
+    args = ["detect_leaks=0"],
+    sanitizer = "lsan",
+    variant_tags = ["lsan"],
+    visibility = [
+        "//src/cobalt/bin/system-metrics:__subpackages__",
+        "//src/fonts:__subpackages__",
+        "//src/graphics/lib/compute/forma:__subpackages__",
+        "//src/graphics/lib/compute/surpass:__subpackages__",
+        "//src/media/audio/drivers/intel-hda/controller:__subpackages__",
+        "//src/media/codec/factory:__subpackages__",
+        "//third_party/crashpad/src:__subpackages__",
+        "//vendor:__subpackages__",
+    ],
+)
+
+sanitizer_extra_options(
+    name = "suppress-asan-stack-use-after-return",
+    args = ["detect_stack_use_after_return=0"],
+    sanitizer = "asan",
+    variant_tags = ["asan"],
+    visibility = [
+        "//sdk/lib/c/test/sanitizer:__pkg__",
+    ],
+)
+
+sanitizer_extra_options(
+    name = "suppress-asan-container-overflow",
+    args = ["detect_container_overflow=0"],
+    sanitizer = "asan",
+    variant_tags = ["asan"],
+    visibility = [
+        "//src/lib/llvm/fuchsia:__pkg__",
+        "//src/lib/llvm/host:__pkg__",
+    ],
+)
+
+sanitizer_extra_options(
+    name = "suppress-asan-new-delete-type-mismatch.DO-NOT-USE-THIS",
+    args = ["new_delete_type_mismatch=0"],
+    sanitizer = "asan",
+    variant_tags = ["asan"],
+    visibility = [
+        "//src/devices/tpm/drivers/tpm:__pkg__",
+    ],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:asan_and_lsan_options)
+
+# LINT.IfChange(ubsan_default_options)
+sanitizer_default_options(
+    name = "ubsan_default_options",
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:ubsan_default_options)
+
+# LINT.IfChange(tsan_default_options)
+sanitizer_default_options(
+    name = "tsan_default_options",
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:tsan_default_options)
+
+# LINT.IfChange(hwasan_default_options)
+sanitizer_default_options(
+    name = "hwasan_default_options",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":lsan_default_options",
+        ":ubsan_default_options",
+    ],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:hwasan_default_options)
+
+# LINT.IfChange(sanitizers_use_symbolizer_markup)
+extra_options_for_all_sanitizers(
+    name = "sanitizers_use_symbolizer_markup",
+    args = ["enable_symbolizer_markup=1"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:sanitizers_use_symbolizer_markup)
+
+# Note: C/C++ sanitizer compile/link flags and Fuchsia `-Wl,-dynamic-linker`
+# flags are emitted by `cc_toolchain` (`sanitizer.bzl`), which `@rules_rust`
+# also forwards to Rust link actions. The targets below carry Rust-specific
+# compile flags and explicit executable runtime-options link deps.
+
+# NOTE: This assumes is_kernel=false && prebuilt_runtime=true in Bazel.
+# LINT.IfChange(asan)
+build_flags(
+    name = "asan",
+    rustflags = [
+        "-Cllvm-args=-asan-use-odr-indicator=0",
+        "-Cllvm-args=-asan-use-private-alias=1",
+        "-Cllvm-args=-asan-instrument-assume-dereferenceable=1",
+        "--cfg=feature=\"variant_asan\"",
+        "-Cforce-frame-pointers",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "asan_executable_deps",
+    executable_link_deps = [":asan_default_options"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:asan)
+
+# NOTE: This assumes is_kernel=false && prebuilt_runtime=true in Bazel.
+# LINT.IfChange(hwasan)
+build_flags(
+    name = "hwasan",
+    rustflags = [
+        "--cfg=feature=\"variant_hwasan\"",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "hwasan_executable_deps",
+    executable_link_deps = [":hwasan_default_options"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:hwasan)
+
+selects.config_setting_group(
+    name = "asan_or_hwasan",
+    match_any = [
+        "//build/bazel/config/variant_features:asan_true",
+        "//build/bazel/config/variant_features:hwasan_true",
+    ],
+)
+
+# NOTE: This assumes is_kernel=false && prebuilt_runtime=true in Bazel.
+# LINT.IfChange(ubsan)
+build_flags(
+    name = "ubsan",
+    rustflags = select({
+        "//build/bazel/config/variant_features:asan_true": [],
+        "//conditions:default": ["--cfg=feature=\"variant_ubsan\""],
+    }),
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "ubsan_executable_deps",
+    executable_link_deps = select({
+        ":asan_or_hwasan": [],
+        "//conditions:default": [":ubsan_default_options"],
+    }),
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:ubsan)
+
+# NOTE: This assumes is_kernel=false in Bazel.
+# LINT.IfChange(lsan)
+build_flags(
+    name = "lsan",
+    rustflags = ["-Cforce-frame-pointers"],
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "lsan_executable_deps",
+    executable_link_deps = [":lsan_default_options"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:lsan)
+
+# NOTE: This assumes is_kernel=false in Bazel.
+# LINT.IfChange(tsan)
+build_flags(
+    name = "tsan",
+    rustflags = [
+        "--cfg=feature=\"variant_tsan\"",
+    ],
+    visibility = ["//:__subpackages__"],
+)
+
+extra_linker_flags(
+    name = "tsan_executable_deps",
+    executable_link_deps = [":tsan_default_options"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:tsan)
+
+# NOTE: This assumes is_kernel=false in Bazel.
+# LINT.IfChange(cfi)
+build_flags(
+    name = "cfi",
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:cfi)
+
+# NOTE: This assumes is_kernel=false in Bazel.
+# LINT.IfChange(sancov)
+build_flags(
+    name = "sancov",
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:sancov)
+
+# NOTE: This assumes is_kernel=false in Bazel.
+# LINT.IfChange(rust_asan)
+build_flags(
+    name = "rust-asan",
+    rustflags = ["-Zsanitizer=address"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:rust_asan)
+
+# NOTE: This assumes is_gcc=false in Bazel.
+# LINT.IfChange(no_sanitizers)
+build_flags(
+    name = "no_sanitizers",
+    cflags = [
+        "-fno-sanitize=all",
+        "-fsanitize-coverage=0",
+    ],
+    subflags = ["//build/config:no-stack-protector"],
+    visibility = ["//:__subpackages__"],
+)
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:no_sanitizers)

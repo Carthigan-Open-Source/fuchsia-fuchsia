@@ -1,0 +1,86 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "wlanif-dml",
+    dml = "meta/wlanif.dml",
+    driver_name = "wlanif",
+)
+
+driver_bind_bytecode(
+    name = "wlanif_bind",
+    bind_output = "wlanif.bindbc",
+    dml = ":wlanif-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "wlanif_driver-driver",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "wlanif",
+    deps = [
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/wlan/lib/ffi-transport:wlan-ffi-transport",
+        "//src/connectivity/wlan/lib/mlme/fullmac:wlan-fullmac-mlme",
+        "//src/connectivity/wlan/lib/power_manager",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "wlanif_driver",
+    dml = ":wlanif-dml",
+    visibility = [
+        "//src/connectivity/wlan:__pkg__",
+        "//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__",
+    ],
+    deps = [
+        ":wlanif_bind",
+        ":wlanif_driver-driver",
+    ],
+)
+
+fx_package(
+    name = "wlanif",
+    components = [":wlanif_driver"],
+    visibility = ["//bundles/assembly:__pkg__"],
+)
+
+rustc_test(
+    name = "wlanif_driver-driver_test",
+    crate = ":wlanif_driver-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_rust",
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_package(
+    name = "wlanif-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":wlanif_driver-driver_test"],
+)

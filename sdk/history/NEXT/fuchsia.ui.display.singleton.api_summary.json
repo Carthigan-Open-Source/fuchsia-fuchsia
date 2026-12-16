@@ -1,0 +1,125 @@
+[
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.ui.display.singleton/Info.GetMetrics",
+        "strictness": "strict",
+        "ordinal": "7882165022234155198",
+        "direction": "two_way",
+        "response": "fuchsia.ui.display.singleton/InfoGetMetricsResponse"
+    },
+    {
+        "kind": "protocol",
+        "name": "fuchsia.ui.display.singleton/Info",
+        "openness": "closed",
+        "transport": "channel"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.ui.display.singleton/InfoGetMetricsResponse.info",
+        "ordinal": "1",
+        "type": "fuchsia.ui.display.singleton/Metrics"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.ui.display.singleton/InfoGetMetricsResponse"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.ui.display.singleton/Metrics.extent_in_mm",
+        "ordinal": "2",
+        "type": "fuchsia.math/SizeU"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.ui.display.singleton/Metrics.extent_in_px",
+        "ordinal": "1",
+        "type": "fuchsia.math/SizeU"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.ui.display.singleton/Metrics.maximum_refresh_rate_in_millihertz",
+        "ordinal": "4",
+        "type": "uint32"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.ui.display.singleton/Metrics.recommended_device_pixel_ratio",
+        "ordinal": "3",
+        "type": "fuchsia.math/VecF"
+    },
+    {
+        "kind": "table",
+        "name": "fuchsia.ui.display.singleton/Metrics"
+    },
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.ui.display.singleton/VsyncSource.GetLastVsync",
+        "strictness": "strict",
+        "ordinal": "5415814880109172268",
+        "direction": "two_way",
+        "response": "fuchsia.ui.display.singleton/VsyncSource_GetLastVsync_Response",
+        "error": "int32"
+    },
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.ui.display.singleton/VsyncSource.OnVsync",
+        "strictness": "strict",
+        "ordinal": "7383582838513538120",
+        "direction": "event",
+        "request": "fuchsia.ui.display.singleton/VsyncSourceOnVsyncRequest"
+    },
+    {
+        "kind": "protocol/member",
+        "name": "fuchsia.ui.display.singleton/VsyncSource.SetVsyncEnabled",
+        "strictness": "strict",
+        "ordinal": "6533229100042951474",
+        "direction": "one_way",
+        "request": "fuchsia.ui.display.singleton/VsyncSourceSetVsyncEnabledRequest"
+    },
+    {
+        "kind": "protocol",
+        "name": "fuchsia.ui.display.singleton/VsyncSource",
+        "openness": "closed",
+        "transport": "channel"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.ui.display.singleton/VsyncSourceOnVsyncRequest.timestamp",
+        "ordinal": "1",
+        "type": "int64"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.ui.display.singleton/VsyncSourceOnVsyncRequest"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.ui.display.singleton/VsyncSourceSetVsyncEnabledRequest.enabled",
+        "ordinal": "1",
+        "type": "bool"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.ui.display.singleton/VsyncSourceSetVsyncEnabledRequest"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.ui.display.singleton/VsyncSource_GetLastVsync_Response.timestamp",
+        "ordinal": "1",
+        "type": "int64"
+    },
+    {
+        "kind": "struct/member",
+        "name": "fuchsia.ui.display.singleton/VsyncSource_GetLastVsync_Response.vsync_period",
+        "ordinal": "2",
+        "type": "int64"
+    },
+    {
+        "kind": "struct",
+        "name": "fuchsia.ui.display.singleton/VsyncSource_GetLastVsync_Response"
+    },
+    {
+        "kind": "library",
+        "name": "fuchsia.ui.display.singleton"
+    }
+]

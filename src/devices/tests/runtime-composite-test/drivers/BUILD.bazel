@@ -1,0 +1,167 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.runtime.composite.test",
+    srcs = ["test.fidl"],
+    contains_drivers = True,
+    visibility = ["//src/devices/tests/runtime-composite-test:__pkg__"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+bind_library(
+    name = "composite.test.lib",
+    src = "composite-lib.bind",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+dml_outputs(
+    name = "root-driver-dml",
+    dml = "meta/root-driver.dml",
+    driver_name = "root-driver",
+)
+
+driver_bind_bytecode(
+    name = "root-driver-bind",
+    bind_output = "root-driver.bindbc",
+    dml = ":root-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "root-driver",
+    srcs = [
+        "root-driver.cc",
+        "root-driver.h",
+    ],
+    output_name = "runtime-composite-root-driver",
+    deps = [
+        ":composite.test.lib_cpp",
+        ":fuchsia.runtime.composite.test_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "root",
+    component_name = "root-driver",
+    dml = ":root-driver-dml",
+    visibility = ["//src/devices/tests/runtime-composite-test:__pkg__"],
+    deps = [
+        ":root-driver",
+        ":root-driver-bind",
+    ],
+)
+
+dml_outputs(
+    name = "leaf-driver-dml",
+    dml = "meta/leaf-driver.dml",
+    driver_name = "leaf-driver",
+)
+
+driver_bind_bytecode(
+    name = "leaf-driver-bind",
+    bind_output = "leaf-driver.bindbc",
+    dml = ":leaf-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "leaf-driver",
+    srcs = [
+        "composite-driver.h",
+        "leaf-driver.cc",
+        "leaf-driver.h",
+    ],
+    output_name = "runtime-composite-leaf-driver",
+    deps = [
+        ":composite.test.lib_cpp",
+        ":fuchsia.runtime.composite.test_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "leaf",
+    component_name = "leaf-driver",
+    dml = ":leaf-driver-dml",
+    visibility = ["//src/devices/tests/runtime-composite-test:__pkg__"],
+    deps = [
+        ":leaf-driver",
+        ":leaf-driver-bind",
+    ],
+)
+
+dml_outputs(
+    name = "composite-driver-dml",
+    dml = "meta/composite-driver.dml",
+    driver_name = "composite-driver",
+)
+
+driver_bind_bytecode(
+    name = "composite-bind",
+    bind_output = "composite-driver.bindbc",
+    dml = ":composite-driver-dml",
+    deps = [
+        ":composite.test.lib",
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.usb",
+    ],
+)
+
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "composite-driver",
+    srcs = [
+        "composite-driver.cc",
+        "composite-driver.h",
+    ],
+    output_name = "runtime-composite-composite-driver",
+    deps = [
+        ":fuchsia.runtime.composite.test_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "composite",
+    dml = ":composite-driver-dml",
+    visibility = ["//src/devices/tests/runtime-composite-test:__pkg__"],
+    deps = [
+        ":composite-bind",
+        ":composite-driver",
+    ],
+)

@@ -1,0 +1,159 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Reads the CTF release list directly from the CTF Jiri manifest at GN
+# generation time, replacing the legacy `create-ctf-releases-gni` Jiri hook.
+#
+# The manifest is expected to contain `<localimport file="fN"/>` elements, for
+# example:
+#
+#   <manifest>
+#     <imports>
+#       <localimport file="f30"/>
+#     </imports>
+#   </manifest>
+#
+# Checkouts without a CTF manifest or integration tree (e.g. a plain
+# `fuchsia.git` clone) resolve to an empty `ctf_releases` list.
+#
+# Note: GN's `path_exists()` does not register absent files in `build.ninja.d`
+# (only the selected manifest passed to `read_file()` is tracked). When
+# `//manifests/ctf/all` is later added to `fuchsia.git` at higher precedence
+# than `//integration/.../ctf/all`, existing build directories will not
+# automatically trigger GN regeneration on incremental builds unless this `.gni`
+# file (or the previously-selected manifest) also changes.
+
+_ctf_manifest = ""
+if (path_exists("//manifests/ctf/all")) {
+  _ctf_manifest = "//manifests/ctf/all"
+} else if (path_exists("//integration/platform/fuchsia/ctf/all")) {
+  _ctf_manifest = "//integration/platform/fuchsia/ctf/all"
+} else if (path_exists("//integration/fuchsia/ctf/all")) {
+  _ctf_manifest = "//integration/fuchsia/ctf/all"
+} else if (path_exists("//integration/ctf/all")) {
+  _ctf_manifest = "//integration/ctf/all"
+}
+
+if (_ctf_manifest == "") {
+  assert(!path_exists("//integration/fuchsia") &&
+             !path_exists("//integration/platform/fuchsia") &&
+             !path_exists("//integration/.git"),
+         "No CTF manifest found (checked //manifests/ctf/all, " +
+             "//integration/platform/fuchsia/ctf/all, " +
+             "//integration/fuchsia/ctf/all, and //integration/ctf/all), " +
+             "but an integration checkout is present.")
+}
+
+ctf_releases = []
+if (_ctf_manifest != "") {
+  _raw = read_file(_ctf_manifest, "string")
+
+  # Strip all XML comments (inline, multi-line, or multiple per line).
+  # Splitting on "<!--" yields [prefix, comment1_and_after, ...]. Because XML
+  # forbids "--" inside comments, each comment closes at the first "-->" within
+  # its chunk.
+  _clean = ""
+  if (_raw != "") {
+    _comment_chunks = string_split(_raw, "<!--")
+    _is_first_comment_chunk = true
+    foreach(_chunk, _comment_chunks) {
+      if (_is_first_comment_chunk) {
+        _clean = _chunk
+        _is_first_comment_chunk = false
+      } else if (string_replace(_chunk, "-->", "") != _chunk) {
+        _after_close = []
+        _after_close = string_split(_chunk, "-->")
+        _is_comment_body = true
+        foreach(_tail, _after_close) {
+          if (_is_comment_body) {
+            _is_comment_body = false
+          } else {
+            _clean += " " + _tail
+          }
+        }
+        not_needed([ "_is_comment_body" ])
+      }
+    }
+    not_needed([ "_is_first_comment_chunk" ])
+  }
+
+  # Extract the `file` attribute from every `<localimport ...>` tag.
+  if (_clean != "") {
+    _tag_chunks = string_split(_clean, "<")
+    _is_first_tag_chunk = true
+    foreach(_tag_chunk, _tag_chunks) {
+      if (_is_first_tag_chunk) {
+        _is_first_tag_chunk = false
+      } else if (string_replace(_tag_chunk, ">", "") != _tag_chunk) {
+        _tag_split = []
+        _tag_split = string_split(_tag_chunk, ">")
+        if (_tag_split != []) {
+          _tokens = []
+          _tokens = string_split(_tag_split[0])
+          if (_tokens != [] && _tokens[0] == "localimport") {
+            _expect_eq = false
+            _expect_val = false
+            _is_tag_name = true
+            foreach(_tok, _tokens) {
+              if (_is_tag_name) {
+                _is_tag_name = false
+              } else {
+                _val_src = ""
+                if (_expect_val) {
+                  _val_src = _tok
+                  _expect_val = false
+                } else if (_expect_eq) {
+                  _expect_eq = false
+                  if (_tok == "=") {
+                    _expect_val = true
+                  } else if (string_replace("##${_tok}", "##=", "", 1) !=
+                             "##${_tok}") {
+                    _val_src = string_replace("##${_tok}", "##=", "", 1)
+                  }
+                } else if (_tok == "file") {
+                  _expect_eq = true
+                } else if (_tok == "file=") {
+                  _expect_val = true
+                } else if (string_replace("##${_tok}", "##file=", "", 1) !=
+                           "##${_tok}") {
+                  _val_src = string_replace("##${_tok}", "##file=", "", 1)
+                }
+
+                if (_val_src != "") {
+                  if (string_replace("##${_val_src}", "##\"", "", 1) !=
+                      "##${_val_src}") {
+                    _unquoted = string_replace("##${_val_src}", "##\"", "", 1)
+                    if (string_replace(_unquoted, "\"", "") != _unquoted) {
+                      _val_parts = []
+                      _val_parts = string_split(_unquoted, "\"")
+                      if (_val_parts != [] && _val_parts[0] != "") {
+                        ctf_releases += [ _val_parts[0] ]
+                      }
+                    }
+                  } else if (string_replace("##${_val_src}", "##'", "", 1) !=
+                             "##${_val_src}") {
+                    _unquoted = string_replace("##${_val_src}", "##'", "", 1)
+                    if (string_replace(_unquoted, "'", "") != _unquoted) {
+                      _val_parts = []
+                      _val_parts = string_split(_unquoted, "'")
+                      if (_val_parts != [] && _val_parts[0] != "") {
+                        ctf_releases += [ _val_parts[0] ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            not_needed([
+                         "_expect_eq",
+                         "_expect_val",
+                         "_is_tag_name",
+                       ])
+          }
+        }
+      }
+    }
+    not_needed([ "_is_first_tag_chunk" ])
+  }
+}

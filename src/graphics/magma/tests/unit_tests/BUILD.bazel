@@ -1,0 +1,165 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+resource(
+    name = "test_firmware",
+    srcs = ["test_firmware.txt"],
+    outputs = ["lib/firmware/test_firmware.txt"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/tests/integration:__pkg__",
+        "//src/graphics/drivers/msd-intel-gen:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip:__pkg__",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "unit_tests",
+    gn_output_name = "magma_unit_tests",
+    visibility = ["//src/graphics/magma/tests:__pkg__"],
+    deps = [
+        ":magma_platform_tests",
+        ":magma_util_tests",
+        "//src/graphics/magma/lib/magma/test_util:logger_init_helper",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-vthread",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_library(
+    name = "magma_util_tests",
+    testonly = True,
+    srcs = [
+        "test_address_space.cc",
+        "test_address_space_allocator.cc",
+        "test_macros.cc",
+        "test_mapped_batch.cc",
+        "test_register_io.cc",
+        "test_ringbuffer.cc",
+        "test_status.cc",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fdio",
+        "//src/graphics/magma/lib/magma/platform:buffer",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma_service/mock:address_space",
+        "//src/graphics/magma/lib/magma_service/mock:bus_mapper",
+        "//src/graphics/magma/lib/magma_service/mock:mmio",
+        "//src/graphics/magma/lib/magma_service/util:address_space",
+        "//src/graphics/magma/lib/magma_service/util:allocator",
+        "//src/graphics/magma/lib/magma_service/util:mapped_batch",
+        "//src/graphics/magma/lib/magma_service/util:registers",
+        "//src/graphics/magma/lib/magma_service/util:ringbuffer",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+            "//src/graphics/magma/lib/magma/platform/zircon:status",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "magma_platform_tests",
+    testonly = True,
+    srcs = [
+        "test_platform_buffer.cc",
+        "test_platform_event.cc",
+        "test_platform_handle.cc",
+        "test_platform_logger.cc",
+        "test_platform_mmio.cc",
+        "test_platform_port.cc",
+        "test_platform_semaphore.cc",
+        "test_platform_sysmem_connection.cc",
+        "test_platform_thread.cc",
+        "test_platform_trace.cc",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/fdio",
+        "//src/graphics/magma/lib/magma/platform:connection_client",
+        "//src/graphics/magma/lib/magma/platform:event",
+        "//src/graphics/magma/lib/magma/platform:handle",
+        "//src/graphics/magma/lib/magma/platform:logger",
+        "//src/graphics/magma/lib/magma/platform:logger_provider_header",
+        "//src/graphics/magma/lib/magma/platform:port",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/platform:sysmem_connection",
+        "//src/graphics/magma/lib/magma/platform:thread",
+        "//src/graphics/magma/lib/magma/platform:trace",
+        "//src/graphics/magma/lib/magma/platform:trace_provider",
+        "//src/graphics/magma/lib/magma/platform:trace_provider_with_fdio",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma_service/mock:mmio",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "platform_bus_mapper_cases",
+    testonly = True,
+    hdrs = ["test_platform_bus_mapper_cases.h"],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:bus_mapper",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma_service/test_util:platform_device_helper",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+# Requires hardware
+fx_cc_library(
+    name = "magma_platform_device_tests",
+    testonly = True,
+    srcs = [
+        "test_platform_bus_mapper.cc",
+        "test_platform_device.cc",
+    ],
+    implementation_deps = [
+        ":platform_bus_mapper_cases",
+        "//src/graphics/magma/lib/magma/platform:bus_mapper",
+        "//src/graphics/magma/lib/magma/platform:thread",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma_service/test_util:platform_device_helper",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/graphics/drivers/msd-arm-mali/tests/hardware:__pkg__"],
+    alwayslink = True,
+)
+
+# Requires hardware
+fx_cc_library(
+    name = "magma_platform_pci_device_tests",
+    testonly = True,
+    srcs = [
+        "test_platform_bus_mapper_pci.cc",
+        "test_platform_pci_device.cc",
+    ],
+    implementation_deps = [
+        ":platform_bus_mapper_cases",
+        "//src/graphics/magma/lib/magma/platform:bus_mapper",
+        "//src/graphics/magma/lib/magma/platform:thread",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma_service/test_util:platform_pci_device_helper",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/graphics/drivers/msd-intel-gen:__pkg__"],
+    alwayslink = True,
+)

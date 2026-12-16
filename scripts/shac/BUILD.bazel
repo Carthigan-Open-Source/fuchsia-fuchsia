@@ -1,0 +1,64 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "commit_msg_checker.py",
+        "json_format.py",
+    ],
+    visibility = ["//tools/agents:__pkg__"],
+)
+
+exports_files(
+    ["common.star"],
+    visibility = ["//:__subpackages__"],
+)
+
+# host_shac_test() runs `shac test` in a minimal checkout containing only the
+# test's declared data, so tests depend on this to be able to load the check
+# implementations they test.
+filegroup(
+    name = "starlark_files",
+    testonly = True,
+    srcs = [
+        "bazel.star",
+        "bazel_migration.star",
+        "bazel_migration_fidl.star",
+        "bazel_migration_test_parity.star",
+        "bug_urls.star",
+        "check_licenses.star",
+        "cml.star",
+        "commit_msg.star",
+        "common.star",
+        "confusing_characters.star",
+        "cpp.star",
+        "dart.star",
+        "dml.star",
+        "docs.star",
+        "fidl.star",
+        "fx_host_tools.star",
+        "gn.star",
+        "go.star",
+        "json.star",
+        "keep_sorted.star",
+        "main.star",
+        "mirror_blocklists.star",
+        "owners.star",
+        "prebuilts.star",
+        "python.star",
+        "readme_fuchsia.star",
+        "rust.star",
+        "skills.star",
+        "starlark.star",
+        "third_party_readme.star",
+        "underscore_vs_dash.star",
+    ],
+    visibility = [
+        "//build:__pkg__",
+        "//scripts/shac/bazel_lint/checks/tests:__pkg__",
+        "//scripts/shac/tests:__subpackages__",
+    ],
+)

@@ -1,0 +1,95 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "dhcpv6_client",
+    srcs = [
+        "src/client.rs",
+        "src/main.rs",
+        "src/provider.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//sdk/fidl/fuchsia.net.name:fuchsia.net.name_rust",
+        "//sdk/rust/zx",
+        "//src/connectivity/lib/fidl_fuchsia_net_dhcpv6_ext",
+        "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/packet-formats-dhcp",
+        "//src/connectivity/network/dhcpv6/core",
+        "//src/connectivity/network/lib/dns_server_watcher",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia_nix",
+        "//src/lib/network/fidl_fuchsia_net_ext",
+        "//src/lib/network/packet",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:byteorder",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:pin-project",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:socket2",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_test(
+    name = "dhcpv6_client_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":dhcpv6_client",
+    # Sets GN `output_name` for `meta/dhcpv6-client-test.cml` (`program.binary`).
+    crate_name = "dhcpv6_client_bin_test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/connectivity/lib/net-declare",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_packaged_binary(
+    name = "dhcpv6_client_packaged",
+    binary = ":dhcpv6_client",
+    binary_name = "dhcpv6_client",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    component_name = "dhcpv6-client",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/dhcpv6-client.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    deps = [":dhcpv6_client_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "dhcpv6-client",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

@@ -1,0 +1,73 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "paver-iris",
+    srcs = [
+        "src/boot_manager.rs",
+        "src/devinfo.rs",
+        "src/lib.rs",
+        "src/partition.rs",
+        "src/paver.rs",
+        "src/ufs.rs",
+    ],
+    build_flags = [
+        "//build/config/rust:bootfs",
+    ],
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_rust",
+        "//sdk/fidl/fuchsia.paver:fuchsia.paver_rust_next",
+        "//sdk/rust/zx",
+        "//src/firmware/paver/rust/paver-core",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "paver-iris_test",
+    build_flags = [
+        "//build/config/rust:bootfs",
+    ],
+    crate = ":paver-iris",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_next",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/storage/lib/block_client/rust:block-client",
+        "//src/storage/lib/block_client/rust:fake-block-client",
+    ],
+)
+
+fx_unittest_package(
+    name = "paver-iris-tests",
+    # Error-path unit tests intentionally emit `log::error!` diagnostics.
+    max_log_severity = "ERROR",
+    unit_tests = [
+        ":paver-iris_test",
+    ],
+)

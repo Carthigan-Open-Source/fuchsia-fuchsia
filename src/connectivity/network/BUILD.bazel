@@ -1,0 +1,73 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "meta/persistence.core_shard.cml",
+        "meta/virtualization.core_shard.cml",
+        "meta/common.shard.cml",
+        "meta/socket-proxy-enabled.shard.cml",
+        "meta/socket-proxy-disabled.shard.cml",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+exports_files(
+    [
+        "meta/isolated-network.shard.cml",
+        "meta/isolated-network-offers.shard.cml",
+    ],
+    visibility = ["//src/sys/pkg/testing/mock-omaha-server-fuchsia:__pkg__"],
+)
+
+cml_shard(
+    name = "meta/isolated-network-offers.shard",
+    includes = ["//sdk/lib/syslog:offer.shard"],
+    shard = "meta/isolated-network-offers.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+cml_shard(
+    name = "meta/isolated-network.shard",
+    includes = [":meta/isolated-network-offers.shard"],
+    shard = "meta/isolated-network.shard.cml",
+    visibility = [
+        "//src/developer/adb/bin/adb-sideload:__pkg__",
+        "//src/lib/http-sse:__pkg__",
+        "//src/sys/pkg/tests/omaha-client:__pkg__",
+    ],
+)
+
+cml_shard(
+    name = "meta/test-collection.shard",
+    includes = ["//sdk/lib/syslog:offer.shard"],
+    shard = "meta/test-collection.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+# This is a single definition for the optimization configuration of crates used
+# by networking components that are performance sensitive.
+#
+# This roughly follows the same shape as
+# src/connectivity/network/netstack3:netstack3_configs, but we intentionally
+# define it as a separate target for split evolution if necessary.
+# LINT.IfChange(performance_critical_rust_crate)
+build_flags(
+    name = "performance_critical_rust_crate",
+    rustflags = select({
+        "@platforms//os:fuchsia": ["-Copt-level=3"],
+        "//conditions:default": [],
+    }) if is_release else [],
+    visibility = [
+        "//src/connectivity/lib:__subpackages__",
+        "//src/lib/network/packet:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:performance_critical_rust_crate)

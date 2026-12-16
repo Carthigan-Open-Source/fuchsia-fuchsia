@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "headers",
+    hdrs = [
+        "capabilities.h",
+        "capabilities/pci_express.h",
+        "capabilities/power_management.h",
+        "config.h",
+        "include/lib/pci/constants.h",
+        "include/lib/pci/hw.h",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+            "//sdk/lib/driver/mmio/cpp",
+            # On Fuchsia, //zircon/system/public would shadow the sysroot's
+            # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+            "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+            "//zircon/system/ulib/hwreg",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+            "@fuchsia_sdk//pkg/driver_mmio_cpp",
+            "@fuchsia_sdk//pkg/hwreg",
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+alias(
+    name = "cpp",
+    actual = ":headers",
+    visibility = ["//:__subpackages__"],
+)

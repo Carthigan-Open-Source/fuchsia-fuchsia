@@ -1,0 +1,73 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:board_dml_outputs.bzl", "board_dml_outputs")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "generic-board-dml",
+    dml = "meta/generic-board.dml",
+    driver_name = "generic-board",
+)
+
+driver_bind_bytecode(
+    name = "generic-board-bind",
+    bind_output = "generic-board.bindbc",
+    dml = ":generic-board-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "generic-board-driver",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "generic-board",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_rust_next",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/runtime/rust/fidl",
+        "//src/devices/board/lib/dml-config",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:phf",
+    ],
+)
+
+driver_component(
+    name = "generic-board-component",
+    component_name = "generic-board",
+    dml = ":generic-board-dml",
+    visibility = ["//src/devices/tests:__subpackages__"],
+    deps = [
+        ":generic-board-bind",
+        ":generic-board-driver",
+    ],
+)
+
+board_dml_outputs(
+    name = "gen-board-config",
+    board_name = "fake-board-dml",
+    dml = "//src/devices/tests/generic-board/tests:fake-board.dml",
+)
+
+# Resource for the generated config
+resource(
+    name = "board-config",
+    src = ":gen-board-config",
+    dest = "config/board-config.fidl",
+    visibility = ["//src/devices/tests/generic-board/tests:__pkg__"],
+    deps = [":gen-board-config"],
+)

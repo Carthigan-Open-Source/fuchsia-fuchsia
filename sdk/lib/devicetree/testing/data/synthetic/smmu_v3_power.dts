@@ -1,0 +1,47 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/dts-v1/;
+
+// Two SMMUv3 instances: one which is disabled, and one whose interrupts are on
+// a controller of its own, which comes after it in the tree and has four
+// interrupt cells, naming them in an order of its own.
+/ {
+    interrupt-parent = <0x8001>;
+    #address-cells = <0x01>;
+    #size-cells = <0x01>;
+
+    some-interrupt-controller {
+      #interrupt-cells = <0x03>;
+      compatible = "arm,gic-v3";
+      phandle = <0x8001>;
+      interrupt-controller;
+    };
+
+    // Not to be described to the kernel at all.
+    test-smmu@9050000 {
+      compatible = "arm,smmu-v3";
+      status = "disabled";
+      reg = <0x9050000 0x20000>;
+      interrupt-names = "eventq", "gerror";
+      interrupts = <0x00 0x4a 0x01 0x00 0x4d 0x01>;
+    };
+
+    test-smmu@a000000 {
+      compatible = "arm,smmu-v3";
+      reg = <0xa000000 0x20000>;
+      interrupt-parent = <0x8002>;
+      interrupt-names = "gerror", "priq", "eventq";
+      interrupts = <0x00 0x20 0x04 0x00
+                    0x01 0x03 0x04 0x00
+                    0x00 0x21 0x01 0x00>;
+    };
+
+    another-interrupt-controller {
+      #interrupt-cells = <0x04>;
+      compatible = "arm,gic-v3";
+      phandle = <0x8002>;
+      interrupt-controller;
+    };
+};

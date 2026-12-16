@@ -1,0 +1,11 @@
+Name: third_party bazel linux-x64 install_base embedded_tools third_party ijar
+URL: https://github.com/bazelbuild/bazel
+CPEPrefix: cpe:/a:google:bazel
+Version: 8.5.1
+Security Critical: no
+
+License: Apache-2.0
+Generated Notice File: NOTICE.fuchsia
+
+Description:
+  Interface JAR tool (ijar) bundled in Bazel embedded_tools.

@@ -1,0 +1,228 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "fvm",
+    srcs = [
+        "format.cc",
+        "fvm.cc",
+        "metadata.cc",
+        "metadata_buffer.cc",
+        "sparse_reader.cc",
+    ] + select({
+        "@platforms//os:fuchsia": ["fvm_check.cc"],
+        "//conditions:default": [],
+    }),
+    hdrs = [
+        "format.h",
+        "fvm.h",
+        "fvm_sparse.h",
+        "metadata.h",
+        "metadata_buffer.h",
+        "sparse_reader.h",
+    ] + select({
+        "@platforms//os:fuchsia": ["fvm_check.h"],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//src/lib/uuid",
+        "//src/storage/lib/range",
+        "//zircon/third_party/ulib/safemath",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//src/storage/lib/block_client/cpp",
+            "//zircon/system/ulib/fzl",
+            "//zircon/system/ulib/sync",
+        ],
+        "//conditions:default": [],
+    }),
+    visibility = [
+        "//src/devices/block/bin/fvm-check:__pkg__",
+        "//src/storage:__subpackages__",
+    ],
+    deps = [
+        "//src/lib/digest",
+        "//src/storage/gpt",
+        "//third_party/lz4",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+            "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        ],
+        "//conditions:default": [
+            # fvm-check.cpp has #include <zircon/status.h> even when built for host.
+            "//src/zircon/lib/zircon:headers",
+        ],
+    }),
+)
+
+fx_cc_library(
+    name = "client",
+    srcs = ["client.cc"],
+    hdrs = ["client.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/storage:__subpackages__"],
+    deps = [
+        "//src/storage/lib/block_client/cpp:interface",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "fvm_unit",
+    srcs = [
+        "format_test.cc",
+        "integrity_validation_test.cc",
+        "metadata_test.cc",
+        "partition_entry_test.cc",
+        "slice_entry_test.cc",
+    ] + select({
+        "@platforms//os:fuchsia": ["client_test.cc"],
+        "//conditions:default": [],
+    }),
+    gn_output_name = "fvm-unit-test",
+    deps = [
+        ":fvm",
+        "//src/lib/uuid",
+        "//zircon/system/ulib/zxtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            ":client",
+            "//sdk/lib/fdio",
+            "//sdk/lib/fdio-caller",
+            "//src/storage/lib/block_client/cpp",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+host_test(
+    name = "fvm_unit_host_test",
+    binary = ":fvm_unit",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_unittest_package(
+    name = "fvm-tests",
+    unit_tests = [":fvm_unit"],
+)
+
+# Without optimizations, debug builds trigger test timeouts (e.g.
+# minfs-full-tests), so enable optimizations for all builds.
+# TODO(https://fxbug.dev/566966051): Switch to disable_build_flags in rustc_library.
+# @bazel2gn:raw_attribute:configs -= [ "//build/config:default_optimize" ]
+rustc_binary(
+    name = "fvm_rust",
+    srcs = [
+        "src/buffers.rs",
+        "src/device.rs",
+        "src/main.rs",
+        "src/mapping.rs",
+        "src/zxcrypt.rs",
+    ],
+    build_flags = [
+        "//build/config:optimize_speed",
+        "//build/config/lto:lto-if-compatible",
+    ],
+    crate_name = "fvm",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/lib/trace/rust:trace-provider",
+        "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_rust",
+        "//src/storage/fvm/fidl/fuchsia.fvm:fuchsia.fvm_rust",
+        "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
+        "//src/storage/lib/block_client/rust:block-client",
+        "//src/storage/lib/block_server",
+        "//src/storage/lib/fs_management/rust:fs_management",
+        "//src/storage/lib/ptr_slice",
+        "//src/storage/lib/storage_xts",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:aes",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:async-lock",
+        "//third_party/rust_crates/vendor:event-listener",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:sha2",
+        "//third_party/rust_crates/vendor:static_assertions",
+        "//third_party/rust_crates/vendor:uuid",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fvm_packaged_bin",
+    binary = ":fvm_rust",
+    binary_name = "fvm",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "fvm2",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/storage/lib/fs_management:client.shard.cml",
+    ],
+    manifest = "meta/fvm2.cml",
+)
+
+fx_component(
+    name = "fvm-component",
+    compiled_manifest = ":manifest",
+    visibility = ["//src/storage:__subpackages__"],
+    deps = [":fvm_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "fvm2",
+    components = [":fvm-component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

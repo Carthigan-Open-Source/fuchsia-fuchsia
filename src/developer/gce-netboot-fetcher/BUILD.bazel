@@ -1,0 +1,131 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/gce_netboot_fetcher.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/http.rs",
+        "src/lib.rs",
+        "src/metadata.rs",
+        "src/paver.rs",
+    ] + select({
+        "@platforms//os:fuchsia": ["src/fuchsia_ops.rs"],
+        "//conditions:default": [],
+    }),
+    crate_name = "gce_netboot_fetcher",
+    edition = "2024",
+    deps = [
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:sha2",
+        "//third_party/rust_crates/vendor:thiserror",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+            "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+            "//sdk/fidl/fuchsia.paver:fuchsia.paver_rust",
+            "//sdk/rust/zx",
+            "//src/lib/fidl/rust/fidl",
+            "//src/lib/fuchsia-async",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+host_rustc_test(
+    name = "gce_netboot_fetcher_host_test",
+    crate = ":lib",
+    edition = "2024",
+)
+
+rustc_test(
+    name = "gce_netboot_fetcher_lib_test",
+    crate = ":lib",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_package(
+    name = "gce-netboot-fetcher-tests",
+    unit_tests = [":gce_netboot_fetcher_lib_test"],
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    binary_name = "gce_netboot_fetcher",
+    edition = "2024",
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/fidl/fuchsia.paver:fuchsia.paver_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+    ],
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "gce-netboot-fetcher",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/gce_netboot_fetcher.cml",
+)
+
+fx_packaged_binary(
+    name = "gce_netboot_fetcher_packaged_bin",
+    binary = ":bin",
+    binary_name = "gce_netboot_fetcher",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/developer:__subpackages__",
+    ],
+    deps = [":gce_netboot_fetcher_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "gce-netboot-fetcher",
+    components = [":component"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/developer:__subpackages__",
+    ],
+)

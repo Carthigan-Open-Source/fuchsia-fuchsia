@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Stage //scripts/debug/zxdb_cli/daemon:daemon_bin next to the test package's
+# parent directory in runfiles, where fake_dap_server.py looks for
+# os.path.join(os.path.dirname(sys.path[0]), "zxdb-daemon").
+host_test_data_map(
+    name = "daemon_test_data",
+    testonly = True,
+    files_map = {
+        "cli_integration_test_bin.runfiles/_main/scripts/debug/zxdb_cli/zxdb-daemon": "//scripts/debug/zxdb_cli/daemon:daemon_bin",
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+py_library(
+    name = "integration_test_lib",
+    testonly = True,
+    srcs = [
+        "__init__.py",
+        "fake_dap_server.py",
+        "test_attach_detach.py",
+        "test_evaluate_and_console.py",
+        "test_events.py",
+        "test_execution.py",
+        "test_lifecycle.py",
+        "test_stack_trace.py",
+    ],
+    imports = [".."],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//scripts/debug/zxdb_cli/cli:cli_lib",
+        "//scripts/debug/zxdb_cli/daemon:daemon_lib",
+        "//third_party/python_portpicker:portpicker",
+    ],
+)
+
+# Unlike non-zipped host_py_test targets (which load _pydantic_core.so from
+# runfiles next to pydantic_core/__init__.py), cli_integration_test spawns the
+# py_zipapp_binary() //scripts/debug/zxdb_cli/daemon:daemon_bin as a subprocess.
+# Expose the colocated runfiles directory holding _pydantic_core.so via
+# PYTHONPATH so the zipapp's pydantic_core loader finds it in sys.path.
+# Original GN comment:
+# Explicitly depend on pydantic-core's test_data. This is to ensure that
+# the module's DSO is bundled together with our test so the top-level
+# pydantic module loads correctly.
+host_py_test(
+    name = "cli_integration_test",
+    testonly = True,
+    srcs = ["integration_test_cli.py"],
+    main = "integration_test_cli.py",
+    test_args = [
+        "env PYTHONPATH=cli_integration_test_bin.runfiles/_main/build/prebuilt/third_party/pydantic-core/pydantic_core",
+    ],
+    test_data = [":daemon_test_data"],
+    deps = [":integration_test_lib"],
+)

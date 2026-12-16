@@ -1,0 +1,128 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# This package contains "normal" unit tests.
+
+# Note: Fuchsia-only target matching platform-only unittest library deps.
+fx_cc_test_binary(
+    name = "unittests-bin",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/sys/fuzzing/realmfuzzer/adapters:unittests",
+        "//src/sys/fuzzing/realmfuzzer/engine:unittests",
+        "//src/sys/fuzzing/realmfuzzer/target:unittests",
+    ],
+)
+
+fx_packaged_binary(
+    name = "unittests-bin_packaged_bin",
+    testonly = True,
+    binary = ":unittests-bin",
+    binary_name = "realmfuzzer_unittests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "unittests-manifest",
+    testonly = True,
+    component_name = "unittests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/unittests.cml",
+)
+
+fx_test_component(
+    name = "unittests",
+    compiled_manifest = ":unittests-manifest",
+    deps = [
+        ":unittests-bin_packaged_bin",
+        "//src/sys/fuzzing/common/testing/data:corpus",
+        "//src/sys/fuzzing/realmfuzzer/testing:test-target_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "unittests-pkg",
+    package_name = "realmfuzzer-unittests",
+    test_components = [":unittests"],
+)
+
+fx_test(
+    name = "realmfuzzer-unittests",
+    package = ":unittests-pkg",
+)
+
+# This package contains unit tests that produce fatal error messages.
+
+# Note: Fuchsia-only target matching platform-only unittest library deps.
+fx_cc_test_binary(
+    name = "fatal-unittests-bin",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/sys/fuzzing/realmfuzzer/engine:fatal-unittests",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fatal-unittests-bin_packaged_bin",
+    testonly = True,
+    binary = ":fatal-unittests-bin",
+    binary_name = "realmfuzzer_fatal_unittests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "fatal-unittests-manifest",
+    testonly = True,
+    component_name = "fatal-unittests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/fatal-unittests.cml",
+)
+
+fx_test_component(
+    name = "fatal-unittests",
+    compiled_manifest = ":fatal-unittests-manifest",
+    deps = [
+        ":fatal-unittests-bin_packaged_bin",
+        "//src/sys/fuzzing/realmfuzzer/testing:test-target_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "fatal-unittests-pkg",
+    package_name = "realmfuzzer-fatal-unittests",
+    test_components = [":fatal-unittests"],
+)
+
+fx_test(
+    name = "realmfuzzer-fatal-unittests",
+    # Some tests involve handling intentional crashes.
+    max_log_severity = "FATAL",
+    package = ":fatal-unittests-pkg",
+)

@@ -1,0 +1,21 @@
+// Copyright 2024 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [ "syslog/client.shard.cml" ],
+    program: {
+        runner: "elf",
+        binary: "bin/load_generator",
+    },
+    use: [
+        {
+            config: "fuchsia.power.LoadPattern",
+            key: "load_pattern",
+            type: "vector",
+            max_count: 100,
+            element: { type: "uint64" },
+            availability: "transitional",
+            default: [],
+        },
+    ],
+}

@@ -1,0 +1,227 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//sdk/ctf/build:ctf_fx_package.bzl", "ctf_fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "integration_test_bin",
+    srcs = ["tests/timekeeper/integration.rs"],
+    crate_name = "timekeeper_integration_test",
+    crate_root = "tests/timekeeper/integration.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/fidl/fuchsia.metrics.test:fuchsia.metrics.test_rust",
+        "//sdk/fidl/fuchsia.testing.harness:fuchsia.testing.harness_rust",
+        "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
+        "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
+        "//sdk/rust/zx",
+        "//src/lib/cobalt/rust/builders",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/test_util",
+        "//src/sys/time/lib/time_metrics_registry",
+        "//src/sys/time/testing:timekeeper_integration",
+        "//src/sys/time/testing/fidl/test.time.realm:fidl_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "integration_test_packaged_bin",
+    testonly = True,
+    binary = ":integration_test_bin",
+    binary_name = "timekeeper_integration_test",
+)
+
+fx_component_manifest(
+    name = "timekeeper_integration_test_manifest",
+    testonly = True,
+    component_name = "timekeeper_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/timekeeper_integration_test.cml",
+)
+
+fx_component(
+    name = "timekeeper_integration_test",
+    testonly = True,
+    compiled_manifest = ":timekeeper_integration_test_manifest",
+    deps = [":integration_test_packaged_bin"],
+)
+
+# The test suite package for the TTRF-based timekeeper integration tests.
+ctf_fx_package(
+    name = "timekeeper-integration",
+    components = [
+        ":timekeeper_integration_test",
+        "//src/lib/fake-clock/svc",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+)
+
+fx_component_manifest(
+    name = "timekeeper_integration_test_root_manifest",
+    testonly = True,
+    component_name = "timekeeper-integration-test-root-component",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/timekeeper-test-root.cml",
+)
+
+# The TTRF-based timekeeper integration test.
+fx_test_component(
+    name = "timekeeper-integration-test-root-component",
+    compiled_manifest = ":timekeeper_integration_test_root_manifest",
+)
+
+# The root component for the TTRF-based tests.
+fx_package(
+    name = "timekeeper-integration-test-root_package",
+    package_name = "timekeeper-integration-test-root",
+    subpackages = [
+        ":timekeeper-integration",
+
+        # The Timekeeper test realm factory (TTRF) package.
+        "//src/sys/time/testing/realm-proxy:pkg",
+    ],
+    test_components = [":timekeeper-integration-test-root-component"],
+)
+
+fx_test(
+    name = "timekeeper-integration-test-root",
+    environments = ["//build/testing/environments:nuc11_env"],
+    # Some tests produce "error" level logs as part of the test execution.
+    max_log_severity = "ERROR",
+    package = ":timekeeper-integration-test-root_package",
+)
+
+# Faketime tests
+rustc_test(
+    name = "faketime_integration_test_bin",
+    srcs = ["tests/faketime/integration.rs"],
+    crate_name = "faketime_integration_test",
+    crate_root = "tests/faketime/integration.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.metrics.test:fuchsia.metrics.test_rust",
+        "//sdk/fidl/fuchsia.testing.harness:fuchsia.testing.harness_rust",
+        "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
+        "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fake-clock/fidl:fidl_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/test_util",
+        "//src/sys/time/lib/time_metrics_registry",
+        "//src/sys/time/testing:timekeeper_integration",
+        "//src/sys/time/testing/fidl/test.time.realm:fidl_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "faketime_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":faketime_integration_test_bin",
+    binary_name = "faketime_integration_test",
+)
+
+fx_component_manifest(
+    name = "faketime_integration_test_manifest",
+    testonly = True,
+    component_name = "faketime_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fake-clock/lib:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/faketime_integration_test.cml",
+)
+
+fx_component(
+    name = "faketime_integration_test",
+    testonly = True,
+    compiled_manifest = ":faketime_integration_test_manifest",
+    deps = [":faketime_integration_test_packaged_bin"],
+)
+
+# The test suite package for the TTRF-based faketime integration tests.
+ctf_fx_package(
+    name = "faketime-integration",
+    components = [
+        ":faketime_integration_test",
+        "//src/lib/fake-clock/svc",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+)
+
+fx_component_manifest(
+    name = "faketime_integration_test_root_manifest",
+    testonly = True,
+    component_name = "faketime-integration-test-root-component",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/faketime-test-root.cml",
+)
+
+# The TTRF-based faketime integration test.
+fx_test_component(
+    name = "faketime-integration-test-root-component",
+    compiled_manifest = ":faketime_integration_test_root_manifest",
+)
+
+# The package for the top level component for the faketime integration tests
+# based on TTRF.
+fx_package(
+    name = "faketime-integration-test-root_package",
+    package_name = "faketime-integration-test-root",
+    subpackages = [
+        ":faketime-integration",
+
+        # The Timekeeper test realm factory (TTRF) package.
+        "//src/sys/time/testing/realm-proxy:pkg",
+    ],
+    test_components = [":faketime-integration-test-root-component"],
+)
+
+fx_test(
+    name = "faketime-integration-test-root",
+    environments = ["//build/testing/environments:nuc11_env"],
+    max_log_severity = "ERROR",
+    package = ":faketime-integration-test-root_package",
+)

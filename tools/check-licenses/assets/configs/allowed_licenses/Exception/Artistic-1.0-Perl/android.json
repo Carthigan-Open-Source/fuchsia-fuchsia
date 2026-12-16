@@ -1,0 +1,14 @@
+{
+    "allowed_licenses": {
+        "Artistic-1.0-Perl": [
+            {
+                "bug": "b/585200385",
+                "description": "Approved Artistic-1.0-Perl license usage for android projects",
+                "paths": [
+                    "prebuilt/third_party/android/aemu/release-gfxstream/linux-x64",
+                    "prebuilt/third_party/android/aemu/release/linux-x64"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,50 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "goodix-gt6853-bind",
+    composite_name: "goodix_gt6853_touch",
+    include: [ "driver_component/driver.shard.cml" ],
+    program: {
+        binary: "driver/goodix-gt6853-rust.so",
+        default_dispatcher_scheduler_role: "fuchsia.ui.input.drivers.goodix-gt6853.device",
+    },
+    capabilities: [
+        { service: "fuchsia.input.report.Service" },
+    ],
+    use: [
+        {
+            name: "pdev",
+            primary: true,
+            bind: { compat: "goodix,gt6853" },
+        },
+        {
+            name: "gpio-int",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "i2c",
+            service: "fuchsia.hardware.i2c.Service",
+        },
+        {
+            name: "gpio-reset",
+            service: "fuchsia.hardware.gpio.Service",
+        },
+        {
+            name: "gpio-init",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            service: "fuchsia.input.report.Service",
+            from: "self",
+        },
+    ],
+}

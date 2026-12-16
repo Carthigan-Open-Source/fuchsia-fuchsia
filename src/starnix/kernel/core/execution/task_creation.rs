@@ -1,0 +1,612 @@
+// Copyright 2025 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+use crate::fs::tmpfs::TmpFs;
+use crate::mm::MemoryManager;
+use crate::security;
+use crate::signals::SignalActions;
+use crate::task::{
+    CurrentTask, Kernel, Pid, PidTableGuard, ReservedPid, RobustListHeadPtr, Task, TaskBuilder,
+    ThreadGroup, ThreadGroupParent, ThreadGroupReadGuard, UnpublishedTask,
+};
+use crate::vfs::{FsContext, Namespace, SharedFdTable};
+use starnix_sync::allow_subclass;
+use starnix_task_command::TaskCommand;
+use starnix_uapi::auth::Credentials;
+use starnix_uapi::errors::Errno;
+use starnix_uapi::personality::PersonalityFlags;
+use starnix_uapi::resource_limits::Resource;
+use starnix_uapi::signals::{SIGCHLD, Signal};
+use starnix_uapi::{errno, error, from_status_like_fdio, rlimit};
+use std::ffi::CString;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// Result returned when creating new Zircon processes for tasks.
+///
+/// This does not include the task's Zircon thread. Backing threads are attached later in the task
+/// lifecycle, when creating an execution context in [`execute_task()`].
+pub struct TaskInfo {
+    /// The thread group that the task should be added to.
+    pub thread_group: Arc<ThreadGroup>,
+
+    /// The memory manager to use for the task.
+    pub memory_manager: Option<Arc<MemoryManager>>,
+}
+
+/// Whether `create_zircon_process()` may create a process while the kernel shuts down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateDuringShutdown {
+    /// Never, e.g. when the kernel starts a process.
+    Never,
+    /// Until the deferred shutdown deadline, when a deferred shutdown process creates it. See
+    /// `ThreadGroupMutableState::is_deferred_shutdown_process()`.
+    UntilDeadline,
+}
+
+pub fn create_zircon_process(
+    kernel: &Arc<Kernel>,
+    caller: Option<&ThreadGroupReadGuard<'_>>,
+    pid: Pid,
+    exit_signal: Option<Signal>,
+    signal_actions: Arc<SignalActions>,
+    name: TaskCommand,
+    create_during_shutdown: CreateDuringShutdown,
+) -> Result<TaskInfo, Errno> {
+    // During shutdown, only deferred shutdown processes may create processes, and only until the
+    // deferred shutdown deadline. The processes they create are deferred shutdown processes too.
+    // This keeps Kernel::run_shutdown() finite. See
+    // ThreadGroupMutableState::is_deferred_shutdown_process().
+    let deferred_shutdown_deadline = kernel.deferred_shutdown_deadline();
+    if let Some(deadline) = deferred_shutdown_deadline {
+        if create_during_shutdown == CreateDuringShutdown::Never
+            || zx::MonotonicInstant::get() >= deadline
+        {
+            return error!(EBUSY);
+        }
+    }
+    let (process, root_vmar) =
+        create_shared(&kernel.kthreads.starnix_process, zx::ProcessOptions::empty(), name)
+            .map_err(|status| from_status_like_fdio!(status))?;
+
+    // Make sure that if this process panics in normal mode that the whole kernel's job is killed.
+    fuchsia_runtime::job_default()
+        .set_critical(zx::JobCriticalOptions::RETCODE_NONZERO, &process)
+        .map_err(|status| from_status_like_fdio!(status))?;
+
+    let thread_group = ThreadGroup::new(
+        kernel.clone(),
+        process,
+        root_vmar,
+        caller,
+        pid,
+        exit_signal,
+        signal_actions,
+    );
+    if deferred_shutdown_deadline.is_some() {
+        thread_group.created_during_shutdown.store(true, Ordering::Relaxed);
+    }
+
+    Ok(TaskInfo { thread_group, memory_manager: None })
+}
+
+/// Creates a process that shares half its address space with this process.
+///
+/// The created process will also share its handle table and futex context with `self`.
+///
+/// Returns the created process and a handle to the created process' restricted address space.
+///
+/// Wraps the
+/// [zx_process_create_shared](https://fuchsia.dev/fuchsia-src/reference/syscalls/process_create_shared.md)
+/// syscall.
+fn create_shared(
+    process: &zx::Process,
+    options: zx::ProcessOptions,
+    name: TaskCommand,
+) -> Result<(zx::Process, zx::Vmar), zx::Status> {
+    let self_raw = process.raw_handle();
+    let name_bytes = name.as_bytes();
+    let mut process_out = 0;
+    let mut restricted_vmar_out = 0;
+    #[allow(
+        clippy::undocumented_unsafe_blocks,
+        reason = "Force documented unsafe blocks in Starnix"
+    )]
+    let status = unsafe {
+        zx::sys::zx_process_create_shared(
+            self_raw,
+            options.bits(),
+            name_bytes.as_ptr(),
+            name_bytes.len(),
+            &mut process_out,
+            &mut restricted_vmar_out,
+        )
+    };
+    zx::ok(status)?;
+    #[allow(
+        clippy::undocumented_unsafe_blocks,
+        reason = "Force documented unsafe blocks in Starnix"
+    )]
+    unsafe {
+        Ok((
+            zx::Process::from(zx::NullableHandle::from_raw(process_out)),
+            zx::Vmar::from(zx::NullableHandle::from_raw(restricted_vmar_out)),
+        ))
+    }
+}
+
+/// Create a process that is a child of the `init` process.
+///
+/// The created process will be a task that is the leader of a new thread group.
+///
+/// Most processes are created by userspace and are descendants of the `init` process. In
+/// some situations, the kernel needs to create a process itself. This function is the
+/// preferred way of creating an actual userspace process because making the process a child of
+/// `init` means that `init` is responsible for waiting on the process when it dies and thereby
+/// cleaning up its zombie.
+///
+/// If you just need a kernel task, and not an entire userspace process, consider using the
+/// `kthreads` threadpool instead.
+///
+/// If `seclabel` is set, or the container specified a `default_seclabel`, then it will be
+/// resolved against the `kernel`'s active security policy, and applied to the new task.
+/// Otherwise the task will inherit its LSM state from the "init" task.
+///
+/// This function creates an underlying Zircon process to host the new task.
+pub fn create_init_child_process(
+    kernel: &Arc<Kernel>,
+    initial_name: TaskCommand,
+    mut creds: Credentials,
+    seclabel: Option<&CString>,
+) -> Result<TaskBuilder, Errno> {
+    let init_task = kernel.get_init_task()?;
+
+    let fs = init_task.fs()?.fork();
+
+    let security_state = if let Some(seclabel) = seclabel {
+        security::task_for_context(&init_task, seclabel.as_bytes().into())?
+    } else if let Some(default_seclabel) = kernel.features.default_seclabel.as_ref() {
+        security::task_for_context(&init_task, default_seclabel.as_bytes().into())?
+    } else {
+        // If SELinux is enabled then this call will fail with `EINVAL`.
+        security::task_for_context(&init_task, b"".into()).map_err(|_| {
+            errno!(EINVAL, "Container has SELinux enabled but no Security Context specified")
+        })?
+    };
+    creds.security_state = security_state;
+
+    let task = create_task(
+        kernel,
+        initial_name.clone(),
+        fs,
+        |pid| {
+            create_zircon_process(
+                kernel,
+                None,
+                pid,
+                Some(SIGCHLD),
+                SignalActions::default(),
+                initial_name.clone(),
+                CreateDuringShutdown::Never,
+            )
+        },
+        creds.into(),
+    )?;
+    {
+        let mut init_writer = init_task.thread_group().write();
+        // Init is the parent of every other process, so this matches the lock
+        // ordering from parent to child.
+        let _token = allow_subclass();
+        let mut new_process_writer = task.thread_group().write();
+        new_process_writer.parent =
+            Some(ThreadGroupParent::new(Arc::downgrade(&init_task.thread_group())));
+        init_writer.children.insert(task.pid.clone());
+    }
+    // A child process created via fork(2) inherits its parent's
+    // resource limits.  Resource limits are preserved across execve(2).
+    let limits = init_task.thread_group().limits.lock().clone();
+    *task.thread_group().limits.lock() = limits;
+    Ok(task)
+}
+
+/// Creates the initial process for a kernel.
+///
+/// The created process will be a task that is the leader of a new thread group.
+///
+/// The init process is special because it's the root of the parent/child relationship between
+/// tasks. If a task dies, the init process is ultimately responsible for waiting on that task
+/// and removing it from the zombie list.
+///
+/// It's possible for the kernel to create tasks whose ultimate parent isn't init, but such
+/// tasks cannot be created by userspace directly.
+///
+/// This function should only be called as part of booting a kernel instance. To create a
+/// process after the kernel has already booted, consider `create_init_child_process`, or use
+/// `kthreads` for kernel background work.
+///
+/// The process created by this function should always have pid 1. We require the caller to
+/// pass the `pid` as an argument to clarify that it's the callers responsibility to determine
+/// the pid for the process.
+pub fn create_init_process(
+    kernel: &Arc<Kernel>,
+    pid: ReservedPid<'_>,
+    initial_name: TaskCommand,
+    fs: Arc<FsContext>,
+    rlimits: &[(Resource, u64)],
+) -> Result<TaskBuilder, Errno> {
+    assert_eq!(pid.id, 1);
+    let pids = kernel.pids.lock();
+    let builder = create_task_with_pid(
+        kernel,
+        pid,
+        initial_name.clone(),
+        fs,
+        |pid| {
+            create_zircon_process(
+                kernel,
+                None,
+                pid,
+                Some(SIGCHLD),
+                SignalActions::default(),
+                initial_name.clone(),
+                CreateDuringShutdown::Never,
+            )
+        },
+        Credentials::root(),
+        rlimits,
+        None,
+        pids,
+    )?;
+    let _ = kernel.init_task.set(Arc::downgrade(&builder.task));
+    Ok(builder)
+}
+
+/// Duplicates the calling Zircon thread's handle with only `INSPECT` rights.
+///
+/// `Task::state_code` uses the handle to report whether the kernel thread that runs on this
+/// Zircon thread is blocked.
+fn duplicate_calling_thread_for_inspect() -> Result<zx::Thread, Errno> {
+    fuchsia_runtime::with_thread_self(|thread| thread.duplicate_handle(zx::Rights::INSPECT))
+        .map_err(|status| from_status_like_fdio!(status))
+}
+
+/// Creates the `kthreadd` system task that runs inside the kernel.
+///
+/// There is no underlying Zircon process to host the task. Instead, the work done by this task
+/// is performed by a thread in the original Starnix process. Must be called on the Zircon thread
+/// that will run the system task so its thread handle can be captured to report blocked state.
+///
+/// The task is initialized with a temporary bootstrap `"rootfs"` [`TmpFs`] intended to be
+/// replaced with the container's root filesystem via [`FsContext::replace_bootstrap_namespace`]
+/// during kernel boot.
+///
+/// This function should only be called during kernel initialization to set up `kthreads`. To do
+/// background work inside the kernel after boot, use `kthreads`, which provides both the system
+/// task and a threadpool on which it can do work.
+pub fn create_system_task(kernel: &Arc<Kernel>) -> Result<CurrentTask, Errno> {
+    let fs = FsContext::new(Namespace::new(TmpFs::new_fs_with_name(kernel, "rootfs".into())));
+    let kernel_thread = duplicate_calling_thread_for_inspect()?;
+    let builder = create_task_internal(
+        kernel,
+        TaskCommand::new(b"kthreadd"),
+        fs,
+        |pid| {
+            let thread_group = ThreadGroup::for_system(kernel.clone(), pid);
+            Ok(TaskInfo { thread_group, memory_manager: None }.into())
+        },
+        Credentials::root(),
+        Some(kernel_thread),
+    )?;
+    Ok(builder.into())
+}
+
+pub fn create_task<F>(
+    kernel: &Kernel,
+    initial_name: TaskCommand,
+    root_fs: Arc<FsContext>,
+    task_info_factory: F,
+    creds: Arc<Credentials>,
+) -> Result<TaskBuilder, Errno>
+where
+    F: FnOnce(Pid) -> Result<TaskInfo, Errno>,
+{
+    create_task_internal(kernel, initial_name, root_fs, task_info_factory, creds, None)
+}
+
+fn create_task_internal<F>(
+    kernel: &Kernel,
+    initial_name: TaskCommand,
+    root_fs: Arc<FsContext>,
+    task_info_factory: F,
+    creds: Arc<Credentials>,
+    kernel_thread: Option<zx::Thread>,
+) -> Result<TaskBuilder, Errno>
+where
+    F: FnOnce(Pid) -> Result<TaskInfo, Errno>,
+{
+    // Declare `pid` before `pids` so `pids` drops first on unwind or early return, before
+    // `ReservedPid::drop` re-acquires the PID table lock.
+    let pid;
+    let mut pids = kernel.pids.lock();
+    pid = pids.allocate_pid()?;
+    create_task_with_pid(
+        kernel,
+        pid,
+        initial_name,
+        root_fs,
+        task_info_factory,
+        creds,
+        &[],
+        kernel_thread,
+        pids,
+    )
+}
+
+fn create_task_with_pid<F>(
+    kernel: &Kernel,
+    pid: ReservedPid<'_>,
+    initial_name: TaskCommand,
+    root_fs: Arc<FsContext>,
+    task_info_factory: F,
+    creds: Arc<Credentials>,
+    rlimits: &[(Resource, u64)],
+    kernel_thread: Option<zx::Thread>,
+    // Keep `pids` last so it drops before `root_fs` and `pid` on early return or panic.
+    pids: PidTableGuard<'_>,
+) -> Result<TaskBuilder, Errno>
+where
+    F: FnOnce(Pid) -> Result<TaskInfo, Errno>,
+{
+    debug_assert!(pid.get_task().is_err());
+
+    let TaskInfo { thread_group, memory_manager } = task_info_factory(pid.clone())?;
+    for (resource, limit) in rlimits {
+        thread_group.limits.lock().set(*resource, rlimit { rlim_cur: *limit, rlim_max: *limit });
+    }
+
+    // > The timer slack values of init (PID 1), the ancestor of all processes, are 50,000
+    // > nanoseconds (50 microseconds).  The timer slack value is inherited by a child created
+    // > via fork(2), and is preserved across execve(2).
+    // https://man7.org/linux/man-pages/man2/prctl.2.html
+    let default_timerslack = 50_000;
+    let task_pid = pid.clone();
+    pids.publish_task(
+        pid,
+        UnpublishedTask::new(Task::new(
+            task_pid,
+            initial_name,
+            thread_group,
+            SharedFdTable::default(),
+            memory_manager,
+            root_fs,
+            creds,
+            Arc::clone(&kernel.default_abstract_socket_namespace),
+            Arc::clone(&kernel.default_abstract_vsock_namespace),
+            Default::default(),
+            None,
+            Default::default(),
+            kernel.root_uts_ns.clone(),
+            RobustListHeadPtr::default(),
+            default_timerslack,
+            PersonalityFlags::default(),
+            kernel_thread,
+        )),
+    )
+}
+
+/// Create a kernel task in the same ThreadGroup as the given `system_task`.
+///
+/// Kernel threads have no restricted-mode user `ZirconThread`. Must be called on the Zircon
+/// thread that will run the returned task so its thread handle can be captured to report blocked
+/// state.
+pub fn create_kernel_thread(
+    system_task: &Task,
+    initial_name: TaskCommand,
+) -> Result<CurrentTask, Errno> {
+    let kernel_thread = duplicate_calling_thread_for_inspect()?;
+
+    let scheduler_state = system_task.scheduler_state.lock().fork();
+    let uts_ns;
+    let default_timerslack_ns;
+    {
+        let state = system_task.read();
+        uts_ns = state.uts_ns.clone();
+        default_timerslack_ns = state.default_timerslack_ns;
+    }
+
+    let mm;
+    let fs;
+    let abstract_socket_namespace;
+    let abstract_vsock_namespace;
+    {
+        let running_state = system_task.running_state()?;
+        mm = running_state.mm.upgrade();
+        fs = running_state.fs()?;
+        abstract_socket_namespace = running_state.abstract_socket_namespace.clone();
+        abstract_vsock_namespace = running_state.abstract_vsock_namespace.clone();
+    }
+
+    let pid = system_task.kernel().pids.lock().allocate_pid()?;
+    let builder = UnpublishedTask::new(Task::new(
+        pid.clone(),
+        initial_name,
+        system_task.thread_group().clone(),
+        SharedFdTable::default(),
+        mm,
+        fs,
+        system_task.clone_creds(),
+        abstract_socket_namespace,
+        abstract_vsock_namespace,
+        Default::default(),
+        None,
+        scheduler_state,
+        uts_ns,
+        RobustListHeadPtr::default(),
+        default_timerslack_ns,
+        PersonalityFlags::default(),
+        Some(kernel_thread),
+    ));
+    Ok(system_task.kernel().pids.lock().publish_task(pid, builder)?.into())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::task::{ExitStatus, register_delayed_call};
+    use crate::testing::*;
+    use fuchsia_rcu::RcuReadScope;
+    use std::sync::OnceLock;
+
+    #[::fuchsia::test]
+    async fn test_create_task_failure_does_not_add_process_group() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (kept_pid_sender, kept_pid_receiver) = std::sync::mpsc::channel();
+            let result = super::create_task(
+                kernel,
+                TaskCommand::new(b"failed_task"),
+                current_task.fs(),
+                |pid| {
+                    let _ = kept_pid_sender.send(pid);
+                    error!(EINVAL)
+                },
+                Credentials::root(),
+            );
+            assert!(result.is_err());
+            let kept_pid = kept_pid_receiver.recv().unwrap();
+            assert!(!kept_pid.is_process_group(&RcuReadScope::new()));
+            assert!(kernel.pids.get(kept_pid.id).is_err());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_task_add_failure_removes_process_from_pid_table() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            kernel.pids.set_thread_group_notifier(tx);
+            let initial_tasks = kernel.pids.num_tasks();
+            let initial_last_pid = kernel.pids.last_pid();
+            let mut kept_pid = None;
+            let result = super::create_task(
+                kernel,
+                TaskCommand::new(b"failed_task"),
+                current_task.fs(),
+                |pid| {
+                    kept_pid = Some(pid.clone());
+                    let thread_group = ThreadGroup::for_system(Arc::clone(kernel), pid);
+                    // Exit the thread group first so the leader fails to join.
+                    thread_group.kill(ExitStatus::Exit(0), None);
+                    Ok(TaskInfo { thread_group, memory_manager: None })
+                },
+                Credentials::root(),
+            );
+            assert_eq!(result.err(), Some(errno!(EINVAL)));
+
+            // Neither the task nor its process entry should be left in the PID table.
+            let kept_pid = kept_pid.unwrap();
+            assert!(kept_pid.get_task().is_err());
+            assert!(kept_pid.get_process().is_none());
+            assert!(kernel.pids.get(kept_pid.id).is_err());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks);
+            assert_eq!(kernel.pids.last_pid(), initial_last_pid);
+            assert!(rx.try_recv().is_err());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_task_publishes_leader_metadata_and_notifier() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            kernel.pids.set_thread_group_notifier(tx);
+
+            let builder = super::create_init_child_process(
+                kernel,
+                TaskCommand::new(b"published_task"),
+                Credentials::with_ids(0, 0),
+                None,
+            )
+            .expect("create_init_child_process should publish leader");
+
+            assert_eq!(kernel.pids.last_pid(), builder.tid.id);
+            assert!(builder.thread_group().read().notifier.is_some());
+            assert!(builder.pid.is_process_group(&RcuReadScope::new()));
+            assert!(builder.pid.is_session(&RcuReadScope::new()));
+            assert!(builder.pid.get_process().is_some());
+            assert!(builder.tid.get_task().is_ok());
+            assert!(rx.try_recv().is_ok());
+
+            builder.release(());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_kernel_thread_publishes_non_leader_task() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (tx, rx) = std::sync::mpsc::channel();
+            kernel.pids.set_thread_group_notifier(tx);
+            let initial_tasks = kernel.pids.num_tasks();
+            let initial_last_pid = kernel.pids.last_pid();
+
+            let system_task = kernel.kthreads.system_thread_group().leader.get_task().unwrap();
+            let kthread =
+                super::create_kernel_thread(&system_task, TaskCommand::new(b"test_kthread"))
+                    .expect("create_kernel_thread should publish non-leader");
+
+            let tid = kthread.tid.clone();
+            assert!(!kthread.is_leader());
+            assert!(tid.get_task().is_ok());
+            assert!(tid.get_process().is_none());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks + 1);
+            assert_eq!(kernel.pids.last_pid(), initial_last_pid);
+            assert!(rx.try_recv().is_err());
+
+            kthread.release(());
+            assert!(tid.get_task().is_err());
+            assert!(kernel.pids.get(tid.id).is_err());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_create_kernel_thread_add_failure_removes_task_from_pid_table() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let initial_tasks = kernel.pids.num_tasks();
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks + 1);
+
+            // Exit `child`'s thread group so `create_kernel_thread` fails to join it.
+            child.thread_group().kill(ExitStatus::Exit(0), None);
+
+            let kept_pid = Arc::new(OnceLock::new());
+            let kept_pid_clone = Arc::clone(&kept_pid);
+            register_delayed_call(move |dropped_task| {
+                let _ = kept_pid_clone.set(dropped_task.tid.clone());
+            });
+
+            let result =
+                super::create_kernel_thread(&child.task, TaskCommand::new(b"failed_kthread"));
+            assert_eq!(result.err(), Some(errno!(EINVAL)));
+
+            let kept_pid = kept_pid
+                .get()
+                .expect("failed kernel thread teardown should drain delayed releasers");
+            assert!(kept_pid.get_task().is_err());
+            assert!(kernel.pids.get(kept_pid.id).is_err());
+            assert!(child.pid.get_process().is_some());
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks + 1);
+
+            std::mem::drop(child);
+            assert_eq!(kernel.pids.num_tasks(), initial_tasks);
+        })
+        .await;
+    }
+}

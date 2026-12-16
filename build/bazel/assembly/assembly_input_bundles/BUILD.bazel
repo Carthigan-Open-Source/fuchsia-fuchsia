@@ -1,0 +1,59 @@
+# Copyright 2022 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/assembly:platform_artifacts.bzl",
+    "platform_artifacts_from_fuchsia_platform",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+package_group(
+    name = "assembly_input_bundle_users",
+    packages = [
+        "//build/...",
+        "//products/...",
+        "//src/bringup/bin/console-launcher/qemu-tests",
+        "//src/devices/block/drivers/ufs/test/e2e",
+        "//src/recovery/simulator",
+        "//src/security/...",
+        "//src/tests/...",
+        "//vendor/...",
+    ],
+)
+
+# These targets are provided for use with @rules_fuchsia targets.  They source the platform
+# artifacts from the fuchsia_platform Bazel Platform configuration.
+
+platform_artifacts_from_fuchsia_platform(
+    name = "platform_bringup",
+    platform_artifacts = "//bundles/assembly:bringup",
+    visibility = [":assembly_input_bundle_users"],
+)
+
+platform_artifacts_from_fuchsia_platform(
+    name = "platform",
+    platform_artifacts = "//bundles/assembly:platform",
+    visibility = [":assembly_input_bundle_users"],
+)
+
+# TODO(https://fxbug.dev/483063916): Remove these aliases when all references
+# point to the above :platform target instead.
+alias(
+    name = "platform_user",
+    actual = ":platform",
+    visibility = [":assembly_input_bundle_users"],
+)
+
+alias(
+    name = "platform_userdebug",
+    actual = ":platform",
+    visibility = [":assembly_input_bundle_users"],
+)
+
+alias(
+    name = "platform_eng",
+    actual = ":platform",
+    visibility = [":assembly_input_bundle_users"],
+)

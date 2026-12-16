@@ -1,0 +1,160 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "usb-audio-test-bin",
+    srcs = ["usb-audio-test.cc"],
+    build_flags = [
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/inspect/testing/cpp:zxtest",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server-zxtest",
+        "//src/media/audio/drivers/usb-audio:shared",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb-audio-test",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    unit_tests = [":usb-audio-test-bin"],
+)
+
+dml_outputs(
+    name = "fake-usb-midi-function-dml",
+    testonly = True,
+    dml = "meta/fake-usb-midi-function.dml",
+    driver_name = "fake-usb-midi-function",
+    includes = ["//sdk/lib/driver/dml:usb_constants"],
+)
+
+driver_bind_bytecode(
+    name = "fake_usb_midi_function_bind",
+    testonly = True,
+    bind_output = "fake-usb-midi-function.bindbc",
+    dml = ":fake-usb-midi-function-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+cc_driver(
+    name = "fake-usb-midi-function-driver",
+    testonly = True,
+    srcs = [
+        "fake-usb-midi-function.cc",
+        "fake-usb-midi-function.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "fake-usb-midi-function",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+        # Required in Bazel because usb-fidl-dfv2-compat-logging headers
+        # include <lib/driver/compat/cpp/logging.h> without depending on :logging.
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/usb/lib/usb:audio",
+        "//src/devices/usb/lib/usb:descriptors",
+        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+driver_component(
+    name = "fake-usb-midi-function",
+    testonly = True,
+    dml = ":fake-usb-midi-function-dml",
+    deps = [
+        ":fake-usb-midi-function-driver",
+        ":fake_usb_midi_function_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "usb-midi-integration-test-bin",
+    srcs = ["usb-midi-integration-test.cc"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.midi:fuchsia.hardware.midi_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio-caller",
+        "//src/devices/usb/testing/usb-virtual-bus-launcher:usb-virtual-bus-launcher-dfv2-compat-logging",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_component(
+    name = "usb-midi-integration-test-component",
+    binary = ":usb-midi-integration-test-bin",
+    component_name = "usb-midi-integration-test",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "usb-midi-integration-test-pkg",
+    package_name = "usb-midi-integration-test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        ":fake-usb-midi-function",
+        "//src/devices/usb/drivers/usb-bus:usb-bus",
+        "//src/devices/usb/drivers/usb-composite:usb-composite",
+        "//src/devices/usb/drivers/usb-peripheral:driver",
+        "//src/devices/usb/drivers/usb-virtual-bus:usb-virtual-bus",
+        "//src/media/audio/drivers/usb-audio:usb-audio",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    tags = ["manual"],
+    test_components = [":usb-midi-integration-test-component"],
+)
+
+fx_test(
+    name = "usb-midi-integration-test",
+    environments = ["//build/testing/environments:emu_env"],
+    # usb-virtual-bus-launcher closes usb-peripheral's Events channel with
+    # ZX_ERR_CANCELED once FunctionRegistered / FunctionsCleared completes.
+    max_log_severity = "ERROR",
+    package = ":usb-midi-integration-test-pkg",
+)

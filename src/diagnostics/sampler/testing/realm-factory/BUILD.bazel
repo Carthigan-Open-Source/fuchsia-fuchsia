@@ -1,0 +1,101 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "configs/reboot_required_config.json",
+        "configs/test_config.json",
+        "configs/test_config_2.json",
+    ],
+    visibility = ["//src/diagnostics/sampler:__pkg__"],
+)
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = [
+        "src/main.rs",
+        "src/mocks.rs",
+        "src/realm_factory.rs",
+    ],
+    binary_name = "sampler_realm_factory",
+    compile_data = [
+        "configs/components.json5",
+        "configs/fire_1.json5",
+        "configs/fire_2.json5",
+        "configs/fire_3.json5",
+        "configs/named_tree_config.json",
+        "configs/reboot_required_config.json",
+        "configs/test_config.json",
+    ],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # GN `testonly = true` omits `clippy_warn_production` (which enables
+    # `clippy::collection_is_never_read`), whereas Bazel `clippy_warn_all` bakes
+    # `CLIPPY_WARN_PRODUCTION` in; suppress only that extra nursery lint.
+    rustc_flags = ["-Aclippy::collection_is_never_read"],  # @bazel2gn:skip
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_rust",
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/fidl/fuchsia.metrics.test:fuchsia.metrics.test_rust",
+        "//src/diagnostics/lib/sampler-config",
+        "//src/diagnostics/sampler/testing/fidl:test.sampler_rust",
+        "//src/diagnostics/sampler/tests/fidl:fuchsia.mockrebootcontroller_rust",
+        "//src/diagnostics/sampler/tests/fidl:fuchsia.samplertestcontroller_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/component_id_index",
+        "//src/sys/lib/moniker",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:flyweights",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde_json5",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "sampler_realm_factory",
+)
+
+fx_component_manifest(
+    name = "realm-factory-manifest",
+    testonly = True,
+    component_name = "realm-factory",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/testing/realm_proxy:service/meta/realm_proxy.shard",
+    ],
+    manifest = "meta/default.cml",
+)
+
+fx_component(
+    name = "realm-factory-component",
+    testonly = True,
+    compiled_manifest = ":realm-factory-manifest",
+    deps = [":bin_packaged"],
+)

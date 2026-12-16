@@ -1,0 +1,162 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "vim3",
+    include: [
+        "adc.shard.dml",
+        "audio.shard.dml",
+        "bluetooth.shard.dml",
+        "buttons.shard.dml",
+        "canvas.shard.dml",
+        "clock.shard.dml",
+        "cpu.shard.dml",
+        "display.shard.dml",
+        "dt-root.shard.dml",
+        "ethernet.shard.dml",
+        "gic.shard.dml",
+        "gpio.shard.dml",
+        "gpu.shard.dml",
+        "hrtimer.shard.dml",
+        "i2c.shard.dml",
+        "mcu.shard.dml",
+        "nna.shard.dml",
+        "power.shard.dml",
+        "pwm.shard.dml",
+        "registers.shard.dml",
+        "rtc.shard.dml",
+        "sdmmc.shard.dml",
+        "suspend.shard.dml",
+        "thermal.shard.dml",
+        "usb.shard.dml",
+        "video.shard.dml",
+        "wifi.shard.dml",
+    ],
+    program: {
+        driver_name: "vim3-dml",
+        bind: {
+            service: "fuchsia.hardware.platform.bus.Service",
+            compat: "khadas,vim3",
+        },
+    },
+
+    // TODO(b/584940401): Remove metadata_mappings once driver DML schemas are assembled.
+    metadata_mappings: [
+        {
+            metadata_id: "fuchsia.hardware.pinimpl.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.gpio.Service",
+                    field: "pins",
+                },
+                {
+                    service: "fuchsia.hardware.pin.PinStatesService",
+                    field: "device_pin_states",
+                    use_node_name: true,
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.adcimpl.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.adc.Service",
+                    field: "channels",
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.clockimpl.ClockIdsMetadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.clock.Service",
+                    field: "clock_nodes",
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.i2c.businfo.I2CBusMetadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.i2c.Service",
+                    field: "channels",
+                    use_node_name: true,
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.registers.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.registers.Service",
+                    field: "registers",
+                    use_node_name: true,
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.amlogiccanvas.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.amlogiccanvas.Service",
+                    field: "consumers",
+                    use_node_name: true,
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.ethernet.board.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.ethernet.board.Service",
+                    field: "consumers",
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.power.DomainMetadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.power.Service",
+                    field: "domains",
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.pwm.PwmChannelsMetadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.pwm.Service",
+                    field: "channels",
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.sdio.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.sdio.Service",
+                    field: "functions",
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.usb.phy.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.usb.phy.Service",
+                    field: "phys",
+                },
+            ],
+        },
+        {
+            metadata_id: "fuchsia.hardware.vreg.Metadata",
+            aggregations: [
+                {
+                    service: "fuchsia.hardware.vreg.Service",
+                    field: "vregs",
+                },
+            ],
+        },
+    ],
+}

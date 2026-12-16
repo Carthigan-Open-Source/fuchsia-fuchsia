@@ -1,0 +1,72 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "aml-g12-tdm",
+    composite_name: "aml_tdm",
+    program: {
+        compat: "driver/aml-g12-tdm.so",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
+    use: [
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            primary: true,
+            bind: { compat: "amlogic,g12-audio-tdm" },
+        },
+        {
+            name: "codec-01",
+            service: "fuchsia.hardware.audio.CodecService",
+            availability: "optional",
+            bind: {
+                rules: { "fuchsia.ID": 1 },
+            },
+        },
+        {
+            name: "gpio-enable",
+            service: "fuchsia.hardware.gpio.Service",
+            availability: "optional",
+        },
+        {
+            name: "clock-gate",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "clock-pll",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "gpio-init-0",
+            service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "codec-02",
+            service: "fuchsia.hardware.audio.CodecService",
+            availability: "optional",
+            bind: {
+                rules: { "fuchsia.ID": 2 },
+            },
+        },
+        {
+            name: "codec-03",
+            service: "fuchsia.hardware.audio.CodecService",
+            availability: "optional",
+            bind: {
+                rules: { "fuchsia.ID": 3 },
+            },
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+        },
+        {
+            name: "pin-states-0",
+            service: "fuchsia.hardware.pin.PinStatesService",
+            availability: "optional",
+        },
+    ],
+}

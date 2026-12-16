@@ -1,0 +1,29 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/sys/pkg/tests/pkg-cache-as-base-resolver/as-a-component-resolver/meta/root-base.cml",
+        "inspect/offer.shard.cml",
+    ],
+    children: [
+        {
+            name: "fake_dependencies",
+            url: "#meta/fake-dependencies-fxblob.cm",
+        },
+    ],
+    capabilities: [
+        {
+            config: "fuchsia.pkgcache.UseDriverBlobPaging",
+            type: "bool",
+            value: true,
+        },
+    ],
+    offer: [
+        {
+            config: "fuchsia.pkgcache.UseDriverBlobPaging",
+            from: "self",
+            to: "#pkg-cache",
+        },
+    ],
+}

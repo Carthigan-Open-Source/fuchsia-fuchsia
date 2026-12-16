@@ -1,0 +1,370 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "input",
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/input/tests:__pkg__",
+    ],
+    deps = [
+        ":constants",
+        ":gesture_contender_interface",
+        ":injection",
+        ":input_manager",
+        ":legacy",
+        ":mouse",
+        ":system",
+        ":touch",
+        ":utils",
+    ],
+    alwayslink = True,
+)
+
+# Variant of ":input" that includes support for fuchsia.ui.pointerinjector.dso
+# (driver transport). Only used in //src/ui/scenic/bin:dso.
+# See https://fxbug.dev/403545512
+fx_cc_library(
+    name = "input_dso",
+    visibility = ["//src/ui/scenic/bin:__pkg__"],
+    deps = [
+        ":constants",
+        ":gesture_contender_interface",
+        ":injection",
+        ":input_manager_dso",
+        ":legacy",
+        ":mouse",
+        ":system_dso",
+        ":touch",
+        ":utils",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "system",
+    srcs = ["input_system.cc"],
+    hdrs = ["input_system.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [
+        ":legacy",
+        ":utils",
+        "//sdk/lib/inspect/component/cpp",
+    ],
+    deps = [
+        ":injection",
+        # Required by cc_header_deps_and_annotations for the guarded
+        # `#if defined(FUCHSIA_DSO)` include in input_system.h.
+        ":injection_dso",
+        ":mouse",
+        ":touch",
+        "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "input_manager_common",
+    deps = [
+        ":constants",
+        ":legacy",
+        ":mouse",
+        ":touch",
+        ":utils",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.input.accessibility:fuchsia.ui.input.accessibility_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+        "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+        "//src/ui/scenic/lib/focus",
+        "//src/ui/scenic/lib/view_tree:geometry_provider",
+        "//src/ui/scenic/lib/view_tree:observer_registry",
+        "//src/ui/scenic/lib/view_tree:scoped_observer_registry",
+        "//src/ui/scenic/lib/view_tree:view_ref_installed",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "input_manager",
+    srcs = ["input_manager.cc"],
+    hdrs = ["input_manager.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    deps = [
+        ":injection",
+        ":input_manager_common",
+        ":system",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "input_manager_dso",
+    srcs = ["input_manager.cc"],
+    hdrs = ["input_manager.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    defines = ["FUCHSIA_DSO"],
+    deps = [
+        ":injection_dso",
+        ":input_manager_common",
+        ":system_dso",
+    ],
+    alwayslink = True,
+)
+
+# Variant of ":system" that includes support for fuchsia.ui.pointerinjector.dso
+# (driver transport). Only used in //src/ui/scenic/bin:dso.
+# See https://fxbug.dev/403545512
+fx_cc_library(
+    name = "system_dso",
+    srcs = ["input_system.cc"],
+    hdrs = ["input_system.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    defines = ["FUCHSIA_DSO"],
+    implementation_deps = [
+        ":legacy",
+        ":utils",
+        "//sdk/lib/inspect/component/cpp",
+    ],
+    deps = [
+        ":injection",
+        ":injection_dso",
+        ":mouse",
+        ":touch",
+        "//sdk/fidl/fuchsia.ui.pointerinjector.dso:fuchsia.ui.pointerinjector.dso_cpp",
+        "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "constants",
+    hdrs = ["constants.h"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "utils",
+    srcs = [
+        "helper.cc",
+        "hit_tester.cc",
+        "internal_pointer_event.cc",
+        "stream_id.cc",
+    ],
+    hdrs = [
+        "helper.h",
+        "hit_tester.h",
+        "internal_pointer_event.h",
+        "stream_id.h",
+    ],
+    implementation_deps = [
+        "//zircon/system/ulib/trace",
+    ],
+    visibility = ["//src/ui/scenic/lib/input/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_cpp",
+        "//src/ui/scenic/lib/utils",
+        "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "gesture_contender_interface",
+    srcs = ["gesture_contender_inspector.cc"],
+    hdrs = [
+        "gesture_contender.h",
+        "gesture_contender_inspector.h",
+    ],
+    visibility = ["//src/ui/scenic/lib/input/tests:__pkg__"],
+    deps = [
+        ":utils",
+        "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "legacy",
+    srcs = [
+        "a11y_legacy_contender.cc",
+        "a11y_registry.cc",
+    ],
+    hdrs = [
+        "a11y_legacy_contender.h",
+        "a11y_registry.h",
+    ],
+    implementation_deps = [
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+    ],
+    visibility = ["//src/ui/scenic/lib/input/tests:__pkg__"],
+    deps = [
+        ":gesture_contender_interface",
+        "//sdk/fidl/fuchsia.ui.input.accessibility:fuchsia.ui.input.accessibility_cpp",
+        "//sdk/lib/sys/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "injection",
+    srcs = [
+        "injector.cc",
+        "mouse_injector.cc",
+        "pointerinjector_registry.cc",
+        "touch_injector.cc",
+    ],
+    hdrs = [
+        "injector.h",
+        "mouse_injector.h",
+        "pointerinjector_registry.h",
+        "touch_injector.h",
+    ],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [
+        ":constants",
+        "//zircon/system/ulib/trace",
+    ],
+    visibility = ["//src/ui/scenic/lib/input/tests:__pkg__"],
+    deps = [
+        ":utils",
+        "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+        "//sdk/lib/sys/cpp",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+# Clone of ":injection" that supports fuchsia.ui.pointerinjector.dso (driver
+# transport). Only used in //src/ui/scenic/bin:dso.
+# See https://fxbug.dev/403545512
+fx_cc_library(
+    name = "injection_dso",
+    srcs = [
+        "dso/injector.cc",
+        "dso/pointerinjector_registry.cc",
+        "dso/touch_injector.cc",
+    ],
+    hdrs = [
+        "dso/injector.h",
+        "dso/pointerinjector_registry.h",
+        "dso/touch_injector.h",
+    ],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [
+        ":constants",
+        "//zircon/system/ulib/trace",
+    ],
+    deps = [
+        ":utils",
+        "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/fidl/fuchsia.ui.pointerinjector.dso:fuchsia.ui.pointerinjector.dso_cpp",
+        "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+        "//sdk/lib/sys/cpp",
+        "//zircon/system/ulib/inspect",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "mouse",
+    srcs = [
+        "mouse_source.cc",
+        "mouse_source_base.cc",
+        "mouse_source_v2.cc",
+        "mouse_system.cc",
+    ],
+    hdrs = [
+        "mouse_source.h",
+        "mouse_source_base.h",
+        "mouse_source_v2.h",
+        "mouse_system.h",
+    ],
+    implementation_deps = [
+        ":gesture_contender_interface",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/trace",
+    ],
+    visibility = ["//src/ui/scenic/lib/input/tests:__pkg__"],
+    deps = [
+        ":constants",
+        ":utils",
+        "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+        "//sdk/lib/sys/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "touch",
+    srcs = [
+        "gesture_arena.cc",
+        "touch_source.cc",
+        "touch_source_base.cc",
+        "touch_source_v2.cc",
+        "touch_source_with_local_hit.cc",
+        "touch_system.cc",
+    ],
+    hdrs = [
+        "gesture_arena.h",
+        "touch_source.h",
+        "touch_source_base.h",
+        "touch_source_v2.h",
+        "touch_source_with_local_hit.h",
+        "touch_system.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/inspect/component/cpp",
+        "//src/lib/fsl",
+        "//zircon/system/ulib/trace",
+    ],
+    visibility = ["//src/ui/scenic/lib/input/tests:__pkg__"],
+    deps = [
+        ":constants",
+        ":gesture_contender_interface",
+        ":legacy",
+        ":utils",
+        "//sdk/fidl/fuchsia.ui.pointer.augment:fuchsia.ui.pointer.augment_cpp",
+        "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_cpp",
+        "//sdk/lib/sys/cpp",
+    ],
+    alwayslink = True,
+)

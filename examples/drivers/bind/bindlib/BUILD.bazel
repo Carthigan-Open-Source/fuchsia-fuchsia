@@ -1,0 +1,25 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@rules_fuchsia//fuchsia:defs.bzl",
+    "fuchsia_bind_cc_library",
+)
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "gizmo.example",
+    src = "gizmo.example.bind",
+    visibility = ["//examples/drivers:__subpackages__"],
+)
+
+# Retained for pre-existing Bazel compatibility alongside bind_library().
+# @bazel2gn:skip
+fuchsia_bind_cc_library(
+    name = "gizmo.example_cc",
+    library = ":gizmo.example",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)

@@ -1,0 +1,174 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "tests_bin",
+    srcs = ["src/source.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "bt_a2dp_source_integration_tests",
+    crate_root = "src/source.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/testing/fixture"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_rust",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+        "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:lib",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/cm_rust",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "tests_bin_packaged_bin",
+    testonly = True,
+    binary = ":tests_bin",
+    binary_name = "bt_a2dp_source_integration_tests",
+)
+
+fx_component_manifest(
+    name = "bt-a2dp-source-integration-test-component_manifest",
+    testonly = True,
+    component_name = "bt-a2dp-source-integration-test-component",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/media/codec/factory:meta/include_codecfactory.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/bt-a2dp-source-integration-tests.cml",
+    restricted_features = ["allow_non_hermetic_packages"],
+)
+
+fx_test_component(
+    name = "bt-a2dp-source-integration-test-component",
+    compiled_manifest = ":bt-a2dp-source-integration-test-component_manifest",
+    test_type = "system",
+    deps = [":tests_bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-a2dp-source-integration-tests-package",
+    package_name = "bt-a2dp-source-integration-tests",
+    components = [
+        # Fake cobalt component that provides Cobalt services to A2DP.
+        "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+
+        # The A2DP component.
+        "//src/connectivity/bluetooth/profiles/bt-a2dp:component",
+
+        # Mock Piconet Server for the `bredr.Profile` service.
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:component",
+
+        # In GN, realm_builder_server_component is pulled in transitively via
+        # //src/lib/fuchsia-component-test.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":bt-a2dp-source-integration-test-component"],
+)
+
+fx_test(
+    name = "bt-a2dp-source-integration-tests",
+    # The max severity is set to ERROR due to the Cobalt connector ERROR message
+    # if the `Logger` capability is unavailable. This occurs in some cases when
+    # the `fake-cobalt` component exits (because the test has completed) before
+    # the A2DP component attempts to connect to it. This is not a bug in the test,
+    # and may be fixed if we enforce ordering in component shut down.
+    max_log_severity = "ERROR",
+    package = ":bt-a2dp-source-integration-tests-package",
+)
+
+rustc_test(
+    name = "offload_tests_bin",
+    srcs = ["src/offload_source.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "bt_a2dp_source_offload_integration_tests",
+    crate_root = "src/offload_source.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.audio.device:fuchsia.audio.device_rust",
+        "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:lib",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/cm_rust",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "offload_tests_bin_packaged_bin",
+    testonly = True,
+    binary = ":offload_tests_bin",
+    binary_name = "bt_a2dp_source_offload_integration_tests",
+)
+
+fx_component_manifest(
+    name = "bt-a2dp-source-offload-integration-test-component_manifest",
+    testonly = True,
+    component_name = "bt-a2dp-source-offload-integration-test-component",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/bt-a2dp-source-offload-integration-tests.cml",
+)
+
+fx_test_component(
+    name = "bt-a2dp-source-offload-integration-test-component",
+    compiled_manifest = ":bt-a2dp-source-offload-integration-test-component_manifest",
+    deps = [":offload_tests_bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-a2dp-source-offload-integration-tests-package",
+    package_name = "bt-a2dp-source-offload-integration-tests",
+    components = [
+        "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+        "//src/connectivity/bluetooth/profiles/bt-a2dp:component",
+        "//src/connectivity/bluetooth/testing/mock-piconet-server:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/media/audio/services/device_registry:device_registry_comp",
+    ],
+    test_components = [":bt-a2dp-source-offload-integration-test-component"],
+)
+
+fx_test(
+    name = "bt-a2dp-source-offload-integration-tests",
+    package = ":bt-a2dp-source-offload-integration-tests-package",
+)

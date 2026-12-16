@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "fuchsia_backoff",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    version = "0.1.0",
+    visibility = ["//visibility:public"],
+    with_unit_tests = True,
+    deps = [
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+wrap_host_rust_test(
+    name = "fuchsia_backoff_host_test",
+    binary_name = "fuchsia_backoff_test",
+)
+
+fx_unittest_package(
+    name = "fuchsia_backoff_tests",
+    unit_tests = [":fuchsia_backoff_test"],
+)

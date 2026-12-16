@@ -1,0 +1,505 @@
+// Copyright 2023 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Defines a thread safe accept queue to be shared between listener and
+//! connected sockets.
+
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+#[cfg(test)]
+use alloc::vec::Vec;
+use core::fmt::Debug;
+use core::hash::Hash;
+use core::ops::DerefMut;
+
+use assert_matches::assert_matches;
+use derivative::Derivative;
+use netstack3_base::Inspector;
+use netstack3_base::sync::{BindingsSyncTypes, Mutex};
+use netstack3_hashmap::HashMap;
+
+/// A change that occurred on an [`AcceptQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptQueueChange {
+    /// A pending connection completed the handshake and was added to the queue.
+    ConnectionAdded {
+        /// Whether the accept queue was empty before adding this connection.
+        was_empty: bool,
+    },
+    /// A connection was removed from the queue (via `accept` or reset/close).
+    ConnectionRemoved {
+        /// Whether the queue is now empty after removing this connection.
+        is_empty: bool,
+    },
+}
+
+/// A notifier used to tell Bindings about ready connections for a single
+/// listening socket.
+pub trait ListenerNotifier {
+    /// Called when the accept queue has changed.
+    fn accept_queue_changed(&mut self, change: AcceptQueueChange);
+}
+
+/// A thread-safe shareable accept queue.
+///
+/// [`AcceptQueue`] implements all necessary locking internally and can be
+/// safely shared between a listener and the connected sockets generated from
+/// it.
+#[derive(Derivative)]
+#[derivative(Clone(bound = ""), Debug(bound = "S: Debug, R: Debug, N: Debug"))]
+pub struct AcceptQueue<S, R, N, BT: BindingsSyncTypes>(
+    Arc<Mutex<AcceptQueueInner<S, R, N>, BT::Mutex>>,
+);
+
+#[cfg(test)]
+impl<S, R, N, BT: BindingsSyncTypes> PartialEq for AcceptQueue<S, R, N, BT>
+where
+    AcceptQueueInner<S, R, N>: PartialEq,
+{
+    fn eq(&self, Self(other): &Self) -> bool {
+        let Self(inner) = self;
+        if Arc::ptr_eq(other, inner) {
+            return true;
+        }
+        let guard = inner.lock();
+        let other_guard = other.lock();
+        (&*guard).eq(&*other_guard)
+    }
+}
+
+#[cfg(test)]
+impl<S, R, N, BT: BindingsSyncTypes> Eq for AcceptQueue<S, R, N, BT> where Self: PartialEq {}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+enum EntryState {
+    Pending,
+    Ready,
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Derivative))]
+#[cfg_attr(
+    test,
+    derivative(PartialEq(bound = "S: Hash + Clone + Eq + PartialEq, R: PartialEq, N: PartialEq"))
+)]
+struct AcceptQueueInner<S, R, N> {
+    ready_queue: VecDeque<(S, R)>,
+    all_sockets: HashMap<S, EntryState>,
+    notifier: Option<N>,
+}
+
+impl<S, R, N, BT: BindingsSyncTypes> AcceptQueue<S, R, N, BT>
+where
+    S: Hash + Clone + Eq + PartialEq + Debug,
+    N: ListenerNotifier,
+{
+    /// Creates a new [`AcceptQueue`] with `notifier`.
+    pub(crate) fn new(notifier: N) -> Self {
+        Self(Arc::new(Mutex::new(AcceptQueueInner::new(notifier))))
+    }
+
+    fn lock(&self) -> impl DerefMut<Target = AcceptQueueInner<S, R, N>> + '_ {
+        let Self(inner) = self;
+        inner.lock()
+    }
+
+    /// Pops a ready entry from the queue.
+    ///
+    /// Returns the socket and its associated ready state if the queue was not
+    /// empty.
+    ///
+    /// `pop_ready` also hits the notifier.
+    pub(crate) fn pop_ready(&self) -> Option<(S, R)> {
+        self.lock().pop_ready()
+    }
+
+    /// Collects all currently pending sockets.
+    #[cfg(test)]
+    pub(crate) fn collect_pending(&self) -> Vec<S> {
+        self.lock().collect_pending()
+    }
+
+    /// Pushes a new `pending` connection.
+    ///
+    /// Panics if `pending` is already in the queue or if the queue is already
+    /// closed.
+    pub(crate) fn push_pending(&self, pending: S) {
+        self.lock().push_pending(pending)
+    }
+
+    /// Returns the total number of entries in the queue (pending and ready).
+    pub(crate) fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Returns the number of ready entries in the queue.
+    #[cfg(test)]
+    pub(crate) fn ready_len(&self) -> usize {
+        self.lock().ready_len()
+    }
+
+    /// Returns the number of pending entries in the queue.
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.lock().pending_len()
+    }
+
+    /// Notifies that [`newly_ready`] is now ready to be accepted.
+    ///
+    /// Does nothing if the queue is closed.
+    ///
+    /// Panics if the queue is not closed and `newly_ready` was not in the queue
+    /// as a pending entry.
+    pub(crate) fn notify_ready(&self, newly_ready: &S, ready_state: R) {
+        self.lock().notify_ready(newly_ready, ready_state)
+    }
+
+    /// Removes an entry from the queue.
+    ///
+    /// Returns `true` if `entry` was in the queue and was removed by this call.
+    ///
+    /// Returns `false` and does nothing if the queue is closed or if the entry
+    /// was not in the queue, e.g. because it was already popped by
+    /// [`AcceptQueue::pop_ready`] or taken by [`AcceptQueue::close`]. In that
+    /// case whoever took the entry out of the queue owns it.
+    pub(crate) fn remove(&self, entry: &S) -> bool {
+        self.lock().remove(entry)
+    }
+
+    /// Closes the queue and returns all entries that were in the queue and the
+    /// notifier.
+    ///
+    /// Panics if the queue is already closed.
+    pub(crate) fn close(&self) -> (impl Iterator<Item = S> + use<S, R, N, BT>, N) {
+        self.lock().close()
+    }
+
+    /// Returns true if the queue is closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().is_closed()
+    }
+
+    /// Inspects the queue.
+    pub(crate) fn inspect<I: Inspector>(&self, inspector: &mut I) {
+        let inner = self.lock();
+        inspector.record_usize("NumReady", inner.ready_len());
+        inspector.record_usize("NumPending", inner.pending_len());
+        inspector.record_debug("Contents", &inner.all_sockets);
+    }
+}
+
+impl<S, R, N> AcceptQueueInner<S, R, N>
+where
+    S: Hash + Clone + Eq + PartialEq + Debug,
+    N: ListenerNotifier,
+{
+    fn new(notifier: N) -> Self {
+        Self {
+            ready_queue: Default::default(),
+            all_sockets: Default::default(),
+            notifier: Some(notifier),
+        }
+    }
+
+    fn pop_ready(&mut self) -> Option<(S, R)> {
+        let AcceptQueueInner { ready_queue, all_sockets, notifier } = self;
+        let (socket, ready_state) = ready_queue.pop_front()?;
+        // Assert internal consistency on state.
+        assert_matches!(all_sockets.remove(&socket), Some(EntryState::Ready));
+        // Invariant: queue must be empty if notifier is none.
+        let notifier = notifier.as_mut().unwrap();
+        notifier.accept_queue_changed(AcceptQueueChange::ConnectionRemoved {
+            is_empty: ready_queue.is_empty(),
+        });
+        Some((socket, ready_state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_pending(&self) -> Vec<S> {
+        let AcceptQueueInner { all_sockets, .. } = self;
+        all_sockets
+            .iter()
+            .filter_map(|(socket, state)| match state {
+                EntryState::Ready => None,
+                EntryState::Pending => Some(socket.clone()),
+            })
+            .collect()
+    }
+
+    fn push_pending(&mut self, pending: S) {
+        let AcceptQueueInner { all_sockets, notifier, .. } = self;
+        // Protect against the listener attempting to push pending
+        // connections if the queue is closed.
+        assert!(notifier.is_some());
+        assert_matches!(all_sockets.insert(pending, EntryState::Pending), None);
+    }
+
+    fn len(&self) -> usize {
+        let AcceptQueueInner { all_sockets, .. } = self;
+        all_sockets.len()
+    }
+
+    fn ready_len(&self) -> usize {
+        let AcceptQueueInner { ready_queue, .. } = self;
+        ready_queue.len()
+    }
+
+    fn pending_len(&self) -> usize {
+        let AcceptQueueInner { ready_queue, all_sockets, .. } = self;
+        all_sockets.len() - ready_queue.len()
+    }
+
+    fn notify_ready(&mut self, newly_ready: &S, ready_state: R) {
+        let AcceptQueueInner { ready_queue, all_sockets, notifier } = self;
+        let notifier = match notifier {
+            Some(notifier) => notifier,
+
+            None => {
+                // Queue is closed, listener must be shutting down.
+                // Maintain the invariant that a closed queue has cleared all
+                // its entries.
+                debug_assert!(ready_queue.is_empty());
+                debug_assert!(all_sockets.is_empty());
+                return;
+            }
+        };
+        let entry = all_sockets
+            .get_mut(newly_ready)
+            .expect("attempted to notify ready entry that was not in queue");
+        let prev_state = core::mem::replace(entry, EntryState::Ready);
+        assert_matches!(prev_state, EntryState::Pending);
+        let was_empty = ready_queue.is_empty();
+        ready_queue.push_back((newly_ready.clone(), ready_state));
+        notifier.accept_queue_changed(AcceptQueueChange::ConnectionAdded { was_empty });
+    }
+
+    fn remove(&mut self, entry: &S) -> bool {
+        let AcceptQueueInner { ready_queue, all_sockets, notifier } = self;
+        // Avoid a HashMap lookup if the queue is already closed.
+        let notifier = match notifier.as_mut() {
+            Some(notifier) => notifier,
+            None => {
+                // Maintain the invariant that a closed queue has cleared all
+                // its entries.
+                debug_assert!(ready_queue.is_empty());
+                debug_assert!(all_sockets.is_empty());
+                return false;
+            }
+        };
+
+        match all_sockets.remove(entry) {
+            None => false,
+            Some(EntryState::Pending) => true,
+            Some(EntryState::Ready) => {
+                let before_len = ready_queue.len();
+                ready_queue.retain(|(s, _ready_data)| s != entry);
+                let after_len = ready_queue.len();
+                // Item must only be in ready queue once.
+                assert_eq!(after_len, before_len - 1);
+                notifier.accept_queue_changed(AcceptQueueChange::ConnectionRemoved {
+                    is_empty: ready_queue.is_empty(),
+                });
+                true
+            }
+        }
+    }
+
+    fn close(&mut self) -> (impl Iterator<Item = S> + use<S, R, N>, N) {
+        let AcceptQueueInner { ready_queue, all_sockets, notifier } = self;
+        // Remove the notifier, this signals that the queue is closed.
+        let mut notifier = notifier.take().expect("queue is already closed");
+        if !ready_queue.is_empty() {
+            notifier.accept_queue_changed(AcceptQueueChange::ConnectionRemoved { is_empty: true });
+        }
+        // Remove all items from the ready queue by replacing it with an empty
+        // VecDeque. This ensures that it'll immediately free all of its memory
+        // as opposed to just calling clear.
+        *ready_queue = Default::default();
+        // Take all the entries so we can return from the caller, leaving a
+        // fresh empty HashMap in its place.
+        let entries = core::mem::take(all_sockets);
+        (entries.into_keys(), notifier)
+    }
+
+    fn is_closed(&self) -> bool {
+        let AcceptQueueInner { notifier, .. } = self;
+        notifier.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use assert_matches::assert_matches;
+    use netstack3_hashmap::HashSet;
+
+    use super::AcceptQueueChange;
+
+    #[test]
+    fn push_ready_pop() {
+        let mut queue = AcceptQueueInner::new(Notifier::default());
+        assert_eq!(queue.pop_ready(), None);
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.ready_len(), 0);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(queue.clear_notifier(), None);
+
+        queue.push_pending(Socket(0));
+        assert_eq!(queue.pop_ready(), None);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.ready_len(), 0);
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(queue.clear_notifier(), None);
+
+        queue.notify_ready(&Socket(0), Ready(2));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.ready_len(), 1);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionAdded { was_empty: true })
+        );
+
+        queue.push_pending(Socket(1));
+        queue.notify_ready(&Socket(1), Ready(3));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.ready_len(), 2);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionAdded { was_empty: false })
+        );
+
+        assert_eq!(queue.pop_ready(), Some((Socket(0), Ready(2))));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionRemoved { is_empty: false })
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.ready_len(), 1);
+        assert_eq!(queue.pending_len(), 0);
+
+        assert_eq!(queue.pop_ready(), Some((Socket(1), Ready(3))));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionRemoved { is_empty: true })
+        );
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.ready_len(), 0);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(queue.pop_ready(), None);
+    }
+
+    #[test]
+    fn close() {
+        let mut queue = AcceptQueueInner::new(Notifier::default());
+        let mut expect = HashSet::new();
+        for i in 0..3 {
+            let s = Socket(i);
+            queue.push_pending(s.clone());
+            assert!(expect.insert(s));
+        }
+        queue.notify_ready(&Socket(0), Ready(0));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionAdded { was_empty: true })
+        );
+        let (socks, Notifier(change)) = queue.close();
+        assert_eq!(change, Some(AcceptQueueChange::ConnectionRemoved { is_empty: true }));
+        let got = socks.collect::<HashSet<_>>();
+        assert_eq!(got, expect);
+
+        assert!(queue.is_closed());
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn remove() {
+        let mut queue = AcceptQueueInner::new(Notifier::default());
+        let s1 = Socket(1);
+        let s2 = Socket(2);
+        queue.push_pending(s1.clone());
+        queue.push_pending(s2.clone());
+        queue.notify_ready(&s2, Ready(2));
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.ready_len(), 1);
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionAdded { was_empty: true })
+        );
+
+        assert!(queue.remove(&s1));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.ready_len(), 1);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(queue.clear_notifier(), None);
+
+        assert!(queue.remove(&s2));
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.ready_len(), 0);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionRemoved { is_empty: true })
+        );
+
+        // Removing already removed entry is a no-op.
+        assert!(!queue.remove(&s1));
+        assert!(!queue.remove(&s2));
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.ready_len(), 0);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(queue.clear_notifier(), None);
+
+        // Removing an entry that was already popped is a no-op.
+        let s3 = Socket(3);
+        queue.push_pending(s3.clone());
+        queue.notify_ready(&s3, Ready(3));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionAdded { was_empty: true })
+        );
+        assert_eq!(queue.pop_ready(), Some((s3.clone(), Ready(3))));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionRemoved { is_empty: true })
+        );
+        assert!(!queue.remove(&s3));
+        assert_eq!(queue.clear_notifier(), None);
+
+        // Removing an entry after the queue is closed is a no-op.
+        let s4 = Socket(4);
+        queue.push_pending(s4.clone());
+        let (mut socks, _notifier) = queue.close();
+        assert_eq!(socks.next(), Some(s4.clone()));
+        assert_eq!(socks.next(), None);
+        assert!(!queue.remove(&s4));
+    }
+
+    #[derive(Default, Eq, PartialEq, Debug, Hash, Clone)]
+    struct Socket(usize);
+    #[derive(Default, Eq, PartialEq, Debug)]
+    struct Ready(usize);
+
+    #[derive(Default, Eq, PartialEq, Debug)]
+    struct Notifier(Option<AcceptQueueChange>);
+
+    type AcceptQueueInner = super::AcceptQueueInner<Socket, Ready, Notifier>;
+
+    impl AcceptQueueInner {
+        fn clear_notifier(&mut self) -> Option<AcceptQueueChange> {
+            let Self { notifier, .. } = self;
+            let Notifier(v) = notifier.as_mut().unwrap();
+            v.take()
+        }
+    }
+
+    impl super::ListenerNotifier for Notifier {
+        fn accept_queue_changed(&mut self, change: AcceptQueueChange) {
+            let Self(n) = self;
+            assert_matches!(n.replace(change), None);
+        }
+    }
+}

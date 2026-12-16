@@ -1,0 +1,203 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "goodix-gt92xx-cpp-dml",
+    component_name = "goodix-gt92xx",
+    dml = "meta/goodix-gt92xx-cpp.dml",
+    driver_name = "goodix-gt92xx-cpp",
+)
+
+dml_outputs(
+    name = "goodix-gt92xx-rust-dml",
+    component_name = "goodix-gt92xx",
+    dml = "meta/goodix-gt92xx-rust.dml",
+    driver_name = "goodix-gt92xx-rust",
+)
+
+driver_bind_bytecode(
+    name = "goodix_gt92xx_bind",
+    bind_output = "goodix-gt92xx.bindbc",
+    dml = ":goodix-gt92xx-cpp-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Bazel `defines` unescapes quotes while GN passes them verbatim, so emit the
+# GN variable expansion via raw_attribute and keep the Bazel-escaped literal.
+# @bazel2gn:raw_attribute:defines = [ "GT9293_ASTRO_FIRMWARE_PATH=\"$astro_firmware_path\"" ]
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver-cpp",
+    srcs = [
+        "cpp/goodix-gt92xx.cc",
+        "cpp/goodix-gt92xx.h",
+        "cpp/goodix-gt92xx-firmware.cc",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    # @bazel2gn:skip
+    defines = [
+        "GT9293_ASTRO_FIRMWARE_PATH=\\\"gt9293-astro/GT9293_6105(6E43)_Official_Release_20180917.bin\\\"",
+    ],
+    output_name = "goodix-gt92xx-cpp",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/ui/input/lib/hid",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+rust_driver(
+    name = "driver-rust",
+    srcs = [
+        "rust/src/driver.rs",
+        "rust/src/lib.rs",
+    ],
+    crate_root = "rust/src/lib.rs",
+    edition = "2024",
+    output_name = "goodix-gt92xx-rust",
+    deps = [
+        "//sdk/lib/driver/component/rust",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "component-cpp",
+    component_name = "goodix-gt92xx",
+    dml = ":goodix-gt92xx-cpp-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":driver-cpp",
+        ":goodix_gt92xx_bind",
+    ],
+)
+
+driver_component(
+    name = "component-rust",
+    component_name = "goodix-gt92xx",
+    dml = ":goodix-gt92xx-rust-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":driver-rust",
+        ":goodix_gt92xx_bind",
+    ],
+)
+
+# Prebuilt GN package wrapper used by board_input_bundles; GN defines
+# fuchsia_driver_package("goodix-gt92xx") above the sentinel.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "goodix-gt92xx",
+    archive = "@gn_targets//src/ui/input/drivers/goodix-gt92xx:goodix-gt92xx",
+    drivers = [
+        "meta/goodix-gt92xx.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Bazel `defines` unescapes quotes while GN passes them verbatim, so emit the
+# GN variable expansion via raw_attribute and keep the Bazel-escaped literal.
+# @bazel2gn:raw_attribute:defines = [ "GT9293_ASTRO_FIRMWARE_PATH=\"$astro_firmware_path\"" ]
+fx_cc_test_binary(
+    name = "goodix-gt92xx-test",
+    srcs = [
+        "cpp/goodix-gt92xx.cc",
+        "cpp/goodix-gt92xx.h",
+        "cpp/goodix-gt92xx-firmware.cc",
+        "cpp/goodix-gt92xx-firmware-test.cc",
+        "cpp/goodix-gt92xx-test.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    # @bazel2gn:skip
+    defines = [
+        "GT9293_ASTRO_FIRMWARE_PATH=\\\"gt9293-astro/GT9293_6105(6E43)_Official_Release_20180917.bin\\\"",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/devices/i2c/lib/i2c-channel-legacy",
+        "//src/devices/i2c/testing/fake-i2c",
+        "//src/devices/i2c/testing/mock-i2c:mock-i2c-gtest",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//src/lib/ddktl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/ui/input/lib/hid",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "goodix-gt92xx-test-package",
+    package_name = "goodix-gt92xx-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":goodix-gt92xx-test"],
+)
+
+rustc_test(
+    name = "goodix-gt92xx-rust_test",
+    crate = ":driver-rust_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# The Rust unit test package: compiled and run in CI/CQ regardless of flavor.
+fx_unittest_package(
+    name = "goodix-gt92xx-rust-test-package",
+    package_name = "goodix-gt92xx-rust-test",
+    unit_tests = [":goodix-gt92xx-rust_test"],
+)

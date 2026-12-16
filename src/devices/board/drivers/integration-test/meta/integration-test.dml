@@ -1,0 +1,15 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "test-bus-bind",
+    program: {
+        compat: "driver/integration-test.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: { service: "fuchsia.hardware.platform.bus.Service" },
+    },
+    use: [
+        { service: "fuchsia.hardware.platform.bus.Service" },
+    ],
+}

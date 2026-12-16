@@ -1,0 +1,119 @@
+#!/bin/bash
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+BT_FILE_DEPS=(
+  "scripts/fuchsia-vendored-python3.14"
+  "scripts/hermetic-env"
+  "tools/devshell/lib/platform.sh"
+)
+BT_SET_UP() { touch "${BT_TEMP_DIR}/.fx-root"; }
+
+_run_probe() {
+  local var_name="${1:-FUCHSIA_ANALYTICS_DISABLED}"
+  local probe='var="$1"; if [[ -n "${!var+x}" ]]; then printf "set:%s" "${!var}"; else printf "unset"; fi'
+  (cd "${BT_TEMP_DIR}" && PATH="/usr/bin:/bin" "${BT_TEMP_DIR}/scripts/hermetic-env" /bin/bash -c "${probe}" _ "${var_name}")
+}
+
+TEST_hermetic_env_forwards_analytics_disabled() {
+  local val out
+  for val in "1" ""; do
+    out="$(FUCHSIA_ANALYTICS_DISABLED="${val}" _run_probe)"
+    BT_EXPECT_EQ 0 "$?"
+    BT_EXPECT_EQ "set:${val}" "${out}"
+  done
+}
+
+TEST_hermetic_env_omits_analytics_disabled_when_unset() {
+  local out
+  out="$(unset FUCHSIA_ANALYTICS_DISABLED && _run_probe)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "unset" "${out}"
+}
+
+TEST_hermetic_env_forwards_java_options() {
+  local val out
+  for val in "-XX:UseAVX=2" '-XX:UseAVX=2 -Dprop="a b"' ""; do
+    out="$(_JAVA_OPTIONS="${val}" _run_probe _JAVA_OPTIONS)"
+    BT_EXPECT_EQ 0 "$?"
+    BT_EXPECT_EQ "set:${val}" "${out}"
+  done
+}
+
+TEST_hermetic_env_omits_java_options_when_unset() {
+  local out
+  out="$(unset _JAVA_OPTIONS && _run_probe _JAVA_OPTIONS)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "unset" "${out}"
+}
+
+TEST_fuchsia_vendored_python_via_jiri_bin_without_hermetic_env_symlink() {
+  local py3_dir mock_py out
+  py3_dir="$(
+    FUCHSIA_DIR="${BT_TEMP_DIR}"
+    source "${BT_TEMP_DIR}/tools/devshell/lib/platform.sh"
+    _var="PREBUILT_""PYTHON3_DIR"
+    printf "%s" "${!_var}"
+  )"
+  mock_py="${py3_dir}/bin/python3.14"
+  mkdir -p "$(dirname "${mock_py}")" "${BT_TEMP_DIR}/.jiri_root/bin"
+  cat > "${mock_py}" <<'EOF'
+#!/bin/bash
+printf "py314:%s" "$*"
+EOF
+  chmod +x "${mock_py}"
+  ln -sf "fuchsia-vendored-python3.14" "${BT_TEMP_DIR}/scripts/fuchsia-vendored-python"
+  ln -sf "../../scripts/fuchsia-vendored-python" "${BT_TEMP_DIR}/.jiri_root/bin/fuchsia-vendored-python"
+  rm -f "${BT_TEMP_DIR}/.jiri_root/bin/hermetic-env"
+
+  out="$(cd "${BT_TEMP_DIR}" && PATH="${BT_TEMP_DIR}/.jiri_root/bin:/usr/bin:/bin" fuchsia-vendored-python -c hello)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "py314:-c hello" "${out}"
+}
+
+TEST_fuchsia_vendored_python_foreign_checkout_redirect_without_hermetic_env_symlink() {
+  local foreign_checkout out rc
+  mkdir -p "${BT_TEMP_DIR}/.jiri_root/bin"
+  ln -sf "fuchsia-vendored-python3.14" "${BT_TEMP_DIR}/scripts/fuchsia-vendored-python"
+  ln -sf "../../scripts/fuchsia-vendored-python" "${BT_TEMP_DIR}/.jiri_root/bin/fuchsia-vendored-python"
+  rm -f "${BT_TEMP_DIR}/.jiri_root/bin/hermetic-env"
+
+  foreign_checkout="$(mktemp -d)"
+  mkdir -p "${foreign_checkout}/scripts" "${foreign_checkout}/subdir"
+  touch "${foreign_checkout}/.fx-root"
+  cat > "${foreign_checkout}/scripts/fuchsia-vendored-python" <<'EOF'
+#!/bin/bash
+printf "foreign:%s:%s" "$*" "$(pwd)"
+EOF
+  chmod +x "${foreign_checkout}/scripts/fuchsia-vendored-python"
+
+  out="$(cd "${foreign_checkout}/subdir" && PATH="${BT_TEMP_DIR}/.jiri_root/bin:/usr/bin:/bin" fuchsia-vendored-python arg1 arg2)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "foreign:arg1 arg2:${foreign_checkout}/subdir" "${out}"
+
+  rc=0
+  out="$(cd "${foreign_checkout}/subdir" && PATH="/usr/bin:/bin" "${BT_TEMP_DIR}/scripts/fuchsia-vendored-python" arg1 arg2 2>&1)" || rc=$?
+  BT_EXPECT_EQ 1 "${rc}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${out}" "ERROR: You are executing hermetic-env from outside of the current source tree"
+
+  rm -rf "${foreign_checkout}"
+}
+
+TEST_hermetic_env_forwards_ffx_isolate_dir() {
+  local val out
+  for val in "/tmp/ffx-isolate" ""; do
+    out="$(FFX_ISOLATE_DIR="${val}" _run_probe FFX_ISOLATE_DIR)"
+    BT_EXPECT_EQ 0 "$?"
+    BT_EXPECT_EQ "set:${val}" "${out}"
+  done
+}
+
+TEST_hermetic_env_omits_ffx_isolate_dir_when_unset() {
+  local out
+  out="$(unset FFX_ISOLATE_DIR && _run_probe FFX_ISOLATE_DIR)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "unset" "${out}"
+}
+
+BT_RUN_TESTS "$@"

@@ -1,0 +1,124 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# SOURCES
+fx_cc_library(
+    name = "decoder",
+    hdrs = ["decoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [":version"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "encoder",
+    hdrs = ["encoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [":version"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "identity_decoder",
+    hdrs = ["identity_decoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":decoder",
+        ":version",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "identity_encoder",
+    hdrs = ["identity_encoder.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":encoder",
+        ":version",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4_decoder",
+    srcs = ["lz4_decoder.cc"],
+    hdrs = ["lz4_decoder.h"],
+    implementation_deps = [
+        ":lz4_utils",
+        "//src/lib/fxl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":decoder",
+        ":ring_buffer",
+        ":version",
+        "//third_party/lz4",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4_encoder",
+    srcs = ["lz4_encoder.cc"],
+    hdrs = ["lz4_encoder.h"],
+    implementation_deps = [
+        ":lz4_utils",
+        "//sdk/lib/syslog/cpp",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":encoder",
+        ":ring_buffer",
+        ":version",
+        "//third_party/lz4",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4_utils",
+    hdrs = ["lz4_utils.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/feedback_data:constants",
+        "//third_party/lz4",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "production",
+    hdrs = ["production_encoding.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":lz4_decoder",
+        ":lz4_encoder",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ring_buffer",
+    srcs = ["ring_buffer.cc"],
+    hdrs = ["ring_buffer.h"],
+    implementation_deps = [
+        ":lz4_utils",
+        "//sdk/lib/syslog/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "version",
+    srcs = ["version.cc"],
+    hdrs = ["version.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//src/developer/forensics/utils/cobalt"],
+    alwayslink = True,
+)

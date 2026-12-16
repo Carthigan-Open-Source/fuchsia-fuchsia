@@ -1,0 +1,327 @@
+# Copyright 2024 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "@rules_fuchsia//fuchsia:defs.bzl",
+    "fuchsia_cc_driver",
+    "fuchsia_cc_test",
+    "fuchsia_driver_component",
+    "fuchsia_package",
+    "fuchsia_prebuilt_package",
+    "fuchsia_unittest_package",
+)
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+# ========================
+# Composite driver (DFv2).
+# ========================
+
+package(default_applicable_licenses = ["//:license"])
+
+# The composite driver component is built by Bazel from
+# meta/aml-g12-composite.dml via `dml_outputs`. This GN target drives GN bind
+# rules and manifest compilation.
+dml_outputs(
+    name = "aml-g12-composite-dml",
+    dml = "meta/aml-g12-composite.dml",
+    driver_name = "aml-g12-composite",
+)
+
+driver_bind_bytecode(
+    name = "aml-g12-composite-bind",
+    bind_output = "aml-g12-composite.bindbc",
+    dml = ":aml-g12-composite-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# Bazel-only library for the composite driver (uses @fuchsia_sdk).
+# @bazel2gn:skip
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "aml-tdm-config-device.cc",
+        "aml-tdm-config-device.h",
+        "composite.cc",
+        "composite.h",
+        "composite-server.cc",
+        "composite-server.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    defines = [
+        "_ALL_SOURCE",
+    ],
+    deps = [
+        "//sdk/lib/driver/compat/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/media/audio/drivers/lib/inspect:recorder",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
+        "@fuchsia_sdk//pkg/driver_component_cpp",
+        "@fuchsia_sdk//pkg/driver_devfs_cpp",
+        "@fuchsia_sdk//pkg/driver_logging_cpp",
+        "@fuchsia_sdk//pkg/driver_platform_device_cpp",
+        "@fuchsia_sdk//pkg/driver_runtime_cpp",
+        "@fuchsia_sdk//pkg/memory_barriers",
+        "@fuchsia_sdk//pkg/trace",
+    ],
+)
+
+# Bazel-only composite driver targets (use @rules_fuchsia).
+# @bazel2gn:skip
+fuchsia_cc_driver(
+    name = "aml-g12-composite-driver",
+    output_name = "aml-g12-composite",
+    deps = [
+        ":common",
+    ],
+)
+
+# @bazel2gn:skip
+fuchsia_driver_component(
+    name = "aml-g12-composite-component",
+    bind_bytecode = ":aml-g12-composite-bind",
+    driver_lib = ":aml-g12-composite-driver",
+    manifest = ":aml-g12-composite-dml.cml",
+)
+
+# @bazel2gn:skip
+fuchsia_package(
+    name = "aml-g12-composite",
+    package_name = "aml-g12-composite",
+    components = [":aml-g12-composite-component"],
+    fuchsia_api_level = "HEAD",
+    package_repository_name = "fuchsia.com",
+    visibility = ["//boards/vim3:__pkg__"],
+)
+
+# Tests
+# @bazel2gn:skip
+fuchsia_cc_test(
+    name = "aml-g12-composite-test-bin",
+    srcs = [
+        "//src/media/audio/drivers/aml-g12-tdm/test:composite-test.cc",
+    ],
+    copts = [
+        # TODO(b/337316750): Investigate how to remove these copts.
+        "-mllvm",
+        "--hwasan-globals=0",
+        # TODO(https://fxbug.dev/477786942): Fix -Wconversion warnings and remove.
+        "-Wno-conversion",
+    ],
+    deps = [
+        ":common",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "@com_google_googletest//:gtest_main",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.pin:fuchsia.hardware.pin_cpp",
+        "@fuchsia_sdk//pkg/driver_fake_bti_cpp",
+        "@fuchsia_sdk//pkg/driver_fake_mmio_reg_cpp",
+        "@fuchsia_sdk//pkg/driver_fake_pin_cpp",
+        "@fuchsia_sdk//pkg/driver_fake_platform_device_cpp",
+        "@fuchsia_sdk//pkg/driver_testing_cpp",
+        "@fuchsia_sdk//pkg/fzl",
+    ],
+)
+
+# @bazel2gn:skip
+fuchsia_unittest_package(
+    name = "aml-g12-composite-test-package",
+    package_name = "aml-g12-composite-test",
+    fuchsia_api_level = "HEAD",
+    unit_tests = [":aml-g12-composite-test-bin"],
+)
+
+# ========================
+# TDM and DAI drivers (DFv1).
+# ========================
+
+# TDM driver.
+dml_outputs(
+    name = "aml-g12-tdm-dml",
+    dml = "meta/aml-g12-tdm.dml",
+    driver_name = "aml-g12-tdm",
+)
+
+dml_outputs(
+    name = "aml-g12-tdm-dai-dml",
+    dml = "meta/aml-g12-tdm-dai.dml",
+    driver_name = "aml-g12-tdm-dai",
+)
+
+driver_bind_bytecode(
+    name = "aml-g12-tdm-bind",
+    bind_output = "aml-g12-tdm.bindbc",
+    dml = ":aml-g12-tdm-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "aml-tdm-config-device",
+    srcs = ["aml-tdm-config-device.cc"],
+    hdrs = ["aml-tdm-config-device.h"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//src/devices/lib/amlogic",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "aml-g12-tdm-source",
+    srcs = ["audio-stream.cc"],
+    hdrs = ["audio-stream.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/lib/driver",
+        "//src/media/audio/drivers/lib/audio-proto-utils",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+    ],
+    visibility = ["//src/media/audio/drivers/aml-g12-tdm/test:__pkg__"],
+    deps = [
+        ":aml-tdm-config-device",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/drivers/lib/audio-driver-proto",
+        "//src/media/audio/lib/simple-audio-stream",
+        "//src/media/audio/lib/simple-codec",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-g12-tdm-driver",
+    build_flags = [
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    output_name = "aml-g12-tdm",
+    deps = [
+        ":aml-g12-tdm-source",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-g12-tdm",
+    dml = ":aml-g12-tdm-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/media/audio/drivers:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":aml-g12-tdm-bind",
+        ":aml-g12-tdm-driver",
+    ],
+)
+
+# DAI driver.
+driver_bind_bytecode(
+    name = "aml-g12-tdm-dai-bind",
+    bind_output = "aml-g12-tdm-dai.bindbc",
+    dml = ":aml-g12-tdm-dai-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "aml-g12-tdm-dai-source",
+    srcs = ["dai.cc"],
+    hdrs = ["dai.h"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/memory_barriers",
+        "//src/devices/lib/amlogic",
+        "//src/devices/lib/driver",
+        "//zircon/system/ulib/fbl",
+    ],
+    visibility = ["//src/media/audio/drivers/aml-g12-tdm/test:__pkg__"],
+    deps = [
+        ":aml-tdm-config-device",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_hlcpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        # TODO(andresoportus): Remove dependency on TLS (maybe done by C++ bindings
+        # unification).
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "aml-g12-tdm-dai-driver",
+    output_name = "aml-g12-tdm-dai",
+    deps = [
+        ":aml-g12-tdm-dai-source",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "aml-g12-tdm-dai",
+    dml = ":aml-g12-tdm-dai-dml",
+    visibility = [
+        "//src/media/audio/drivers:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":aml-g12-tdm-dai-bind",
+        ":aml-g12-tdm-dai-driver",
+    ],
+)
+
+# Existing prebuilt package wrappers used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-g12-tdm-package",
+    archive = "@gn_targets//src/media/audio/drivers/aml-g12-tdm:aml-g12-tdm-package",
+    drivers = [
+        "meta/aml-g12-tdm.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# @bazel2gn:skip
+fuchsia_prebuilt_package(
+    name = "aml-g12-tdm-dai-package",
+    archive = "@gn_targets//src/media/audio/drivers/aml-g12-tdm:aml-g12-tdm-dai-package",
+    drivers = [
+        "meta/aml-g12-tdm-dai.cm",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
+)

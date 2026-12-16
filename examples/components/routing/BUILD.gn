@@ -1,0 +1,32 @@
+# Copyright 2019 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
+
+import("//build/bazel/bazel_fuchsia_package.gni")
+
+group("components-routing-example") {
+  testonly = true
+  deps = [
+    ":components-routing-example-cpp",
+    ":components-routing-example-rust",
+    "with_subpackages:subpackaged-echo-realm",
+  ]
+}
+
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-example-rust") {
+  bazel_config = "fuchsia_platform"
+}
+
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-example-cpp") {
+  bazel_config = "fuchsia_platform"
+}
+
+# Intentionally empty: //examples/components:hermetic_tests still references
+# this target in GN while the integration tests only run in Bazel.
+group("hermetic_tests") {
+  testonly = true
+}

@@ -1,0 +1,333 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@honeydew_adb_keys//:defs.bzl", "HAS_ADB_KEYS")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/python:py_data_package.bzl", "py_data_package")
+load("//src/testing/end_to_end/honeydew/build:adb_keys_tar.bzl", "adb_keys_tar")
+
+package(default_applicable_licenses = ["//:license"])
+
+# In-tree-only tests should prefer this target. In GN, it enforces that only
+# testonly code uses Honeydew; Bazel ignores `testonly` on `alias()`.
+alias(
+    name = "honeydew",
+    testonly = True,
+    actual = ":honeydew_no_testonly",
+    target_compatible_with = HOST_OS_CONSTRAINTS,  # @bazel2gn:skip
+    visibility = ["//:__subpackages__"],
+)
+
+# This target should be used for tests or dependencies of tests that are
+# packaged into the SDK, since they cannot be testonly.
+#
+# Keep mypy in GN: GN-only consumers that run mypy (Honeydew's tests and
+# Lacewing tests) need type information from it.
+#
+# Ensure all FIDL dependencies meet the compatibility and stability
+# requirements.
+# There are currently exceptions for host tests: https://fxbug.dev/326090508.
+# Host tests in the IDK can depend on SDK categories up to "host_tool".
+# TODO(https://fxbug.dev/454397833): Enforce this in Bazel as well.
+# @bazel2gn:raw_attribute:enable_mypy = true
+# @bazel2gn:raw_attribute:assert_no_deps = markers_partner_idk_host_tools_must_not_depend_on
+py_library(
+    name = "honeydew_no_testonly",
+    srcs = [
+        "honeydew/__init__.py",
+        "honeydew/affordances/__init__.py",
+        "honeydew/affordances/affordance.py",
+        "honeydew/affordances/android_diagnostics/__init__.py",
+        "honeydew/affordances/android_diagnostics/android_diagnostics.py",
+        "honeydew/affordances/android_diagnostics/errors.py",
+        "honeydew/affordances/android_idle/__init__.py",
+        "honeydew/affordances/android_idle/android_idle.py",
+        "honeydew/affordances/android_idle/errors.py",
+        "honeydew/affordances/android_package/__init__.py",
+        "honeydew/affordances/android_package/android_package.py",
+        "honeydew/affordances/android_package/errors.py",
+        "honeydew/affordances/android_session/__init__.py",
+        "honeydew/affordances/android_session/android_session.py",
+        "honeydew/affordances/android_session/errors.py",
+        "honeydew/affordances/android_session/types.py",
+        "honeydew/affordances/android_settings/__init__.py",
+        "honeydew/affordances/android_settings/android_settings.py",
+        "honeydew/affordances/android_settings/errors.py",
+        "honeydew/affordances/component/__init__.py",
+        "honeydew/affordances/component/component.py",
+        "honeydew/affordances/component/errors.py",
+        "honeydew/affordances/component/types.py",
+        "honeydew/affordances/connectivity/__init__.py",
+        "honeydew/affordances/connectivity/bluetooth/__init__.py",
+        "honeydew/affordances/connectivity/bluetooth/bluetooth_common/__init__.py",
+        "honeydew/affordances/connectivity/bluetooth/bluetooth_common/bluetooth_common.py",
+        "honeydew/affordances/connectivity/bluetooth/gap/__init__.py",
+        "honeydew/affordances/connectivity/bluetooth/gap/gap.py",
+        "honeydew/affordances/connectivity/bluetooth/le/__init__.py",
+        "honeydew/affordances/connectivity/bluetooth/le/le.py",
+        "honeydew/affordances/connectivity/bluetooth/utils/__init__.py",
+        "honeydew/affordances/connectivity/bluetooth/utils/errors.py",
+        "honeydew/affordances/connectivity/bluetooth/utils/fidl_servers/__init__.py",
+        "honeydew/affordances/connectivity/bluetooth/utils/fidl_servers/bt_fidl_servers.py",
+        "honeydew/affordances/connectivity/bluetooth/utils/types.py",
+        "honeydew/affordances/connectivity/netstack/__init__.py",
+        "honeydew/affordances/connectivity/netstack/errors.py",
+        "honeydew/affordances/connectivity/netstack/netstack.py",
+        "honeydew/affordances/connectivity/netstack/types.py",
+        "honeydew/affordances/connectivity/thread/__init__.py",
+        "honeydew/affordances/connectivity/thread/errors.py",
+        "honeydew/affordances/connectivity/thread/thread.py",
+        "honeydew/affordances/connectivity/thread/types.py",
+        "honeydew/affordances/connectivity/thread/utils/__init__.py",
+        "honeydew/affordances/connectivity/thread/utils/ot_cli.py",
+        "honeydew/affordances/connectivity/wlan/__init__.py",
+        "honeydew/affordances/connectivity/wlan/core/__init__.py",
+        "honeydew/affordances/connectivity/wlan/core/wlan_core.py",
+        "honeydew/affordances/connectivity/wlan/utils/__init__.py",
+        "honeydew/affordances/connectivity/wlan/utils/errors.py",
+        "honeydew/affordances/connectivity/wlan/utils/types.py",
+        "honeydew/affordances/connectivity/wlan/wlan_policy/__init__.py",
+        "honeydew/affordances/connectivity/wlan/wlan_policy/wlan_policy.py",
+        "honeydew/affordances/connectivity/wlan/wlan_policy_ap/__init__.py",
+        "honeydew/affordances/connectivity/wlan/wlan_policy_ap/wlan_policy_ap.py",
+        "honeydew/affordances/cpu_load/__init__.py",
+        "honeydew/affordances/cpu_load/cpu_load.py",
+        "honeydew/affordances/cpu_load/errors.py",
+        "honeydew/affordances/drivers/__init__.py",
+        "honeydew/affordances/drivers/battery/__init__.py",
+        "honeydew/affordances/drivers/battery/battery.py",
+        "honeydew/affordances/drivers/battery/errors.py",
+        "honeydew/affordances/drivers/battery/types.py",
+        "honeydew/affordances/drivers/charger/__init__.py",
+        "honeydew/affordances/drivers/charger/charger.py",
+        "honeydew/affordances/drivers/charger/errors.py",
+        "honeydew/affordances/drivers/charger/types.py",
+        "honeydew/affordances/drivers/fake_battery/__init__.py",
+        "honeydew/affordances/drivers/fake_battery/errors.py",
+        "honeydew/affordances/drivers/fake_battery/fake_battery.py",
+        "honeydew/affordances/drivers/hardware/__init__.py",
+        "honeydew/affordances/drivers/hardware/power/__init__.py",
+        "honeydew/affordances/drivers/hardware/power/power.py",
+        "honeydew/affordances/drivers/hardware/power/utils/__init__.py",
+        "honeydew/affordances/drivers/hardware/power/utils/errors.py",
+        "honeydew/affordances/drivers/hardware/power/utils/types.py",
+        "honeydew/affordances/hello_fuchsia/__init__.py",
+        "honeydew/affordances/hello_fuchsia/errors.py",
+        "honeydew/affordances/hello_fuchsia/hello_fuchsia.py",
+        "honeydew/affordances/hello_fuchsia/hello_fuchsia_using_fc.py",
+        "honeydew/affordances/hello_fuchsia/hello_fuchsia_using_ffx.py",
+        "honeydew/affordances/hello_fuchsia/types.py",
+        "honeydew/affordances/hello_world/__init__.py",
+        "honeydew/affordances/hello_world/errors.py",
+        "honeydew/affordances/hello_world/hello_world.py",
+        "honeydew/affordances/input/__init__.py",
+        "honeydew/affordances/input/errors.py",
+        "honeydew/affordances/input/input.py",
+        "honeydew/affordances/location/__init__.py",
+        "honeydew/affordances/location/errors.py",
+        "honeydew/affordances/location/location.py",
+        "honeydew/affordances/media/__init__.py",
+        "honeydew/affordances/media/errors.py",
+        "honeydew/affordances/media/media.py",
+        "honeydew/affordances/power/__init__.py",
+        "honeydew/affordances/power/battery_manager/__init__.py",
+        "honeydew/affordances/power/battery_manager/battery_manager.py",
+        "honeydew/affordances/power/battery_manager/errors.py",
+        "honeydew/affordances/power/battery_manager/types.py",
+        "honeydew/affordances/power/system_power_state_controller/__init__.py",
+        "honeydew/affordances/power/system_power_state_controller/system_power_state_controller.py",
+        "honeydew/affordances/power/system_power_state_controller/system_power_state_controller_common.py",
+        "honeydew/affordances/power/system_power_state_controller/system_power_state_controller_using_starnix.py",
+        "honeydew/affordances/power/system_power_state_controller/system_power_state_controller_using_usb_cli.py",
+        "honeydew/affordances/rtc/__init__.py",
+        "honeydew/affordances/rtc/errors.py",
+        "honeydew/affordances/rtc/rtc.py",
+        "honeydew/affordances/session/__init__.py",
+        "honeydew/affordances/session/errors.py",
+        "honeydew/affordances/session/session.py",
+        "honeydew/affordances/starnix/__init__.py",
+        "honeydew/affordances/starnix/errors.py",
+        "honeydew/affordances/starnix/starnix.py",
+        "honeydew/affordances/trace_session/__init__.py",
+        "honeydew/affordances/trace_session/errors.py",
+        "honeydew/affordances/trace_session/trace_session.py",
+        "honeydew/affordances/tracing/__init__.py",
+        "honeydew/affordances/tracing/errors.py",
+        "honeydew/affordances/tracing/tracing.py",
+        "honeydew/affordances/tracing/types.py",
+        "honeydew/affordances/ui/__init__.py",
+        "honeydew/affordances/ui/screenshot/__init__.py",
+        "honeydew/affordances/ui/screenshot/screenshot.py",
+        "honeydew/affordances/ui/screenshot/types.py",
+        "honeydew/affordances/ui/user_input/__init__.py",
+        "honeydew/affordances/ui/user_input/errors.py",
+        "honeydew/affordances/ui/user_input/types.py",
+        "honeydew/affordances/ui/user_input/user_input.py",
+        "honeydew/affordances/ui_navigation/__init__.py",
+        "honeydew/affordances/ui_navigation/errors.py",
+        "honeydew/affordances/ui_navigation/ui_navigation.py",
+        "honeydew/affordances/usb/__init__.py",
+        "honeydew/affordances/usb/errors.py",
+        "honeydew/affordances/usb/usb.py",
+        "honeydew/affordances/virtual_audio/__init__.py",
+        "honeydew/affordances/virtual_audio/audio.py",
+        "honeydew/affordances/virtual_audio/errors.py",
+        "honeydew/affordances/virtual_audio/types.py",
+        "honeydew/affordances_capable.py",
+        "honeydew/auxiliary_devices/__init__.py",
+        "honeydew/auxiliary_devices/config.py",
+        "honeydew/auxiliary_devices/power_switch/__init__.py",
+        "honeydew/auxiliary_devices/power_switch/power_switch.py",
+        "honeydew/auxiliary_devices/power_switch/power_switch_using_dmc.py",
+        "honeydew/auxiliary_devices/power_switch/power_switch_using_pdu.py",
+        "honeydew/auxiliary_devices/power_switch/power_switch_using_synaccess.py",
+        "honeydew/auxiliary_devices/usb_power_hub/__init__.py",
+        "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub.py",
+        "honeydew/auxiliary_devices/usb_power_hub/usb_power_hub_using_dmc.py",
+
+        # LINT.IfChange
+        "honeydew/device_classes/__init__.py",
+        "honeydew/device_classes/android_device.py",
+        "honeydew/device_classes/smart_display.py",
+        "honeydew/device_classes/workbench.py",
+        # LINT.ThenChange(//src/testing/end_to_end/honeydew/honeydew/__init__.py)
+        "honeydew/errors.py",
+        "honeydew/fuchsia_device/__init__.py",
+        "honeydew/fuchsia_device/fuchsia_device.py",
+        "honeydew/transports/__init__.py",
+        "honeydew/transports/adb/__init__.py",
+        "honeydew/transports/adb/adb.py",
+        "honeydew/transports/adb/adb_server.py",
+        "honeydew/transports/adb/errors.py",
+        "honeydew/transports/fastboot/__init__.py",
+        "honeydew/transports/fastboot/errors.py",
+        "honeydew/transports/fastboot/fastboot.py",
+        "honeydew/transports/fastboot/types.py",
+        "honeydew/transports/ffx/__init__.py",
+        "honeydew/transports/ffx/config.py",
+        "honeydew/transports/ffx/errors.py",
+        "honeydew/transports/ffx/ffx.py",
+        "honeydew/transports/ffx/ffx_impl.py",
+        "honeydew/transports/ffx/ffx_with_monitor.py",
+        "honeydew/transports/ffx/types.py",
+        "honeydew/transports/fuchsia_controller/__init__.py",
+        "honeydew/transports/fuchsia_controller/errors.py",
+        "honeydew/transports/fuchsia_controller/fuchsia_controller.py",
+        "honeydew/transports/serial/__init__.py",
+        "honeydew/transports/serial/errors.py",
+        "honeydew/transports/serial/serial.py",
+        "honeydew/transports/transport.py",
+        "honeydew/typing/__init__.py",
+        "honeydew/typing/custom_types.py",
+        "honeydew/utils/__init__.py",
+        "honeydew/utils/common.py",
+        "honeydew/utils/control_flows.py",
+        "honeydew/utils/deadline.py",
+        "honeydew/utils/decorators.py",
+        "honeydew/utils/host_shell.py",
+        "honeydew/utils/http_utils.py",
+        "honeydew/utils/inspect.py",
+        "honeydew/utils/power.py",
+        "honeydew/utils/properties.py",
+        "honeydew/utils/screenshot.py",
+        "honeydew/utils/serial_utils.py",
+    ],
+    data = [
+        "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data",
+        "//src/developer/ffx/plugins/log:ffx_log_tool_test_data",
+        "//src/developer/ffx/plugins/session:ffx_session_tool_test_data",
+        "//src/developer/ffx/plugins/test:ffx_test_tool_test_data",
+        "//src/developer/ffx/plugins/trace:ffx_trace_tool_test_data",
+        "//src/developer/ffx/tools/monitor:ffx_monitor_test_data",
+        "//src/developer/ffx/tools/starnix:ffx_starnix_test_data",
+    ],
+    imports = ["."],
+    # Bazel only registers a host Python toolchain; GN python_library is not
+    # gated on is_host.
+    target_compatible_with = HOST_OS_CONSTRAINTS,  # @bazel2gn:skip
+    visibility = [
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test:__pkg__",
+        "//src/testing/end_to_end/mobly_controller:__pkg__",
+
+        # SDK-based test targets listed below.
+        "//src/tests/end_to_end/rtc:__pkg__",
+    ],
+    deps = [
+        ":honeydew_data_dep",
+        "//sdk/fidl/fuchsia.bluetooth.gatt2:fuchsia.bluetooth.gatt2_python",
+        "//sdk/fidl/fuchsia.bluetooth.le:fuchsia.bluetooth.le_python",
+        "//sdk/fidl/fuchsia.bluetooth.sys:fuchsia.bluetooth.sys_python",
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_python",
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_python",
+        "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_python",
+        "//sdk/fidl/fuchsia.factory.lowpan:fuchsia.factory.lowpan_python",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_python",
+        "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_python",
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_python",
+        "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source_python",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_python",
+        "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_python",
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_python",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_python",
+        "//sdk/fidl/fuchsia.location.namedplace:fuchsia.location.namedplace_python",
+        "//sdk/fidl/fuchsia.lowpan.device:fuchsia.lowpan.device_python",
+        "//sdk/fidl/fuchsia.lowpan.experimental:fuchsia.lowpan.experimental_python",
+        "//sdk/fidl/fuchsia.lowpan:fuchsia.lowpan_python",
+        "//sdk/fidl/fuchsia.lowpan.thread:fuchsia.lowpan.thread_python",
+        "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_python",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_python",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_python",
+        "//sdk/fidl/fuchsia.net.root:fuchsia.net.root_python",
+        "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_python",
+        "//sdk/fidl/fuchsia.tracing:fuchsia.tracing_python",
+        "//sdk/fidl/fuchsia.ui.test.input:fuchsia.ui.test.input_python",
+        "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_python",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+        "//src/lib/diagnostics/python/fuchsia_inspect",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_async_extension",
+        "//src/testing/sl4f/fidl:fuchsia.test.audio_python",
+        "//third_party/pylibs/pyserial",
+        "//third_party/pypng",
+        "//third_party/snippet-uiautomator:snippet-uiautomator_testonly",
+    ],
+)
+
+# @bazel2gn:skip
+adb_keys_tar(
+    name = "adb_keys_tar",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Data files that Honeydew reads from the `honeydew.data` package.
+# The CIPD adb and fastboot prebuilts are only available for linux-x64.
+py_data_package(
+    name = "honeydew_data",
+    srcs = select({
+        "//build/bazel/platforms:is_linux_x64": [
+            "//build/prebuilt/third_party/adb",
+            "//build/prebuilt/third_party/fastboot",
+        ],
+        "//conditions:default": [],
+    }) + ([":adb_keys_tar"] if HAS_ADB_KEYS else []),
+    package_dir = "honeydew/data",
+    target_compatible_with = HOST_OS_CONSTRAINTS if HAS_ADB_KEYS else [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:linux",
+    ],
+)
+
+# Wrapper so `honeydew_no_testonly` remains compatible with non-linux-x64 hosts
+# when `HAS_ADB_KEYS` is False (since `py_data_package` rejects empty `srcs`).
+# In GN, BUILD.gn defines the counterpart `python_library("honeydew_data_dep")`
+# above the bazel2gn sentinel since bazel2gn does not translate `py_data_package`.
+# @bazel2gn:skip
+py_library(
+    name = "honeydew_data_dep",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":honeydew_data"] if HAS_ADB_KEYS else select({
+        "//build/bazel/platforms:is_linux_x64": [":honeydew_data"],
+        "//conditions:default": [],
+    }),
+)

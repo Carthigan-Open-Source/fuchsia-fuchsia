@@ -1,0 +1,22 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    // Shares the bind rules generated from `msd-arm-mali.dml`.
+    name: "msd_arm",
+    include: [ "//src/graphics/drivers/msd-arm-mali/meta/msd_arm.shard.cml" ],
+    program: {
+        binary: "driver/msd_arm_test.so",
+    },
+    capabilities: [
+        {
+            service: [ "fuchsia.gpu.magma.TestService" ],
+        },
+    ],
+    expose: [
+        {
+            service: [ "fuchsia.gpu.magma.TestService" ],
+            from: "self",
+        },
+    ],
+}

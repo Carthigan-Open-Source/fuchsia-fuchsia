@@ -1,0 +1,7 @@
+library test.middle;
+
+using test.bottom;
+
+type Bar = struct {
+    f test.bottom.Foo;
+};

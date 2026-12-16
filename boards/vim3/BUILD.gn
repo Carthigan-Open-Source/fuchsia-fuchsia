@@ -1,0 +1,186 @@
+# Copyright 2023 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/assembly/board_input_bundle.gni")
+import("//build/bazel/assembly/bazel_board_configuration.gni")
+import("//build/bazel/assembly/bazel_board_input_bundle_set.gni")
+import("//build/info/info.gni")
+
+assert(current_toolchain == default_toolchain,
+       "The vim3 board can only be defined in the default toolchain.")
+assert(current_cpu == "arm64",
+       "The vim3 board can only be defined in an arm64 toolchain.")
+
+group("bazel_inputs") {
+  deps = [
+    ":devicetree_board_driver.bazel_inputs",
+    ":main_bundle.bazel_inputs",
+    ":vulkan_arm_mali.bazel_inputs",
+  ]
+}
+
+board_input_bundle("main_bundle") {
+  bootfs_or_base_packages = [ "//src/bringup/bin/paver:package-vim3" ]
+  drivers = [
+    {
+      package_target =
+          "//src/connectivity/ethernet/drivers/aml-ethernet:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-ethernet.cm" ]
+    },
+    {
+      package_target = "//src/devices/hrtimer/drivers/aml-hrtimer:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-hrtimer.cm" ]
+    },
+    {
+      package_target = "//src/connectivity/ethernet/drivers/dwmac:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/dwmac.cm" ]
+    },
+    {
+      package_target = "//src/devices/block/drivers/aml-sdmmc:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-sdmmc.cm" ]
+    },
+    {
+      package_target = "//src/devices/cpu/drivers/aml-cpu:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-cpu.cm" ]
+    },
+    {
+      package_target = "//src/devices/gpio/drivers/ti-tca6408a:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/ti-tca6408a.cm" ]
+    },
+    {
+      package_target = "//src/devices/mcu/drivers/vim3-mcu:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/vim3-mcu.cm" ]
+    },
+    {
+      package_target = "//src/devices/power/drivers/aml-meson-power:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-meson-power.cm" ]
+    },
+    {
+      package_target = "//src/devices/power/drivers/aml-pwm-regulator:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-pwm-regulator.cm" ]
+    },
+    {
+      package_target = "//src/devices/power/drivers/fusb302:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/fusb302.cm" ]
+    },
+    {
+      package_target = "//src/devices/pwm/drivers/aml-pwm:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-pwm.cm" ]
+    },
+    {
+      package_target = "//src/devices/pwm/drivers/aml-pwm-init:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-pwm-init.cm" ]
+    },
+    {
+      package_target = "//src/devices/serial/drivers/aml-uart:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-uart.cm" ]
+    },
+    {
+      package_target = "//src/devices/temperature/drivers/aml-trip:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/aml-trip.cm" ]
+    },
+    {
+      package_target = "//src/devices/suspend/drivers/generic-suspend:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/generic-suspend.cm" ]
+    },
+
+    # Base drivers that are in bootfs when base doesn't exist.
+    {
+      package_target = "//src/devices/ml/drivers/aml-nna:package"
+      package_set = "bootfs_or_base"
+      driver_components = [ "meta/aml-nna.cm" ]
+    },
+
+    # Base drivers
+    {
+      package_target = "//src/graphics/drivers/msd-arm-mali:msd-arm-mali"
+      package_set = "base"
+      driver_components = [ "meta/msd_arm.cm" ]
+    },
+    {
+      package_target = "//src/graphics/drivers/msd-vsi-vip"
+      package_set = "base"
+      driver_components = [ "meta/msd_vsi.cm" ]
+    },
+    {
+      package_target = "//src/graphics/display/drivers/aml-canvas:package"
+      package_set = "base"
+      driver_components = [ "meta/aml-canvas.cm" ]
+    },
+    {
+      package_target = "//src/graphics/display/drivers/amlogic-display:package"
+      package_set = "base"
+      driver_components = [ "meta/amlogic-display.cm" ]
+    },
+    {
+      package_target = "//src/graphics/drivers/aml-gpu:aml-gpu-package"
+      package_set = "base"
+      driver_components = [ "meta/aml-gpu.cm" ]
+    },
+    {
+      package_target = "//src/ui/input/drivers/focaltech:package"
+      package_set = "base"
+      driver_components = [ "meta/focaltech.cm" ]
+    },
+  ]
+  version = build_info_version
+}
+
+# TODO(https://fxbug.dev/532275818): Rename once downstream consumers are updated.
+board_input_bundle("devicetree_board_driver") {
+  configuration = {
+    power_manager = "//src/power/power-manager/node_config/vim3_devicetree_node_config.json5"
+    thermal = "//src/power/power-manager/thermal_config/vim3_devicetree.json5"
+    sysmem_format_costs = [
+      # order is significant; please don't alphabetize; correct order is:
+      # * arm_mali
+      # * video_decoder_nv12
+      "//src/sysmem/format_costs/arm_mali",
+      "//src/sysmem/format_costs/video_decoder_nv12",
+    ]
+  }
+  version = build_info_version
+}
+
+board_input_bundle("vulkan_arm_mali") {
+  base_packages =
+      [ "//src/graphics/drivers/arm-mali/icd:libvulkan_arm_g52_r0p0" ]
+  version = build_info_version
+}
+
+bazel_board_input_bundle_set("vim3_bibs") {
+  bazel_board_input_bundle_set_target = "//boards/vim3:vim3_bibs"
+  deps = [ ":bazel_inputs" ]
+}
+
+bazel_board_configuration("vim3") {
+  bazel_board_configuration_target = "//boards/vim3"
+  deps = [ ":bazel_inputs" ]
+}
+
+bazel_board_configuration("vim3_recovery") {
+  bazel_board_configuration_target = "//boards/vim3:vim3_recovery"
+  deps = [ ":bazel_inputs" ]
+}
+
+bazel_board_configuration("reduced_perf_variation") {
+  name = "vim3"
+  bazel_board_configuration_target = "//boards/vim3:reduced_perf_variation"
+  deps = [ ":bazel_inputs" ]
+}

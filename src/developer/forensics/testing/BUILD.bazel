@@ -1,0 +1,124 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+
+fx_cc_library(
+    name = "gmatchers",
+    testonly = True,
+    hdrs = ["gmatchers.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils:errors",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "backoff",
+    testonly = True,
+    hdrs = ["backoff.h"],
+    # backoff.h uses zx::duration/zx::sec via //src/lib/backoff, which
+    # unguardedly includes <lib/zx/time.h> and <zircon/syscalls.h>.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = ["//src/lib/backoff"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "unit_test_fixture",
+    testonly = True,
+    hdrs = ["unit_test_fixture.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/vfs/cpp",
+        "//src/developer/forensics/testing/stubs:cobalt",
+        "//src/developer/forensics/testing/stubs:fidl_server",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "scoped_memfs_manager",
+    testonly = True,
+    hdrs = ["scoped_memfs_manager.h"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "gtest_with_syslog_main",
+    testonly = True,
+    srcs = ["gtest_with_syslog_main.cc"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl/test:test_settings",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "log_message",
+    testonly = True,
+    srcs = ["log_message.cc"],
+    hdrs = ["log_message.h"],
+    # log_message.h/.cc unguardedly include <lib/zx/time.h>.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "gpretty_printers",
+    testonly = True,
+    hdrs = ["gpretty_printers.h"],
+    # gpretty_printers.h unguardedly includes <lib/zx/time.h> and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/crash_reports:filing_result",
+        "//src/developer/forensics/crash_reports:item_location",
+        "//src/developer/forensics/crash_reports:product",
+        "//src/developer/forensics/feedback:stop_signals",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/fostr",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
