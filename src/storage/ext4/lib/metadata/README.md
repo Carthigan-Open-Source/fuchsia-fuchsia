@@ -51,9 +51,8 @@ rather than implementing custom serializers or parsers where possible.
 
 ### Encoding (`bincode` 1.x)
 
-`Metadata::serialize` and `Metadata::deserialize` use `bincode::serialize` and
-`bincode::deserialize` from `bincode` 1.x (`1.3.3`) with its default function
-configuration:
+`Metadata::serialize` and `Metadata::deserialize` both use `bincode` 1.x
+(`1.3.3`) with `DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes()`:
 
 - **Byte order**: Little-endian.
 - **Integers**: Fixed-width (`u16` = 2 bytes, `u32` = 4 bytes, `u64` = 8 bytes).
@@ -66,6 +65,8 @@ configuration:
 - **Header / versioning**: There is no file header or magic number; the file
   begins directly with `Metadata`. Format versioning is represented by the
   filename (`metadata.v1`).
+- **Trailing bytes**: `Metadata::deserialize` rejects any trailing bytes after
+  the serialized `Metadata` value.
 
 ### Schema
 
@@ -102,21 +103,35 @@ Bytes:
 
 ### Invariants and Constraints
 
+`Metadata::deserialize` validates the following invariants and returns
+`MetadataError::FailedToDeserialize` if any are violated:
+
 - **Root inode**: `ROOT_INODE_NUM` is `2` (matching ext4). Inode `2` must exist
-  in `Metadata.nodes` and be a directory; Starnix fails to mount the bundle if
-  inode `2` is missing.
+  in `Metadata.nodes` and be a directory with `mode & S_IFMT == S_IFDIR`;
+  Starnix fails to mount the bundle if inode `2` is missing or invalid.
 - **File mode bits**: `mode` uses standard POSIX `st_mode` bit constants
   (`S_IFMT = 0xf000`):
   - `S_IFDIR = 0x4000` for `NodeInfo::Directory`
   - `S_IFREG = 0x8000` for `NodeInfo::File`
   - `S_IFLNK = 0xa000` for `NodeInfo::Symlink`
   The lower 12 bits store permission and special bits (for example, `0o755`,
-  setuid/setgid/sticky). `Metadata::insert_*` asserts that `mode & S_IFMT`
-  matches the node variant.
-- **Names and paths**:
+  setuid/setgid/sticky). `Metadata::insert_*` asserts and
+  `Metadata::deserialize` verifies that `mode & S_IFMT` matches the node
+  variant.
+- **Names, paths, and directory structure**:
   - Directory entry names and symlink targets must be valid UTF-8.
-  - Directory entry names must not be `.` or `..`, and must not contain `/` or
-    `\0`. Starnix synthesizes `.` and `..` during `readdir`.
+  - Directory entry names must be 1 to 255 bytes (`NAME_MAX`), must not be `.`
+    or `..`, and must not contain `/` or `\0` (enforced by
+    `Metadata::add_child` and verified by `Metadata::deserialize`). Starnix
+    synthesizes `.` and `..` during `readdir`.
+  - Symlink targets must be non-empty and must not contain `\0` (enforced by
+    `Metadata::insert_symlink` and verified by `Metadata::deserialize`).
+  - Every directory child inode number must exist in `Metadata.nodes`.
+  - Directory entries must not target `ROOT_INODE_NUM`, hard-link a directory,
+    or form a directory cycle (including cycles among unlinked directories).
+
+### Additional Format Details
+
 - **Extended attributes**:
   - Keys and values are arbitrary byte sequences (`FlyByteStr`, wire-compatible
     with `BTreeMap<Box<[u8]>, Box<[u8]>>`).
