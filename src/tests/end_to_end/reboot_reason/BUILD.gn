@@ -12,8 +12,11 @@ python_mobly_test("reboot_reason_test") {
   libraries = [ "//src/tests/end_to_end/reboot_reason_test_cases" ]
 
   environments = [
+    # Only enable for AEMU-x64 as host-tests aren't supported on QEMU-arm64.
+    aemu_env,
     nelson_env,
     sorrel_env,
+    vim3_env,
   ]
 
   # TODO(https://fxbug.dev/467043348): Remove this. This is just a mitigation
