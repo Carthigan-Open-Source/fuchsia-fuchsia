@@ -9,6 +9,7 @@
 #include <fidl/fuchsia.io/cpp/wire.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
 #include <lib/fit/function.h>
+#include <lib/inspect/cpp/inspect.h>
 #include <lib/sync/cpp/completion.h>
 #include <zircon/compiler.h>
 
@@ -33,10 +34,11 @@ class Adb : public AdbBase, private UsbSession::Delegate {
  public:
   // |dispatcher| must run on a dedicated background thread; Create(), Reset(), and ~Adb() wait
   // synchronously for client teardown on |dispatcher| and must not be called from it.
-  explicit Adb(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+  explicit Adb(async_dispatcher_t* dispatcher, inspect::Node* inspect_root = nullptr);
   ~Adb() override;
 
-  static zx::result<std::unique_ptr<Adb>> Create(async_dispatcher_t* dispatcher);
+  static zx::result<std::unique_ptr<Adb>> Create(async_dispatcher_t* dispatcher,
+                                                 inspect::Node* inspect_root = nullptr);
 
   // Stops the current UsbAdbImpl connection and starts a new one, so that the host reconnects and
   // picks up the current system type. Returns ZX_OK if no device is currently bound, or an error if
@@ -81,6 +83,7 @@ class Adb : public AdbBase, private UsbSession::Delegate {
   void OnImplError(const std::shared_ptr<UsbSession>& session, fidl::UnbindInfo info) override;
 
   async_dispatcher_t* dispatcher_;
+  std::shared_ptr<UsbSessionInspect> session_inspect_;
   // Serializes external calls (Init, InitWatcher, and Reset); callers must not invoke methods
   // concurrently with ~Adb(). Never acquired on |dispatcher_| or the transport write thread.
   std::mutex reset_lock_;

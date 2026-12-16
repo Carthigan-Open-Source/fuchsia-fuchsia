@@ -19,6 +19,11 @@
 
 namespace adb {
 
+Adb::Adb(async_dispatcher_t* dispatcher, inspect::Node* inspect_root)
+    : dispatcher_(dispatcher),
+      session_inspect_(inspect_root != nullptr ? std::make_shared<UsbSessionInspect>(*inspect_root)
+                                               : nullptr) {}
+
 void Adb::OnOfflineOnDispatcher() {
   if (active_session_.expired()) {
     return;
@@ -279,15 +284,15 @@ zx_status_t Adb::StartUsbAdbImplOnDispatcher() {
 
   auto impl_teardown = std::make_shared<libsync::Completion>();
   auto session_teardown = std::make_shared<libsync::Completion>();
-  auto session = std::make_shared<UsbSession>(static_cast<UsbSession::Delegate*>(this),
-                                              rx_slot_size, tx_slot_size, session_teardown);
+  auto session =
+      std::make_shared<UsbSession>(static_cast<UsbSession::Delegate*>(this), rx_slot_size,
+                                   tx_slot_size, session_teardown, session_inspect_);
   zx_status_t init_status =
       session->Init(std::move(ends->client), std::move(bulk_out_ends->client),
                     std::move(bulk_in_ends->client), dispatcher_, impl_teardown);
   if (init_status != ZX_OK) {
     return init_status;
   }
-
   {
     std::lock_guard lock(session_mutex_);
     std::erase_if(retired_teardowns_,
@@ -335,8 +340,9 @@ void Adb::TeardownSession() {
   }
 }
 
-zx::result<std::unique_ptr<Adb>> Adb::Create(async_dispatcher_t* dispatcher) {
-  auto adb = std::make_unique<Adb>(dispatcher);
+zx::result<std::unique_ptr<Adb>> Adb::Create(async_dispatcher_t* dispatcher,
+                                             inspect::Node* inspect_root) {
+  auto adb = std::make_unique<Adb>(dispatcher, inspect_root);
   if (!adb) {
     return zx::error(ZX_ERR_NO_RESOURCES);
   }

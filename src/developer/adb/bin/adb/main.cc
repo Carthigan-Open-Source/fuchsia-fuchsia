@@ -4,6 +4,7 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
+#include <lib/inspect/component/cpp/component.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 
@@ -43,7 +44,10 @@ int main(int argc, char** argv) {
     return result.error_value();
   }
 
-  auto adb = adb::Adb::Create(adb_loop.dispatcher());
+  inspect::ComponentInspector inspector(main_loop.dispatcher(), {});
+  inspector.Health().Ok();
+
+  auto adb = adb::Adb::Create(adb_loop.dispatcher(), &inspector.root());
   if (adb.is_error()) {
     FX_LOGS(ERROR) << "Could not create adb " << adb.error_value();
     return adb.error_value();

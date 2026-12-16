@@ -9,6 +9,10 @@
 #include <lib/async/cpp/task.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/fpromise/single_threaded_executor.h>
+#include <lib/inspect/cpp/hierarchy.h>
+#include <lib/inspect/cpp/reader.h>
+#include <lib/inspect/testing/cpp/inspect.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/syslog/cpp/log_settings.h>
 
@@ -265,7 +269,8 @@ class UsbSessionTest : public testing::Test {
   }
 
   zx_status_t StartSession(size_t rx_slot_size = kScatterGatherRxSlotSize,
-                           size_t tx_slot_size = kScatterGatherTxSlotSize) {
+                           size_t tx_slot_size = kScatterGatherTxSlotSize,
+                           std::shared_ptr<UsbSessionInspect> inspect = nullptr) {
     auto impl_ends = fidl::Endpoints<fuchsia_hardware_adb::UsbAdbImpl>::Create();
     auto rx_ends = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
     auto tx_ends = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
@@ -277,8 +282,8 @@ class UsbSessionTest : public testing::Test {
     impl_teardown_ = std::make_shared<libsync::Completion>();
     session_teardown_ = std::make_shared<libsync::Completion>();
     rx_packets_delivered_ = delegate_.received_packets().size();
-    session_ =
-        std::make_shared<UsbSession>(&delegate_, rx_slot_size, tx_slot_size, session_teardown_);
+    session_ = std::make_shared<UsbSession>(&delegate_, rx_slot_size, tx_slot_size,
+                                            session_teardown_, std::move(inspect));
     return session_->Init(std::move(impl_ends.client), std::move(rx_ends.client),
                           std::move(tx_ends.client), client_loop_.dispatcher(), impl_teardown_);
   }
@@ -1199,6 +1204,218 @@ TEST_F(UsbSessionTest, CnxnAfterFirstChunkOfMultiChunkTxTriggersRequestReconnect
   EXPECT_EQ(delegate_.last_reconnect_session(), session_);
   EXPECT_FALSE(send_future.get());
   TearDownSession();
+}
+
+inspect::Hierarchy ReadInspectHierarchy(const inspect::Inspector& inspector) {
+  fpromise::result<inspect::Hierarchy> result =
+      fpromise::run_single_threaded(inspect::ReadFromInspector(inspector));
+  EXPECT_TRUE(result.is_ok());
+  return std::move(result.value());
+}
+
+bool HasInspectEvent(const inspect::Hierarchy* ep_node, std::string_view expected_event) {
+  if (ep_node == nullptr) {
+    return false;
+  }
+  const inspect::Hierarchy* history = ep_node->GetByPath({"event_history"});
+  if (history == nullptr) {
+    return false;
+  }
+  for (const inspect::Hierarchy& entry : history->children()) {
+    const auto* event = entry.node().get_property<inspect::StringPropertyValue>("event");
+    if (event != nullptr && event->value() == expected_event) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t GetInspectUint(const inspect::Hierarchy* node, const std::string& property) {
+  if (node == nullptr) {
+    return 0;
+  }
+  const auto* prop = node->node().get_property<inspect::UintPropertyValue>(property);
+  return prop != nullptr ? prop->value() : 0;
+}
+
+bool GetInspectBool(const inspect::Hierarchy* node, const std::string& property) {
+  if (node == nullptr) {
+    return false;
+  }
+  const auto* prop = node->node().get_property<inspect::BoolPropertyValue>(property);
+  return prop != nullptr && prop->value();
+}
+
+TEST_F(UsbSessionTest, InspectRecordsBytesErrorsPoolCountsAndCnxnEvents) {
+  tx_server_.set_auto_complete_tx(true);
+  inspect::Inspector inspector;
+  auto session_inspect = std::make_shared<UsbSessionInspect>(inspector.GetRoot());
+
+  ASSERT_EQ(StartSession(kScatterGatherRxSlotSize, kScatterGatherTxSlotSize, session_inspect),
+            ZX_OK);
+  {
+    inspect::Hierarchy root = ReadInspectHierarchy(inspector);
+    const auto* session_node = root.GetByPath({"usb_session"});
+    ASSERT_NE(session_node, nullptr);
+    EXPECT_FALSE(GetInspectBool(session_node, "online"));
+    const auto* bulk_out = root.GetByPath({"usb_session", "bulk_out"});
+    const auto* bulk_in = root.GetByPath({"usb_session", "bulk_in"});
+    ASSERT_NE(bulk_out, nullptr);
+    ASSERT_NE(bulk_in, nullptr);
+    EXPECT_EQ(GetInspectUint(bulk_out, "total_requests"), 1u);
+    EXPECT_EQ(GetInspectUint(bulk_out, "in_flight_requests"), 0u);
+    EXPECT_EQ(GetInspectUint(bulk_in, "total_requests"), 1u);
+    EXPECT_EQ(GetInspectUint(bulk_in, "in_flight_requests"), 0u);
+  }
+
+  impl_server_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags::kOnline);
+  rx_server_.WaitForArmed();
+  SyncClientLoop();
+  {
+    inspect::Hierarchy root = ReadInspectHierarchy(inspector);
+    const auto* session_node = root.GetByPath({"usb_session"});
+    const auto* bulk_out = root.GetByPath({"usb_session", "bulk_out"});
+    EXPECT_TRUE(GetInspectBool(session_node, "online"));
+    EXPECT_EQ(GetInspectUint(bulk_out, "in_flight_requests"), 1u);
+    EXPECT_TRUE(HasInspectEvent(bulk_out, "online"));
+  }
+
+  // Exchange initial CNXN handshake.
+  const std::vector<uint8_t> cnxn = MakeAdbHeaderBytes(A_CNXN, 0);
+  ASSERT_NO_FATAL_FAILURE(DeliverRxChunk(cnxn, 1));
+  EXPECT_TRUE(session_->SendPacket(cnxn));
+
+  // Inject one transient RX error and one transient TX error.
+  rx_server_.ExpectReceiveError(ZX_ERR_IO);
+  rx_server_.WaitForArmed();
+  SyncClientLoop();
+  const std::vector<uint8_t> okay = MakeAdbHeaderBytes(A_OKAY, 0);
+  tx_server_.set_next_tx_error(ZX_ERR_IO);
+  EXPECT_FALSE(session_->SendPacket(okay));
+
+  // Trigger an idle in-place CNXN reset followed by a dropped stale TX write.
+  ASSERT_NO_FATAL_FAILURE(DeliverRxChunk(cnxn, 1));
+  EXPECT_FALSE(session_->SendPacket(okay));
+
+  {
+    inspect::Hierarchy root = ReadInspectHierarchy(inspector);
+    const auto* bulk_out = root.GetByPath({"usb_session", "bulk_out"});
+    const auto* bulk_in = root.GetByPath({"usb_session", "bulk_in"});
+    ASSERT_NE(bulk_out, nullptr);
+    ASSERT_NE(bulk_in, nullptr);
+    EXPECT_EQ(GetInspectUint(bulk_out, "total_bytes_rx"), 2 * cnxn.size());
+    EXPECT_EQ(GetInspectUint(bulk_out, "failed_bytes_rx"), kScatterGatherRxSlotSize);
+    EXPECT_TRUE(HasInspectEvent(bulk_out, "host_reconnected: CNXN in-place"));
+    EXPECT_EQ(GetInspectUint(bulk_in, "total_bytes_tx"), cnxn.size());
+    EXPECT_EQ(GetInspectUint(bulk_in, "failed_bytes_tx"), okay.size());
+    EXPECT_TRUE(HasInspectEvent(bulk_in, "dropped_stale_tx_for_new_session"));
+  }
+
+  // Disconnect RX completion must update pool counts without incrementing failed_bytes_rx.
+  rx_server_.ExpectReceiveError(ZX_ERR_IO_NOT_PRESENT);
+  delegate_.WaitForOfflineCount(1);
+  SyncClientLoop();
+  {
+    inspect::Hierarchy root = ReadInspectHierarchy(inspector);
+    const auto* bulk_out = root.GetByPath({"usb_session", "bulk_out"});
+    ASSERT_NE(bulk_out, nullptr);
+    EXPECT_EQ(GetInspectUint(bulk_out, "failed_bytes_rx"), kScatterGatherRxSlotSize);
+    EXPECT_EQ(GetInspectUint(bulk_out, "in_flight_requests"), 0u);
+    EXPECT_TRUE(HasInspectEvent(bulk_out, "usb_disconnect_observed: RxComplete"));
+  }
+}
+
+TEST_F(UsbSessionTest, InspectPersistsAcrossReconnectAndIgnoresRetiredSessionTeardown) {
+  tx_server_.set_auto_complete_tx(true);
+  inspect::Inspector inspector;
+  auto session_inspect = std::make_shared<UsbSessionInspect>(inspector.GetRoot());
+
+  ASSERT_EQ(StartSession(kScatterGatherRxSlotSize, kScatterGatherTxSlotSize, session_inspect),
+            ZX_OK);
+  impl_server_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags::kOnline);
+  rx_server_.WaitForArmed();
+
+  // Complete a handshake and start an incomplete RX packet, then send a busy CNXN to trigger
+  // reconnect telemetry.
+  const std::vector<uint8_t> cnxn = MakeAdbHeaderBytes(A_CNXN, 0);
+  ASSERT_NO_FATAL_FAILURE(DeliverRxChunk(cnxn, 1));
+  EXPECT_TRUE(session_->SendPacket(cnxn));
+  const std::vector<uint8_t> partial_wrte = MakeAdbHeaderBytes(A_WRTE, 32);
+  ASSERT_NO_FATAL_FAILURE(DeliverRxChunk(partial_wrte, 0));
+  rx_server_.ExpectReceive(cnxn);
+  delegate_.WaitForReconnectCount(1);
+
+  // Start a replacement session sharing the same UsbSessionInspect while the retired session has
+  // not yet completed BeginTeardown().
+  std::shared_ptr<UsbSession> retired_session = std::move(session_);
+  std::shared_ptr<libsync::Completion> retired_session_teardown = std::move(session_teardown_);
+  std::shared_ptr<libsync::Completion> retired_impl_teardown = std::move(impl_teardown_);
+
+  ASSERT_EQ(StartSession(kScatterGatherRxSlotSize, kScatterGatherTxSlotSize, session_inspect),
+            ZX_OK);
+  impl_server_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags::kOnline);
+  rx_server_.WaitForArmed();
+  SyncClientLoop();
+
+  // Tear down the retired session; it must not overwrite the new session's online/pool state.
+  retired_session->BeginTeardown();
+  retired_session.reset();
+  retired_session_teardown->Wait();
+  retired_impl_teardown->Wait();
+
+  ASSERT_NO_FATAL_FAILURE(DeliverRxChunk(cnxn, 1));
+  EXPECT_TRUE(session_->SendPacket(cnxn));
+
+  {
+    inspect::Hierarchy root = ReadInspectHierarchy(inspector);
+    const auto* session_node = root.GetByPath({"usb_session"});
+    const auto* bulk_out = root.GetByPath({"usb_session", "bulk_out"});
+    const auto* bulk_in = root.GetByPath({"usb_session", "bulk_in"});
+    ASSERT_NE(session_node, nullptr);
+    ASSERT_NE(bulk_out, nullptr);
+    ASSERT_NE(bulk_in, nullptr);
+    EXPECT_TRUE(GetInspectBool(session_node, "online"));
+    EXPECT_EQ(GetInspectUint(bulk_out, "total_requests"), 1u);
+    EXPECT_EQ(GetInspectUint(bulk_out, "in_flight_requests"), 1u);
+    EXPECT_EQ(GetInspectUint(bulk_out, "total_bytes_rx"), 3 * cnxn.size() + partial_wrte.size());
+    EXPECT_EQ(GetInspectUint(bulk_in, "total_bytes_tx"), 2 * cnxn.size());
+    EXPECT_TRUE(HasInspectEvent(bulk_out, "host_reconnected: CNXN rx-busy"));
+  }
+
+  TearDownSession();
+  {
+    inspect::Hierarchy root = ReadInspectHierarchy(inspector);
+    const auto* session_node = root.GetByPath({"usb_session"});
+    const auto* bulk_out = root.GetByPath({"usb_session", "bulk_out"});
+    const auto* bulk_in = root.GetByPath({"usb_session", "bulk_in"});
+    EXPECT_FALSE(GetInspectBool(session_node, "online"));
+    EXPECT_EQ(GetInspectUint(bulk_out, "total_requests"), 0u);
+    EXPECT_EQ(GetInspectUint(bulk_in, "total_requests"), 0u);
+    EXPECT_EQ(bulk_out->node().get_property<inspect::UintPropertyValue>("failed_bytes_rx"),
+              nullptr);
+  }
+}
+
+TEST_F(UsbSessionTest, InspectDisconnectDoesNotPublishFailedRxBytes) {
+  inspect::Inspector inspector;
+  auto session_inspect = std::make_shared<UsbSessionInspect>(inspector.GetRoot());
+
+  ASSERT_EQ(StartSession(kScatterGatherRxSlotSize, kScatterGatherTxSlotSize, session_inspect),
+            ZX_OK);
+  impl_server_.SendStatusChanged(fuchsia_hardware_adb::wire::StatusFlags::kOnline);
+  rx_server_.WaitForArmed();
+  SyncClientLoop();
+
+  rx_server_.ExpectReceiveError(ZX_ERR_IO_NOT_PRESENT);
+  delegate_.WaitForOfflineCount(1);
+  SyncClientLoop();
+
+  inspect::Hierarchy root = ReadInspectHierarchy(inspector);
+  const auto* bulk_out = root.GetByPath({"usb_session", "bulk_out"});
+  ASSERT_NE(bulk_out, nullptr);
+  EXPECT_EQ(bulk_out->node().get_property<inspect::UintPropertyValue>("failed_bytes_rx"), nullptr);
+  EXPECT_EQ(GetInspectUint(bulk_out, "in_flight_requests"), 0u);
+  EXPECT_TRUE(HasInspectEvent(bulk_out, "usb_disconnect_observed: RxComplete"));
 }
 
 }  // namespace

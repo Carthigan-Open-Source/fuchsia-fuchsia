@@ -27,6 +27,7 @@ fx_cc_library(
     visibility = [
         "//src/connectivity/ethernet/drivers/rndis-function:__pkg__",
         "//src/connectivity/ethernet/drivers/usb-cdc-function:__pkg__",
+        "//src/developer/adb/bin/adb:__pkg__",
         "//src/developer/adb/drivers/usb-adb-function:__pkg__",
         "//src/developer/remote-control/usb/vsock-usb:__pkg__",
         "//src/devices/usb/drivers/usb-peripheral:__pkg__",

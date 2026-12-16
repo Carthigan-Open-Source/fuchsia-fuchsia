@@ -57,16 +57,87 @@ bool IsAdbConnectPacket(std::span<const uint8_t> data, size_t max_slot_size) {
          header.data_length <= MAX_PAYLOAD_V1 && header.arg0 >= A_VERSION_MIN;
 }
 
+UsbSessionInspect::UsbSessionInspect(inspect::Node& parent, std::string_view name)
+    : node_(parent.CreateChild(std::string(name))), online_(node_.CreateBool("online", false)) {
+  bulk_out_.Init(node_, "bulk_out", kEventCapacity);
+  bulk_out_.SetPoolCountsCallback([this]() -> std::pair<size_t, size_t> {
+    return {rx_in_flight_.load(std::memory_order_relaxed),
+            rx_total_.load(std::memory_order_relaxed)};
+  });
+  bulk_in_.Init(node_, "bulk_in", kEventCapacity);
+  bulk_in_.SetPoolCountsCallback([this]() -> std::pair<size_t, size_t> {
+    return {tx_in_flight_.load(std::memory_order_relaxed),
+            tx_total_.load(std::memory_order_relaxed)};
+  });
+}
+
+uint64_t UsbSessionInspect::BeginSession() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const uint64_t session_id = ++next_session_id_;
+  active_session_id_ = session_id;
+  online_.Set(false);
+  rx_in_flight_.store(0, std::memory_order_relaxed);
+  rx_total_.store(0, std::memory_order_relaxed);
+  tx_in_flight_.store(0, std::memory_order_relaxed);
+  tx_total_.store(0, std::memory_order_relaxed);
+  return session_id;
+}
+
+void UsbSessionInspect::EndSession(uint64_t session_id) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (active_session_id_ != session_id) {
+    return;
+  }
+  active_session_id_ = 0;
+  online_.Set(false);
+  rx_in_flight_.store(0, std::memory_order_relaxed);
+  rx_total_.store(0, std::memory_order_relaxed);
+  tx_in_flight_.store(0, std::memory_order_relaxed);
+  tx_total_.store(0, std::memory_order_relaxed);
+}
+
+void UsbSessionInspect::SetOnline(uint64_t session_id, bool online) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (active_session_id_ != session_id) {
+    return;
+  }
+  online_.Set(online);
+}
+
+void UsbSessionInspect::UpdateRxPool(uint64_t session_id, std::pair<size_t, size_t> counts) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (active_session_id_ != session_id) {
+    return;
+  }
+  rx_in_flight_.store(counts.first, std::memory_order_relaxed);
+  rx_total_.store(counts.second, std::memory_order_relaxed);
+}
+
+void UsbSessionInspect::UpdateTxPool(uint64_t session_id, std::pair<size_t, size_t> counts) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (active_session_id_ != session_id) {
+    return;
+  }
+  tx_in_flight_.store(counts.first, std::memory_order_relaxed);
+  tx_total_.store(counts.second, std::memory_order_relaxed);
+}
+
 UsbSession::UsbSession(Delegate* delegate, size_t rx_slot_size, size_t tx_slot_size,
-                       std::shared_ptr<libsync::Completion> teardown_complete)
+                       std::shared_ptr<libsync::Completion> teardown_complete,
+                       std::shared_ptr<UsbSessionInspect> inspect)
     : teardown_signaler_{std::move(teardown_complete)},
       rx_slot_size_(rx_slot_size),
       tx_slot_size_(tx_slot_size),
+      inspect_(std::move(inspect)),
+      inspect_session_id_(inspect_ ? inspect_->BeginSession() : 0),
       delegate_(delegate) {}
 
 UsbSession::~UsbSession() {
   bulk_out_ep_.Close();
   bulk_in_ep_.Close();
+  if (inspect_) {
+    inspect_->EndSession(inspect_session_id_);
+  }
 }
 
 zx_status_t UsbSession::Init(
@@ -119,6 +190,10 @@ zx_status_t UsbSession::Init(
     FX_LOGS(ERROR) << "Failed to register USB endpoint VMOs";
     return ZX_ERR_INTERNAL;
   }
+  if (inspect_) {
+    inspect_->UpdateRxPool(inspect_session_id_, bulk_out_ep_.GetPoolCounts());
+    inspect_->UpdateTxPool(inspect_session_id_, bulk_in_ep_.GetPoolCounts());
+  }
 
   // Clean and invalidate the RX slot once on init so stale cache lines cannot corrupt the first
   // DMA transfer; subsequent completions invalidate `[0, transfer_size)` before reading.
@@ -170,6 +245,9 @@ void UsbSession::BeginTeardown() {
   tx_cv_.notify_all();
   bulk_out_ep_.Close();
   bulk_in_ep_.Close();
+  if (inspect_) {
+    inspect_->EndSession(inspect_session_id_);
+  }
   if (old_impl.is_valid()) {
     old_impl.AsyncTeardown();
   }
@@ -180,6 +258,7 @@ void UsbSession::OnStatusChanged(
   const bool is_online =
       static_cast<bool>(event->status & fuchsia_hardware_adb::wire::StatusFlags::kOnline);
   bool should_queue = false;
+  bool status_changed = false;
   Delegate* delegate_for_offline = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -191,6 +270,7 @@ void UsbSession::OnStatusChanged(
     }
     if (online_ != is_online) {
       online_ = is_online;
+      status_changed = true;
       online_epoch_++;
       tx_epoch_++;
       host_session_state_ = HostSessionState::kIdle;
@@ -205,6 +285,18 @@ void UsbSession::OnStatusChanged(
       } else {
         delegate_for_offline = delegate_;
       }
+    }
+  }
+  if (status_changed && inspect_) {
+    inspect_->SetOnline(inspect_session_id_, is_online);
+    if (is_online) {
+      inspect_->bulk_out().SetCancelled(false);
+      inspect_->bulk_in().SetCancelled(false);
+      inspect_->bulk_out().RecordEvent("online");
+      inspect_->bulk_in().SnapshotTransferStats();
+    } else {
+      inspect_->bulk_out().RecordEvent("offline");
+      inspect_->bulk_in().SnapshotTransferStats();
     }
   }
   if (delegate_for_offline != nullptr) {
@@ -228,6 +320,9 @@ void UsbSession::on_fidl_error(fidl::UnbindInfo info) {
     online_ = false;
     tx_offline_ = true;
     delegate = delegate_;
+  }
+  if (inspect_) {
+    inspect_->SetOnline(inspect_session_id_, false);
   }
   if (delegate != nullptr) {
     delegate->OnImplError(shared_from_this(), info);
@@ -352,6 +447,10 @@ bool UsbSession::HandleRxPayloadLocked(std::span<const uint8_t> received, size_t
                        << ", awaiting_new_session_tx="
                        << (host_session_state_ == HostSessionState::kAwaitingNewSessionTx)
                        << "); resetting USB";
+      if (inspect_) {
+        inspect_->bulk_out().RecordEvent(rx_busy ? "host_reconnected: CNXN rx-busy"
+                                                 : "host_reconnected: CNXN tx-busy");
+      }
       lifecycle_ = Lifecycle::kReconnecting;
       tx_offline_ = true;
       tx_has_more_chunks_ = false;
@@ -359,6 +458,9 @@ bool UsbSession::HandleRxPayloadLocked(std::span<const uint8_t> received, size_t
       return true;
     }
     FX_LOGS(INFO) << "Received ADB CNXN during an idle host session; resetting in place";
+    if (inspect_) {
+      inspect_->bulk_out().RecordEvent("host_reconnected: CNXN in-place");
+    }
     host_session_state_ = HostSessionState::kAwaitingNewSessionTx;
   } else if (host_session_state_ == HostSessionState::kIdle) {
     host_session_state_ = HostSessionState::kHostDataReceived;
@@ -389,6 +491,9 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
   }
 
   if (online_ && ShouldDropStaleTxLocked(data)) {
+    if (inspect_) {
+      inspect_->bulk_in().RecordEvent("dropped_stale_tx_for_new_session");
+    }
     FX_LOGS(DEBUG) << "Dropping stale TX packet " << payload_cnt << " of len " << data.size()
                    << " for previous host session";
     return false;
@@ -446,6 +551,10 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
 
     fidl::OneWayStatus status = bulk_in_ep_.QueueRequest(std::move(*req));
     if (!status.ok()) {
+      if (inspect_) {
+        inspect_->bulk_in().AddFailedTxBytes(chunk_len);
+        inspect_->UpdateTxPool(inspect_session_id_, bulk_in_ep_.GetPoolCounts());
+      }
       if (send_tx_epoch == tx_epoch_) {
         tx_offline_ = true;
       }
@@ -459,6 +568,9 @@ bool UsbSession::SendPacket(std::span<const uint8_t> data) {
     tx_pending_clearing_awaiting_handshake_ = clearing_awaiting_handshake;
     tx_pending_online_epoch_ = send_online_epoch;
     tx_pending_tx_epoch_ = send_tx_epoch;
+    if (inspect_) {
+      inspect_->UpdateTxPool(inspect_session_id_, bulk_in_ep_.GetPoolCounts());
+    }
     if (online_ && send_online_epoch == online_epoch_ &&
         host_session_state_ == HostSessionState::kHostDataReceived) {
       host_session_state_ = HostSessionState::kActive;
@@ -518,8 +630,14 @@ void UsbSession::QueueReadRequest() {
 
   fidl::OneWayStatus status = bulk_out_ep_.QueueRequest(std::move(*req));
   if (!status.ok()) {
+    if (inspect_) {
+      inspect_->UpdateRxPool(inspect_session_id_, bulk_out_ep_.GetPoolCounts());
+    }
     FX_LOGS(WARNING) << "Failed to queue bulk OUT request: " << status.FormatDescription();
     return;
+  }
+  if (inspect_) {
+    inspect_->UpdateRxPool(inspect_session_id_, bulk_out_ep_.GetPoolCounts());
   }
   rx_in_flight_epoch_ = online_epoch_;
 }
@@ -543,8 +661,17 @@ void UsbSession::RxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
       const bool is_disconnect = IsDisconnectStatus(status);
       {
         std::lock_guard<std::mutex> lock(mutex_);
+        size_t req_len = 0;
         if (completion.request().has_value()) {
-          bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(*completion.request())));
+          usb::FidlRequest req(std::move(*completion.request()));
+          req_len = req.length();
+          bulk_out_ep_.PutRequest(std::move(req));
+        }
+        if (inspect_) {
+          if (lifecycle_ == Lifecycle::kRunning && !is_disconnect && req_len > 0) {
+            inspect_->bulk_out().AddFailedRxBytes(req_len);
+          }
+          inspect_->UpdateRxPool(inspect_session_id_, bulk_out_ep_.GetPoolCounts());
         }
         if (lifecycle_ != Lifecycle::kRunning) {
           continue;
@@ -573,10 +700,20 @@ void UsbSession::RxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
         }
       }
       if (missing_request) {
+        if (inspect_) {
+          inspect_->bulk_out().RecordEvent("rx_halted: missing_request");
+        }
         FX_PLOGS(ERROR, status) << "Bulk OUT error completion missing request; halting RX";
       } else if (halted_on_repeated_errors) {
+        if (inspect_) {
+          inspect_->bulk_out().RecordEvent("rx_halted: repeated_errors");
+        }
         FX_PLOGS(ERROR, status) << "Bulk OUT reached " << kMaxConsecutiveRxErrors
                                 << " consecutive errors; halting RX";
+      } else if (notify_offline && is_disconnect) {
+        if (inspect_) {
+          inspect_->bulk_out().RecordEvent("usb_disconnect_observed: RxComplete");
+        }
       } else if (!is_disconnect) {
         FX_PLOGS(WARNING, status) << "Bulk OUT completion failed";
       }
@@ -595,6 +732,9 @@ void UsbSession::RxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
       if (lifecycle_ != Lifecycle::kRunning || !online_) {
         if (completion.request().has_value()) {
           bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(*completion.request())));
+        }
+        if (inspect_) {
+          inspect_->UpdateRxPool(inspect_session_id_, bulk_out_ep_.GetPoolCounts());
         }
         continue;
       }
@@ -618,6 +758,9 @@ void UsbSession::RxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
         if (req.has_value()) {
           bulk_out_ep_.PutRequest(std::move(*req));
         }
+        if (inspect_) {
+          inspect_->UpdateRxPool(inspect_session_id_, bulk_out_ep_.GetPoolCounts());
+        }
       });
 
       if (lifecycle_ != Lifecycle::kRunning || !online_) {
@@ -626,6 +769,9 @@ void UsbSession::RxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
       consecutive_rx_errors_ = 0;
 
       if (!req.has_value()) {
+        if (inspect_) {
+          inspect_->bulk_out().RecordEvent("rx_halted: missing_request");
+        }
         FX_LOGS(ERROR) << "Bulk OUT completion missing request; halting RX";
         ResetRxStateLocked();
         rx_halted_ = true;
@@ -637,6 +783,9 @@ void UsbSession::RxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
         if (rx_in_flight_epoch_ != online_epoch_) {
           // Discard stale completion from a prior online epoch and re-arm for the current epoch.
         } else if (transfer_size > rx_slot_size_) {
+          if (inspect_) {
+            inspect_->bulk_out().AddFailedRxBytes(req->length());
+          }
           FX_LOGS(ERROR) << "Invalid bulk OUT completion size " << transfer_size;
           ResetRxStateLocked();
         } else if (transfer_size > 0) {
@@ -644,12 +793,18 @@ void UsbSession::RxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
               req->CacheFlushInvalidate(bulk_out_ep_.GetMapped(), 0, transfer_size);
           std::optional<usb::MappedVmo> mapped = bulk_out_ep_.GetMappedRegion(req->request(), 0);
           if (inv_status != ZX_OK || !mapped.has_value() || mapped->size < transfer_size) {
+            if (inspect_) {
+              inspect_->bulk_out().AddFailedRxBytes(transfer_size);
+            }
             FX_PLOGS(ERROR, inv_status)
                 << "Failed to map or invalidate RX VMO (transfer_size=" << transfer_size
                 << ", mapped=" << mapped.has_value()
                 << ", mapped_size=" << (mapped.has_value() ? mapped->size : 0) << ")";
             ResetRxStateLocked();
           } else {
+            if (inspect_) {
+              inspect_->bulk_out().AddRxBytes(transfer_size);
+            }
             const std::span<const uint8_t> received(reinterpret_cast<const uint8_t*>(mapped->addr),
                                                     transfer_size);
             if (HandleRxPayloadLocked(received, max_payload, &completed_packets)) {
@@ -716,10 +871,21 @@ void UsbSession::TxComplete(std::vector<fuchsia_hardware_usb_endpoint::Completio
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& completion : completions) {
+      size_t req_len = 0;
       if (completion.request().has_value()) {
-        bulk_in_ep_.PutRequest(usb::FidlRequest(std::move(*completion.request())));
+        usb::FidlRequest req(std::move(*completion.request()));
+        req_len = req.length();
+        bulk_in_ep_.PutRequest(std::move(req));
       }
       const zx_status_t status = completion.status().value_or(ZX_ERR_IO);
+      if (inspect_) {
+        if (status == ZX_OK) {
+          inspect_->bulk_in().AddTxBytes(completion.transfer_size().value_or(0));
+        } else if (req_len > 0) {
+          inspect_->bulk_in().AddFailedTxBytes(req_len);
+        }
+        inspect_->UpdateTxPool(inspect_session_id_, bulk_in_ep_.GetPoolCounts());
+      }
       tx_status_ = status;
       tx_done_ = true;
       tx_chunk_in_flight_ = false;

@@ -41,6 +41,8 @@ fx_cc_library(
         "//sdk/lib/sys/cpp",
         "//src/developer/adb/third_party/adb",
         "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-syslog",
+        "//src/devices/usb/lib/usb-inspect",
+        "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync:sync-cpp",
     ],
     alwayslink = True,
@@ -82,6 +84,7 @@ fx_cc_binary(
         ":common",
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/inspect/component/cpp",
         "//sdk/lib/syslog/cpp",
     ],
 )
@@ -120,6 +123,8 @@ fx_cc_test_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":common",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
         "//sdk/lib/sys/component/cpp/testing:cpp_library",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
