@@ -54,6 +54,8 @@ struct EntityEntry {
     timer: MonotonicTimer,
     tags: Option<Vec<TestTag>>,
     runner: Option<String>,
+    setup_succeeded: Option<bool>,
+    teardown_succeeded: Option<bool>,
 }
 
 enum MonotonicTimer {
@@ -87,6 +89,8 @@ impl DirectoryReporter {
                 timer: MonotonicTimer::Unknown,
                 tags: None,
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
         let new_self = Self {
@@ -119,6 +123,8 @@ impl DirectoryReporter {
                 cases: vec![],
                 tags: suite_entry.tags.as_ref().map(Cow::Borrowed).unwrap_or(Cow::Owned(vec![])),
                 runner: suite_entry.runner.as_deref().map(Cow::Borrowed),
+                setup_succeeded: suite_entry.setup_succeeded,
+                teardown_succeeded: suite_entry.teardown_succeeded,
             };
             for case_entity_id in suite_entry.children.iter() {
                 suite_result.cases.push(directory::TestCaseResult {
@@ -180,6 +186,8 @@ impl Reporter for DirectoryReporter {
                 timer: MonotonicTimer::Unknown,
                 tags: None,
                 runner: None,
+                setup_succeeded: None,
+                teardown_succeeded: None,
             },
         );
 
@@ -194,6 +202,12 @@ impl Reporter for DirectoryReporter {
         }
         if let Some(runner) = &info.runner {
             entry.runner = Some(runner.clone());
+        }
+        if let Some(setup_succeeded) = info.setup_succeeded {
+            entry.setup_succeeded = Some(setup_succeeded);
+        }
+        if let Some(teardown_succeeded) = info.teardown_succeeded {
+            entry.teardown_succeeded = Some(teardown_succeeded);
         }
     }
 
@@ -825,5 +839,49 @@ mod test {
 
         let run_result = directory::TestRunResult::from_dir(dir.path()).expect("parse result");
         assert_eq!(run_result.suites[0].runner, None);
+        assert_eq!(run_result.suites[0].setup_succeeded, None);
+        assert_eq!(run_result.suites[0].teardown_succeeded, None);
+    }
+
+    #[fixture(version_variants)]
+    #[fuchsia::test]
+    fn lifecycle_outcomes_recorded(version: SchemaVersion) {
+        let tags = vec![TestTag { key: "realm".to_string(), value: "system".to_string() }];
+        for (setup_succeeded, teardown_succeeded) in [
+            (Some(true), Some(true)),
+            (Some(true), Some(false)),
+            (Some(true), None),
+            (Some(false), None),
+            (None, None),
+        ] {
+            let dir = tempdir().expect("create temp directory");
+            let run_reporter = RunReporter::new(
+                DirectoryReporter::new(dir.path().to_path_buf(), version)
+                    .expect("create run reporter"),
+            );
+            let suite_reporter = run_reporter.new_suite("suite").expect("create new suite");
+            suite_reporter.set_tags(tags.clone());
+            suite_reporter.set_runner("gtest_runner".to_string());
+            suite_reporter.set_lifecycle_outcomes(setup_succeeded, teardown_succeeded);
+            suite_reporter.finished().expect("finish suite");
+            run_reporter.finished().expect("finish test run");
+
+            let run_result = directory::TestRunResult::from_dir(dir.path()).expect("parse result");
+            assert_eq!(run_result.suites.len(), 1);
+            let suite = &run_result.suites[0];
+            assert_eq!(suite.setup_succeeded, setup_succeeded);
+            assert_eq!(suite.teardown_succeeded, teardown_succeeded);
+            assert_eq!(suite.runner.as_deref(), Some("gtest_runner"));
+            assert_eq!(*suite.tags, tags);
+
+            let raw: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join(directory::RUN_SUMMARY_NAME))
+                    .expect("read summary"),
+            )
+            .expect("parse summary");
+            let suite_obj = raw["data"]["suites"][0].as_object().expect("suite object");
+            assert_eq!(suite_obj.contains_key("setup_succeeded"), setup_succeeded.is_some());
+            assert_eq!(suite_obj.contains_key("teardown_succeeded"), teardown_succeeded.is_some());
+        }
     }
 }
