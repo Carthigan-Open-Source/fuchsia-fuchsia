@@ -378,7 +378,6 @@ success("CorrectPaddingEndOfInlineObject3Byte") {
 }
 
 decode_failure("BadPaddingEndOfInlineObject3ByteLowerByte") {
-    bindings_denylist = [rust_next],
     type = PaddingEndOfInlineObject3Byte,
     bytes = {
         v2 = [
@@ -472,7 +471,6 @@ success("CorrectPaddingEndOfInlineObject5Byte") {
 }
 
 decode_failure("BadPaddingEndOfInlineObject5ByteLowerByte") {
-    bindings_denylist = [rust_next],
     type = PaddingEndOfInlineObject5Byte,
     bytes = {
         v2 = [
@@ -485,7 +483,6 @@ decode_failure("BadPaddingEndOfInlineObject5ByteLowerByte") {
 }
 
 decode_failure("BadPaddingEndOfInlineObject5ByteUpperByte") {
-    bindings_denylist = [rust_next],
     type = PaddingEndOfInlineObject5Byte,
     bytes = {
         v2 = [
@@ -528,7 +525,6 @@ success("CorrectPaddingEndOfInlineObject6Byte") {
 }
 
 decode_failure("BadPaddingEndOfInlineObject6ByteLowerByte") {
-    bindings_denylist = [rust_next],
     type = PaddingEndOfInlineObject6Byte,
     bytes = {
         v2 = [
@@ -541,7 +537,6 @@ decode_failure("BadPaddingEndOfInlineObject6ByteLowerByte") {
 }
 
 decode_failure("BadPaddingEndOfInlineObject6ByteUpperByte") {
-    bindings_denylist = [rust_next],
     type = PaddingEndOfInlineObject6Byte,
     bytes = {
         v2 = [
@@ -572,7 +567,6 @@ success("CorrectPaddingEndOfInlineObject7Byte") {
 }
 
 decode_failure("BadPaddingEndOfInlineObject7Byte") {
-    bindings_denylist = [rust_next],
     type = PaddingEndOfInlineObject7Byte,
     bytes = {
         v2 = [
@@ -1091,7 +1085,6 @@ success("CorrectPaddingInBetweenOutOfLineObjects3Byte") {
 }
 
 decode_failure("BadPaddingInBetweenOutOfLineObjects3ByteLower") {
-    bindings_denylist = [rust_next],
     type = PaddingInBetweenOutOfLineObjects3Byte,
     bytes = {
         v2 = [
@@ -1207,7 +1200,6 @@ success("CorrectPaddingInBetweenOutOfLineObjects5Byte") {
 }
 
 decode_failure("BadPaddingInBetweenOutOfLineObjects5ByteLower") {
-    bindings_denylist = [rust_next],
     type = PaddingInBetweenOutOfLineObjects5Byte,
     bytes = {
         v2 = [
@@ -1225,7 +1217,6 @@ decode_failure("BadPaddingInBetweenOutOfLineObjects5ByteLower") {
 }
 
 decode_failure("BadPaddingInBetweenOutOfLineObjects5ByteUpper") {
-    bindings_denylist = [rust_next],
     type = PaddingInBetweenOutOfLineObjects5Byte,
     bytes = {
         v2 = [
@@ -1267,7 +1258,6 @@ success("CorrectPaddingInBetweenOutOfLineObjects6Byte") {
 }
 
 decode_failure("BadPaddingInBetweenOutOfLineObjects6ByteLower") {
-    bindings_denylist = [rust_next],
     type = PaddingInBetweenOutOfLineObjects6Byte,
     bytes = {
         v2 = [
@@ -1285,7 +1275,6 @@ decode_failure("BadPaddingInBetweenOutOfLineObjects6ByteLower") {
 }
 
 decode_failure("BadPaddingInBetweenOutOfLineObjects6ByteUpper") {
-    bindings_denylist = [rust_next],
     type = PaddingInBetweenOutOfLineObjects6Byte,
     bytes = {
         v2 = [
@@ -1329,7 +1318,6 @@ success("CorrectPaddingInBetweenOutOfLineObjects7Byte") {
 }
 
 decode_failure("BadPaddingInBetweenOutOfLineObjects7Byte") {
-    bindings_denylist = [rust_next],
     type = PaddingInBetweenOutOfLineObjects7Byte,
     bytes = {
         v2 = [
