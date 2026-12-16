@@ -86,6 +86,8 @@ if (is_host) {
       "fuchsia.foo.bar",
       "--fail-moniker",
       "core/session-manager/session:session/component_with_broken_use",
+      "--fail-subpackage-moniker",
+      "core/session-manager/session:session/subpackaged_component_with_broken_use",
       "--fail-dynamic-moniker",
       "core/session-manager/session:session/component_with_collection/coll:component_with_broken_use",
       "--success-protocol",

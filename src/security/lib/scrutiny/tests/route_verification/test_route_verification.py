@@ -31,6 +31,12 @@ def main() -> None:
         help="Moniker whose route failed and must exist in output.",
     )
     parser.add_argument(
+        "--fail-subpackage-moniker",
+        type=str,
+        required=True,
+        help="Moniker of subpackaged component whose route failed and must exist in output.",
+    )
+    parser.add_argument(
         "--fail-dynamic-moniker",
         type=str,
         required=True,
@@ -105,6 +111,12 @@ def main() -> None:
         args.fail_moniker,
         stderr,
         "error message must contain moniker whose route failed",
+    )
+
+    test.assertIn(
+        args.fail_subpackage_moniker,
+        stderr,
+        "error message must contain subpackaged component moniker whose route failed",
     )
 
     test.assertIn(
