@@ -544,7 +544,7 @@
     <!-- Packages in /fuchsia/infra -->
     <package name="fuchsia/infra/artifacts/${platform}"
              path="prebuilt/tools/artifacts"
-             version="git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89"
+             version="git_revision:81f2fb38a0914b041c3f25d5a2fb9634259d43b7"
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/casfs-tree/${platform}"
              path="prebuilt/tools/casfs-tree"
@@ -552,7 +552,7 @@
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/lkg/${platform}"
              path="prebuilt/tools/lkg"
-             version="git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89"
+             version="git_revision:81f2fb38a0914b041c3f25d5a2fb9634259d43b7"
              platforms="linux-amd64,linux-arm64"/>
 
     <!-- Yo dawg I heard you liked jiri... -->

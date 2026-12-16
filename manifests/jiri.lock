@@ -66,13 +66,13 @@
     },
     {
         "package": "fuchsia/infra/artifacts/linux-amd64",
-        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
-        "instance_id": "RGuqQQyLFh-mBtrbxUxgRjh9AXxP8cWo9X81XHLiwzQC"
+        "version": "git_revision:81f2fb38a0914b041c3f25d5a2fb9634259d43b7",
+        "instance_id": "opJQVApsA2Ca2Dg0dyL8g-1pXX6rUobfMp06eUkDk90C"
     },
     {
         "package": "fuchsia/infra/artifacts/linux-arm64",
-        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
-        "instance_id": "R-s35ux_ZYpuJ5SHHwCjNrSCjRJpOoQElOp8yP1HXHkC"
+        "version": "git_revision:81f2fb38a0914b041c3f25d5a2fb9634259d43b7",
+        "instance_id": "KMIpIgDQEcgoBUaYSjofPR2FjZ1pTkdvVnHkCBXEILIC"
     },
     {
         "package": "fuchsia/infra/casfs-tree/linux-amd64",
@@ -86,13 +86,13 @@
     },
     {
         "package": "fuchsia/infra/lkg/linux-amd64",
-        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
-        "instance_id": "y7vYrmwWFbRrSKrzyQn9lHBE2KWWbxDXnuwFn3igR7sC"
+        "version": "git_revision:81f2fb38a0914b041c3f25d5a2fb9634259d43b7",
+        "instance_id": "Jnq5gcMehlywhioeWj-W_-wGUQU9te6zZSmLXdOz0XkC"
     },
     {
         "package": "fuchsia/infra/lkg/linux-arm64",
-        "version": "git_revision:50f73eddb656ed70a991665d2971475b5e2c1b89",
-        "instance_id": "2SGMITbPO49rbUq5pv4dCggqLR7oQl3UEqRTtUhR68MC"
+        "version": "git_revision:81f2fb38a0914b041c3f25d5a2fb9634259d43b7",
+        "instance_id": "7CO3CaJKnQvToHfHPQlqNEuOHBizph4RB7KOCjC-wmUC"
     },
     {
         "package": "fuchsia/infra/zedmon/linux-amd64",
