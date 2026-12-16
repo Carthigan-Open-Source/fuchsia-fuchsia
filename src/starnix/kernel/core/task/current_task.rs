@@ -324,8 +324,8 @@ impl CurrentTask {
         // 1. `files`: Drops `FileHandle` to close open file descriptors
         // 2. `mm`: Drops `FsNodeHandle` to remove memory-mapped filesystem nodes and drops
         //    `FileWriteGuard` for executable mappings
-        // 3. `fs`: Drops `MountClientMarker` to allow unmounting and drops `FsNodeHandle` to remove
-        //    namespace filesystem nodes
+        // 3. `fs`: Drops active mount pins (`ActiveMount`) to allow unmounting and drops
+        //    `FsNodeHandle` to remove namespace filesystem nodes
         // 4. `proc_pid_directory_cache`: Drops `FsNodeHandle` to remove /proc/<pid> nodes
         //
         // `files`, `mm`, `fs`, and `proc_pid_directory_cache` are released explicitly here rather
@@ -894,7 +894,7 @@ impl CurrentTask {
             //
             // See https://man7.org/linux/man-pages/man2/open.2.html
             let file = self.get_file_allowing_opath(dir_fd)?;
-            file.name.to_passive()
+            file.name.clone()
         };
 
         // `AT_EMPTY_PATH` is the only case where both `path_is_absolute` and `!path.is_empty()`
@@ -1509,7 +1509,7 @@ impl CurrentTask {
         let new_mm = MemoryManager::exec(
             self.thread_group().root_vmar.unowned(),
             self.mm().ok().cloned(),
-            resolved_program.file.name().to_passive(),
+            resolved_program.file.name().clone(),
             old_mappings,
         )?;
 

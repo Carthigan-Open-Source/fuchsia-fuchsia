@@ -18,10 +18,10 @@ use crate::vfs::fsverity::{
 };
 pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
-    ActiveNamespaceNode, AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode,
-    FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
-    FsNodeAttrFlags, FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode,
-    RecordLockCommand, RecordLockOwner,
+    AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode, FdTableId,
+    FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef, FsNodeAttrFlags,
+    FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode, RecordLockCommand,
+    RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -2566,7 +2566,7 @@ pub struct FileObjectState {
     /// The NamespaceNode associated with this FileObject.
     ///
     /// Represents the name the process used to open this file.
-    pub name: ActiveNamespaceNode,
+    pub name: NamespaceNode,
 
     pub fs: FileSystemHandle,
 
@@ -2627,7 +2627,7 @@ impl FileObjectState {
 
     /// Returns false if the file was opened from a "noexec" mount.
     pub fn can_exec(&self) -> bool {
-        !self.name.to_passive().mount.flags().contains(MountFlags::NOEXEC)
+        !self.name.mount.flags().contains(MountFlags::NOEXEC)
     }
 
     // Notifies watchers on the current node and its parent about an event.
@@ -2722,7 +2722,7 @@ impl FileObject {
                 state: FileObjectState {
                     weak_handle: RcuWeakFileHandle(weak_handle.clone()),
                     id,
-                    name: name.into_active(),
+                    name,
                     fs,
                     offset: RcuAtomic::new(0),
                     flags: AtomicOpenFlags::new(file_flags),
@@ -4220,7 +4220,7 @@ mod tests {
             assert!(file.node().has_no_privileges());
             assert!(!file.node().info().mode.contains(FileMode::ISUID));
 
-            let mount = file.name.to_passive().mount;
+            let mount = file.name.mount.clone();
             file.node()
                 .chmod(&current_task, &mount, FileMode::from_bits(MODE_REGULAR_SUID))
                 .expect("chmod");
@@ -4270,7 +4270,7 @@ mod tests {
                     },
                 ],
             };
-            let mount = file.name.to_passive().mount;
+            let mount = file.name.mount.clone();
             let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
             file.node()
                 .set_xattr(&current_task, &mount, cap_xattr, cap_data.as_bytes(), XattrOp::Create)
@@ -9059,7 +9059,7 @@ mod tests {
                     },
                 ],
             };
-            let mount = file.name.to_passive().mount;
+            let mount = file.name.mount.clone();
             let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
             file.node()
                 .set_xattr(current_task, &mount, cap_xattr, cap_data.as_bytes(), XattrOp::Create)

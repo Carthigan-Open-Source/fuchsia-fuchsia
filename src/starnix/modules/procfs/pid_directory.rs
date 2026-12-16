@@ -647,7 +647,7 @@ impl FsNodeOps for FdDirectory {
                 let task = target.get_task().map_err(|_| errno!(EACCES))?;
                 let files = task.files().map_err(|_| errno!(ENOENT))?;
                 let file = files.get_allowing_opath(fd).map_err(|_| errno!(ENOENT))?;
-                Ok(SymlinkTarget::Node(file.name.to_passive()))
+                Ok(SymlinkTarget::Node(file.name.clone()))
             }),
             FsNodeInfo::new(mode, task.real_creds().euid_as_fscred()),
         ))

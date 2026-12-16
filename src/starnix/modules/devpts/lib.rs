@@ -371,7 +371,7 @@ struct DevPtmxFile {
     /// `/dev/ptmx` or `/dev/pts/ptmx`. `None` if opened via `/dev/tty` redirecting to the main
     /// terminal, where `TIOCGPTPEER` is unsupported.
     ///
-    /// Stored without a `NamespaceNode` so that opening a sibling `/dev/ptmx` device node does not
+    /// Stored without an `ActiveMount` so that opening a sibling `/dev/ptmx` device node does not
     /// pin the `/dev/pts` mount against unmounting, matching Linux.
     replica: Option<DevPtmxReplica>,
 }

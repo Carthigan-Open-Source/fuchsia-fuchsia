@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -1490,38 +1491,25 @@ TEST_F(MountTest, DevPtsPeerLookupSemantics) {
   ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
   ASSERT_THAT(rmdir(pts_dir.c_str()), SyscallSucceeds());
 
-  // Missing sibling `pts` returns `ENOENT`.
-  {
+  auto expect_ptmx_fails = [&](const char *label, int expected_errno) {
+    SCOPED_TRACE(label);
     fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
-    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENOENT));
-  }
-  {
-    fbl::unique_fd missing_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
-    EXPECT_THAT(missing_open.get(), SyscallFailsWithErrno(ENOENT));
-  }
+    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(expected_errno));
+    fbl::unique_fd failed_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(failed_open.get(), SyscallFailsWithErrno(expected_errno));
+  };
+
+  // Missing sibling `pts` returns `ENOENT`.
+  expect_ptmx_fails("missing pts", ENOENT);
 
   // Unmounted sibling directory `pts` is rejected with `ENODEV`.
   ASSERT_SUCCESS(MakeDir("dev/pts"));
-  {
-    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
-    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
-  }
-  {
-    fbl::unique_fd unmounted_dir_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
-    EXPECT_THAT(unmounted_dir_open.get(), SyscallFailsWithErrno(ENODEV));
-  }
+  expect_ptmx_fails("unmounted pts dir", ENODEV);
   ASSERT_THAT(rmdir(pts_dir.c_str()), SyscallSucceeds());
 
   // Symlink sibling `pts` pointing to the same `devpts` mount is not followed and returns `ENODEV`.
   ASSERT_THAT(symlink("real_pts", pts_dir.c_str()), SyscallSucceeds());
-  {
-    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
-    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
-  }
-  {
-    fbl::unique_fd symlink_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
-    EXPECT_THAT(symlink_open.get(), SyscallFailsWithErrno(ENODEV));
-  }
+  expect_ptmx_fails("symlink pts", ENODEV);
 
   ASSERT_THAT(unlink(pts_dir.c_str()), SyscallSucceeds());
 
@@ -1533,14 +1521,7 @@ TEST_F(MountTest, DevPtsPeerLookupSemantics) {
   ASSERT_THAT(mount((real_pts_dir + "/ptmx").c_str(), pts_dir.c_str(), nullptr, MS_BIND, nullptr),
               SyscallSucceeds());
   auto cleanup_file_pts = fit::defer([&] { umount2(pts_dir.c_str(), MNT_DETACH); });
-  {
-    fbl::unique_fd unexpected_peer(ioctl(sibling_ptmx.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY));
-    EXPECT_THAT(unexpected_peer.get(), SyscallFailsWithErrno(ENODEV));
-  }
-  {
-    fbl::unique_fd non_root_open(open(ptmx_path.c_str(), O_RDWR | O_NOCTTY));
-    EXPECT_THAT(non_root_open.get(), SyscallFailsWithErrno(ENODEV));
-  }
+  expect_ptmx_fails("non-root file bind mount at pts", ENODEV);
   ASSERT_THAT(umount2(pts_dir.c_str(), 0), SyscallSucceeds());
   cleanup_file_pts.cancel();
   ASSERT_THAT(unlink(pts_dir.c_str()), SyscallSucceeds());
@@ -1548,6 +1529,220 @@ TEST_F(MountTest, DevPtsPeerLookupSemantics) {
   sibling_ptmx.reset();
   ASSERT_THAT(umount2(dev_dir.c_str(), 0), SyscallSucceeds());
   cleanup_dev.cancel();
+}
+
+TEST_F(MountTest, PropagatedUnmountFailsWhenPeerBusy) {
+  ASSERT_SUCCESS(MakeDir("peer_a"));
+  ASSERT_SUCCESS(MakeDir("peer_b"));
+  ASSERT_SUCCESS(MakeDir("peer_c"));
+  ASSERT_SUCCESS(MakeDir("slave_d"));
+  ASSERT_THAT(mount("tmpfs", TestPath("peer_a").c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_mounts = fit::defer([&] {
+    umount2(TestPath("slave_d").c_str(), MNT_DETACH);
+    umount2(TestPath("peer_c").c_str(), MNT_DETACH);
+    umount2(TestPath("peer_b").c_str(), MNT_DETACH);
+    umount2(TestPath("peer_a").c_str(), MNT_DETACH);
+  });
+  ASSERT_SUCCESS(Mount(nullptr, "peer_a", MS_SHARED));
+  ASSERT_SUCCESS(Mount("peer_a", "peer_b", MS_BIND));
+  ASSERT_SUCCESS(Mount("peer_a", "peer_c", MS_BIND));
+  ASSERT_SUCCESS(Mount("peer_a", "slave_d", MS_BIND));
+  ASSERT_SUCCESS(Mount(nullptr, "slave_d", MS_SLAVE));
+
+  ASSERT_SUCCESS(MakeDir("peer_a/sub"));
+  auto expect_all_mounted = [&](bool expected) {
+    for (const char *path : {"peer_a/sub", "peer_b/sub", "peer_c/sub", "slave_d/sub"}) {
+      EXPECT_EQ(test_helper::ReadMountInfoLine(TestPath(path)).has_value(), expected) << path;
+    }
+  };
+
+  ASSERT_THAT(mount("tmpfs", TestPath("peer_a/sub").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+  expect_all_mounted(true);
+
+  // Hold an open file on one peer while others stay idle, testing peers and the downstream mount
+  // in turn so rollback of already-sealed peers is exercised regardless of iteration order.
+  fbl::unique_fd peer_b_file = MakeFile("peer_b/sub/file");
+  ASSERT_THAT(peer_b_file.get(), SyscallSucceeds());
+
+  EXPECT_THAT(Unmount("peer_a/sub", 0), SyscallFailsWithErrno(EBUSY));
+  expect_all_mounted(true);
+  EXPECT_TRUE(FileExists("peer_a/sub/file"));
+  EXPECT_TRUE(FileExists("peer_b/sub/file"));
+  EXPECT_TRUE(FileExists("peer_c/sub/file"));
+  EXPECT_TRUE(FileExists("slave_d/sub/file"));
+
+  // Verify idle `peer_c/sub` was rolled back and remains accessible, then flip which peer is busy.
+  fbl::unique_fd peer_c_file(open(TestPath("peer_c/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(peer_c_file.get(), SyscallSucceeds());
+
+  peer_b_file.reset();
+  EXPECT_THAT(Unmount("peer_a/sub", 0), SyscallFailsWithErrno(EBUSY));
+  expect_all_mounted(true);
+
+  // A busy downstream mount also blocks non-lazy unmount and rolls back peers.
+  fbl::unique_fd slave_d_file(open(TestPath("slave_d/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(slave_d_file.get(), SyscallSucceeds());
+  peer_c_file.reset();
+  EXPECT_THAT(Unmount("peer_a/sub", 0), SyscallFailsWithErrno(EBUSY));
+  expect_all_mounted(true);
+
+  fbl::unique_fd reopened_b(open(TestPath("peer_b/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(reopened_b.get(), SyscallSucceeds());
+  reopened_b.reset();
+
+  slave_d_file.reset();
+  ASSERT_SUCCESS(Unmount("peer_a/sub", 0));
+  expect_all_mounted(false);
+
+  // `MNT_DETACH` detaches all peers and downstream mounts even while peer files remain open.
+  ASSERT_THAT(mount("tmpfs", TestPath("peer_a/sub").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+  fbl::unique_fd detached_peer_file = MakeFile("peer_b/sub/file");
+  ASSERT_THAT(detached_peer_file.get(), SyscallSucceeds());
+  fbl::unique_fd detached_slave_file(open(TestPath("slave_d/sub/file").c_str(), O_RDONLY));
+  ASSERT_THAT(detached_slave_file.get(), SyscallSucceeds());
+
+  ASSERT_SUCCESS(Unmount("peer_a/sub", MNT_DETACH));
+  expect_all_mounted(false);
+}
+
+TEST_F(MountTest, ConcurrentUnmountAndMountInfo) {
+  ASSERT_SUCCESS(MakeDir("mountinfo_race"));
+  auto dir = TestPath("mountinfo_race");
+  auto cleanup_dir = fit::defer([&] { umount2(dir.c_str(), MNT_DETACH); });
+
+  std::latch ready(1);
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> read_count{0};
+  std::atomic<int> read_errno{0};
+  std::thread reader([&] {
+    ready.count_down();
+    while (!stop.load(std::memory_order_relaxed)) {
+      auto read_proc_file = [](const char *path, std::string *out) -> int {
+        fbl::unique_fd fd(open(path, O_RDONLY));
+        if (!fd.is_valid()) {
+          return errno != 0 ? errno : EIO;
+        }
+        if (!files::ReadFileDescriptorToString(fd.get(), out)) {
+          return errno != 0 ? errno : EIO;
+        }
+        return out->empty() ? EIO : 0;
+      };
+      std::string mountinfo;
+      std::string mounts;
+      int err = read_proc_file("/proc/self/mountinfo", &mountinfo);
+      if (err == 0) {
+        err = read_proc_file("/proc/self/mounts", &mounts);
+      }
+      if (err != 0) {
+        read_errno.store(err, std::memory_order_relaxed);
+      }
+      read_count.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  auto join_reader = fit::defer([&] {
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+  });
+
+  ready.wait();
+
+  // Reading `/proc/self/mountinfo` or `/proc/self/mounts` must never pin mounts or cause `EBUSY`.
+  for (int i = 0; i < 50 || read_count.load(std::memory_order_relaxed) == 0; ++i) {
+    ASSERT_THAT(mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(umount2(dir.c_str(), 0), SyscallSucceeds());
+    if (i >= 50) {
+      std::this_thread::yield();
+    }
+  }
+
+  join_reader.call();
+  int err = read_errno.load(std::memory_order_relaxed);
+  EXPECT_EQ(err, 0) << "procfs read failed: " << strerror(err);
+}
+
+TEST_F(MountTest, ConcurrentUnmountAndPathOps) {
+  ASSERT_SUCCESS(MakeDir("path_race"));
+  auto dir = TestPath("path_race");
+  auto mounted_subdir = dir + "/mounted";
+  auto cleanup_dir = fit::defer([&] { umount2(dir.c_str(), MNT_DETACH); });
+
+  for (int iter = 0; iter < 15; ++iter) {
+    ASSERT_THAT(mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(mkdir(mounted_subdir.c_str(), 0755), SyscallSucceeds());
+    fbl::unique_fd seed(open((mounted_subdir + "/seed").c_str(), O_CREAT | O_RDWR, 0644));
+    ASSERT_THAT(seed.get(), SyscallSucceeds());
+    seed.reset();
+
+    std::latch ready(2);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> op_count{0};
+    std::atomic<int> unexpected_errno{0};
+    auto worker_fn = [&](int id) {
+      std::string seed_path = mounted_subdir + "/seed";
+      std::string file_path = mounted_subdir + "/f" + std::to_string(id);
+      std::string sub_path = mounted_subdir + "/d" + std::to_string(id);
+      ready.count_down();
+      while (!stop.load(std::memory_order_relaxed)) {
+        struct stat st;
+        if (stat(seed_path.c_str(), &st) != 0 && errno != ENOENT) {
+          unexpected_errno.store(errno, std::memory_order_relaxed);
+        }
+        int fd = open(file_path.c_str(), O_CREAT | O_RDWR, 0644);
+        if (fd >= 0) {
+          close(fd);
+          if (unlink(file_path.c_str()) != 0 && errno != ENOENT) {
+            unexpected_errno.store(errno, std::memory_order_relaxed);
+          }
+        } else if (errno != ENOENT) {
+          unexpected_errno.store(errno, std::memory_order_relaxed);
+        }
+        if (mkdir(sub_path.c_str(), 0755) == 0) {
+          if (rmdir(sub_path.c_str()) != 0 && errno != ENOENT) {
+            unexpected_errno.store(errno, std::memory_order_relaxed);
+          }
+        } else if (errno != ENOENT) {
+          unexpected_errno.store(errno, std::memory_order_relaxed);
+        }
+        op_count.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+
+    std::thread w0(worker_fn, 0);
+    std::thread w1(worker_fn, 1);
+    auto join_workers = fit::defer([&] {
+      stop.store(true, std::memory_order_relaxed);
+      w0.join();
+      w1.join();
+    });
+
+    ready.wait();
+    while (op_count.load(std::memory_order_relaxed) == 0) {
+      std::this_thread::yield();
+    }
+
+    // Hammer `umount2(dir, 0)` concurrently with active lookups, opens, creates, and unlinks.
+    bool unmounted = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+      int rc = umount2(dir.c_str(), 0);
+      if (rc == 0) {
+        unmounted = true;
+        break;
+      }
+      ASSERT_THAT(rc, SyscallFailsWithErrno(EBUSY));
+    }
+
+    join_workers.call();
+
+    EXPECT_EQ(unexpected_errno.load(std::memory_order_relaxed), 0)
+        << "unexpected errno: " << strerror(unexpected_errno.load(std::memory_order_relaxed));
+    if (!unmounted) {
+      ASSERT_THAT(umount2(dir.c_str(), 0), SyscallSucceeds());
+    }
+    EXPECT_THAT(access(mounted_subdir.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  }
 }
 
 TEST_F(MountTest, NoDev) {

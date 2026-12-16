@@ -1135,19 +1135,23 @@ mod tests {
                 let file = lookup_node(current_task, &mnt, b"file1")
                     .open(current_task, OpenFlags::RDONLY)
                     .expect("open file1");
-                (mnt, file, closed_rx)
+                (file, closed_rx)
             };
 
             // 1. Normal unmount: `EBUSY` while a file is open; once closed and unmounted,
             // `ErofsFileSystem` drops `VolumeMapper` and closes the `FileSession` channel.
-            let (mnt1, file1, closed_rx1) = mount_and_open(b"mnt1");
-            assert_eq!(mnt1.unmount(UnmountFlags::empty()), error!(EBUSY));
+            let (file1, closed_rx1) = mount_and_open(b"mnt1");
+            assert_eq!(
+                lookup_node(current_task, &root, b"mnt1").unmount(UnmountFlags::empty()),
+                error!(EBUSY)
+            );
             assert!(closed_rx1.try_recv().is_err());
 
             drop(file1);
             current_task.trigger_delayed_releaser();
-            mnt1.unmount(UnmountFlags::empty()).expect("unmount mnt1");
-            drop(mnt1);
+            lookup_node(current_task, &root, b"mnt1")
+                .unmount(UnmountFlags::empty())
+                .expect("unmount mnt1");
             current_task.trigger_delayed_releaser();
             closed_rx1
                 .recv_timeout(std::time::Duration::from_secs(5))
@@ -1155,9 +1159,10 @@ mod tests {
 
             // 2. Lazy unmount (`MNT_DETACH`): keeps `FileSession` open while an open file handle
             // remains active, then closes `FileSession` once the last open file handle drops.
-            let (mnt2, file2, closed_rx2) = mount_and_open(b"mnt2");
-            mnt2.unmount(UnmountFlags::DETACH).expect("lazy unmount mnt2");
-            drop(mnt2);
+            let (file2, closed_rx2) = mount_and_open(b"mnt2");
+            lookup_node(current_task, &root, b"mnt2")
+                .unmount(UnmountFlags::DETACH)
+                .expect("lazy unmount mnt2");
             current_task.trigger_delayed_releaser();
             assert!(closed_rx2.try_recv().is_err());
 

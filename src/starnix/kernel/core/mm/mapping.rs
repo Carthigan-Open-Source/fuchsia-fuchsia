@@ -812,7 +812,7 @@ mod tests {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
     use crate::testing::spawn_kernel_and_run;
-    use crate::vfs::{Mount, NamespaceNode, WhatToMount};
+    use crate::vfs::Namespace;
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
@@ -878,13 +878,11 @@ mod tests {
     #[::fuchsia::test]
     async fn file_memory_may_exec_preserves_existing_execute_right() {
         spawn_kernel_and_run(async |current_task| {
-            let noexec_fs = TmpFs::new_fs(current_task.kernel());
-            let noexec_mount = {
-                let mounts = current_task.kernel().mounts_lock();
-                Mount::new(&mounts, WhatToMount::Fs(noexec_fs.clone()), MountpointFlags::NOEXEC)
-                    .expect("mount noexec tmpfs")
-            };
-            let noexec_root = NamespaceNode::new(noexec_mount, noexec_fs.root().clone());
+            let noexec_ns = Namespace::new_with_flags(
+                TmpFs::new_fs(current_task.kernel()),
+                MountpointFlags::NOEXEC,
+            );
+            let noexec_root = noexec_ns.root();
             let noexec_node = noexec_root
                 .create_node(current_task, "noexec_map".into(), mode!(IFREG, 0o600), DeviceId::NONE)
                 .expect("create noexec file");
@@ -979,13 +977,8 @@ mod tests {
     #[::fuchsia::test]
     async fn no_may_read_and_handle_rights_control_may_read() {
         spawn_kernel_and_run(async |current_task| {
-            let fs = TmpFs::new_fs(current_task.kernel());
-            let mount = {
-                let mounts = current_task.kernel().mounts_lock();
-                Mount::new(&mounts, WhatToMount::Fs(fs.clone()), MountpointFlags::empty())
-                    .expect("mount tmpfs")
-            };
-            let root = NamespaceNode::new(mount, fs.root().clone());
+            let ns = Namespace::new(TmpFs::new_fs(current_task.kernel()));
+            let root = ns.root();
             let node = root
                 .create_node(
                     current_task,

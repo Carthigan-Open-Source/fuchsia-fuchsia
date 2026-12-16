@@ -944,7 +944,7 @@ impl StarnixNodeConnection {
                     }
                     OpenStrategy::OpenAt { open_flags, dir_fallback_err } => {
                         let file = match current_task.open_namespace_node_at(
-                            file.name.to_passive(),
+                            file.name.clone(),
                             path.as_ref().into(),
                             open_flags,
                             FileMode::ALLOW_ALL,

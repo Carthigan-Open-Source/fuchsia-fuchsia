@@ -137,7 +137,7 @@ fn make_depth2_lower_only(
         &overlay2.root().node,
         Some(ActiveEntry {
             entry: overlay1_entry.entry.clone(),
-            mount: overlay1_entry.mount.clone(),
+            mount: overlay1_entry.mount.to_passive(),
         }),
         None,
     );
@@ -744,7 +744,7 @@ async fn test_posix_acl_fetch_and_refresh_info_does_not_regress_behind_upper() {
             ActiveEntry { entry: upper_fs.root().clone(), mount: MountInfo::detached() };
         let overlay2_fs = OverlayStack::build_fs(
             kernel,
-            ActiveEntry { entry: lower_root2.entry, mount: lower_root2.mount },
+            ActiveEntry { entry: lower_root2.entry, mount: lower_root2.mount.to_passive() },
             upper_active.clone(),
             || Ok(upper_active),
             Credentials::root(),
@@ -906,7 +906,7 @@ async fn test_posix_acl_non_acl_upper_and_lower() {
             error!(ENOENT)
         );
         let work_entries =
-            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.clone() }
+            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.to_passive() }
                 .read_dir_entries(current_task)
                 .expect("read work dir");
         assert!(work_entries.is_empty(), "work dir must be empty after failed copy-up");
@@ -989,7 +989,7 @@ async fn test_posix_acl_non_acl_upper_and_lower() {
             error!(ENOENT)
         );
         let work_entries =
-            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.clone() }
+            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.to_passive() }
                 .read_dir_entries(current_task)
                 .expect("read work dir");
         assert!(work_entries.is_empty(), "work dir must be empty after failed fifo copy-up");
@@ -1601,7 +1601,7 @@ async fn test_posix_acl_noacl_upper_fails_before_copy_file_content() {
             error!(ENOENT)
         );
         let work_entries =
-            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.clone() }
+            ActiveEntry { entry: work_root.entry.clone(), mount: work_root.mount.to_passive() }
                 .read_dir_entries(current_task)
                 .expect("read work dir");
         assert!(work_entries.is_empty());
@@ -1787,7 +1787,7 @@ async fn test_posix_acl_failed_upper_mutation_restores_seeded_ctime() {
             ActiveEntry { entry: upper_fs.root().clone(), mount: MountInfo::detached() };
         let overlay_fs = OverlayStack::build_fs(
             kernel,
-            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount.to_passive() },
             upper_active.clone(),
             || Ok(upper_active),
             Credentials::root(),

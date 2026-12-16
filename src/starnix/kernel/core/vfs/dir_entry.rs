@@ -3558,7 +3558,7 @@ mod tests {
             let mounted = open("mounted", ResolveFlags::empty()).expect("create mounted");
             opened
                 .name
-                .mount(WhatToMount::Bind(mounted.name.to_passive()), MountpointFlags::empty())
+                .mount(WhatToMount::Bind(mounted.name.clone()), MountpointFlags::empty())
                 .expect("bind mount");
             let over_mount = open("file", ResolveFlags::empty()).expect("open mount point");
             assert!(Arc::ptr_eq(&over_mount.name.entry, &mounted.name.entry));

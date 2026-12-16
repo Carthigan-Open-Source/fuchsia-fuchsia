@@ -868,7 +868,7 @@ pub fn sys_fchdir(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno>
     if !file.name.entry.node.is_dir() {
         return error!(ENOTDIR);
     }
-    current_task.fs().chdir(current_task, file.name.to_passive())
+    current_task.fs().chdir(current_task, file.name.clone())
 }
 
 pub fn sys_fstat(
@@ -1855,17 +1855,15 @@ pub fn sys_umount2(
     };
     // Enter any stacked mounts on `target` before resolving the concrete `Mount` and evaluating
     // `sb_umount`, because components such as `.`, `..`, and `/` do not enter overmounts during
-    // `lookup_at()`. Unmount that exact `Mount` afterward rather than calling
-    // `NamespaceNode::unmount()`, which re-runs `enter_mount_locked()` and could switch to a mount
-    // stacked concurrently after the LSM check.
+    // `lookup_at()`. `NamespaceNode::unmount()` then unmounts that exact `Mount` without
+    // re-entering any mount stacked concurrently after the LSM check.
     let target =
         lookup_at(current_task, FdNumber::AT_FDCWD, target_addr, lookup_flags)?.enter_mount();
     let mount = target.mount_if_root()?;
 
     security::sb_umount(current_task, mount, unmount_flags)?;
 
-    let mounts_guard = current_task.kernel().mounts_lock();
-    mount.unmount(&mounts_guard, unmount_flags)
+    target.unmount(unmount_flags)
 }
 
 pub fn sys_pivot_root(
@@ -2886,7 +2884,7 @@ pub fn sys_utimensat(
         }
         let file = current_task.get_file(dir_fd)?;
         confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-        file.name.to_passive()
+        file.name.clone()
     } else {
         let lookup_flags = LookupFlags::from_bits(flags, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)?;
         lookup_at(current_task, dir_fd, user_path, lookup_flags)?

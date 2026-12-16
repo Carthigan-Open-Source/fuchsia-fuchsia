@@ -426,7 +426,7 @@ pub fn new_pipe(current_task: &CurrentTask) -> Result<(FileHandle, FileHandle), 
     let write_file = FileObject::new(
         current_task,
         Box::new(write_ops),
-        read_file.name.to_passive(),
+        read_file.name.clone(),
         OpenFlags::WRONLY,
     )?;
 

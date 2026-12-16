@@ -2290,7 +2290,7 @@ fn resolve_dir_param(
 
     current_task
         .open_file(path.as_ref(), OpenFlags::RDONLY | OpenFlags::DIRECTORY)
-        .map(|f| ActiveEntry { entry: f.name.entry.clone(), mount: f.name.mount.clone() })
+        .map(|f| ActiveEntry { entry: f.name.entry.clone(), mount: f.name.mount.to_passive() })
         .map_err(|e| {
             log_error!("overlayfs: Failed to lookup {path}: {}", e);
             e
@@ -2966,9 +2966,9 @@ mod test {
             .lookup_child(current_task, &mut LookupContext::default(), "work".into())
             .expect("lookup work");
         let lower_active =
-            ActiveEntry { entry: lower_root.entry.clone(), mount: lower_root.mount.clone() };
-        let upper_active = ActiveEntry { entry: upper_dir, mount: upper_ns.mount.clone() };
-        let work_active = ActiveEntry { entry: work_dir, mount: upper_ns.mount.clone() };
+            ActiveEntry { entry: lower_root.entry.clone(), mount: lower_root.mount.to_passive() };
+        let upper_active = ActiveEntry { entry: upper_dir, mount: upper_ns.mount.to_passive() };
+        let work_active = ActiveEntry { entry: work_dir, mount: upper_ns.mount.to_passive() };
         let overlay_fs = OverlayStack::build_fs(
             kernel,
             lower_active,
@@ -3863,7 +3863,7 @@ mod test {
             ActiveEntry { entry: upper_fs.root().clone(), mount: MountInfo::detached() };
         let overlay_fs = OverlayStack::build_fs(
             kernel,
-            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount.to_passive() },
             upper_active.clone(),
             || Ok(upper_active),
             Credentials::root(),
@@ -4787,9 +4787,9 @@ mod test {
             .expect("create work dir");
         let overlay_fs = OverlayStack::build_fs(
             kernel,
-            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
-            ActiveEntry { entry: upper_dir.entry, mount: upper_dir.mount },
-            || Ok(ActiveEntry { entry: work_dir.entry, mount: work_dir.mount }),
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount.to_passive() },
+            ActiveEntry { entry: upper_dir.entry, mount: upper_dir.mount.to_passive() },
+            || Ok(ActiveEntry { entry: work_dir.entry, mount: work_dir.mount.to_passive() }),
             Credentials::root(),
             FileSystemOptions::default(),
         )
@@ -5435,16 +5435,12 @@ mod test {
             // `MAP_SHARED | PROT_EXEC` with `EPERM`, and blocks `mprotect(PROT_READ | PROT_EXEC)`
             // with `EACCES`, proving `OverlayFile::get_memory()` routes through
             // `file.get_memory(...)`.
-            let noexec_mount = {
-                let mounts = current_task.kernel().mounts_lock();
-                Mount::new(
-                    &mounts,
-                    WhatToMount::Fs(lower_node.entry.node.fs()),
-                    MountpointFlags::NOEXEC,
-                )
-                .expect("mount noexec lower tmpfs")
-            };
-            let lower_noexec = NamespaceNode::new(noexec_mount, lower_node.entry.clone())
+            let noexec_ns =
+                Namespace::new_with_flags(lower_node.entry.node.fs(), MountpointFlags::NOEXEC);
+            let lower_noexec = noexec_ns
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "ro_lower".into())
+                .expect("lookup ro_lower on NOEXEC mount")
                 .open(current_task, OpenFlags::RDONLY)
                 .expect("open lower on NOEXEC mount");
             assert!(!lower_noexec.can_exec());
@@ -5524,7 +5520,7 @@ mod test {
                 &overlay2.root().node,
                 Some(ActiveEntry {
                     entry: overlay1_entry.entry.clone(),
-                    mount: overlay1_entry.mount.clone(),
+                    mount: overlay1_entry.mount.to_passive(),
                 }),
                 None,
             );
@@ -5646,15 +5642,6 @@ mod test {
         }
     }
 
-    fn mount_fs_with_flags(
-        current_task: &CurrentTask,
-        fs: FileSystemHandle,
-        flags: MountpointFlags,
-    ) -> Arc<Mount> {
-        let mounts = current_task.kernel().mounts_lock();
-        Mount::new(&mounts, WhatToMount::Fs(fs), flags).expect("mount fs")
-    }
-
     fn create_page_sized_exec_file(
         current_task: &CurrentTask,
         dir: &NamespaceNode,
@@ -5699,9 +5686,12 @@ mod test {
         let overlay_entry = overlay_root
             .lookup_child(current_task, &mut LookupContext::default(), name.into())
             .expect("lookup overlay entry");
-        let backing_mount =
-            mount_fs_with_flags(current_task, lower_node.entry.node.fs(), backing_flags);
-        let lower_file = NamespaceNode::new(backing_mount.clone(), lower_node.entry.clone())
+        let backing_root =
+            Namespace::new_with_flags(lower_node.entry.node.fs(), backing_flags).root();
+        let backing_mount = Arc::clone(backing_root.mount.as_ref().expect("backing mount"));
+        let lower_file = backing_root
+            .lookup_child(current_task, &mut LookupContext::default(), name.into())
+            .expect("lookup lower on backing_mount")
             .open(current_task, OpenFlags::RDONLY)
             .expect("open lower on backing_mount");
         let overlay_file = wrap_lower_overlay_file(current_task, overlay_entry.clone(), lower_file);
@@ -5893,9 +5883,9 @@ mod test {
     async fn test_stacked_overlay_file_can_map_executable_lock_free() {
         spawn_kernel_and_run(async move |current_task| {
             let base_fs = TmpFs::new_fs(current_task.kernel());
-            let base_mount =
-                mount_fs_with_flags(current_task, base_fs.clone(), MountpointFlags::NOEXEC);
-            let base_root = NamespaceNode::new(base_mount.clone(), base_fs.root().clone());
+            let base_root =
+                Namespace::new_with_flags(base_fs.clone(), MountpointFlags::NOEXEC).root();
+            let base_mount = Arc::clone(base_root.mount.as_ref().expect("base mount"));
             let base_entry = create_page_sized_exec_file(current_task, &base_root, "stacked_exec");
             let base_noexec =
                 base_entry.open(current_task, OpenFlags::RDONLY).expect("open base RO");
@@ -5917,17 +5907,16 @@ mod test {
                 &overlay2.root().node,
                 Some(ActiveEntry {
                     entry: overlay1_entry.entry.clone(),
-                    mount: overlay1_entry.mount.clone(),
+                    mount: overlay1_entry.mount.to_passive(),
                 }),
                 None,
             );
             let stacked_dir_entry =
                 DirEntry::new(stacked_node, Some(overlay2.root().clone()), "stacked_exec".into());
-            let overlay2_mount =
-                mount_fs_with_flags(current_task, overlay2.clone(), MountpointFlags::empty());
+            let overlay2_ns = Namespace::new(overlay2);
             let outer_overlay_file = wrap_lower_overlay_file(
                 current_task,
-                NamespaceNode::new(overlay2_mount, stacked_dir_entry),
+                NamespaceNode { mount: overlay2_ns.root().mount, entry: stacked_dir_entry },
                 inner_overlay_file,
             );
             assert!(!outer_overlay_file.can_map_executable());
@@ -5955,10 +5944,8 @@ mod test {
             // `open_anonymous()` and remains executable, whereas an `MS_NOEXEC` overlay mount
             // itself reports `can_map_executable() == false`.
             let noexec_lower_fs = TmpFs::new_fs(current_task.kernel());
-            let noexec_lower_mount =
-                mount_fs_with_flags(current_task, noexec_lower_fs.clone(), MountpointFlags::NOEXEC);
             let noexec_lower_root =
-                NamespaceNode::new(noexec_lower_mount, noexec_lower_fs.root().clone());
+                Namespace::new_with_flags(noexec_lower_fs.clone(), MountpointFlags::NOEXEC).root();
             create_page_sized_exec_file(current_task, &noexec_lower_root, "compat");
 
             let upper_fs = TmpFs::new_fs(current_task.kernel());
@@ -5974,7 +5961,7 @@ mod test {
                 current_task.kernel(),
                 ActiveEntry {
                     entry: noexec_lower_fs.root().clone(),
-                    mount: noexec_lower_root.mount.clone(),
+                    mount: noexec_lower_root.mount.to_passive(),
                 },
                 ActiveEntry { entry: upper_dir, mount: MountInfo::detached() },
                 || Ok(ActiveEntry { entry: work_dir, mount: MountInfo::detached() }),
@@ -5983,26 +5970,17 @@ mod test {
             )
             .expect("build compat overlay");
 
-            let exec_overlay_mount = mount_fs_with_flags(
-                current_task,
-                compat_overlay_fs.clone(),
-                MountpointFlags::empty(),
-            );
-            let noexec_overlay_mount = mount_fs_with_flags(
-                current_task,
-                compat_overlay_fs.clone(),
-                MountpointFlags::NOEXEC,
-            );
-            let exec_overlay_file =
-                NamespaceNode::new(exec_overlay_mount, compat_overlay_fs.root().clone())
-                    .lookup_child(current_task, &mut LookupContext::default(), "compat".into())
-                    .expect("lookup compat on exec overlay")
-                    .open(current_task, OpenFlags::RDONLY)
-                    .expect("open compat on exec overlay");
+            let exec_overlay_file = Namespace::new(compat_overlay_fs.clone())
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "compat".into())
+                .expect("lookup compat on exec overlay")
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open compat on exec overlay");
             assert!(exec_overlay_file.can_map_executable());
 
             let noexec_overlay_file =
-                NamespaceNode::new(noexec_overlay_mount, compat_overlay_fs.root().clone())
+                Namespace::new_with_flags(compat_overlay_fs, MountpointFlags::NOEXEC)
+                    .root()
                     .lookup_child(current_task, &mut LookupContext::default(), "compat".into())
                     .expect("lookup compat on noexec overlay")
                     .open(current_task, OpenFlags::RDONLY)
@@ -6158,8 +6136,13 @@ mod test {
             let noatime_overlay_fs = OverlayStack::build_fs(
                 kernel,
                 ActiveEntry { entry: lower_fs.root().clone(), mount: MountInfo::detached() },
-                ActiveEntry { entry: upperdir.entry.clone(), mount: upperdir.mount.clone() },
-                || Ok(ActiveEntry { entry: workdir.entry.clone(), mount: workdir.mount.clone() }),
+                ActiveEntry { entry: upperdir.entry.clone(), mount: upperdir.mount.to_passive() },
+                || {
+                    Ok(ActiveEntry {
+                        entry: workdir.entry.clone(),
+                        mount: workdir.mount.to_passive(),
+                    })
+                },
                 Arc::clone(&current_task.current_creds()),
                 FileSystemOptions::default(),
             )
@@ -6196,11 +6179,14 @@ mod test {
             let ro_bind_overlay_fs = OverlayStack::build_fs(
                 kernel,
                 ActiveEntry { entry: lower_fs.root().clone(), mount: MountInfo::detached() },
-                ActiveEntry { entry: upperdir_ro.entry.clone(), mount: upperdir_ro.mount.clone() },
+                ActiveEntry {
+                    entry: upperdir_ro.entry.clone(),
+                    mount: upperdir_ro.mount.to_passive(),
+                },
                 || {
                     Ok(ActiveEntry {
                         entry: workdir_ro.entry.clone(),
-                        mount: workdir_ro.mount.clone(),
+                        mount: workdir_ro.mount.to_passive(),
                     })
                 },
                 Arc::clone(&current_task.current_creds()),

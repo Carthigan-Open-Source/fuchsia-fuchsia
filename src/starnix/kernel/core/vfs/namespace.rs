@@ -43,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 /// A mount namespace.
@@ -105,30 +105,32 @@ impl Namespace {
         })
     }
 
-    /// Assuming new_ns is a clone of the namespace that node is from, return the equivalent of
-    /// node in new_ns. If this assumption is violated, returns None.
-    pub fn translate_node(
-        node: NamespaceNode,
+    /// Translates `node` into the equivalent passive node in `new_ns`, assuming `new_ns` is a
+    /// clone of `node`'s namespace. Returns `None` if the corresponding mount path does not exist
+    /// in `new_ns`.
+    pub(super) fn translate_node(
+        node: &NamespaceNode,
         new_ns: &Namespace,
         mounts_guard: &MountsWriteToken,
-    ) -> Option<NamespaceNode> {
-        if node.mount.as_ref().is_some_and(|m| m.is_detached(mounts_guard)) {
-            return Some(node);
-        }
-        let mut node = mounts_guard.defer_drop(node);
-        // Collect the list of mountpoints that leads to this node's mount
+    ) -> Option<PassiveNode> {
         let mut mountpoints = vec![];
-        let mut mount = node.mount.clone();
-        while let Some(mountpoint) = mount.as_ref().and_then(|m| m.mountpoint_locked(mounts_guard))
-        {
-            mountpoints.push(mountpoint.entry);
-            let prev = std::mem::replace(&mut mount, mountpoint.mount);
-            mounts_guard.defer_drop(prev);
+        if let Some(node_mount) = node.mount.as_ref() {
+            if node_mount.is_detached(mounts_guard) {
+                return PassiveNode::from_node(node);
+            }
+            // Collect the list of mountpoints that leads to this node's mount passively so
+            // intermediate parent mounts are never pinned.
+            let mut mount = Arc::clone(node_mount);
+            while let Some(mountpoint) = mount.mountpoint_locked(mounts_guard) {
+                mountpoints.push(mountpoint.entry);
+                let prev = std::mem::replace(&mut mount, mountpoint.mount);
+                mounts_guard.defer_drop(prev);
+            }
+            mounts_guard.defer_drop(mount);
         }
-        mounts_guard.defer_drop(mount);
         let mountpoints = mounts_guard.defer_drop(mountpoints);
 
-        // Follow the same path in the new namespace
+        // Follow the same path in the new namespace.
         let scope = RcuReadScope::new();
         let mut mount = Arc::clone(&new_ns.root_mount);
         for mountpoint in mountpoints.iter().rev() {
@@ -141,8 +143,7 @@ impl Namespace {
             };
             mounts_guard.defer_drop(std::mem::replace(&mut mount, next_mount));
         }
-        mounts_guard.defer_drop(std::mem::replace(&mut node.mount, Some(mount).into()));
-        Some(scopeguard::ScopeGuard::into_inner(node))
+        Some(PassiveNode::new(mount, Arc::clone(&node.entry)))
     }
 
     pub fn pivot_root(
@@ -198,9 +199,7 @@ impl Namespace {
         // unlinking or reparenting under `mounts_guard` are deferred until after
         // the spinlock is released, preventing blocking operations while holding
         // the lock.
-        let new_root_parent = mounts_guard.retain(
-            new_root_mountpoint.mount.as_ref().expect("a mountpoint must be part of a mount"),
-        );
+        let new_root_parent = mounts_guard.retain(&new_root_mountpoint.mount);
         mounts_guard.retain(&new_root_mountpoint.entry);
 
         if new_root_mount.peer_group().is_some() || new_root_parent.peer_group().is_some() {
@@ -215,9 +214,7 @@ impl Namespace {
             return error!(EINVAL);
         }
 
-        let current_root_parent = mounts_guard.retain(
-            current_root_mountpoint.mount.as_ref().expect("a mountpoint must be part of a mount"),
-        );
+        let current_root_parent = mounts_guard.retain(&current_root_mountpoint.mount);
         mounts_guard.retain(&current_root_mountpoint.entry);
         if current_root_parent.peer_group().is_some() {
             return error!(EINVAL);
@@ -262,11 +259,12 @@ impl FileOps for MountNamespaceFile {
     fileops_impl_noop_sync!();
 }
 
-/// An empty struct that we use to track the number of active clients for a mount.
-///
-/// Each active client takes a reference to this object. The unmount operation fails
-/// if there are any active clients of the mount.
-type MountClientMarker = Arc<()>;
+/// High bit of `Mount::active_clients`, set when a non-`MNT_DETACH` unmount seals the mount
+/// against new active client pins.
+const UNMOUNTED_BIT: usize = 1 << (usize::BITS - 1);
+
+/// Maximum active client count representable in the lower bits of `Mount::active_clients`.
+const MAX_ACTIVE_CLIENTS: usize = UNMOUNTED_BIT - 1;
 
 /// Marker state for [`Mount::flags_lock`], serializing updates to [`Mount::flags`].
 #[derive(Default)]
@@ -293,8 +291,9 @@ pub struct Mount {
     /// A unique identifier for this mount reported in /proc/pid/mountinfo.
     id: u64,
 
-    /// A count of the number of active clients.
-    active_client_counter: MountClientMarker,
+    /// Packed count of active clients pinning this mount, with `UNMOUNTED_BIT` set once a
+    /// non-`MNT_DETACH` unmount commits to removing it.
+    active_clients: AtomicUsize,
 
     /// Active writers on this mount, packed with a read-only seal bit.
     writers: WriteCounter,
@@ -439,6 +438,262 @@ impl Into<MountInfo> for Option<MountHandle> {
         MountInfo { handle: self }
     }
 }
+
+/// Active client reference to an optional [`Mount`], preventing non-`MNT_DETACH` unmounts while
+/// held.
+///
+/// Dereferences to [`MountInfo`] so callers can inspect mount flags and mount identity directly.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ActiveMount {
+    info: MountInfo,
+}
+
+impl ActiveMount {
+    /// Returns an [`ActiveMount`] not tied to any [`Mount`].
+    pub fn detached() -> Self {
+        Self { info: MountInfo::detached() }
+    }
+
+    /// Attempts to pin `mount` as an active client, returning `Err(mount)` without dropping it if
+    /// a non-`MNT_DETACH` unmount has already sealed it.
+    fn try_from_mount(mount: MountHandle) -> Result<Self, MountHandle> {
+        if mount.try_add_active() { Ok(Self { info: Some(mount).into() }) } else { Err(mount) }
+    }
+
+    /// Returns a passive [`MountInfo`] for the same mount without pinning it against unmounts.
+    pub fn to_passive(&self) -> MountInfo {
+        self.info.clone()
+    }
+
+    /// Releases this active client pin immediately and returns the underlying passive
+    /// [`MountHandle`] (if mounted) without dropping the `Arc<Mount>`.
+    fn into_passive(mut self) -> Option<MountHandle> {
+        let mount = self.info.handle.take()?;
+        mount.release_active();
+        Some(mount)
+    }
+}
+
+impl Clone for ActiveMount {
+    fn clone(&self) -> Self {
+        if let Some(mount) = self.info.as_ref() {
+            mount.increment_active();
+        }
+        Self { info: self.info.clone() }
+    }
+}
+
+impl Drop for ActiveMount {
+    fn drop(&mut self) {
+        if let Some(mount) = self.info.as_ref() {
+            mount.release_active();
+        }
+    }
+}
+
+impl Deref for ActiveMount {
+    type Target = MountInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.info
+    }
+}
+
+/// Internal passive reference to a directory entry and its [`Mount`], used for mount-tree
+/// traversal and `/proc` reporting without pinning mounts against unmounts.
+#[derive(Clone)]
+pub(super) struct PassiveNode {
+    mount: MountHandle,
+    entry: DirEntryHandle,
+}
+
+impl PassiveNode {
+    fn new(mount: MountHandle, entry: DirEntryHandle) -> Self {
+        Self { mount, entry }
+    }
+
+    pub(super) fn from_node(node: &NamespaceNode) -> Option<Self> {
+        let mount = Arc::clone(node.mount.as_ref()?);
+        Some(Self { mount, entry: Arc::clone(&node.entry) })
+    }
+
+    /// Converts this passive node into an active [`NamespaceNode`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.mount` has already been sealed by a non-`MNT_DETACH` unmount.
+    pub(super) fn into_active(self) -> NamespaceNode {
+        NamespaceNode::new(self.mount, self.entry)
+    }
+
+    fn is_mount_root(&self) -> bool {
+        Arc::ptr_eq(&self.entry, &self.mount.root)
+    }
+
+    fn mount_hash_key(&self) -> PtrKey<DirEntry> {
+        PtrKey::from(&self.entry)
+    }
+
+    fn mountpoint_from(
+        mount: &MountHandle,
+        entry: &DirEntryHandle,
+        deferred_mounts: &mut SmallVec<[MountHandle; 2]>,
+    ) -> Option<PassiveNode> {
+        // Subsequent steps of `traverse_mounts` may land on a non-root mountpoint in the parent
+        // mount, so keep checking `mount.root` here even when the caller checked the start node.
+        if !Arc::ptr_eq(entry, &mount.root) {
+            return None;
+        }
+        mount.mountpoint_defer_drop(deferred_mounts)
+    }
+
+    fn enter_one_mount_from(mount: &MountHandle, entry: &DirEntryHandle) -> Option<PassiveNode> {
+        if !entry.has_mounts() {
+            return None;
+        }
+        let submount = mount.relations.get_submount(&RcuReadScope::new(), &PtrKey::from(entry))?;
+        let root = Arc::clone(&submount.root);
+        Some(PassiveNode::new(submount, root))
+    }
+
+    /// Traverses mount boundaries passively under `mounts_lock.read_seq`, deferring drops of any
+    /// intermediate or retried handles until after the sequence section exits, and calls `finish`
+    /// on the final destination node before `read_seq` validates its sequence number.
+    ///
+    /// Returns `None` if `step` produces no mount transition from `(mount, entry)`. On retry,
+    /// `discard` converts a previously returned `Ok` value back into any `PassiveNode` whose drop
+    /// must remain deferred, and `Err(node)` from `finish` defers `node` and waits for retry.
+    fn traverse_mounts<T>(
+        mount: &MountHandle,
+        entry: &DirEntryHandle,
+        step: impl Fn(
+            &MountHandle,
+            &DirEntryHandle,
+            &mut SmallVec<[MountHandle; 2]>,
+        ) -> Option<PassiveNode>,
+        finish: impl Fn(PassiveNode) -> Result<T, PassiveNode>,
+        discard: impl Fn(T) -> Option<PassiveNode>,
+    ) -> Option<T> {
+        enum TraverseResult<T> {
+            Unchanged,
+            Moved(T),
+            Retry,
+        }
+        // Defer dropping any intermediate or retried nodes until after `read_seq` finishes, since
+        // dropping the last `Arc<Mount>` invokes `FileSystemOps::unmount` (which may acquire locks
+        // ordered before `MountsLevel`, such as `FuseConnectionStateLock`) and dropping the last
+        // `Arc<DirEntry>` runs `DirEntry::drop`, which acquires `parent.children.write()`.
+        let kernel = entry.node.fs().kernel.upgrade().expect("kernel");
+        let deferred_nodes = RefCell::new(SmallVec::<[PassiveNode; 4]>::new());
+        let deferred_mounts = RefCell::new(SmallVec::<[MountHandle; 2]>::new());
+        let result = RefCell::new(TraverseResult::Retry);
+        kernel.mounts_lock.read_seq(|| {
+            let mut nodes = deferred_nodes.borrow_mut();
+            let mut mounts = deferred_mounts.borrow_mut();
+            if let TraverseResult::Moved(prev) =
+                std::mem::replace(&mut *result.borrow_mut(), TraverseResult::Retry)
+            {
+                if let Some(prev_passive) = discard(prev) {
+                    nodes.push(prev_passive);
+                }
+            }
+            let Some(mut current) = step(mount, entry, &mut mounts) else {
+                *result.borrow_mut() = TraverseResult::Unchanged;
+                return;
+            };
+            while let Some(next) = step(&current.mount, &current.entry, &mut mounts) {
+                nodes.push(std::mem::replace(&mut current, next));
+            }
+            match finish(current) {
+                Ok(value) => *result.borrow_mut() = TraverseResult::Moved(value),
+                Err(node) => nodes.push(node),
+            }
+        });
+        drop(deferred_nodes);
+        drop(deferred_mounts);
+        match result.into_inner() {
+            TraverseResult::Unchanged => None,
+            TraverseResult::Moved(value) => Some(value),
+            TraverseResult::Retry => unreachable!("read_seq retries until a stable result"),
+        }
+    }
+
+    fn escape_mount(self) -> PassiveNode {
+        if !self.is_mount_root() {
+            return self;
+        }
+        Self::traverse_mounts(&self.mount, &self.entry, Self::mountpoint_from, Ok, Some)
+            .unwrap_or(self)
+    }
+
+    fn is_descendant_of(&self, ancestor: &PassiveNode) -> bool {
+        let ancestor = ancestor.clone().escape_mount();
+        let mut current = self.clone().escape_mount();
+        while current != ancestor {
+            if let Some(parent) = current.entry.parent() {
+                current.entry = parent;
+                current = current.escape_mount();
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn path_from_root(&self, root: Option<&PassiveNode>) -> PathWithReachability {
+        let mut path = PathBuilder::new();
+        let mut current = self.clone().escape_mount();
+        let root = root.map(|r| r.clone().escape_mount());
+        let mut reachable = true;
+        // Defer dropping intermediate `DirEntryHandle`s until after `RcuReadScope` exits, and
+        // exit the scope only when crossing a mount root so `escape_mount()` runs outside RCU.
+        let mut deferred = SmallVec::<[DirEntryHandle; 8]>::new();
+        'outer: while root.as_ref().is_none_or(|r| current != *r) {
+            if current.is_mount_root() {
+                reachable = root.is_none();
+                break;
+            }
+            {
+                let scope = RcuReadScope::new();
+                loop {
+                    let Some(parent) = current.entry.parent() else {
+                        reachable = root.is_none();
+                        break 'outer;
+                    };
+                    path.prepend_element(current.entry.local_name(&scope));
+                    deferred.push(std::mem::replace(&mut current.entry, parent));
+                    if root.as_ref().is_some_and(|r| current == *r) {
+                        break 'outer;
+                    }
+                    if current.is_mount_root() {
+                        break;
+                    }
+                }
+            }
+            current = current.escape_mount();
+        }
+        drop(deferred);
+
+        let mut absolute_path = path.build_absolute();
+        if self.entry.is_dead() {
+            absolute_path.extend_from_slice(b" (deleted)");
+        }
+
+        if reachable {
+            PathWithReachability::Reachable(absolute_path)
+        } else {
+            PathWithReachability::Unreachable(absolute_path)
+        }
+    }
+}
+
+impl PartialEq for PassiveNode {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.mount, &other.mount) && Arc::ptr_eq(&self.entry, &other.entry)
+    }
+}
+
+impl Eq for PassiveNode {}
 
 /// Attachment state of a [`Mount`] within a [`Namespace`]'s mount tree.
 #[derive(Clone, Debug, Default, RcuDroppable)]
@@ -634,7 +889,7 @@ impl Mount {
             flags: LockGuarded::new(AtomicU32::new(mount_flags.bits())),
             flags_lock: Default::default(),
             root,
-            active_client_counter: Default::default(),
+            active_clients: AtomicUsize::new(0),
             writers: WriteCounter::new(mount_flags.contains(MountpointFlags::RDONLY)),
             fs,
             relations: Default::default(),
@@ -695,31 +950,62 @@ impl Mount {
     fn remove_submount(
         self: &MountHandle,
         mounts_guard: &MountsWriteToken,
+        target: &Mount,
         mount_hash_key: &PtrKey<DirEntry>,
+        flags: UnmountFlags,
     ) -> Result<(), Errno> {
-        // create_submount explains why we need to make a copy of peers.
-        let peers = self.peer_group().map(|g| g.copy_propagation_targets()).unwrap_or_default();
-        let peers = mounts_guard.defer_drop(peers);
-
-        for peer in &*peers {
-            if Arc::ptr_eq(self, peer) {
-                continue;
+        // For non-lazy unmounts, fail fast before copying peer groups if `target` has submounts or
+        // active clients, sealing `target` against new active client pins under `mounts_guard`.
+        if !flags.contains(UnmountFlags::DETACH) {
+            if target.relations.submounts_len() != 0 || !target.begin_unmount(mounts_guard) {
+                return error!(EBUSY);
             }
+        }
+
+        if let Some(peer_group) = self.peer_group() {
+            let peer_group = mounts_guard.defer_drop(peer_group);
+            // create_submount explains why we need to make a copy of peers.
+            let peers = mounts_guard.defer_drop(peer_group.copy_propagation_targets());
+
             // mount_namespaces(7): If B is shared, then all most-recently-mounted mounts at b on
             // mounts that receive propagation from mount B and do not have submounts under them are
             // unmounted.
-            let submount = {
+            let mut propagated = Vec::new();
+            {
                 let scope = RcuReadScope::new();
-                peer.relations.get_submount(&scope, mount_hash_key)
-            };
-            if let Some(submount) = submount {
-                let submount = mounts_guard.defer_drop(submount);
-                if submount.relations.submounts_len() != 0 {
-                    continue;
+                for peer in &*peers {
+                    if Arc::ptr_eq(self, peer) {
+                        continue;
+                    }
+                    if let Some(submount) = peer.relations.get_submount(&scope, mount_hash_key) {
+                        if submount.relations.submounts_len() == 0 {
+                            propagated.push((Arc::clone(peer), submount));
+                        }
+                    }
                 }
-                submount.make_private(mounts_guard);
             }
-            let _ = peer.remove_submount_internal(mounts_guard, mount_hash_key);
+            if !propagated.is_empty() {
+                let propagated = mounts_guard.defer_drop(propagated);
+                // Seal all eligible propagated peer submounts against new active client pins before
+                // detaching any of them. If any peer mount is busy, roll back previously sealed
+                // mounts under `mounts_guard` and fail with `EBUSY`.
+                if !flags.contains(UnmountFlags::DETACH) {
+                    for (index, (_, peer_submount)) in propagated.iter().enumerate() {
+                        if !peer_submount.begin_unmount(mounts_guard) {
+                            for (_, sealed) in &propagated[..index] {
+                                sealed.abort_unmount(mounts_guard);
+                            }
+                            target.abort_unmount(mounts_guard);
+                            return error!(EBUSY);
+                        }
+                    }
+                }
+
+                for (peer, submount) in &*propagated {
+                    submount.make_private(mounts_guard);
+                    let _ = peer.remove_submount_internal(mounts_guard, mount_hash_key);
+                }
+            }
         }
 
         let submount = self.relations.remove_submount(mounts_guard, mount_hash_key)?;
@@ -748,9 +1034,7 @@ impl Mount {
         let source_mountpoint =
             source_mount.mountpoint_locked(&mounts_guard).ok_or_else(|| errno!(EIO))?;
         let source_mountpoint = mounts_guard.defer_drop(source_mountpoint);
-        let source_parent = mounts_guard.retain(
-            source_mountpoint.mount.as_ref().expect("a mountpoint must be part of a mount"),
-        );
+        let source_parent = mounts_guard.retain(&source_mountpoint.mount);
 
         // First, disconnect the mount from its parent.
         {
@@ -902,34 +1186,78 @@ impl Mount {
         Ok(())
     }
 
-    /// The number of active clients of this mount.
-    ///
-    /// The mount cannot be unmounted if there are any active clients.
+    /// Number of active clients pinning this mount.
     fn active_clients(&self) -> usize {
-        // We need to subtract one for our own reference. We are not a real client.
-        Arc::strong_count(&self.active_client_counter) - 1
+        self.active_clients.load(Ordering::Acquire) & !UNMOUNTED_BIT
     }
 
-    pub fn unmount(
-        &self,
-        mounts_guard: &MountsWriteToken,
-        flags: UnmountFlags,
-    ) -> Result<(), Errno> {
+    /// Attempts to pin this mount as an active client, returning `false` if a non-`MNT_DETACH`
+    /// unmount has already sealed it.
+    fn try_add_active(&self) -> bool {
+        // Both success and failure use `Ordering::Acquire` so that observing `UNMOUNTED_BIT`
+        // synchronizes with `begin_unmount` (`Ordering::AcqRel`), guaranteeing a concurrent
+        // `RwSeqLock::read_seq` observes the updated sequence number and retries.
+        self.active_clients
+            .try_update(Ordering::Acquire, Ordering::Acquire, |count| {
+                if count & UNMOUNTED_BIT != 0 {
+                    return None;
+                }
+                assert!(count < MAX_ACTIVE_CLIENTS, "active client count overflow");
+                Some(count + 1)
+            })
+            .is_ok()
+    }
+
+    /// Increments the active client count when the caller already holds an active pin.
+    fn increment_active(&self) {
+        let prev = self.active_clients.fetch_add(1, Ordering::Relaxed);
+        debug_assert!(prev & UNMOUNTED_BIT == 0, "cloned active pin on unmounted mount");
+        debug_assert!(prev >= 1, "cloned active pin with zero active count");
+        assert!(prev < MAX_ACTIVE_CLIENTS, "active client count overflow");
+    }
+
+    /// Releases one active client pin on this mount.
+    fn release_active(&self) {
+        let prev = self.active_clients.fetch_sub(1, Ordering::Release);
+        debug_assert!(prev & UNMOUNTED_BIT == 0, "released active pin on unmounted mount");
+        debug_assert!(prev >= 1, "active client count underflow");
+    }
+
+    /// Seals this mount against new active clients for a non-`MNT_DETACH` unmount, returning
+    /// `false` without modifying `active_clients` if any active client currently pins it.
+    fn begin_unmount(&self, _mounts_guard: &MountsWriteToken) -> bool {
+        self.active_clients
+            .compare_exchange(0, UNMOUNTED_BIT, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Reverts a [`Mount::begin_unmount`] seal when a propagated unmount fails because a peer
+    /// mount is busy.
+    fn abort_unmount(&self, _mounts_guard: &MountsWriteToken) {
+        let prev = self.active_clients.swap(0, Ordering::Release);
+        debug_assert_eq!(prev, UNMOUNTED_BIT);
+    }
+
+    fn unmount(&self, mounts_guard: &MountsWriteToken, flags: UnmountFlags) -> Result<(), Errno> {
         // Prevent a detached mount from being unmounted again via lingering file descriptors
         // (returning `EINVAL` rather than `EBUSY` even when open files keep it active).
         if self.is_detached(mounts_guard) {
             return error!(EINVAL);
         }
-        if !flags.contains(UnmountFlags::DETACH) {
-            if self.active_clients() > 0 || self.relations.submounts_len() != 0 {
-                return error!(EBUSY);
+        let mountpoint = match self.mountpoint_locked(mounts_guard) {
+            Some(mountpoint) => mounts_guard.defer_drop(mountpoint),
+            None => {
+                // Unmounting the namespace root fails with `EBUSY` for non-lazy unmounts when busy
+                // and `EINVAL` otherwise.
+                if !flags.contains(UnmountFlags::DETACH)
+                    && (self.active_clients() > 0 || self.relations.submounts_len() != 0)
+                {
+                    return error!(EBUSY);
+                }
+                return error!(EINVAL);
             }
-        }
-
-        let mountpoint = self.mountpoint_locked(mounts_guard).ok_or_else(|| errno!(EINVAL))?;
-        let mountpoint = mounts_guard.defer_drop(mountpoint);
-        let parent_mount = mountpoint.mount.as_ref().expect("a mountpoint must be part of a mount");
-        parent_mount.remove_submount(mounts_guard, &mountpoint.mount_hash_key())
+        };
+        mountpoint.mount.remove_submount(mounts_guard, self, &mountpoint.mount_hash_key(), flags)
     }
 
     /// Reconfigures the `FileSystem` backing this mount and updates this mount's per-mount flags
@@ -966,13 +1294,7 @@ impl Mount {
         matches!(self.relations.mountpoint(&scope), MountpointState::Detached)
     }
 
-    /// [`NamespaceNode`] on which this [`Mount`] is mounted.
-    pub fn mountpoint(&self) -> Option<NamespaceNode> {
-        let mut deferred_mounts = SmallVec::new();
-        self.mountpoint_defer_drop(&mut deferred_mounts)
-    }
-
-    fn mountpoint_locked(&self, mounts_guard: &MountsWriteToken) -> Option<NamespaceNode> {
+    fn mountpoint_locked(&self, mounts_guard: &MountsWriteToken) -> Option<PassiveNode> {
         let mut deferred_mounts = SmallVec::new();
         let mountpoint = self.mountpoint_defer_drop(&mut deferred_mounts);
         if !deferred_mounts.is_empty() {
@@ -984,7 +1306,7 @@ impl Mount {
     fn mountpoint_defer_drop(
         &self,
         deferred_mounts: &mut SmallVec<[MountHandle; 2]>,
-    ) -> Option<NamespaceNode> {
+    ) -> Option<PassiveNode> {
         let scope = RcuReadScope::new();
         match self.relations.mountpoint(&scope) {
             MountpointState::Attached { parent, entry } => {
@@ -993,7 +1315,7 @@ impl Mount {
                     deferred_mounts.push(parent);
                     return None;
                 };
-                Some(NamespaceNode::new(parent, entry))
+                Some(PassiveNode::new(parent, entry))
             }
             MountpointState::Root | MountpointState::Detached => None,
         }
@@ -1274,13 +1596,13 @@ impl CurrentTask {
 
 fn snapshot_root_and_namespace(
     target: &TaskContainer,
-) -> Result<(ActiveNamespaceNode, Arc<Namespace>), Errno> {
+) -> Result<(NamespaceNode, Arc<Namespace>), Errno> {
     let task_fs = target.get_task().and_then(|task| task.fs()).map_err(|_| errno!(EINVAL))?;
-    Ok(task_fs.active_root_and_namespace())
+    Ok(task_fs.root_and_namespace())
 }
 
 struct ProcMountsFileSource {
-    root: ActiveNamespaceNode,
+    root: NamespaceNode,
     namespace: Arc<Namespace>,
 }
 
@@ -1352,7 +1674,7 @@ impl FileOps for ProcMountsFile {
 }
 
 pub struct ProcMountinfoFile {
-    root: ActiveNamespaceNode,
+    root: NamespaceNode,
     namespace: Arc<Namespace>,
 }
 impl ProcMountinfoFile {
@@ -1413,17 +1735,20 @@ impl DynamicFileSource for ProcMountinfoFile {
 }
 
 fn visible_parent_and_path(
-    root: &NamespaceNode,
+    root: &PassiveNode,
     ns: &Namespace,
     mount: &MountHandle,
 ) -> Option<(MountHandle, FsString)> {
-    let mountpoint =
-        if Arc::ptr_eq(mount, &ns.root_mount) { mount.root() } else { mount.mountpoint()? };
+    let mountpoint = if Arc::ptr_eq(mount, &ns.root_mount) {
+        PassiveNode::new(Arc::clone(mount), Arc::clone(&mount.root))
+    } else {
+        // Skip mounts detached concurrently during iteration.
+        mount.mountpoint_defer_drop(&mut SmallVec::new())?
+    };
     let PathWithReachability::Reachable(path) = mountpoint.path_from_root(Some(root)) else {
         return None;
     };
-    let parent = mountpoint.mount.handle.expect("mountpoint always has a mount");
-    Some((parent, path))
+    Some((mountpoint.mount, path))
 }
 
 fn for_each_visible_mount(
@@ -1431,8 +1756,11 @@ fn for_each_visible_mount(
     ns: &Namespace,
     callback: &mut impl FnMut(&MountHandle, &MountHandle, FsString) -> Result<(), Errno>,
 ) -> Result<(), Errno> {
+    let Some(root) = PassiveNode::from_node(root) else {
+        return Ok(());
+    };
     for_each_mount(&ns.root_mount, &mut |mount| {
-        let Some((parent, path)) = visible_parent_and_path(root, ns, mount) else {
+        let Some((parent, path)) = visible_parent_and_path(&root, ns, mount) else {
             return Ok(());
         };
         callback(mount, &parent, path)
@@ -1587,7 +1915,7 @@ impl PathWithReachability {
     }
 }
 
-/// A node in a mount namespace.
+/// Node in a mount namespace that pins its [`Mount`] against non-`MNT_DETACH` unmounts while held.
 ///
 /// This tree is a composite of the mount tree and the FsNode tree.
 ///
@@ -1596,11 +1924,11 @@ impl PathWithReachability {
 /// filesystems.
 #[derive(Clone)]
 pub struct NamespaceNode {
-    /// The mount where this namespace node is mounted.
+    /// Active reference to the mount where this namespace node is mounted.
     ///
     /// A given FsNode can be mounted in multiple places in a namespace. This
-    /// field distinguishes between them.
-    pub mount: MountInfo,
+    /// field distinguishes between them and keeps the mount pinned while live.
+    pub mount: ActiveMount,
 
     /// The FsNode that corresponds to this namespace entry.
     pub entry: DirEntryHandle,
@@ -1615,13 +1943,27 @@ pub enum ResolvedSymlink {
 }
 
 impl NamespaceNode {
-    pub fn new(mount: MountHandle, entry: DirEntryHandle) -> Self {
-        Self { mount: Some(mount).into(), entry }
+    /// Creates an active [`NamespaceNode`] pinning `mount` at `entry`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mount` has already been sealed by a non-`MNT_DETACH` unmount. Callers holding
+    /// an unpinned [`MountHandle`] across concurrent unmounts must pin it while validating mount
+    /// visibility rather than calling `new`.
+    pub(super) fn new(mount: MountHandle, entry: DirEntryHandle) -> Self {
+        let mount = ActiveMount::try_from_mount(mount)
+            .expect("cannot create active NamespaceNode for unmounted mount");
+        Self { mount, entry }
     }
 
     /// Create a namespace node that is not mounted in a namespace.
     pub fn new_anonymous(entry: DirEntryHandle) -> Self {
-        Self { mount: None.into(), entry }
+        Self { mount: ActiveMount::detached(), entry }
+    }
+
+    fn into_passive(self) -> Option<PassiveNode> {
+        let mount = self.mount.into_passive()?;
+        Some(PassiveNode::new(mount, self.entry))
     }
 
     /// Create a namespace node that is not mounted in a namespace and that refers to a node that
@@ -1675,10 +2017,6 @@ impl NamespaceNode {
             |dir, mount, name| dir.create_node_with_umask(current_task, mount, name, mode, dev),
         )?;
         Ok((self.with_new_entry(entry), status))
-    }
-
-    pub fn into_active(self) -> ActiveNamespaceNode {
-        ActiveNamespaceNode::new(self)
     }
 
     /// Create a node in the file system.
@@ -1746,7 +2084,7 @@ impl NamespaceNode {
     ) -> Result<NamespaceNode, Errno> {
         let dir_entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                if target.mount != *mount {
+                if target.mount.info != *mount {
                     return error!(EXDEV);
                 }
                 dir.link(current_task, mount, name, &target.entry.node)
@@ -1934,7 +2272,8 @@ impl NamespaceNode {
         Ok(child)
     }
 
-    /// Advances `self` to `child_entry`, following mounts and symlinks according to `context`.
+    /// Advances `self` to `child_entry`, following symlinks and entering mounts as required by
+    /// `context`.
     ///
     /// Returns `Ok(true)` if `self` stayed on `(self.mount, child_entry)` (meaning any remaining
     /// pipelined child lookups under `child_entry` are still valid), or `Ok(false)` if resolution
@@ -2071,13 +2410,12 @@ impl NamespaceNode {
     /// FsNode except at mountpoints, where the link switches from one
     /// filesystem to another.
     pub fn parent(&self) -> Option<NamespaceNode> {
-        if self.mount_if_root().is_ok() {
-            let mut mountpoint_or_self = self.escape_mount();
-            // Detached and root mounts remain mount roots after `escape_mount`; stopping here
-            // avoids escaping a bind mount's root into its underlying parent directory.
-            let parent = mountpoint_or_self.parent_within_mount()?;
-            mountpoint_or_self.entry = parent;
-            Some(mountpoint_or_self)
+        if let Ok(mount) = self.mount_if_root() {
+            let mut mountpoint =
+                self.traverse_mounts_and_pin(mount, PassiveNode::mountpoint_from)?;
+            let parent = mountpoint.parent_within_mount()?;
+            mountpoint.entry = parent;
+            Some(mountpoint)
         } else {
             self.entry.parent().map(|parent| self.with_new_entry(parent))
         }
@@ -2097,41 +2435,45 @@ impl NamespaceNode {
     /// Walks up the namespace node tree looking for ancestor. If ancestor is
     /// found, returns true. Otherwise, returns false.
     pub fn is_descendant_of(&self, ancestor: &NamespaceNode) -> bool {
-        let ancestor = ancestor.escape_mount();
-        let mut current = self.escape_mount();
-        while current != ancestor {
-            if let Some(parent) = current.parent() {
-                current = parent.escape_mount();
-            } else {
-                return false;
-            }
+        match (PassiveNode::from_node(self), PassiveNode::from_node(ancestor)) {
+            (Some(this), Some(ancestor)) => this.is_descendant_of(&ancestor),
+            (None, None) => self.entry.is_descendant_of(&ancestor.entry),
+            _ => false,
         }
-        true
     }
 
-    /// If this node is a mountpoint, returns the root of the submount.
-    ///
-    /// This only traverses one level of mount, even if the submount's root
-    /// is itself a mountpoint for another mount.
-    fn enter_one_mount(&self) -> Option<NamespaceNode> {
-        if !self.entry.has_mounts() {
-            return None;
-        }
-        if let Some(mount) = self.mount.deref() {
-            if let Some(submount) =
-                mount.relations.get_submount(&RcuReadScope::new(), &PtrKey::from(&self.entry))
-            {
-                let root = Arc::clone(&submount.root);
-                return Some(NamespaceNode::new(submount, root));
-            }
-        }
-        None
+    /// Traverses mount boundaries passively under `mounts_lock.read_seq` and pins only the final
+    /// target mount before `read_seq` validates its sequence number.
+    fn traverse_mounts_and_pin(
+        &self,
+        mount: &MountHandle,
+        step: impl Fn(
+            &MountHandle,
+            &DirEntryHandle,
+            &mut SmallVec<[MountHandle; 2]>,
+        ) -> Option<PassiveNode>,
+    ) -> Option<NamespaceNode> {
+        PassiveNode::traverse_mounts(
+            mount,
+            &self.entry,
+            step,
+            |PassiveNode { mount, entry }| {
+                // A concurrent non-`MNT_DETACH` unmount may have sealed this mount;
+                // `try_add_active`'s `Acquire` failure guarantees `read_seq` sees a changed
+                // sequence number and retries.
+                match ActiveMount::try_from_mount(mount) {
+                    Ok(mount) => Ok(NamespaceNode { mount, entry }),
+                    Err(unmounted) => Err(PassiveNode::new(unmounted, entry)),
+                }
+            },
+            NamespaceNode::into_passive,
+        )
     }
 
-    /// If this is a mount point, return the root of the mount. Otherwise return self.
+    /// If this is a mount point, returns the root of the mount. Otherwise returns `self`.
     ///
-    /// This function traverses multiple mounts if there are mounts layered on top of each other.
-    /// It handles its own synchronization by acquiring the mounts sequence lock for reading.
+    /// Traverses stacked mounts passively under `mounts_lock.read_seq` and pins only the final
+    /// target mount before `read_seq` validates its sequence number.
     pub fn enter_mount(self) -> NamespaceNode {
         // `Mounts::register_mount()` sets `HAS_MOUNTS` before a submount is published and
         // `Mounts::unregister_mount()` clears it only after the last mount on this `DirEntry` is
@@ -2142,77 +2484,18 @@ impl NamespaceNode {
         if !self.entry.has_mounts() {
             return self;
         }
-        // Defer dropping any intermediate or retried `NamespaceNode` until after `read_seq`
-        // finishes, since dropping the last `Arc<Mount>` invokes `FileSystemOps::unmount` (which
-        // may acquire locks ordered before `MountsLevel`, such as `FuseConnectionStateLock`) and
-        // dropping the last `Arc<DirEntry>` runs `DirEntry::drop`, which calls
-        // `parent.internal_remove_child(self)` and acquires `parent.children.write()`
-        // (`DirEntryChildrenLevel` / `FuseDirEntryChildrenLevel`).
-        let kernel = self.entry.node.fs().kernel.upgrade().expect("kernel");
-        let deferred_nodes = RefCell::new(SmallVec::<[NamespaceNode; 4]>::new());
-        let result = RefCell::new(None);
-        kernel.mounts_lock.read_seq(|| {
-            let mut nodes = deferred_nodes.borrow_mut();
-            if let Some(prev) = result.borrow_mut().take() {
-                nodes.push(prev);
-            }
-            // While the child is a mountpoint, replace child with the mount's root.
-            let mut inner = self.clone();
-            while let Some(inner_root) = inner.enter_one_mount() {
-                nodes.push(std::mem::replace(&mut inner, inner_root));
-            }
-            *result.borrow_mut() = Some(inner);
+        let Some(mount) = self.mount.as_ref() else {
+            return self;
+        };
+        let entered = self.traverse_mounts_and_pin(mount, |mount, entry, _| {
+            PassiveNode::enter_one_mount_from(mount, entry)
         });
-        drop(deferred_nodes);
-        result.into_inner().expect("read_seq sets result")
-    }
-
-    /// If this is a mount point, return the root of the mount. Otherwise return self.
-    ///
-    /// This function traverses multiple mounts if there are mounts layered on top of each other.
-    /// It requires the caller to hold the mounts write lock (proved by `MountsWriteToken`),
-    /// unlike `enter_mount` which uses a sequence lock for reading.
-    fn enter_mount_locked(&self, mounts_guard: &MountsWriteToken) -> NamespaceNode {
-        // While the child is a mountpoint, replace child with the mount's root.
-        let mut inner = self.clone();
-        while let Some(inner_root) = inner.enter_one_mount() {
-            drop(mounts_guard.defer_drop(std::mem::replace(&mut inner, inner_root)));
-        }
-        inner
-    }
-
-    /// If this is the root of a mount, return the mount point. Otherwise return self.
-    ///
-    /// This is not exactly the same as parent(). If parent() is called on a root, it will escape
-    /// the mount, but then return the parent of the mount point instead of the mount point.
-    fn escape_mount(&self) -> NamespaceNode {
-        if self.mount_if_root().is_err() {
-            return self.clone();
-        }
-        let kernel = self.entry.node.fs().kernel.upgrade().expect("kernel");
-        let deferred_nodes = RefCell::new(SmallVec::<[NamespaceNode; 4]>::new());
-        let deferred_mounts = RefCell::new(SmallVec::<[MountHandle; 2]>::new());
-        let result = RefCell::new(None);
-        kernel.mounts_lock.read_seq(|| {
-            let mut nodes = deferred_nodes.borrow_mut();
-            let mut mounts = deferred_mounts.borrow_mut();
-            if let Some(prev) = result.borrow_mut().take() {
-                nodes.push(prev);
-            }
-            let mut mountpoint_or_self = self.clone();
-            while let Some(mountpoint) = mountpoint_or_self.mountpoint(&mut mounts) {
-                nodes.push(std::mem::replace(&mut mountpoint_or_self, mountpoint));
-            }
-            *result.borrow_mut() = Some(mountpoint_or_self);
-        });
-        drop(deferred_nodes);
-        drop(deferred_mounts);
-        result.into_inner().expect("read_seq sets result")
+        entered.unwrap_or(self)
     }
 
     /// If this node is the root of a mount, return it. Otherwise EINVAL.
     pub fn mount_if_root(&self) -> Result<&MountHandle, Errno> {
-        if let Some(mount) = self.mount.deref() {
+        if let Some(mount) = self.mount.as_ref() {
             if Arc::ptr_eq(&self.entry, &mount.root) {
                 return Ok(mount);
             }
@@ -2220,20 +2503,12 @@ impl NamespaceNode {
         error!(EINVAL)
     }
 
-    /// Returns the mountpoint at this location in the namespace.
-    ///
-    /// If this node is mounted in another node, this function returns the node
-    /// at which this node is mounted. Otherwise, returns None.
-    fn mountpoint(
-        &self,
-        deferred_mounts: &mut SmallVec<[MountHandle; 2]>,
-    ) -> Option<NamespaceNode> {
-        self.mount_if_root().ok()?.mountpoint_defer_drop(deferred_mounts)
-    }
-
     /// The path from the filesystem root to this node.
     pub fn path(&self, fs: &FsContext) -> FsString {
-        self.path_from_root(Some(&fs.root())).into_path()
+        let Some(node) = PassiveNode::from_node(self) else {
+            return self.unmounted_path(None).into_path();
+        };
+        node.path_from_root(fs.passive_root().as_ref()).into_path()
     }
 
     /// The path from the root of the namespace to this node.
@@ -2244,52 +2519,14 @@ impl NamespaceNode {
     /// Returns the path to this node, accounting for a custom root.
     /// A task may have a custom root set by `chroot`.
     pub fn path_from_root(&self, root: Option<&NamespaceNode>) -> PathWithReachability {
-        if self.mount.is_none() {
+        let Some(node) = PassiveNode::from_node(self) else {
             return self.unmounted_path(root);
-        }
-
-        let mut path = PathBuilder::new();
-        let mut current = self.escape_mount();
-        let root = root.map(NamespaceNode::escape_mount);
-        let mut reachable = true;
-        // Defer dropping intermediate `DirEntryHandle`s until after `RcuReadScope` exits, and
-        // exit the scope only when crossing a mount root so `escape_mount()` runs outside RCU.
-        let mut deferred = SmallVec::<[DirEntryHandle; 8]>::new();
-        'outer: while root.as_ref().is_none_or(|r| current != *r) {
-            if current.mount_if_root().is_ok() {
-                reachable = root.is_none();
-                break;
-            }
-            {
-                let scope = RcuReadScope::new();
-                loop {
-                    let Some(parent) = current.entry.parent() else {
-                        reachable = root.is_none();
-                        break 'outer;
-                    };
-                    path.prepend_element(current.entry.local_name(&scope));
-                    deferred.push(std::mem::replace(&mut current.entry, parent));
-                    if root.as_ref().is_some_and(|r| current == *r) {
-                        break 'outer;
-                    }
-                    if current.mount_if_root().is_ok() {
-                        break;
-                    }
-                }
-            }
-            current = current.escape_mount();
-        }
-        drop(deferred);
-
-        let mut absolute_path = path.build_absolute();
-        if self.entry.is_dead() {
-            absolute_path.extend_from_slice(b" (deleted)");
-        }
-
-        if reachable {
-            PathWithReachability::Reachable(absolute_path)
-        } else {
-            PathWithReachability::Unreachable(absolute_path)
+        };
+        match root.map(PassiveNode::from_node) {
+            Some(Some(root)) => node.path_from_root(Some(&root)),
+            // A mounted node can never be under an unmounted custom root.
+            Some(None) => PathWithReachability::Unreachable(node.path_from_root(None).into_path()),
+            None => node.path_from_root(None),
         }
     }
 
@@ -2340,9 +2577,9 @@ impl NamespaceNode {
     pub fn mount(&self, what: WhatToMount, flags: MountpointFlags) -> Result<(), Errno> {
         // A target node may not have a mount point if it's an anonymous node. Modern Linux (6.15+)
         // returns ENOENT in this case, rather than the more intuitive EINVAL.
-        if self.mount.is_none() {
+        let Some(passive_self) = PassiveNode::from_node(self) else {
             return error!(ENOENT);
-        }
+        };
 
         let source_is_dir = match &what {
             WhatToMount::Fs(fs) => fs.root().node.is_dir(),
@@ -2352,12 +2589,16 @@ impl NamespaceNode {
         let kernel = self.entry.node.fs().kernel.upgrade().expect("can't mount without a kernel");
         let mounts_guard = kernel.mounts_lock();
         let what = mounts_guard.defer_drop(what);
-        let mountpoint = self.enter_mount_locked(&mounts_guard);
+        let mut mountpoint = passive_self;
+        while let Some(inner_root) =
+            PassiveNode::enter_one_mount_from(&mountpoint.mount, &mountpoint.entry)
+        {
+            drop(mounts_guard.defer_drop(std::mem::replace(&mut mountpoint, inner_root)));
+        }
         let mountpoint = mounts_guard.defer_drop(mountpoint);
 
-        let mount = mountpoint.mount.as_ref().ok_or_else(|| errno!(ENOENT))?;
         // Prevent a detached mount from being modified via any lingering file descriptors to it.
-        if mount.is_detached(&mounts_guard) {
+        if mountpoint.mount.is_detached(&mounts_guard) {
             return error!(EINVAL);
         }
         // Reject mounting onto a removed entry so mounts cannot anchor to dead directories.
@@ -2369,7 +2610,7 @@ impl NamespaceNode {
         if source_is_dir != mountpoint.entry.node.is_dir() {
             return error!(ENOTDIR);
         }
-        let writeable_mount = mounts_guard.retain(mount);
+        let writeable_mount = mounts_guard.retain(&mountpoint.mount);
         let writeable_entry = mounts_guard.retain(&mountpoint.entry);
         writeable_mount.create_submount(
             &mounts_guard,
@@ -2378,15 +2619,18 @@ impl NamespaceNode {
         )
     }
 
-    /// If this is the root of a filesystem, unmount. Otherwise return EINVAL.
-    pub fn unmount(&self, flags: UnmountFlags) -> Result<(), Errno> {
+    /// Unmounts the filesystem rooted at `self` without entering stacked overmounts, returning
+    /// `EINVAL` if `self` is not a mount root.
+    pub fn unmount(self, flags: UnmountFlags) -> Result<(), Errno> {
+        let _ = self.mount_if_root()?;
         let kernel = self.entry.node.fs().kernel.upgrade().expect("can't mount without a kernel");
         let mounts_guard = kernel.mounts_lock();
 
-        let mountpoint = self.enter_mount_locked(&mounts_guard);
-        let mountpoint = mounts_guard.defer_drop(mountpoint);
-        let mount = mounts_guard.retain(mountpoint.mount_if_root()?);
-        mount.unmount(&mounts_guard, flags)
+        // Release `self`'s active client pin inside `mounts_guard` (while deferring `Arc` drops
+        // until after the lock is released) so `self` does not keep its own target mount busy.
+        let passive_self =
+            mounts_guard.defer_drop(self.into_passive().expect("verified mount root above"));
+        passive_self.mount.unmount(&mounts_guard, flags)
     }
 
     pub fn rename(
@@ -2411,10 +2655,6 @@ impl NamespaceNode {
 
     fn with_new_entry(&self, entry: DirEntryHandle) -> NamespaceNode {
         Self { mount: self.mount.clone(), entry }
-    }
-
-    fn mount_hash_key(&self) -> PtrKey<DirEntry> {
-        PtrKey::from(&self.entry)
     }
 
     pub fn apply_suid_and_sgid(
@@ -2518,49 +2758,6 @@ impl Hash for NamespaceNode {
     }
 }
 
-/// A namespace node that keeps the underly mount busy.
-#[derive(Debug, Clone)]
-pub struct ActiveNamespaceNode {
-    /// The underlying namespace node.
-    name: NamespaceNode,
-
-    /// Adds a reference to the mount client marker to prevent the mount from
-    /// being removed while the NamespaceNode is active. Is None iff mount is
-    /// None.
-    _marker: Option<MountClientMarker>,
-}
-
-impl ActiveNamespaceNode {
-    pub fn new(name: NamespaceNode) -> Self {
-        let marker = name.mount.as_ref().map(|mount| mount.active_client_counter.clone());
-        Self { name, _marker: marker }
-    }
-
-    pub fn to_passive(&self) -> NamespaceNode {
-        self.deref().clone()
-    }
-}
-
-impl Deref for ActiveNamespaceNode {
-    type Target = NamespaceNode;
-
-    fn deref(&self) -> &Self::Target {
-        &self.name
-    }
-}
-
-impl PartialEq for ActiveNamespaceNode {
-    fn eq(&self, other: &Self) -> bool {
-        self.deref().eq(other.deref())
-    }
-}
-impl Eq for ActiveNamespaceNode {}
-impl Hash for ActiveNamespaceNode {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.deref().hash(state)
-    }
-}
-
 /// Mapping of a file into memory, holding a reference to the [`FileHandle`] and an optional
 /// write guard on the underlying node (and any backing passthrough nodes).
 #[derive(Debug)]
@@ -2614,8 +2811,8 @@ impl FileMapping {
         &self.file
     }
 
-    /// Active namespace node associated with the underlying file.
-    pub fn name(&self) -> &ActiveNamespaceNode {
+    /// Namespace node associated with the underlying file.
+    pub fn name(&self) -> &NamespaceNode {
         &self.file.name
     }
 
@@ -2884,8 +3081,8 @@ mod test {
     use crate::vfs::{
         CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
         FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
-        FileWriteGuardMode, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
-        LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode,
+        FileWriteGuardMode, FsContext, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
+        FsString, LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode,
         PathWithReachability, RenameFlags, SymlinkMode, SymlinkTarget, UnlinkKind, WeakFileHandle,
         WhatToMount, fileops_impl_noop_sync, fs_node_impl_dir_readonly, new_memfd,
     };
@@ -3102,7 +3299,7 @@ mod test {
 
             // Detaching the subdirectory bind mount stops `path_from_root` at `mount.root`
             // instead of ascending into `/sub/inner`.
-            bind_inner.unmount(UnmountFlags::DETACH).expect("detach bind_inner");
+            bind_inner.clone().unmount(UnmountFlags::DETACH).expect("detach bind_inner");
             assert_eq!("/leaf", bind_leaf.path_escaping_chroot());
             assert_eq!(
                 bind_leaf.path_from_root(Some(&ns.root())),
@@ -3859,6 +4056,7 @@ mod test {
             // Stacking foofs2 on top of foofs1 in ns1 raises HAS_MOUNTS on foofs1.root().
             let foofs2 = TmpFs::new_fs(&kernel);
             mounted1.mount(WhatToMount::Fs(foofs2.clone()), MountpointFlags::empty()).unwrap();
+            drop(mounted1);
             assert!(foofs1.root().has_mounts());
             assert!(!foofs2.root().has_mounts());
 
@@ -4407,7 +4605,7 @@ mod test {
             let same_node_wrap = FileObject::new(
                 current_task,
                 Box::new(BackingFileOps(Arc::downgrade(&backing_ro))),
-                backing_ro.name.to_passive(),
+                backing_ro.name.clone(),
                 OpenFlags::RDONLY,
             )
             .expect("FileObject::new on shared FsNode");
@@ -4481,7 +4679,7 @@ mod test {
             let same_node_rw = FileObject::new(
                 current_task,
                 Box::new(BackingFileOps(Arc::downgrade(&backing_rw))),
-                backing_rw.name.to_passive(),
+                backing_rw.name.clone(),
                 OpenFlags::RDWR,
             )
             .expect("FileObject::new RDWR on shared FsNode");
@@ -4654,7 +4852,7 @@ mod test {
                 .unwrap();
             let mounted_bind_file =
                 mount_at(&current_task, &ns.root(), "bind_file", WhatToMount::Bind(file_node));
-            mounted_bind_file.unmount(UnmountFlags::DETACH).unwrap();
+            mounted_bind_file.clone().unmount(UnmountFlags::DETACH).unwrap();
             assert!(mounted_bind_file.parent().is_none());
             let detached_above_root = mounted_bind_file.with_new_entry(sub_entry.clone());
             assert!(detached_above_root.lookup_cached_child("mnt".into()).is_none());
@@ -4753,9 +4951,8 @@ mod test {
                 root_fs.root().create_dir(&current_task, name.into()).expect("mkdir");
             }
             let ns = Namespace::new(root_fs);
-            // Keep strong `NamespaceNode` references alive so `for_each_mount` upgrades the
-            // snapshotted weak reference to the detached sibling mount and exercises
-            // `mount.mountpoint() == None`.
+            // Keep strong `NamespaceNode` references alive so the RCU iterator upgrades the
+            // detached sibling mount and skips it once its mountpoint is `None`.
             let mut siblings = [
                 Some(mount_tmpfs(&current_task, &ns.root(), "a")),
                 Some(mount_tmpfs(&current_task, &ns.root(), "b")),
@@ -4776,7 +4973,7 @@ mod test {
                         })
                         .and_then(Option::take)
                         .expect("sibling to detach");
-                    other.unmount(UnmountFlags::DETACH).expect("detach sibling");
+                    other.clone().unmount(UnmountFlags::DETACH).expect("detach sibling");
                     detached_root = Some(other);
                 }
                 Ok(())
@@ -4788,10 +4985,184 @@ mod test {
             assert_eq!(visited.len(), 2);
             assert!(visited.iter().any(|(id, path)| *id == ns.root_mount.id && path == "/"));
             assert!(!visited.iter().any(|(id, _)| *id == detached_mount.id));
-            assert!(detached_mount.mountpoint().is_none());
+            assert!(
+                detached_mount.mountpoint_locked(&current_task.kernel().mounts_lock()).is_none()
+            );
             // Regression check: even when chrooted onto the detached mount itself,
             // `visible_parent_and_path` skips it instead of falling back to `mount.root()`.
-            assert!(super::visible_parent_and_path(&detached_root, &ns, &detached_mount).is_none());
+            let detached_passive = super::PassiveNode::from_node(&detached_root)
+                .expect("passive node for detached root");
+            assert!(
+                super::visible_parent_and_path(&detached_passive, &ns, &detached_mount).is_none()
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_namespace_node_pins_mount_until_dropped() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let _mnt_dir = root_fs.root().create_dir(&current_task, "mnt".into()).unwrap();
+            let ns = Namespace::new(root_fs);
+
+            // Unmounting the namespace root fails with `EINVAL` when idle or with `MNT_DETACH`,
+            // and `EBUSY` for non-lazy unmount when another `NamespaceNode` or submount holds a
+            // reference.
+            assert_eq!(ns.root().unmount(UnmountFlags::empty()), error!(EINVAL));
+            assert_eq!(ns.root().unmount(UnmountFlags::DETACH), error!(EINVAL));
+            {
+                let root_pin = ns.root();
+                assert_eq!(ns.root().unmount(UnmountFlags::empty()), error!(EBUSY));
+                assert_eq!(ns.root().unmount(UnmountFlags::DETACH), error!(EINVAL));
+                drop(root_pin);
+            }
+
+            let _ = mount_tmpfs(&current_task, &ns.root(), "mnt");
+            assert_eq!(ns.root().unmount(UnmountFlags::empty()), error!(EBUSY));
+            assert_eq!(ns.root().unmount(UnmountFlags::DETACH), error!(EINVAL));
+
+            // Holding a `NamespaceNode` alone causes normal unmount to return `EBUSY`, while
+            // dropping it allows normal unmount to succeed.
+            let pinned = lookup(&current_task, &ns.root(), "mnt");
+            assert_eq!(
+                lookup(&current_task, &ns.root(), "mnt").unmount(UnmountFlags::empty()),
+                error!(EBUSY)
+            );
+            drop(pinned);
+            lookup(&current_task, &ns.root(), "mnt")
+                .unmount(UnmountFlags::empty())
+                .expect("unmount after dropping pinned NamespaceNode");
+
+            // `MNT_DETACH` succeeds even while a `NamespaceNode` is still held.
+            let pinned = mount_tmpfs(&current_task, &ns.root(), "mnt");
+            lookup(&current_task, &ns.root(), "mnt")
+                .unmount(UnmountFlags::DETACH)
+                .expect("lazy unmount while NamespaceNode held");
+            assert_eq!(pinned.unmount(UnmountFlags::empty()), error!(EINVAL));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_unmount_does_not_enter_overmount() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let _mnt_dir = root_fs.root().create_dir(&current_task, "mnt".into()).unwrap();
+            let ns = Namespace::new(root_fs);
+
+            let under_fs = TmpFs::new_fs(&kernel);
+            let under_node =
+                mount_at(&current_task, &ns.root(), "mnt", WhatToMount::Fs(under_fs.clone()));
+
+            let over_fs = TmpFs::new_fs(&kernel);
+            under_node.mount(WhatToMount::Fs(over_fs.clone()), MountpointFlags::empty()).unwrap();
+
+            // `unmount` targets `under_node`'s mount directly rather than entering `over_fs`,
+            // so it fails with `EBUSY` and leaves `over_fs` mounted.
+            assert_eq!(under_node.unmount(UnmountFlags::empty()), error!(EBUSY));
+            let top = lookup(&current_task, &ns.root(), "mnt");
+            assert!(Arc::ptr_eq(&top.entry, over_fs.root()));
+
+            top.unmount(UnmountFlags::empty()).expect("unmount over_fs");
+            let exposed = lookup(&current_task, &ns.root(), "mnt");
+            assert!(Arc::ptr_eq(&exposed.entry, under_fs.root()));
+            exposed.unmount(UnmountFlags::empty()).expect("unmount under_fs");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_path_from_root_and_is_descendant_of_do_not_pin_mounts() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let _a_dir = root_fs.root().create_dir(&current_task, "a".into()).unwrap();
+            let ns = Namespace::new(root_fs);
+
+            let a_node = mount_tmpfs(&current_task, &ns.root(), "a");
+            a_node.entry.create_dir(&current_task, "b".into()).unwrap();
+            let _ = mount_tmpfs(&current_task, &a_node, "b");
+            let passive_a = super::PassiveNode::from_node(&a_node).unwrap();
+            drop(a_node);
+            assert_eq!(passive_a.mount.active_clients(), 0);
+
+            let b_node = lookup(&current_task, &ns.root(), "a/b");
+            assert_eq!(passive_a.mount.active_clients(), 0);
+
+            // Seal `passive_a.mount` while running passive queries so any regression that
+            // attempts to acquire an `ActiveMount` pin on it fails `try_from_mount` against the
+            // sealed mount and panics deterministically.
+            {
+                let mounts_guard = kernel.mounts_lock();
+                assert!(passive_a.mount.begin_unmount(&mounts_guard));
+            }
+            {
+                let _unseal_a = scopeguard::guard((), |()| {
+                    let mounts_guard = kernel.mounts_lock();
+                    passive_a.mount.abort_unmount(&mounts_guard);
+                });
+
+                let root_node = ns.root();
+                let fs_ctx = FsContext::new(ns.clone());
+                assert!(b_node.is_descendant_of(&root_node));
+                let super::PathWithReachability::Reachable(path) =
+                    b_node.path_from_root(Some(&root_node))
+                else {
+                    panic!("expected reachable path");
+                };
+                assert_eq!(path, "/a/b");
+                assert_eq!(b_node.path(&fs_ctx), "/a/b");
+
+                let mut seen_a = false;
+                let mut seen_b = false;
+                for_each_visible_mount(&root_node, &ns, &mut |mount, _parent, path| {
+                    if Arc::ptr_eq(mount, &passive_a.mount) {
+                        assert_eq!(path, "/a");
+                        seen_a = true;
+                    } else if path == "/a/b" {
+                        seen_b = true;
+                    }
+                    Ok(())
+                })
+                .expect("for_each_visible_mount");
+                assert!(seen_a && seen_b);
+
+                // Seal `passive_b.mount` as well and verify `PassiveNode` queries succeed without
+                // pinning either mount.
+                let passive_b = super::PassiveNode::from_node(&b_node).unwrap();
+                let passive_root = super::PassiveNode::from_node(&root_node).unwrap();
+                drop(b_node);
+                {
+                    let mounts_guard = kernel.mounts_lock();
+                    assert!(passive_b.mount.begin_unmount(&mounts_guard));
+                }
+                let _unseal_b = scopeguard::guard((), |()| {
+                    let mounts_guard = kernel.mounts_lock();
+                    passive_b.mount.abort_unmount(&mounts_guard);
+                });
+                assert!(passive_b.is_descendant_of(&passive_root));
+                let super::PathWithReachability::Reachable(path) =
+                    passive_b.path_from_root(Some(&passive_root))
+                else {
+                    panic!("expected reachable path");
+                };
+                assert_eq!(path, "/a/b");
+            }
+            assert_eq!(passive_a.mount.active_clients(), 0);
+
+            // Holding `FsContext::passive_root` must not increment the chroot mount's active pins.
+            let fs_ctx = FsContext::new(ns.clone());
+            let chroot_a = lookup(&current_task, &ns.root(), "a");
+            fs_ctx.chroot(&current_task, chroot_a).unwrap();
+            assert_eq!(passive_a.mount.active_clients(), 1);
+            let passive_fs_root = fs_ctx.passive_root().expect("passive_root");
+            assert_eq!(passive_a.mount.active_clients(), 1);
+            drop(passive_fs_root);
+            drop(fs_ctx);
+            assert_eq!(passive_a.mount.active_clients(), 0);
         })
         .await;
     }

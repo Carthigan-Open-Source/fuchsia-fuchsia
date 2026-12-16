@@ -34,7 +34,7 @@ use starnix_sync::{ComponentMountRecordLock, LockDepMutex};
 use starnix_task_command::TaskCommand;
 use starnix_uapi::auth::{Capabilities, Credentials};
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{EEXIST, ENOTDIR, Errno};
+use starnix_uapi::errors::{EEXIST, EINVAL, ENOTDIR, Errno};
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::mount_flags::{MountFlags, MountpointFlags};
 use starnix_uapi::open_flags::OpenFlags;
@@ -551,7 +551,13 @@ impl MountRecord {
 
     fn unmount(&mut self) -> Result<(), Errno> {
         while let Some(node) = self.mounts.pop() {
-            node.unmount(UnmountFlags::DETACH)?;
+            match node.enter_mount().unmount(UnmountFlags::DETACH) {
+                Ok(()) => {}
+                Err(err) if err == EINVAL => {
+                    log_warn!("component mount already unmounted during exit: {:?}", err);
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
