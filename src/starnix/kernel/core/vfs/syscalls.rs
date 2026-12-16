@@ -2245,38 +2245,45 @@ pub fn sys_epoll_ctl(
     fd: FdNumber,
     event: UserRef<EpollEvent>,
 ) -> Result<(), Errno> {
+    // Every op except EPOLL_CTL_DEL reads the event from user memory before validating either fd,
+    // so EFAULT takes precedence over EBADF and EPERM.
+    let mut epoll_event =
+        if op != EPOLL_CTL_DEL { Some(current_task.read_object(event)?) } else { None };
+
     let file = current_task.get_file(epfd)?;
-    let epoll_file = file.downcast_file::<EpollFileObject>().ok_or_else(|| errno!(EINVAL))?;
     let operand_file = current_task.get_file(fd)?;
+
+    // Validate target pollability before checking `epfd` type or dispatching `op`, so EPERM takes
+    // precedence over EINVAL and ENOENT.
+    if !operand_file.supports_epoll() {
+        return error!(EPERM);
+    }
 
     if Arc::ptr_eq(&file, &operand_file) {
         return error!(EINVAL);
     }
+    let epoll_file = file.downcast_file::<EpollFileObject>().ok_or_else(|| errno!(EINVAL))?;
 
-    let epoll_event = match current_task.read_object(event) {
-        Ok(mut epoll_event) => {
-            // If EPOLLWAKEUP is specified in flags, but the caller does not have the CAP_BLOCK_SUSPEND
-            // capability, then the EPOLLWAKEUP flag is silently ignored.
-            // See https://man7.org/linux/man-pages/man2/epoll_ctl.2.html
-            if epoll_event.events().contains(FdEvents::EPOLLWAKEUP) {
-                if !security::is_task_capable_noaudit(current_task, CAP_BLOCK_SUSPEND) {
-                    epoll_event.ignore(FdEvents::EPOLLWAKEUP);
-                }
-            }
-            Ok(epoll_event)
+    if let Some(epoll_event) = epoll_event.as_mut() {
+        // If EPOLLWAKEUP is specified in flags, but the caller does not have the CAP_BLOCK_SUSPEND
+        // capability, then the EPOLLWAKEUP flag is silently ignored.
+        // See https://man7.org/linux/man-pages/man2/epoll_ctl.2.html
+        if epoll_event.events().contains(FdEvents::EPOLLWAKEUP)
+            && !security::is_task_capable_noaudit(current_task, CAP_BLOCK_SUSPEND)
+        {
+            epoll_event.ignore(FdEvents::EPOLLWAKEUP);
         }
-        result => result,
-    };
+    }
 
-    match op {
-        EPOLL_CTL_ADD => {
-            epoll_file.add(current_task, &operand_file, &file, epoll_event?)?;
+    match (op, epoll_event) {
+        (EPOLL_CTL_ADD, Some(epoll_event)) => {
+            epoll_file.add(current_task, &operand_file, &file, epoll_event)?;
             operand_file.register_epfd(&file);
         }
-        EPOLL_CTL_MOD => {
-            epoll_file.modify(current_task, &operand_file, epoll_event?)?;
+        (EPOLL_CTL_MOD, Some(epoll_event)) => {
+            epoll_file.modify(current_task, &operand_file, epoll_event)?;
         }
-        EPOLL_CTL_DEL => {
+        (EPOLL_CTL_DEL, None) => {
             epoll_file.delete(current_task, &operand_file)?;
             operand_file.unregister_epfd(&file);
         }
@@ -3997,6 +4004,42 @@ mod tests {
                 assert_eq!(arc_file.supports_epoll(), expected);
                 assert_eq!(arc_probe.wait_async_calls.load(Ordering::Relaxed), 0);
             }
+
+            // `EPOLL_CTL_DEL` on an unregistered pollable file with declared `supports_epoll`
+            // returns `ENOENT` without invoking `wait_async`.
+            let epfd = sys_epoll_create1(current_task, 0).unwrap();
+            let pollable_file = ProbeEpollFile::new_file(current_task, true);
+            let pollable_fd =
+                current_task.add_file(Arc::clone(&pollable_file), FdFlags::empty()).unwrap();
+            assert_eq!(
+                sys_epoll_ctl(
+                    current_task,
+                    epfd,
+                    EPOLL_CTL_DEL,
+                    pollable_fd,
+                    UserRef::<EpollEvent>::default(),
+                ),
+                error!(ENOENT)
+            );
+            let pollable_probe = pollable_file.downcast_file::<ProbeEpollFile>().unwrap();
+            assert_eq!(pollable_probe.wait_async_calls.load(Ordering::Relaxed), 0);
+
+            // Non-pollable files reject `ADD`/`MOD`/`DEL` with `EPERM` without invoking
+            // `wait_async`.
+            let non_pollable_file = ProbeEpollFile::new_file(current_task, false);
+            let non_pollable_fd =
+                current_task.add_file(Arc::clone(&non_pollable_file), FdFlags::empty()).unwrap();
+            let addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+            let event_ref = UserRef::<EpollEvent>::new(addr);
+            current_task.write_object(event_ref, &EpollEvent::new(FdEvents::POLLIN, 1)).unwrap();
+            for op in [EPOLL_CTL_ADD, EPOLL_CTL_MOD, EPOLL_CTL_DEL] {
+                assert_eq!(
+                    sys_epoll_ctl(current_task, epfd, op, non_pollable_fd, event_ref),
+                    error!(EPERM)
+                );
+            }
+            let non_pollable_probe = non_pollable_file.downcast_file::<ProbeEpollFile>().unwrap();
+            assert_eq!(non_pollable_probe.wait_async_calls.load(Ordering::Relaxed), 0);
         })
         .await;
     }

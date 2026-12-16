@@ -476,7 +476,17 @@ TEST(EpollTest, AddNonPollableFdDoesNotLeakEntry) {
   test_helper::ScopedTempFD temp_file;
   ASSERT_TRUE(temp_file.is_valid()) << errno;
 
-  for (int fd : {null_fd.get(), temp_file.fd()}) {
+  test_helper::ScopedTempDir temp_dir;
+  fbl::unique_fd temp_dir_fd(open(temp_dir.path().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(temp_dir_fd.is_valid()) << errno;
+
+  fbl::unique_fd net_conf_fd(open("/proc/sys/net/ipv4/conf", O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(net_conf_fd.is_valid()) << errno;
+
+  test_helper::ScopedSocketPair sockets;
+  ASSERT_TRUE(sockets);
+
+  for (int fd : {null_fd.get(), temp_file.fd(), temp_dir_fd.get(), net_conf_fd.get()}) {
     SCOPED_TRACE(fd);
     struct epoll_event ev{};
     ev.events = EPOLLIN;
@@ -488,12 +498,12 @@ TEST(EpollTest, AddNonPollableFdDoesNotLeakEntry) {
     // EEXIST from a leaked entry.
     EXPECT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, fd, &ev), SyscallFailsWithErrno(EPERM));
 
-    // Deleting the never-added fd must fail, never succeed.
-    // TODO(https://fxbug.dev/581946201): Accept ENOENT alongside EPERM so we do not have to mark
-    // the entire test as expect_failure and lose EPOLL_CTL_ADD coverage on Starnix. Tighten this
-    // to EPERM once epoll_ctl validates target pollability before dispatching op.
-    EXPECT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_DEL, fd, &ev),
-                SyscallFailsWithErrno(::testing::AnyOf(ENOENT, EPERM)));
+    // Non-pollable targets fail with EPERM before op dispatch or epfd-type validation.
+    EXPECT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_MOD, fd, &ev), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_DEL, fd, nullptr), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(epoll_ctl(epfd.get(), -1, fd, &ev), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(epoll_ctl(sockets[0].get(), EPOLL_CTL_ADD, fd, &ev), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(epoll_ctl(fd, EPOLL_CTL_ADD, fd, &ev), SyscallFailsWithErrno(EPERM));
   }
 }
 
