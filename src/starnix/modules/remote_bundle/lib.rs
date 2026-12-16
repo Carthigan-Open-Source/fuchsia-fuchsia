@@ -30,7 +30,7 @@ use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
-use starnix_uapi::{XATTR_NAME_CAPS, errno, error, from_status_like_fdio, off_t, statfs};
+use starnix_uapi::{NAME_MAX, XATTR_NAME_CAPS, errno, error, from_status_like_fdio, off_t, statfs};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -117,11 +117,15 @@ impl RemoteBundle {
             Metadata::deserialize(&buf).source_context("deserialize metadata file")?
         };
 
-        // Make sure the root node exists.
+        // Make sure the root node exists and is a valid directory before creating the root FsNode.
         let root_node = metadata
             .get(ext4_metadata::ROOT_INODE_NUM)
             .ok_or_else(|| anyhow!("Root node does not exist in remote bundle"))?;
-        let root_info = to_fs_node_info(root_node);
+        if root_node.directory().is_none() {
+            return Err(anyhow!("Root node is not a directory"));
+        }
+        let root_info =
+            to_fs_node_info(root_node).map_err(|_| anyhow!("Root node is not a directory"))?;
 
         if !rights.contains(fio::PERM_WRITABLE) {
             options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
@@ -441,18 +445,30 @@ impl FileOps for DirectoryObject {
 
         let bundle = RemoteBundle::from_fs(&file.fs);
         let child_iter = bundle
-            .get_node(file.node().ino)
-            .directory()
+            .metadata
+            .get(file.node().ino)
+            .and_then(Node::directory)
             .ok_or_else(|| errno!(EIO))?
             .children
             .iter();
 
-        for (name, inode_num) in child_iter.skip(sink.offset() as usize - 2) {
+        let skip = sink
+            .offset()
+            .checked_sub(2)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| errno!(EINVAL))?;
+
+        for (name, inode_num) in child_iter.skip(skip) {
+            if !is_valid_entry_name(name.as_str()) {
+                return error!(EIO, "invalid directory entry name in metadata");
+            }
             let node = bundle.metadata.get(*inode_num).ok_or_else(|| errno!(EIO))?;
+            let mode = validated_file_mode(node)?;
+            let next_offset = sink.offset().checked_add(1).ok_or_else(|| errno!(EIO))?;
             sink.add(
                 *inode_num,
-                sink.offset() + 1,
-                DirectoryEntryType::from_mode(FileMode::from_bits(node.mode.into())),
+                next_offset,
+                DirectoryEntryType::from_mode(mode),
                 name.as_str().into(),
             )?;
         }
@@ -491,7 +507,7 @@ impl FsNodeOps for DirectoryObject {
             .lookup(entry.node.ino, name)
             .map_err(|e| errno!(ENOENT, format!("Error: {e:?} opening {name}")))?;
         let metadata_node = metadata.get(ino).ok_or_else(|| errno!(EIO))?;
-        let info = to_fs_node_info(metadata_node);
+        let info = to_fs_node_info(metadata_node)?;
 
         match metadata_node.info() {
             NodeInfo::Symlink(_) => Ok(fs.create_node(ino, SymlinkObject, info)),
@@ -584,8 +600,29 @@ impl FsNodeOps for SymlinkObject {
     }
 }
 
-fn to_fs_node_info(metadata_node: &ext4_metadata::Node) -> FsNodeInfo {
+fn validated_file_mode(metadata_node: &Node) -> Result<FileMode, Errno> {
     let mode = FileMode::from_bits(metadata_node.mode.into());
+    let matches = match metadata_node.info() {
+        NodeInfo::Directory(_) => mode.is_dir(),
+        NodeInfo::File(_) => mode.is_reg(),
+        NodeInfo::Symlink(_) => mode.is_lnk(),
+    };
+    if !matches {
+        return error!(EIO, "metadata node type does not match mode");
+    }
+    Ok(mode)
+}
+
+fn is_valid_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_MAX as usize
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0'])
+}
+
+fn to_fs_node_info(metadata_node: &Node) -> Result<FsNodeInfo, Errno> {
+    let mode = validated_file_mode(metadata_node)?;
     let owner = FsCred { uid: metadata_node.uid.into(), gid: metadata_node.gid.into() };
     let mut info = FsNodeInfo::new(mode, owner);
     // Set the information for directory and links. For file, they will be overwritten
@@ -595,28 +632,164 @@ fn to_fs_node_info(metadata_node: &ext4_metadata::Node) -> FsNodeInfo {
     info.blocks = 1;
     info.blksize = DEFAULT_BYTES_PER_BLOCK;
     info.link_count = 1;
-    info
+    Ok(info)
 }
 
 #[cfg(test)]
 mod test {
-    use super::{File, RemoteBundle};
+    use super::{File, RemoteBundle, is_valid_entry_name, to_fs_node_info, validated_file_mode};
+    use ext4_metadata::{Metadata, MetadataError, Node, ROOT_INODE_NUM, S_IFDIR, S_IFLNK, S_IFREG};
     use fidl_fuchsia_io as fio;
     use starnix_core::mm::ProtectionFlags;
-    use starnix_core::testing::spawn_kernel_and_run_with_pkgfs;
+    use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_and_run_with_pkgfs};
     use starnix_core::vfs::buffers::VecOutputBuffer;
     use starnix_core::vfs::{
         DirectoryEntryType, DirentSink, FileSystemOptions, FsStr, LookupContext, Namespace,
-        SymlinkMode, SymlinkTarget, ValueOrSize,
+        SeekTarget, SymlinkMode, SymlinkTarget, ValueOrSize,
     };
     use starnix_uapi::errors::Errno;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
-    use starnix_uapi::{ino_t, off_t};
+    use starnix_uapi::{NAME_MAX, errno, error, ino_t, off_t};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use zx;
+
+    const NODE_INFO_DIRECTORY_DISCRIMINANT: u32 = 0;
+    const NODE_INFO_FILE_DISCRIMINANT: u32 = 1;
+    const NODE_INFO_SYMLINK_DISCRIMINANT: u32 = 2;
+
+    enum RawNodeInfo<'a> {
+        Directory(&'a [(&'a str, u64)]),
+        File,
+        Symlink(&'a str),
+    }
+
+    struct RawNode<'a> {
+        inode_num: u64,
+        info: RawNodeInfo<'a>,
+        mode: u16,
+        uid: u16,
+        gid: u16,
+    }
+
+    impl<'a> RawNode<'a> {
+        const fn new(inode_num: u64, info: RawNodeInfo<'a>, mode: u16) -> Self {
+            Self { inode_num, info, mode, uid: 0, gid: 0 }
+        }
+    }
+
+    /// Encodes a `metadata.v1` payload directly using the little-endian `bincode` 1.x wire format
+    /// documented in `//src/storage/ext4/lib/metadata/README.md`, allowing tests to construct
+    /// malformed payloads that `ext4_metadata::Metadata::insert_*` builders refuse to create.
+    fn encode_raw_metadata(nodes: &[RawNode<'_>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(nodes.len() as u64).to_le_bytes());
+        for node in nodes {
+            bytes.extend_from_slice(&node.inode_num.to_le_bytes());
+            match node.info {
+                RawNodeInfo::Directory(children) => {
+                    bytes.extend_from_slice(&NODE_INFO_DIRECTORY_DISCRIMINANT.to_le_bytes());
+                    bytes.extend_from_slice(&(children.len() as u64).to_le_bytes());
+                    for (name, child_inode_num) in children {
+                        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                        bytes.extend_from_slice(name.as_bytes());
+                        bytes.extend_from_slice(&child_inode_num.to_le_bytes());
+                    }
+                }
+                RawNodeInfo::File => {
+                    bytes.extend_from_slice(&NODE_INFO_FILE_DISCRIMINANT.to_le_bytes());
+                }
+                RawNodeInfo::Symlink(target) => {
+                    bytes.extend_from_slice(&NODE_INFO_SYMLINK_DISCRIMINANT.to_le_bytes());
+                    bytes.extend_from_slice(&(target.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(target.as_bytes());
+                }
+            }
+            bytes.extend_from_slice(&node.mode.to_le_bytes());
+            bytes.extend_from_slice(&node.uid.to_le_bytes());
+            bytes.extend_from_slice(&node.gid.to_le_bytes());
+            // Empty extended_attributes map.
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn make_node(node_info: RawNodeInfo<'_>, mode: u16, uid: u16, gid: u16) -> Node {
+        let info_json = match node_info {
+            RawNodeInfo::Directory(children) => {
+                let children: HashMap<_, _> = children.iter().copied().collect();
+                serde_json::json!({ "Directory": { "children": children } })
+            }
+            RawNodeInfo::File => serde_json::json!({ "File": null }),
+            RawNodeInfo::Symlink(target) => serde_json::json!({ "Symlink": { "target": target } }),
+        };
+        serde_json::from_value(serde_json::json!({
+            "info": info_json,
+            "mode": mode,
+            "uid": uid,
+            "gid": gid,
+            "extended_attributes": {},
+        }))
+        .expect("construct synthetic metadata node")
+    }
+
+    fn serve_bundle_dir(
+        scope: &vfs::ExecutionScope,
+        metadata_bytes: Vec<u8>,
+    ) -> fio::DirectorySynchronousProxy {
+        let base_dir = vfs::pseudo_directory! {
+            "bundle" => vfs::pseudo_directory! {
+                "metadata.v1" => vfs::file::read_only(metadata_bytes),
+            },
+        };
+        let (base_proxy, server_end) = fidl::endpoints::create_sync_proxy::<fio::DirectoryMarker>();
+        vfs::directory::serve_on(base_dir, fio::PERM_READABLE, scope.clone(), server_end);
+        base_proxy
+    }
+
+    struct TestDirentSink {
+        offset: off_t,
+        limit: Option<usize>,
+        entries: HashMap<Vec<u8>, (ino_t, DirectoryEntryType)>,
+    }
+
+    impl TestDirentSink {
+        fn new() -> Self {
+            Self::with_offset(0)
+        }
+
+        fn with_offset(offset: off_t) -> Self {
+            Self { offset, limit: None, entries: HashMap::new() }
+        }
+
+        fn with_limit(offset: off_t, limit: usize) -> Self {
+            Self { offset, limit: Some(limit), entries: HashMap::new() }
+        }
+    }
+
+    impl DirentSink for TestDirentSink {
+        fn add(
+            &mut self,
+            inode_num: ino_t,
+            offset: off_t,
+            entry_type: DirectoryEntryType,
+            name: &FsStr,
+        ) -> Result<(), Errno> {
+            if self.limit.is_some_and(|limit| self.entries.len() >= limit) {
+                return error!(ENOSPC);
+            }
+            assert_eq!(offset, self.offset + 1);
+            self.entries.insert(name.to_vec(), (inode_num, entry_type));
+            self.offset = offset;
+            Ok(())
+        }
+
+        fn offset(&self) -> off_t {
+            self.offset
+        }
+    }
 
     #[::fuchsia::test]
     async fn test_read_image() {
@@ -743,31 +916,7 @@ mod test {
 
             let opened_dir = test_dir.open(&current_task, OpenFlags::RDONLY).expect("open failed");
 
-            struct Sink {
-                offset: off_t,
-                entries: HashMap<Vec<u8>, (ino_t, DirectoryEntryType)>,
-            }
-
-            impl DirentSink for Sink {
-                fn add(
-                    &mut self,
-                    inode_num: ino_t,
-                    offset: off_t,
-                    entry_type: DirectoryEntryType,
-                    name: &FsStr,
-                ) -> Result<(), Errno> {
-                    assert_eq!(offset, self.offset + 1);
-                    self.entries.insert(name.to_vec(), (inode_num, entry_type));
-                    self.offset = offset;
-                    Ok(())
-                }
-
-                fn offset(&self) -> off_t {
-                    self.offset
-                }
-            }
-
-            let mut sink = Sink { offset: 0, entries: HashMap::new() };
+            let mut sink = TestDirentSink::new();
             opened_dir.readdir(&current_task, &mut sink).expect("readdir failed");
 
             assert_eq!(
@@ -782,5 +931,411 @@ mod test {
             );
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_raw_metadata_encoding_matches_ext4_metadata() {
+        let mut metadata = Metadata::new();
+        metadata.insert_directory(ROOT_INODE_NUM, S_IFDIR | 0o755, 10, 20, Default::default());
+        metadata.insert_file(3, S_IFREG | 0o644, 11, 21, Default::default());
+        metadata.add_child(&["file"], 3);
+        metadata.insert_symlink(4, "file".to_string(), S_IFLNK | 0o777, 12, 22, Default::default());
+        metadata.add_child(&["link"], 4);
+
+        let raw = encode_raw_metadata(&[
+            RawNode {
+                inode_num: ROOT_INODE_NUM,
+                info: RawNodeInfo::Directory(&[("file", 3), ("link", 4)]),
+                mode: S_IFDIR | 0o755,
+                uid: 10,
+                gid: 20,
+            },
+            RawNode {
+                inode_num: 3,
+                info: RawNodeInfo::File,
+                mode: S_IFREG | 0o644,
+                uid: 11,
+                gid: 21,
+            },
+            RawNode {
+                inode_num: 4,
+                info: RawNodeInfo::Symlink("file"),
+                mode: S_IFLNK | 0o777,
+                uid: 12,
+                gid: 22,
+            },
+        ]);
+
+        assert_eq!(raw, metadata.serialize());
+    }
+
+    #[::fuchsia::test]
+    async fn test_malformed_root_metadata_returns_error() {
+        let scope = vfs::ExecutionScope::new();
+        let valid_proxy = serve_bundle_dir(
+            &scope,
+            encode_raw_metadata(&[RawNode::new(
+                ROOT_INODE_NUM,
+                RawNodeInfo::Directory(&[]),
+                S_IFDIR | 0o755,
+            )]),
+        );
+
+        let cases: &[(&'static str, &[RawNode<'_>])] = &[
+            ("empty metadata (missing root inode)", &[]),
+            (
+                "non-root directory only (missing root inode)",
+                &[RawNode::new(3, RawNodeInfo::Directory(&[]), S_IFDIR | 0o755)],
+            ),
+            (
+                "root inode is a regular file",
+                &[RawNode::new(ROOT_INODE_NUM, RawNodeInfo::File, S_IFREG | 0o644)],
+            ),
+            (
+                "root inode is a regular file with directory mode",
+                &[RawNode::new(ROOT_INODE_NUM, RawNodeInfo::File, S_IFDIR | 0o755)],
+            ),
+            (
+                "root inode is a symlink",
+                &[RawNode::new(ROOT_INODE_NUM, RawNodeInfo::Symlink("target"), S_IFLNK | 0o777)],
+            ),
+            (
+                "root inode is a symlink with directory mode",
+                &[RawNode::new(ROOT_INODE_NUM, RawNodeInfo::Symlink("target"), S_IFDIR | 0o755)],
+            ),
+            (
+                "root directory has mode 0",
+                &[RawNode::new(ROOT_INODE_NUM, RawNodeInfo::Directory(&[]), 0)],
+            ),
+            (
+                "root directory has S_IFREG mode",
+                &[RawNode::new(ROOT_INODE_NUM, RawNodeInfo::Directory(&[]), S_IFREG | 0o755)],
+            ),
+            (
+                "root directory has S_IFLNK mode",
+                &[RawNode::new(ROOT_INODE_NUM, RawNodeInfo::Directory(&[]), S_IFLNK | 0o755)],
+            ),
+        ];
+
+        let malformed_cases: Vec<(&'static str, bool, fio::DirectorySynchronousProxy)> = cases
+            .iter()
+            .map(|(case_name, nodes)| {
+                let bytes = encode_raw_metadata(nodes);
+                let rejected_on_deserialize = Metadata::deserialize(&bytes).is_err();
+                (*case_name, rejected_on_deserialize, serve_bundle_dir(&scope, bytes))
+            })
+            .collect();
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let valid_fs = RemoteBundle::new_fs_in_base(
+                kernel,
+                &valid_proxy,
+                FileSystemOptions { source: "bundle".into(), ..Default::default() },
+                fio::PERM_READABLE,
+            );
+            assert!(valid_fs.is_ok(), "valid minimal root bundle should mount");
+
+            for (case_name, rejected_on_deserialize, proxy) in malformed_cases {
+                let err = RemoteBundle::new_fs_in_base(
+                    kernel,
+                    &proxy,
+                    FileSystemOptions { source: "bundle".into(), ..Default::default() },
+                    fio::PERM_READABLE,
+                )
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("expected error for malformed metadata case: {case_name}")
+                });
+                if rejected_on_deserialize {
+                    assert!(
+                        err.chain().any(|cause| cause.is::<MetadataError>()),
+                        "expected MetadataError for {case_name}, got: {err:#}"
+                    );
+                } else {
+                    assert!(
+                        err.to_string().contains("Root node"),
+                        "expected root node validation error for {case_name}, got: {err:#}"
+                    );
+                }
+            }
+        })
+        .await;
+
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_malformed_child_lookup_and_readdir() {
+        let scope = vfs::ExecutionScope::new();
+        let mismatched_children_bytes = encode_raw_metadata(&[
+            RawNode::new(
+                ROOT_INODE_NUM,
+                RawNodeInfo::Directory(&[
+                    ("bad_dir", 3),
+                    ("bad_file", 4),
+                    ("bad_symlink", 5),
+                    ("dangling", 99),
+                ]),
+                S_IFDIR | 0o755,
+            ),
+            RawNode::new(3, RawNodeInfo::Directory(&[]), S_IFREG | 0o755),
+            RawNode::new(4, RawNodeInfo::File, S_IFDIR | 0o644),
+            RawNode::new(5, RawNodeInfo::Symlink("target"), 0),
+        ]);
+        let mismatched_children_deserializes =
+            Metadata::deserialize(&mismatched_children_bytes).is_ok();
+        let mismatched_children_proxy = serve_bundle_dir(&scope, mismatched_children_bytes);
+
+        let invalid_name_bytes = encode_raw_metadata(&[
+            RawNode::new(ROOT_INODE_NUM, RawNodeInfo::Directory(&[("a/b", 3)]), S_IFDIR | 0o755),
+            RawNode::new(3, RawNodeInfo::File, S_IFREG | 0o644),
+        ]);
+        let invalid_name_deserializes = Metadata::deserialize(&invalid_name_bytes).is_ok();
+        let invalid_name_proxy = serve_bundle_dir(&scope, invalid_name_bytes);
+
+        // `ext4_metadata::Metadata::deserialize` does not enforce `NAME_MAX`, so an entry name
+        // exceeding `NAME_MAX` bytes always mounts and directly exercises `readdir` validation.
+        let overlong_name = "a".repeat(NAME_MAX as usize + 1);
+        let overlong_name_bytes = encode_raw_metadata(&[
+            RawNode::new(
+                ROOT_INODE_NUM,
+                RawNodeInfo::Directory(&[(&overlong_name, 3)]),
+                S_IFDIR | 0o755,
+            ),
+            RawNode::new(3, RawNodeInfo::File, S_IFREG | 0o644),
+        ]);
+        let overlong_name_proxy = serve_bundle_dir(&scope, overlong_name_bytes);
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let options = || FileSystemOptions { source: "bundle".into(), ..Default::default() };
+
+            let mismatched_mount = RemoteBundle::new_fs_in_base(
+                kernel,
+                &mismatched_children_proxy,
+                options(),
+                fio::PERM_READABLE,
+            );
+            if mismatched_children_deserializes {
+                let fs = mismatched_mount
+                    .expect("mount should succeed when Metadata::deserialize accepts input");
+                let ns = Namespace::new(fs);
+                let root = ns.root();
+                let mut context = LookupContext::new(SymlinkMode::NoFollow);
+
+                for child_name in ["bad_dir", "bad_file", "bad_symlink", "dangling"] {
+                    let result = root.lookup_child(current_task, &mut context, child_name.into());
+                    assert_eq!(
+                        result.err(),
+                        Some(errno!(EIO)),
+                        "expected EIO looking up malformed child {child_name}"
+                    );
+                }
+
+                let opened_root =
+                    root.open(current_task, OpenFlags::RDONLY).expect("open root failed");
+                let mut sink = TestDirentSink::new();
+                assert_eq!(opened_root.readdir(current_task, &mut sink), Err(errno!(EIO)));
+            } else {
+                let err = mismatched_mount.err().expect("expected deserialization error");
+                assert!(
+                    err.chain().any(|cause| cause.is::<MetadataError>()),
+                    "expected MetadataError for malformed children, got: {err:#}"
+                );
+            }
+
+            let invalid_name_mount = RemoteBundle::new_fs_in_base(
+                kernel,
+                &invalid_name_proxy,
+                options(),
+                fio::PERM_READABLE,
+            );
+            if invalid_name_deserializes {
+                let fs = invalid_name_mount
+                    .expect("mount should succeed when Metadata::deserialize accepts input");
+                let ns = Namespace::new(fs);
+                let root = ns.root();
+                let opened_root =
+                    root.open(current_task, OpenFlags::RDONLY).expect("open root failed");
+                let mut sink = TestDirentSink::new();
+                assert_eq!(opened_root.readdir(current_task, &mut sink), Err(errno!(EIO)));
+            } else {
+                let err = invalid_name_mount.err().expect("expected deserialization error");
+                assert!(
+                    err.chain().any(|cause| cause.is::<MetadataError>()),
+                    "expected MetadataError for invalid entry name, got: {err:#}"
+                );
+            }
+
+            let overlong_fs = RemoteBundle::new_fs_in_base(
+                kernel,
+                &overlong_name_proxy,
+                options(),
+                fio::PERM_READABLE,
+            )
+            .expect("overlong entry name bundle should mount");
+            let overlong_ns = Namespace::new(overlong_fs);
+            let overlong_root =
+                overlong_ns.root().open(current_task, OpenFlags::RDONLY).expect("open root failed");
+            let mut overlong_sink = TestDirentSink::new();
+            assert_eq!(overlong_root.readdir(current_task, &mut overlong_sink), Err(errno!(EIO)));
+        })
+        .await;
+
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_readdir_offset_arithmetic() {
+        struct MaxOffsetAfterFirstEntrySink {
+            offset: off_t,
+            added: usize,
+        }
+
+        impl DirentSink for MaxOffsetAfterFirstEntrySink {
+            fn add(
+                &mut self,
+                _inode_num: ino_t,
+                _offset: off_t,
+                _entry_type: DirectoryEntryType,
+                _name: &FsStr,
+            ) -> Result<(), Errno> {
+                self.added += 1;
+                self.offset = off_t::MAX;
+                Ok(())
+            }
+
+            fn offset(&self) -> off_t {
+                self.offset
+            }
+        }
+
+        let scope = vfs::ExecutionScope::new();
+        let bundle_proxy = serve_bundle_dir(
+            &scope,
+            encode_raw_metadata(&[
+                RawNode::new(
+                    ROOT_INODE_NUM,
+                    RawNodeInfo::Directory(&[("a", 3), ("b", 4), ("c", 5)]),
+                    S_IFDIR | 0o755,
+                ),
+                RawNode::new(3, RawNodeInfo::File, S_IFREG | 0o644),
+                RawNode::new(4, RawNodeInfo::Directory(&[]), S_IFDIR | 0o755),
+                RawNode::new(5, RawNodeInfo::Symlink("a"), S_IFLNK | 0o777),
+            ]),
+        );
+
+        spawn_kernel_and_run(async move |current_task| {
+            let fs = RemoteBundle::new_fs_in_base(
+                current_task.kernel(),
+                &bundle_proxy,
+                FileSystemOptions { source: "bundle".into(), ..Default::default() },
+                fio::PERM_READABLE,
+            )
+            .expect("mount failed");
+            let ns = Namespace::new(fs);
+            let opened_root =
+                ns.root().open(current_task, OpenFlags::RDONLY).expect("open root failed");
+
+            // Negative sink offsets must return EINVAL rather than underflowing.
+            for negative_offset in [-1, off_t::MIN] {
+                let mut sink = TestDirentSink::with_offset(negative_offset);
+                assert_eq!(opened_root.readdir(current_task, &mut sink), Err(errno!(EINVAL)));
+                assert!(sink.entries.is_empty());
+            }
+
+            // Read ".", "..", and the first entry ("a"), then resume mid-directory from offset 3.
+            let mut partial_sink = TestDirentSink::with_limit(0, 3);
+            assert_eq!(opened_root.readdir(current_task, &mut partial_sink), Err(errno!(ENOSPC)));
+            assert_eq!(partial_sink.offset, 3);
+            assert_eq!(
+                partial_sink.entries,
+                [
+                    (b".".into(), (ROOT_INODE_NUM, DirectoryEntryType::DIR)),
+                    (b"..".into(), (ROOT_INODE_NUM, DirectoryEntryType::DIR)),
+                    (b"a".into(), (3, DirectoryEntryType::REG)),
+                ]
+                .into()
+            );
+
+            let mut resumed_sink = TestDirentSink::with_offset(partial_sink.offset);
+            opened_root.readdir(current_task, &mut resumed_sink).expect("resumed readdir failed");
+            assert_eq!(resumed_sink.offset, 5);
+            assert_eq!(
+                resumed_sink.entries,
+                [
+                    (b"b".into(), (4, DirectoryEntryType::DIR)),
+                    (b"c".into(), (5, DirectoryEntryType::LNK)),
+                ]
+                .into()
+            );
+
+            // Seeking to off_t::MAX and reading at off_t::MAX succeeds with no remaining entries.
+            assert_eq!(opened_root.seek(current_task, SeekTarget::Set(off_t::MAX)), Ok(off_t::MAX));
+            let mut max_sink = TestDirentSink::with_offset(off_t::MAX);
+            opened_root.readdir(current_task, &mut max_sink).expect("readdir at off_t::MAX failed");
+            assert!(max_sink.entries.is_empty());
+
+            // Reaching off_t::MAX while more entries remain returns EIO instead of overflowing.
+            let mut overflow_sink = MaxOffsetAfterFirstEntrySink { offset: 2, added: 0 };
+            assert_eq!(opened_root.readdir(current_task, &mut overflow_sink), Err(errno!(EIO)));
+            assert_eq!(overflow_sink.added, 1);
+        })
+        .await;
+
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[::fuchsia::test]
+    fn test_validated_file_mode_and_to_fs_node_info() {
+        let valid_dir = make_node(RawNodeInfo::Directory(&[]), S_IFDIR | 0o755, 100, 200);
+        assert_eq!(validated_file_mode(&valid_dir), Ok(FileMode::from_bits(0o40755)));
+        let dir_info = to_fs_node_info(&valid_dir).expect("valid directory node");
+        assert_eq!(dir_info.mode, FileMode::from_bits(0o40755));
+        assert_eq!(dir_info.uid, 100);
+        assert_eq!(dir_info.gid, 200);
+
+        let valid_file = make_node(RawNodeInfo::File, S_IFREG | 0o644, 1, 2);
+        assert_eq!(validated_file_mode(&valid_file), Ok(FileMode::from_bits(0o100644)));
+        assert!(to_fs_node_info(&valid_file).is_ok());
+
+        let valid_symlink = make_node(RawNodeInfo::Symlink("target"), S_IFLNK | 0o777, 3, 4);
+        assert_eq!(validated_file_mode(&valid_symlink), Ok(FileMode::from_bits(0o120777)));
+        assert!(to_fs_node_info(&valid_symlink).is_ok());
+
+        let invalid_nodes = [
+            make_node(RawNodeInfo::Directory(&[]), 0, 0, 0),
+            make_node(RawNodeInfo::Directory(&[]), S_IFREG | 0o755, 0, 0),
+            make_node(RawNodeInfo::Directory(&[]), S_IFLNK | 0o755, 0, 0),
+            make_node(RawNodeInfo::Directory(&[]), FileMode::IFCHR.bits() as u16 | 0o666, 0, 0),
+            make_node(RawNodeInfo::File, 0, 0, 0),
+            make_node(RawNodeInfo::File, S_IFDIR | 0o755, 0, 0),
+            make_node(RawNodeInfo::File, S_IFLNK | 0o777, 0, 0),
+            make_node(RawNodeInfo::File, FileMode::IFIFO.bits() as u16 | 0o644, 0, 0),
+            make_node(RawNodeInfo::Symlink("target"), 0, 0, 0),
+            make_node(RawNodeInfo::Symlink("target"), S_IFDIR | 0o755, 0, 0),
+            make_node(RawNodeInfo::Symlink("target"), S_IFREG | 0o644, 0, 0),
+            make_node(RawNodeInfo::Symlink("target"), FileMode::IFSOCK.bits() as u16 | 0o777, 0, 0),
+        ];
+
+        for invalid_node in &invalid_nodes {
+            assert_eq!(validated_file_mode(invalid_node), Err(errno!(EIO)));
+            assert_eq!(to_fs_node_info(invalid_node).err(), Some(errno!(EIO)));
+        }
+
+        assert!(is_valid_entry_name("file"));
+        assert!(is_valid_entry_name("a.b"));
+        assert!(is_valid_entry_name("..hidden"));
+        assert!(is_valid_entry_name(&"a".repeat(NAME_MAX as usize)));
+        assert!(!is_valid_entry_name(""));
+        assert!(!is_valid_entry_name("."));
+        assert!(!is_valid_entry_name(".."));
+        assert!(!is_valid_entry_name("a/b"));
+        assert!(!is_valid_entry_name("a\0b"));
+        assert!(!is_valid_entry_name(&"a".repeat(NAME_MAX as usize + 1)));
     }
 }

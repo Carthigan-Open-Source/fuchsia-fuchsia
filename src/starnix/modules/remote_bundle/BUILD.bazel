@@ -57,6 +57,8 @@ rustc_test(
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/lib/fuchsia",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )
 
