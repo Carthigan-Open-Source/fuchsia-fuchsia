@@ -17,6 +17,7 @@ python_library("usb_lib") {
     "dwc3_irq_metrics.py",
     "fastboot_utils.py",
     "irq_storm.py",
+    "kernel_memory.py",
     "link_speed.py",
     "linux_virtual_usb_hub.py",
     "sysfs_usb.py",
@@ -108,6 +109,13 @@ if (is_host) {
     extra_args = [ "-v" ]
   }
 
+  python_host_test("kernel_memory_test") {
+    main_source = "kernel_memory_test.py"
+    libraries = [ ":usb_lib" ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
+  }
+
   python_host_test("linux_virtual_usb_hub_test") {
     main_source = "linux_virtual_usb_hub_test.py"
     libraries = [
@@ -148,6 +156,7 @@ group("tests") {
     ":dwc3_irq_metrics_test($host_toolchain)",
     ":fastboot_utils_test($host_toolchain)",
     ":irq_storm_test($host_toolchain)",
+    ":kernel_memory_test($host_toolchain)",
     ":linux_virtual_usb_hub_test($host_toolchain)",
     ":usb_cli_diag_test($host_toolchain)",
     ":usb_config_test($host_toolchain)",
