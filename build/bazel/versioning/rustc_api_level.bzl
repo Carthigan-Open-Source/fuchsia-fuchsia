@@ -21,15 +21,8 @@ def get_rustc_api_level_flags():
     """
     conditions = {}
 
-    special_levels = ["NEXT", "HEAD", "PLATFORM"]
-    all_levels = all_numbered_api_levels + special_levels
-    target_levels = list(idk_buildable_api_levels)
-
-    # idk_buildable_api_levels can contain `NEXT`, so dedupe to avoid
-    # redundant work below.
-    for level in special_levels:
-        if level not in target_levels:
-            target_levels.append(level)
+    all_levels = all_numbered_api_levels + ["NEXT", "HEAD", "PLATFORM"]
+    target_levels = idk_buildable_api_levels + ["PLATFORM"]
 
     for target_level in target_levels:
         target_int = get_integer_for_api_level(target_level)
