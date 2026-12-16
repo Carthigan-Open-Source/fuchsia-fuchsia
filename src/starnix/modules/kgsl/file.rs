@@ -114,6 +114,16 @@ fn map_flags(flags: KgslMemFlags) -> Result<u64, Errno> {
     }
 }
 
+fn validate_buffer_alignment(align_bits: u64) -> Result<(), Errno> {
+    const {
+        assert!(BUFFER_ALIGNMENT.is_power_of_two());
+    }
+    if align_bits > u64::from(BUFFER_ALIGNMENT.trailing_zeros()) {
+        return error!(ENOTSUP);
+    }
+    Ok(())
+}
+
 impl KgslFile {
     pub fn init() {
         match Self::init_magma_logging() {
@@ -392,10 +402,9 @@ impl KgslFile {
             log_error!("kgsl: unknown memory flags {:#x}", bits);
             errno!(EINVAL)
         })?;
-        if BUFFER_ALIGNMENT % (1 << flags.align_bits()) != 0 {
+        validate_buffer_alignment(flags.align_bits()).inspect_err(|_| {
             log_error!("kgsl: unsupported alignment {}", flags.align_bits());
-            return error!(ENOTSUP);
-        }
+        })?;
 
         let buffer = self.connection.create_buffer(params.size).map_err(|_| errno!(ENOMEM))?;
         let size = buffer.size();
@@ -714,5 +723,42 @@ impl FileOps for KgslFile {
             mapping_options,
             MappingName::None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_buffer_alignment() {
+        const MAX_SUPPORTED_ALIGN_BITS: u64 = BUFFER_ALIGNMENT.trailing_zeros() as u64;
+        const MAX_ALIGN_BITS: u64 = (uapi::KGSL_MEMALIGN_MASK >> uapi::KGSL_MEMALIGN_SHIFT) as u64;
+        assert_eq!(MAX_SUPPORTED_ALIGN_BITS, 16);
+        assert_eq!(MAX_ALIGN_BITS, 255);
+
+        for align_bits in 0..=MAX_SUPPORTED_ALIGN_BITS {
+            assert_eq!(
+                validate_buffer_alignment(align_bits),
+                Ok(()),
+                "expected align_bits={align_bits} to succeed"
+            );
+        }
+
+        for align_bits in (MAX_SUPPORTED_ALIGN_BITS + 1)..=MAX_ALIGN_BITS {
+            assert_eq!(
+                validate_buffer_alignment(align_bits),
+                error!(ENOTSUP),
+                "expected align_bits={align_bits} to return ENOTSUP"
+            );
+        }
+
+        for align_bits in [u32::MAX as u64, (u32::MAX as u64) + 1, u64::MAX] {
+            assert_eq!(
+                validate_buffer_alignment(align_bits),
+                error!(ENOTSUP),
+                "expected align_bits={align_bits} to return ENOTSUP"
+            );
+        }
     }
 }

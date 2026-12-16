@@ -167,4 +167,19 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(result.err().unwrap(), invalid_flags);
     }
+
+    #[test]
+    fn test_mem_flags_align_bits() {
+        const MAX_ALIGN_BITS: u64 = (uapi::KGSL_MEMALIGN_MASK >> uapi::KGSL_MEMALIGN_SHIFT) as u64;
+        assert_eq!(MAX_ALIGN_BITS, 255);
+
+        for align_bits in 0..=MAX_ALIGN_BITS {
+            let raw_flags = align_bits << uapi::KGSL_MEMALIGN_SHIFT;
+            assert_eq!(raw_flags & !(uapi::KGSL_MEMALIGN_MASK as u64), 0);
+            assert_eq!(
+                KgslMemFlags::try_from(raw_flags).map(|flags| flags.align_bits()),
+                Ok(align_bits)
+            );
+        }
+    }
 }
