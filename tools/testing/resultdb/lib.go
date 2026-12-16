@@ -220,7 +220,7 @@ func testToResultSink(test *runtests.TestDetails, tags []*resultpb.StringPair, r
 	// PRECLUDED.
 	// This must run after the test case and top-level results are collected so
 	// that the *fixture is not reported twice under the same fine_name.
-	r, ts = appendFixtureResult(r, ts, test)
+	r, exonerations, ts = appendFixtureResult(r, exonerations, ts, test)
 	return r, exonerations, ts
 }
 

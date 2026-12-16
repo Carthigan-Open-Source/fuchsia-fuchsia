@@ -31,11 +31,13 @@ func testCaseResults(t *testing.T, detail *runtests.TestDetails) []*sinkpb.TestR
 	return results
 }
 
-func TestClassifyFixture(t *testing.T) {
+func TestSynthesizeFixtureResult_Classification(t *testing.T) {
 	tests := []struct {
-		name       string
-		detail     *runtests.TestDetails
-		wantStatus resultpb.TestResult_Status
+		name            string
+		detail          *runtests.TestDetails
+		wantStatus      resultpb.TestResult_Status
+		wantFailureKind resultpb.FailureReason_Kind
+		wantFailureMsg  string
 	}{
 		{
 			name: "lifecycle fields unset",
@@ -81,7 +83,31 @@ func TestClassifyFixture(t *testing.T) {
 			wantStatus: resultpb.TestResult_STATUS_UNSPECIFIED,
 		},
 		{
-			name: "setup and teardown succeeded with infra failure suite status is ignored",
+			name: "teardown succeeded without a setup outcome",
+			detail: &runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+				Status: runtests.TestSuccess,
+				TestResult: runtests.TestResult{
+					TeardownSucceeded: boolPtr(true),
+				},
+			},
+			wantStatus: resultpb.TestResult_STATUS_UNSPECIFIED,
+		},
+		{
+			name: "teardown failed without a setup outcome",
+			detail: &runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+				Status: runtests.TestFailure,
+				TestResult: runtests.TestResult{
+					TeardownSucceeded: boolPtr(false),
+				},
+			},
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_ORDINARY,
+			wantFailureMsg:  "Test teardown failed after test cases executed.",
+		},
+		{
+			name: "setup and teardown succeeded with infra failure suite status",
 			detail: &runtests.TestDetails{
 				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
 				Status: runtests.TestInfraFailure,
@@ -90,7 +116,7 @@ func TestClassifyFixture(t *testing.T) {
 					TeardownSucceeded: boolPtr(true),
 				},
 			},
-			wantStatus: resultpb.TestResult_STATUS_UNSPECIFIED,
+			wantStatus: resultpb.TestResult_PASSED,
 		},
 		{
 			name: "Scenario 3: setup failed (intrinsic fixture bug)",
@@ -101,7 +127,9 @@ func TestClassifyFixture(t *testing.T) {
 					SetupSucceeded: boolPtr(false),
 				},
 			},
-			wantStatus: resultpb.TestResult_FAILED,
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_CRASH,
+			wantFailureMsg:  "Test setup failed before test cases could run.",
 		},
 		{
 			name: "Scenario 4: mid-suite abort",
@@ -115,7 +143,60 @@ func TestClassifyFixture(t *testing.T) {
 			wantStatus: resultpb.TestResult_STATUS_UNSPECIFIED,
 		},
 		{
-			name: "setup failed with non-failure suite status is ignored",
+			name: "timed out after test cases finished",
+			detail: &runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+				Status: runtests.TestAborted,
+				TestResult: runtests.TestResult{
+					SetupSucceeded:    boolPtr(true),
+					TeardownSucceeded: boolPtr(false),
+				},
+			},
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_TIMEOUT,
+			wantFailureMsg:  "Test timed out or was cancelled after test cases executed.",
+		},
+		{
+			name: "timed out before setup finished",
+			detail: &runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+				Status: runtests.TestAborted,
+				TestResult: runtests.TestResult{
+					SetupSucceeded: boolPtr(false),
+				},
+			},
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_TIMEOUT,
+			wantFailureMsg:  "Test timed out or was cancelled before test cases could run.",
+		},
+		{
+			name: "timed out before setup finished with explicit failure reason",
+			detail: &runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+				Status: runtests.TestAborted,
+				TestResult: runtests.TestResult{
+					SetupSucceeded: boolPtr(false),
+					FailureReason:  runtests.FailureReasonFromMessage("test timed out after 5m"),
+				},
+			},
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_TIMEOUT,
+			wantFailureMsg:  "test timed out after 5m",
+		},
+		{
+			name: "timed out with clean setup and teardown",
+			detail: &runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+				Status: runtests.TestAborted,
+				TestResult: runtests.TestResult{
+					SetupSucceeded:    boolPtr(true),
+					TeardownSucceeded: boolPtr(true),
+				},
+			},
+			wantStatus: resultpb.TestResult_PASSED,
+		},
+		{
+			name: "setup failed with non-failure suite status",
 			detail: &runtests.TestDetails{
 				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
 				Status: runtests.TestSuccess,
@@ -123,7 +204,23 @@ func TestClassifyFixture(t *testing.T) {
 					SetupSucceeded: boolPtr(false),
 				},
 			},
-			wantStatus: resultpb.TestResult_STATUS_UNSPECIFIED,
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_CRASH,
+			wantFailureMsg:  "Test setup failed before test cases could run.",
+		},
+		{
+			name: "teardown failed with passing suite status",
+			detail: &runtests.TestDetails{
+				Name:   "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+				Status: runtests.TestSuccess,
+				TestResult: runtests.TestResult{
+					SetupSucceeded:    boolPtr(true),
+					TeardownSucceeded: boolPtr(false),
+				},
+			},
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_ORDINARY,
+			wantFailureMsg:  "Test teardown failed after test cases executed.",
 		},
 		{
 			name: "Scenario 5: teardown failed after cases passed",
@@ -135,7 +232,9 @@ func TestClassifyFixture(t *testing.T) {
 					TeardownSucceeded: boolPtr(false),
 				},
 			},
-			wantStatus: resultpb.TestResult_FAILED,
+			wantStatus:      resultpb.TestResult_FAILED,
+			wantFailureKind: resultpb.FailureReason_ORDINARY,
+			wantFailureMsg:  "Test teardown failed after test cases executed.",
 		},
 		{
 			name: "Scenario 6: unaffected target skipped",
@@ -172,12 +271,31 @@ func TestClassifyFixture(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			status, reason := classifyFixture(tc.detail)
-			if status != tc.wantStatus {
-				t.Errorf("classifyFixture() status = %v, want %v (reason %q)", status, tc.wantStatus, reason)
+			got, _ := synthesizeFixtureResult(nil, tc.detail)
+			if tc.wantStatus == resultpb.TestResult_STATUS_UNSPECIFIED {
+				if got != nil {
+					t.Fatalf("synthesizeFixtureResult() = %v, want nil", got)
+				}
+				return
 			}
-			if wantReason := status == resultpb.TestResult_FAILED; (reason != "") != wantReason {
-				t.Errorf("classifyFixture() reason = %q, want non-empty: %v", reason, wantReason)
+			if got == nil {
+				t.Fatalf("synthesizeFixtureResult() = nil, want status %v", tc.wantStatus)
+			}
+			if got.StatusV2 != tc.wantStatus {
+				t.Errorf("StatusV2 = %v, want %v", got.StatusV2, tc.wantStatus)
+			}
+			if tc.wantStatus != resultpb.TestResult_FAILED {
+				if got.FailureReason != nil {
+					t.Errorf("FailureReason = %v, want nil", got.FailureReason)
+				}
+				return
+			}
+			if got.FailureReason.GetKind() != tc.wantFailureKind {
+				t.Errorf("FailureReason.Kind = %v, want %v", got.FailureReason.GetKind(), tc.wantFailureKind)
+			}
+			errs := got.FailureReason.GetErrors()
+			if len(errs) != 1 || errs[0].GetMessage() != tc.wantFailureMsg {
+				t.Errorf("FailureReason.Errors = %v, want [%q]", errs, tc.wantFailureMsg)
 			}
 		})
 	}
@@ -596,6 +714,43 @@ func TestSynthesizeFixtureResult_Scenarios(t *testing.T) {
 		}
 	})
 
+	t.Run("timeout after test cases finished reports FAILED with TIMEOUT kind", func(t *testing.T) {
+		detail := &runtests.TestDetails{
+			Name:        "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
+			SourceLabel: "//src/connectivity/bluetooth/tests/bt_host:bt_host_smoke_test",
+			Status:      runtests.TestAborted,
+			StartTime:   time.Unix(1700000000, 0),
+			TestResult: runtests.TestResult{
+				SetupSucceeded:    boolPtr(true),
+				TeardownSucceeded: boolPtr(false),
+				Cases: []runtests.TestCaseResult{
+					{
+						DisplayName: "BtHostTestSuite.TestInitializeSuccess",
+						SuiteName:   "BtHostTestSuite",
+						CaseName:    "TestInitializeSuccess",
+						Status:      runtests.TestSuccess,
+						Format:      "GoogleTest",
+					},
+				},
+			},
+		}
+
+		f, _ := synthesizeFixtureResult(testCaseResults(t, detail), detail)
+		if f == nil {
+			t.Fatalf("synthesizeFixtureResult() = nil, want a fixture")
+		}
+		if f.StatusV2 != resultpb.TestResult_FAILED {
+			t.Errorf("fixture StatusV2 = %v, want FAILED", f.StatusV2)
+		}
+		if f.FailureReason.GetKind() != resultpb.FailureReason_TIMEOUT {
+			t.Errorf("fixture FailureReason.Kind = %v, want TIMEOUT", f.FailureReason.GetKind())
+		}
+		errs := f.FailureReason.GetErrors()
+		if len(errs) != 1 || errs[0].GetMessage() != "Test timed out or was cancelled after test cases executed." {
+			t.Errorf("fixture FailureReason.Errors = %v, want the fallback timeout message", errs)
+		}
+	})
+
 	t.Run("Scenario 8: contaminated environment reports *fixture as EXECUTION_ERRORED", func(t *testing.T) {
 		detail := &runtests.TestDetails{
 			Name:        "fuchsia-pkg://fuchsia.com/bt-host-smoke-test#meta/bt-host-smoke-test.cm",
@@ -956,5 +1111,104 @@ func TestSummaryToResultSink_FixtureSynthesis(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{longName + "/test:" + FixtureCaseName}, skippedFixtureIDs); diff != "" {
 		t.Errorf("skipped fixture test IDs mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestSummaryToResultSink_FixtureExoneration(t *testing.T) {
+	summary := &runtests.TestSummary{Tests: []runtests.TestDetails{
+		// Exonerated suite with setup failure -> FAILED *fixture gets a matching TestExoneration.
+		{
+			Name:      "fuchsia-pkg://fuchsia.com/exonerated-setup#meta/exonerated-setup.cm",
+			Status:    runtests.TestExonerated,
+			StartTime: time.Unix(1700000000, 0),
+			TestResult: runtests.TestResult{
+				SetupSucceeded:         boolPtr(false),
+				ExonerationExplanation: "Exonerated by <tefmocheck>.",
+				Cases: []runtests.TestCaseResult{
+					{SuiteName: "SetupSuite", CaseName: "Case1", Status: runtests.TestSkipped, Format: "GoogleTest"},
+				},
+			},
+		},
+		// Exonerated suite with teardown failure and default explanation.
+		{
+			Name:      "fuchsia-pkg://fuchsia.com/exonerated-teardown#meta/exonerated-teardown.cm",
+			Status:    runtests.TestExonerated,
+			StartTime: time.Unix(1700000000, 0),
+			TestResult: runtests.TestResult{
+				SetupSucceeded:    boolPtr(true),
+				TeardownSucceeded: boolPtr(false),
+				Cases: []runtests.TestCaseResult{
+					{SuiteName: "TeardownSuite", CaseName: "Case1", Status: runtests.TestSuccess, Format: "GoogleTest"},
+				},
+			},
+		},
+		// Exonerated suite with passing *fixture -> no *fixture exoneration.
+		{
+			Name:      "fuchsia-pkg://fuchsia.com/exonerated-pass-fixture#meta/exonerated-pass-fixture.cm",
+			Status:    runtests.TestExonerated,
+			StartTime: time.Unix(1700000000, 0),
+			TestResult: runtests.TestResult{
+				SetupSucceeded:    boolPtr(true),
+				TeardownSucceeded: boolPtr(true),
+				Cases: []runtests.TestCaseResult{
+					{SuiteName: "PassSuite", CaseName: "Case1", Status: runtests.TestExonerated, Format: "GoogleTest"},
+				},
+			},
+		},
+		// Exonerated 0-case suite -> top-level result already carries *fixture and its exoneration.
+		{
+			Name:       "fuchsia-pkg://fuchsia.com/exonerated-no-cases#meta/exonerated-no-cases.cm",
+			Status:     runtests.TestExonerated,
+			StartTime:  time.Unix(1700000000, 0),
+			TestResult: runtests.TestResult{SetupSucceeded: boolPtr(false)},
+		},
+	}}
+
+	_, exonerations, _ := SummaryToResultSink(summary, nil, t.TempDir())
+
+	fixtureExonerations := map[string]*sinkpb.TestExoneration{}
+	for _, e := range exonerations {
+		if strings.HasSuffix(e.TestId, ":"+FixtureCaseName) {
+			if _, dup := fixtureExonerations[e.TestId]; dup {
+				t.Errorf("duplicate *fixture exoneration for %q", e.TestId)
+			}
+			fixtureExonerations[e.TestId] = e
+		}
+	}
+
+	setupID := "fuchsia-pkg://fuchsia.com/exonerated-setup#meta/exonerated-setup.cm/SetupSuite:" + FixtureCaseName
+	teardownID := "fuchsia-pkg://fuchsia.com/exonerated-teardown#meta/exonerated-teardown.cm/TeardownSuite:" + FixtureCaseName
+	wantIDs := []string{setupID, teardownID}
+	var gotIDs []string
+	for id := range fixtureExonerations {
+		gotIDs = append(gotIDs, id)
+	}
+	slices.Sort(gotIDs)
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Fatalf("*fixture exoneration IDs mismatch (-want +got):\n%s", diff)
+	}
+
+	if e := fixtureExonerations[setupID]; e.ExplanationHtml != "Exonerated by &lt;tefmocheck&gt;." ||
+		e.Reason != resultpb.ExonerationReason_OCCURS_ON_OTHER_CLS ||
+		e.TestIdStructured.GetFineName() != "SetupSuite" ||
+		!slices.Equal(e.TestIdStructured.GetCaseNameComponents(), []string{FixtureCaseName}) {
+		t.Errorf("unexpected setup *fixture exoneration: %+v", e)
+	}
+	wantDefault := "Test target fuchsia-pkg://fuchsia.com/exonerated-teardown#meta/exonerated-teardown.cm was exonerated in the test summary."
+	if e := fixtureExonerations[teardownID]; e.ExplanationHtml != wantDefault ||
+		e.Reason != resultpb.ExonerationReason_OCCURS_ON_OTHER_CLS ||
+		e.TestIdStructured.GetFineName() != "TeardownSuite" {
+		t.Errorf("unexpected teardown *fixture exoneration: %+v", e)
+	}
+
+	// Verify 0-case suite produced exactly 1 exoneration (top-level), no duplicate.
+	noCasesCount := 0
+	for _, e := range exonerations {
+		if e.TestId == "fuchsia-pkg://fuchsia.com/exonerated-no-cases#meta/exonerated-no-cases.cm" {
+			noCasesCount++
+		}
+	}
+	if noCasesCount != 1 {
+		t.Errorf("0-case exonerated suite exoneration count = %d, want 1", noCasesCount)
 	}
 }
