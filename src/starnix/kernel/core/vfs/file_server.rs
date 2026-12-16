@@ -464,7 +464,7 @@ fn lookup_parent(
     let (node, name) = current_task.lookup_parent(
         &mut LookupContext::default(),
         &file.name,
-        path.as_str().into(),
+        path.as_ref().into(),
     )?;
     Ok((node, name.to_owned()))
 }
@@ -9766,6 +9766,185 @@ mod tests {
             drop(direct_no_exec_dir);
             direct_scope.shutdown();
             direct_scope.wait().await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn lookup_parent_rename_resolves_remaining_path() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let user_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+
+            let (user_subdir, user_subdir_file) =
+                create_user_subdir(current_task, &root, "user_subdir", 0o700);
+            let (nested_dir, _nested_file) =
+                create_user_subdir(current_task, &user_subdir, "nested", 0o700);
+            let (other_dir, other_dir_file) =
+                create_user_subdir(current_task, &root, "other_dir", 0o700);
+            let (target_sub, _target_sub_file) =
+                create_user_subdir(current_task, &other_dir, "target_sub", 0o700);
+            let leaf = nested_dir
+                .create_node(
+                    current_task,
+                    "leaf".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o600),
+                    DeviceId::NONE,
+                )
+                .expect("create nested/leaf");
+            leaf.entry
+                .node
+                .chown(current_task, &leaf.mount, Some(1000), Some(1000))
+                .expect("chown nested/leaf");
+
+            let direct_user_dir = StarnixNodeConnection::new(
+                &kernel,
+                user_subdir_file,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                user_creds.clone(),
+                FileServerRegistry::get(&kernel).get_stats("test"),
+            );
+            let direct_other_dir = StarnixNodeConnection::new(
+                &kernel,
+                other_dir_file,
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                user_creds,
+                FileServerRegistry::get(&kernel).get_stats("test"),
+            );
+
+            #[track_caller]
+            fn assert_child_ino(
+                current_task: &CurrentTask,
+                dir: &NamespaceNode,
+                name: &str,
+                expected_ino: starnix_uapi::ino_t,
+            ) {
+                assert_eq!(
+                    dir.lookup_child(current_task, &mut LookupContext::default(), name.into())
+                        .unwrap_or_else(|e| panic!("lookup {name}: {e:?}"))
+                        .entry
+                        .node
+                        .ino,
+                    expected_ino
+                );
+            }
+
+            // `MutableDirectory::rename` resolves remaining path components via
+            // `file_server::lookup_parent` (same-directory and cross-directory) and passes `"."`
+            // for `Path::dot()` and drained `Path` values so renaming `"."` fails with
+            // `UNAVAILABLE` (`EBUSY`).
+            assert_eq!(
+                directory::entry_container::MutableDirectory::rename(
+                    direct_user_dir.clone(),
+                    direct_user_dir.clone(),
+                    partial_path("consumed/nested/leaf", "consumed"),
+                    partial_path("consumed/nested/renamed_leaf", "consumed"),
+                )
+                .await,
+                Ok(()),
+                "same-directory rename with partially consumed paths should succeed"
+            );
+            assert_child_enoent(current_task, &nested_dir, "leaf");
+            assert_child_ino(current_task, &nested_dir, "renamed_leaf", leaf.entry.node.ino);
+            assert_child_enoent(current_task, &user_subdir, "consumed");
+
+            assert_eq!(
+                directory::entry_container::MutableDirectory::rename(
+                    direct_other_dir.clone(),
+                    direct_user_dir.clone(),
+                    partial_path("consumed/nested/renamed_leaf", "consumed"),
+                    partial_path("ignored/target_sub/moved_leaf", "ignored"),
+                )
+                .await,
+                Ok(()),
+                "cross-directory rename with partially consumed paths should succeed"
+            );
+            assert_child_enoent(current_task, &nested_dir, "renamed_leaf");
+            assert_child_ino(current_task, &target_sub, "moved_leaf", leaf.entry.node.ino);
+            assert_child_enoent(current_task, &other_dir, "ignored");
+
+            // A drained `Path` whose consumed component matches an existing directory
+            // (`"target_sub"` or `"nested"`) must resolve to `"."` via `path.as_ref()` rather than
+            // targeting that entry via `path.as_str()`, across both same-directory and
+            // cross-directory (`!Arc::ptr_eq(&src_dir, &this)`) renames.
+            let drained_path = |name: &str| {
+                let path = partial_path(name, name);
+                assert!(!path.is_dot() && path.is_empty());
+                assert_eq!(path.as_ref(), ".");
+                path
+            };
+            for (dst_dir, src_dir, src_path, dst_path) in [
+                (
+                    &direct_other_dir,
+                    &direct_other_dir,
+                    path::Path::dot(),
+                    partial_path("ignored/target_sub/moved_leaf", "ignored"),
+                ),
+                (
+                    &direct_other_dir,
+                    &direct_other_dir,
+                    partial_path("ignored/target_sub/moved_leaf", "ignored"),
+                    path::Path::dot(),
+                ),
+                (&direct_other_dir, &direct_other_dir, path::Path::dot(), path::Path::dot()),
+                (
+                    &direct_other_dir,
+                    &direct_other_dir,
+                    drained_path("target_sub"),
+                    partial_path("ignored/renamed_target_sub", "ignored"),
+                ),
+                (
+                    &direct_other_dir,
+                    &direct_other_dir,
+                    partial_path("ignored/target_sub/moved_leaf", "ignored"),
+                    drained_path("target_sub"),
+                ),
+                (
+                    &direct_other_dir,
+                    &direct_other_dir,
+                    drained_path("target_sub"),
+                    drained_path("target_sub"),
+                ),
+                (
+                    &direct_other_dir,
+                    &direct_user_dir,
+                    drained_path("nested"),
+                    partial_path("ignored/moved_nested", "ignored"),
+                ),
+                (
+                    &direct_other_dir,
+                    &direct_user_dir,
+                    path::Path::dot(),
+                    partial_path("ignored/moved_nested", "ignored"),
+                ),
+                (
+                    &direct_other_dir,
+                    &direct_user_dir,
+                    partial_path("consumed/nested", "consumed"),
+                    drained_path("target_sub"),
+                ),
+            ] {
+                assert_eq!(
+                    directory::entry_container::MutableDirectory::rename(
+                        dst_dir.clone(),
+                        src_dir.clone(),
+                        src_path,
+                        dst_path,
+                    )
+                    .await,
+                    Err(zx::Status::UNAVAILABLE),
+                    "rename involving Path::dot() or drained Path should fail with UNAVAILABLE (EBUSY)"
+                );
+            }
+            assert_child_enoent(current_task, &other_dir, "renamed_target_sub");
+            assert_child_enoent(current_task, &other_dir, "moved_nested");
+            assert_child_ino(current_task, &user_subdir, "nested", nested_dir.entry.node.ino);
+            assert_child_ino(current_task, &target_sub, "moved_leaf", leaf.entry.node.ino);
         })
         .await;
     }
