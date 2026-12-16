@@ -693,8 +693,7 @@ decode_success("DecodeHandleHasExactTypeAndRights") {
 }
 
 decode_failure("DecodeHandleHasWrongType") {
-    // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
     handle_defs = {
         #0 = channel(),
     },
@@ -979,10 +978,9 @@ decode_failure("DecodeArrayOfVectorOfEventInStructHasTooFewRights") {
 // Test whether handles in an array of a vector in a struct have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeArrayOfVectorOfEventInStructType") {
-    // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
     handle_defs = {
-        #0 = channel(rights: transfer),
+        #0 = channel(),
     },
     type = ArrayOfVectorOfEventInStructWithReducedRights,
     bytes = {
@@ -1058,10 +1056,9 @@ decode_failure("DecodeVectorOfArrayOfEventInStructHasTooFewRights") {
 // Test whether handles in a vector of an array in a struct have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeVectorOfArrayOfEventInStructType") {
-    // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
     handle_defs = {
-        #0 = channel(rights: transfer),
+        #0 = channel(),
     },
     type = VectorOfArrayOfEventInStructWithReducedRights,
     bytes = {
@@ -1149,10 +1146,9 @@ decode_failure("DecodeArrayOfVectorOfEventInTableHasTooFewRights") {
 // Test whether handles in an array of a vector in a table have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeArrayOfVectorOfEventInTableType") {
-    // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
     handle_defs = {
-        #0 = channel(rights: transfer),
+        #0 = channel(),
     },
     type = ArrayOfVectorOfEventInTableWithReducedRightsStruct,
     bytes = {
@@ -1241,10 +1237,9 @@ decode_failure("DecodeArrayOfVectorOfEventInUnionHasTooFewRights") {
 // Test whether handles in an array of a vector in a union have the type
 // checked by failing when there is a type mismatch.
 decode_failure("DecodeArrayOfVectorOfEventInUnionType") {
-    // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
     handle_defs = {
-        #0 = channel(rights: transfer),
+        #0 = channel(),
     },
     type = ArrayOfVectorOfEventInUnionWithReducedRightsStruct,
     bytes = {

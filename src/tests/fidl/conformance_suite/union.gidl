@@ -1907,8 +1907,7 @@ decode_success("EmptyFlexibleResourceUnionUnknownHandleThenKnownHandle") {
 // handle subtype and advance the handle cursor to #2, failing with
 // INCORRECT_HANDLE_TYPE (and closing #2 as well).
 decode_failure("EmptyFlexibleResourceUnionUnknownHandlesThenWrongHandleType") {
-    // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),
@@ -2817,8 +2816,7 @@ decode_failure("UnionOuterEnvelopeByteMismatchOnInnerTableUnknownEnvelope") {
 // Rust decoders skip subtype validation on unknown handles in value unions and
 // advance the handle cursor past all of them.
 decode_failure("FlexibleValueUnionUnknownHandlesThenWrongHandleType") {
-    // TODO(https://fxbug.dev/579572148): Validate handle subtype in rust_codec.
-    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, dart],
+    bindings_allowlist = [cpp_wire, hlcpp, cpp, rust, rust_codec, dart],
     handle_defs = {
         #0 = channel(),
         #1 = channel(),
