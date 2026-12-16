@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "Unicode-DFS-2015": [
+            {
+                "bug": "https://fxbug.dev/564883441",
+                "description": "Unicode license for support/rs_std/internal/is_utf8.h in Crubit",
+                "paths": [
+                    "prebuilt/third_party/crubit"
+                ]
+            }
+        ]
+    }
+}

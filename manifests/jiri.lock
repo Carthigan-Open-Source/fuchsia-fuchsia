@@ -465,6 +465,26 @@
         "instance_id": "h4OzrXqOasuR7IWg9Z_ilCgGvSLl79Eyg77hioE_dlwC"
     },
     {
+        "package": "fuchsia/third_party/crubit/linux-amd64",
+        "version": "git_revisions:21f2b6bf85a1175b07494ab25b82c5ddd7babd58,7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8",
+        "instance_id": "MoAN4FWom4wNxnSe7dlMZQ4Fh6B4lreds4O4SOZrTr8C"
+    },
+    {
+        "package": "fuchsia/third_party/crubit/linux-arm64",
+        "version": "git_revisions:21f2b6bf85a1175b07494ab25b82c5ddd7babd58,7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8",
+        "instance_id": "OEIIyvbh2CUrCjyUK9x3QsM_5VbjQPgYBzItIYEpH7sC"
+    },
+    {
+        "package": "fuchsia/third_party/crubit/mac-amd64",
+        "version": "git_revisions:21f2b6bf85a1175b07494ab25b82c5ddd7babd58,7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8",
+        "instance_id": "E7K0kaglGm4ATzcqKzFTbYKdmhfrt8PQDXBpQ0YSUdoC"
+    },
+    {
+        "package": "fuchsia/third_party/crubit/mac-arm64",
+        "version": "git_revisions:21f2b6bf85a1175b07494ab25b82c5ddd7babd58,7ac8cbef10cb7a7b5871cf705540c4a260ec146b,fb6b6295e2eb7d3cfcbcff2e6394db4330c50bf8",
+        "instance_id": "OpFEY0OAp2NWs8Tto4m_W5aG3h_F7neYCtM3cZX4LjQC"
+    },
+    {
         "package": "fuchsia/third_party/dtc/linux-amd64",
         "version": "version:2@1.7.0",
         "instance_id": "29uDPfr6gBVUo1lYuhFwXRsdHUoxVg7VLtZsDpqDVJgC"
@@ -693,6 +713,16 @@
         "package": "fuchsia/third_party/rust_bindgen/linux-arm64",
         "version": "git_revisions:a2f8322f88b31c651c2bb57c066a9c52a9e6d695,af6388c513b2fa42aeb09f3aaf4d42742858223d-patch",
         "instance_id": "KV-EjWExgO80bg2ZsyrCjqFR_8nWC1xhwfgqZSZx9psC"
+    },
+    {
+        "package": "fuchsia/third_party/rust_bindgen/mac-amd64",
+        "version": "git_revisions:a2f8322f88b31c651c2bb57c066a9c52a9e6d695,af6388c513b2fa42aeb09f3aaf4d42742858223d-patch",
+        "instance_id": "1zeJdNrljCZZGv2rr6xb9HymE3k5n5-g9g2iafpk0z0C"
+    },
+    {
+        "package": "fuchsia/third_party/rust_bindgen/mac-arm64",
+        "version": "git_revisions:a2f8322f88b31c651c2bb57c066a9c52a9e6d695,af6388c513b2fa42aeb09f3aaf4d42742858223d-patch",
+        "instance_id": "rOY_cmPVfPDk5D8Mii5Wu_UU0wbHrdArjMwQ1PeCm2oC"
     },
     {
         "package": "fuchsia/third_party/rust_cargo_outdated/linux-amd64",

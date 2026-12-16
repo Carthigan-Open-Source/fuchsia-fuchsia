@@ -34,6 +34,11 @@ declare_args() {
   rust_v0_symbol_mangling = true
 
   # LINT.ThenChange(//build/bazel/BUILD.gn)
+
+  # Sets a custom base directory for `crubit`.
+  # This can be used to test custom Crubit toolchains.
+  # When empty, the prebuilt Crubit toolchain is used.
+  crubit_prefix = ""
 }
 
 if (rustc_prefix == default_rustc_prefix) {
