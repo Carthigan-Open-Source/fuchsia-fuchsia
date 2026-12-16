@@ -45,6 +45,8 @@ use starnix_uapi::{
     io_uring_sqe_flags_bit_IOSQE_IO_DRAIN_BIT, io_uring_sqe_flags_bit_IOSQE_IO_HARDLINK_BIT,
     io_uring_sqe_flags_bit_IOSQE_IO_LINK_BIT, off_t, socklen_t, uapi,
 };
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -622,7 +624,7 @@ pub struct IoUringFileObject {
 struct IoUringFileMutableState {
     queue: IoUringQueue,
     registered_buffers: UserBuffers,
-    registered_iobuffers: Vec<IoUringProviderRingBuffer>,
+    registered_iobuffers: BTreeMap<u16, IoUringProviderRingBuffer>,
 }
 
 impl IoUringFileObject {
@@ -711,41 +713,43 @@ impl IoUringFileObject {
 
     pub fn register_ring_buffers(
         &self,
+        current_task: &CurrentTask,
         buffer_definition: uapi::io_uring_buf_reg,
     ) -> Result<(), Errno> {
         track_stub!(
             TODO("https://fxbug.dev/297431387"),
             "IoUringFileObject::register_ring_buffers"
         );
-        if !buffer_definition.ring_addr.is_multiple_of(*PAGE_SIZE) {
-            return error!(EINVAL);
+        let (buffer, mapped_size) = IoUringProviderRingBuffer::new(buffer_definition)?;
+        if self.state.lock().registered_iobuffers.contains_key(&buffer_definition.bgid) {
+            return error!(EEXIST);
         }
-        if !buffer_definition.ring_entries.is_power_of_two() {
-            return error!(EINVAL);
+        current_task
+            .mm()?
+            .ensure_mapped(
+                UserAddress::from(buffer_definition.ring_addr),
+                mapped_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+            )
+            .map_err(|_| errno!(EFAULT))?;
+        match self.state.lock().registered_iobuffers.entry(buffer_definition.bgid) {
+            Entry::Vacant(entry) => {
+                entry.insert(buffer);
+                Ok(())
+            }
+            Entry::Occupied(_) => error!(EEXIST),
         }
-        if buffer_definition.ring_entries > IORING_MAX_ENTRIES {
-            return error!(EINVAL);
-        }
-        self.state
-            .lock()
-            .registered_iobuffers
-            .push(IoUringProviderRingBuffer::new(buffer_definition)?);
-        Ok(())
     }
 
     pub fn unregister_ring_buffers(
         &self,
         buffer_definition: uapi::io_uring_buf_reg,
     ) -> Result<(), Errno> {
-        if self
-            .state
-            .lock()
-            .registered_iobuffers
-            .extract_if(.., |buffer| buffer.config.bgid == buffer_definition.bgid)
-            .next()
-            .is_none()
-        {
+        if buffer_definition.resv != [0; 3] || buffer_definition.flags != 0 {
             return error!(EINVAL);
+        }
+        if self.state.lock().registered_iobuffers.remove(&buffer_definition.bgid).is_none() {
+            return error!(ENOENT);
         }
         Ok(())
     }
@@ -754,13 +758,15 @@ impl IoUringFileObject {
         &self,
         buffer_status: &mut uapi::io_uring_buf_status,
     ) -> Result<(), Errno> {
-        let state = self.state.lock();
-        let Some(buffer) = state
-            .registered_iobuffers
-            .iter()
-            .find(|buffer| buffer.config.bgid as u32 == buffer_status.buf_group)
-        else {
+        if buffer_status.resv != [0; 8] {
             return error!(EINVAL);
+        }
+        let Ok(bgid) = u16::try_from(buffer_status.buf_group) else {
+            return error!(ENOENT);
+        };
+        let state = self.state.lock();
+        let Some(buffer) = state.registered_iobuffers.get(&bgid) else {
+            return error!(ENOENT);
         };
         buffer_status.head = buffer.head as u32;
         Ok(())
@@ -1085,30 +1091,66 @@ impl IoUringFileObject {
         complete_flags: &mut u32,
     ) -> Result<UserBuffer, Errno> {
         let mut state = self.state.lock();
-        let Some(buffer) =
-            state.registered_iobuffers.iter_mut().find(|buffer| buffer.config.bgid == bgid)
-        else {
-            return error!(EINVAL);
+        let Some(buffer) = state.registered_iobuffers.get_mut(&bgid) else {
+            return error!(ENOBUFS);
         };
         buffer.claim_next(current_task, complete_flags)
     }
 }
 
+const KNOWN_PBUF_RING_FLAGS: u16 = (uapi::io_uring_register_pbuf_ring_flags_IOU_PBUF_RING_MMAP
+    | uapi::io_uring_register_pbuf_ring_flags_IOU_PBUF_RING_INC)
+    as u16;
+
 #[derive(Debug)]
 struct IoUringProviderRingBuffer {
-    config: uapi::io_uring_buf_reg,
     tail_ptr: UserRef<u16>,
     entries_ptr: UserRef<UserRingBufferEntry>,
+    ring_mask: u16,
     head: u16,
 }
 
 impl IoUringProviderRingBuffer {
-    fn new(config: uapi::io_uring_buf_reg) -> Result<Self, Errno> {
+    /// Validates `config` and returns the ring buffer descriptor along with its page-rounded byte
+    /// size.
+    fn new(config: uapi::io_uring_buf_reg) -> Result<(Self, usize), Errno> {
+        if config.resv != [0; 3] {
+            return error!(EINVAL);
+        }
+        if config.flags != 0 {
+            if (config.flags & !KNOWN_PBUF_RING_FLAGS) == 0 {
+                track_stub!(
+                    TODO("https://fxbug.dev/297431387"),
+                    "io_uring_register IORING_REGISTER_PBUF_RING flags",
+                    config.flags
+                );
+            }
+            return error!(EINVAL);
+        }
+        if !config.ring_entries.is_power_of_two() || config.ring_entries > IORING_MAX_ENTRIES {
+            return error!(EINVAL);
+        }
+        if config.ring_addr == 0 {
+            return error!(EFAULT);
+        }
+        if !config.ring_addr.is_multiple_of(*PAGE_SIZE) {
+            return error!(EINVAL);
+        }
+        let ring_size = (config.ring_entries as usize)
+            .checked_mul(std::mem::size_of::<UserRingBufferEntry>())
+            .ok_or_else(|| errno!(EOVERFLOW))?;
+        let mapped_size = ring_size
+            .checked_next_multiple_of(*PAGE_SIZE as usize)
+            .ok_or_else(|| errno!(EOVERFLOW))?;
         let ring_addr = UserAddress::from(config.ring_addr);
+        ring_addr.checked_add(mapped_size).ok_or_else(|| errno!(EOVERFLOW))?;
         let tail_ptr =
             UserRef::<u16>::from((ring_addr + std::mem::offset_of!(UserRingBufferHeader, tail))?);
         let entries_ptr = UserRef::<UserRingBufferEntry>::from(ring_addr);
-        Ok(Self { config, tail_ptr, entries_ptr, head: 0 })
+        // `ring_entries` is a power of two in `1..=IORING_MAX_ENTRIES` (`1 << 15`), so
+        // `ring_entries - 1` always fits in `u16`.
+        let ring_mask = (config.ring_entries - 1) as u16;
+        Ok((Self { tail_ptr, entries_ptr, ring_mask, head: 0 }, mapped_size))
     }
 
     fn claim_next(
@@ -1122,10 +1164,9 @@ impl IoUringProviderRingBuffer {
         if self.head == tail {
             return error!(ENOBUFS);
         }
-        let buffer_info = current_task.read_object(
-            self.entries_ptr.at((self.head as usize) % (self.config.ring_entries as usize))?,
-        )?;
-        self.head += 1;
+        let buffer_info = current_task
+            .read_object(self.entries_ptr.at((self.head & self.ring_mask) as usize)?)?;
+        self.head = self.head.wrapping_add(1);
         *complete_flags |=
             uapi::IORING_CQE_F_BUFFER | ((buffer_info.bid as u32) << uapi::IORING_CQE_BUFFER_SHIFT);
         Ok(UserBuffer { address: buffer_info.addr.into(), length: buffer_info.len as usize })
@@ -1476,5 +1517,169 @@ mod tests {
             assert_eq!(iouring.enter(&exiting_task, 2, 0, 0), Ok(0));
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_provider_ring_buffer_u16_wraparound() {
+        let valid = uapi::io_uring_buf_reg {
+            ring_addr: *PAGE_SIZE,
+            ring_entries: 4,
+            bgid: 1,
+            flags: 0,
+            resv: [0; 3],
+        };
+
+        let (min_ring, min_mapped_size) =
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg { ring_entries: 1, ..valid })
+                .expect("minimum provider ring");
+        assert_eq!(min_mapped_size, *PAGE_SIZE as usize);
+        assert_eq!(min_ring.ring_mask, 0);
+
+        let (max_ring, max_mapped_size) = IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg {
+            ring_entries: IORING_MAX_ENTRIES,
+            ..valid
+        })
+        .expect("maximum provider ring");
+        assert_eq!(max_mapped_size, 512 * 1024);
+        assert_eq!(max_ring.ring_mask, 32767);
+
+        spawn_kernel_and_run(async move |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let base = current_task
+                .mm()
+                .unwrap()
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .expect("map provider ring page");
+            let (mut ring, mapped_size) = IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg {
+                ring_addr: base.ptr() as u64,
+                ..valid
+            })
+            .expect("valid provider ring");
+            assert_eq!(mapped_size, page_size);
+            assert_eq!(ring.ring_mask, 3);
+            assert_eq!(ring.head, 0);
+
+            for slot in 0..4u16 {
+                let entry = UserRingBufferEntry {
+                    addr: 0x1000 + u64::from(slot) * 0x100,
+                    len: 64 + u32::from(slot),
+                    bid: 10 + slot,
+                    resv: 0,
+                };
+                current_task
+                    .write_object(ring.entries_ptr.at(usize::from(slot)).unwrap(), &entry)
+                    .expect("write ring entry");
+            }
+            // Write `tail` after slot 0 because `tail_ptr` overlaps `entries[0].resv`.
+            current_task.write_object(ring.tail_ptr, &1u16).expect("write ring tail");
+
+            // Claim slots across `u16::MAX` -> `0` (`head`: `u16::MAX - 1`, `u16::MAX`, `0`).
+            ring.head = u16::MAX - 1;
+            for (expected_slot, expected_head) in [(2u16, u16::MAX), (3, 0), (0, 1)] {
+                let mut complete_flags = 0;
+                let buffer =
+                    ring.claim_next(current_task, &mut complete_flags).expect("claim next buffer");
+                assert_eq!(
+                    buffer,
+                    UserBuffer {
+                        address: UserAddress::from(0x1000 + u64::from(expected_slot) * 0x100),
+                        length: 64 + usize::from(expected_slot),
+                    }
+                );
+                assert_eq!(
+                    complete_flags,
+                    uapi::IORING_CQE_F_BUFFER
+                        | (u32::from(10 + expected_slot) << uapi::IORING_CQE_BUFFER_SHIFT)
+                );
+                assert_eq!(ring.head, expected_head);
+            }
+
+            let mut complete_flags = 0;
+            assert_eq!(ring.claim_next(current_task, &mut complete_flags), error!(ENOBUFS));
+            assert_eq!(complete_flags, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_provider_ring_buffer_validation_errors() {
+        let page_size = *PAGE_SIZE;
+        let valid = uapi::io_uring_buf_reg {
+            ring_addr: page_size,
+            ring_entries: 4,
+            bgid: 1,
+            flags: 0,
+            resv: [0; 3],
+        };
+        // Reserved fields must be zero.
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg { resv: [1, 0, 0], ..valid })
+                .unwrap_err(),
+            errno!(EINVAL)
+        );
+        // Known-but-unsupported and mixed flag masks are rejected.
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg {
+                flags: uapi::io_uring_register_pbuf_ring_flags_IOU_PBUF_RING_INC as u16,
+                ..valid
+            })
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg {
+                flags: uapi::io_uring_register_pbuf_ring_flags_IOU_PBUF_RING_MMAP as u16 | 0x8000,
+                ..valid
+            })
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        // Entry count must be a power of two in `1..=IORING_MAX_ENTRIES`.
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg { ring_entries: 0, ..valid })
+                .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg { ring_entries: 3, ..valid })
+                .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg {
+                ring_entries: IORING_MAX_ENTRIES << 1,
+                ..valid
+            })
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        // Null, unaligned, and overflowing ring addresses.
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg { ring_addr: 0, ..valid })
+                .unwrap_err(),
+            errno!(EFAULT)
+        );
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg {
+                ring_addr: page_size + 1,
+                ..valid
+            })
+            .unwrap_err(),
+            errno!(EINVAL)
+        );
+        assert_eq!(
+            IoUringProviderRingBuffer::new(uapi::io_uring_buf_reg {
+                ring_addr: u64::MAX - page_size + 1,
+                ..valid
+            })
+            .unwrap_err(),
+            errno!(EOVERFLOW)
+        );
     }
 }

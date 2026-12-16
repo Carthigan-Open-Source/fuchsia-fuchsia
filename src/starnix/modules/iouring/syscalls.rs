@@ -182,7 +182,7 @@ pub fn sys_io_uring_register(
                 return error!(EINVAL);
             }
             let buffer_definition: uapi::io_uring_buf_reg = current_task.read_object(arg.into())?;
-            io_uring.register_ring_buffers(buffer_definition)?;
+            io_uring.register_ring_buffers(current_task, buffer_definition)?;
             return Ok(SUCCESS);
         }
 

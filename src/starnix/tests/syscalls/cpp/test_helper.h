@@ -545,6 +545,23 @@ class ScopedMMap {
     }
   }
 
+  // Unmaps the trailing `tail_length` bytes of the mapping and shrinks the owned length.
+  fit::result<int> UnmapTail(size_t tail_length) {
+    if (!is_valid() || tail_length == 0 || tail_length > length_) {
+      return fit::error(EINVAL);
+    }
+    const size_t remaining = length_ - tail_length;
+    void *tail = static_cast<uint8_t *>(mapping_) + remaining;
+    if (munmap(tail, tail_length) != 0) {
+      return fit::error(errno);
+    }
+    if (remaining == 0) {
+      mapping_ = MAP_FAILED;
+    }
+    length_ = remaining;
+    return fit::ok();
+  }
+
   bool is_valid() const { return mapping_ != MAP_FAILED; }
 
   explicit operator bool() const { return is_valid(); }

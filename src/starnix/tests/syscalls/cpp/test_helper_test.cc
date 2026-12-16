@@ -491,6 +491,43 @@ TEST(TestHelperTest, ScopedMMapLifecycleAndAccessors) {
   EXPECT_TRUE(mapped.is_valid());
 }
 
+TEST(TestHelperTest, ScopedMMapUnmapTail) {
+  test_helper::ScopedMMap empty;
+  EXPECT_THAT(empty.UnmapTail(4096), SyscallResultIsErrno(EINVAL));
+
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(3 * page_size));
+  ASSERT_TRUE(mapped.is_valid());
+  const uintptr_t base = mapped.address();
+  EXPECT_THAT(mapped.UnmapTail(0), SyscallResultIsErrno(EINVAL));
+  EXPECT_THAT(mapped.UnmapTail(4 * page_size), SyscallResultIsErrno(EINVAL));
+
+  // Unaligned tail length fails with `EINVAL` and preserves the existing mapping.
+  if (page_size > 1) {
+    EXPECT_THAT(mapped.UnmapTail(page_size - 1), SyscallResultIsErrno(EINVAL));
+    EXPECT_TRUE(mapped.is_valid());
+    EXPECT_NE(mapped.at<uint8_t>(2 * page_size), nullptr);
+    EXPECT_TRUE(test_helper::TryRead(base + 2 * page_size));
+  }
+
+  // Partial shrink unmaps the trailing page and removes it from ownership.
+  ASSERT_THAT(mapped.UnmapTail(page_size), SyscallResultIsOk());
+  EXPECT_TRUE(mapped.is_valid());
+  EXPECT_NE(mapped.at<uint8_t>(page_size), nullptr);
+  EXPECT_NONFATAL_FAILURE(EXPECT_EQ(mapped.at(2 * page_size), nullptr), "out of range");
+  EXPECT_TRUE(test_helper::TryRead(base));
+  EXPECT_TRUE(test_helper::TryRead(base + page_size));
+  EXPECT_FALSE(test_helper::TryRead(base + 2 * page_size));
+
+  // Unmapping the entire remaining length unmaps the remaining pages and invalidates the handle.
+  ASSERT_THAT(mapped.UnmapTail(2 * page_size), SyscallResultIsOk());
+  EXPECT_FALSE(mapped.is_valid());
+  EXPECT_EQ(mapped.address(), 0u);
+  EXPECT_FALSE(test_helper::TryRead(base));
+  EXPECT_FALSE(test_helper::TryRead(base + page_size));
+  EXPECT_THAT(mapped.UnmapTail(page_size), SyscallResultIsErrno(EINVAL));
+}
+
 TEST(TestHelperTest, ScopedPipeInvalidFlags) {
   std::optional<test_helper::ScopedPipe> pipe;
   EXPECT_NONFATAL_FAILURE(pipe.emplace(-1), std::strerror(EINVAL));
