@@ -2,10 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-package(
-    default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"],
-    default_visibility = ["//visibility:public"],
-)
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"])
 
 cc_library(
     name = "pcie",
@@ -23,6 +22,10 @@ cc_library(
         "internal.h",
     ],
     include_prefix = "third_party/iwlwifi/pcie",
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:__pkg__",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__",
+    ],
     deps = [
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:core",
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/fw",

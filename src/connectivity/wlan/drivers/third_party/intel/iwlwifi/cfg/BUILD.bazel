@@ -2,10 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-package(
-    default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"],
-    default_visibility = ["//visibility:public"],
-)
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"])
 
 cc_library(
     name = "cfg",
@@ -14,6 +13,10 @@ cc_library(
         "7000.c",
         "8000.c",
         "9000.c",
+    ],
+    visibility = [
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:__pkg__",
+        "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test:__pkg__",
     ],
     deps = [
         "//src/connectivity/wlan/drivers/lib-iwlwifi/log/cpp:dfv2",

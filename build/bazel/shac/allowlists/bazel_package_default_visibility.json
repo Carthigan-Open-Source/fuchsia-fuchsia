@@ -110,59 +110,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/fake-bti/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/fake-object/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/log/cpp/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/lib-iwlwifi/wlan/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/cfg/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/firmwares/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/fw/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/mvm/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/pcie/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/queue/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/connectivity/wlan/drivers/third_party/intel/iwlwifi/test/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
