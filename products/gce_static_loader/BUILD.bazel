@@ -1,0 +1,74 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "build_info_version")
+load(
+    "@rules_fuchsia//fuchsia:assembly.bzl",
+    "BUILD_TYPES",
+    "fuchsia_product",
+    "fuchsia_product_bundle",
+    "fuchsia_product_configuration",
+)
+load("//build/info:info.bzl", "DEFAULT_PRODUCT_BUILD_INFO")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Declarative Stage-1 GCE static bootloader configuration:
+# - FeatureSetLevel::Utility + BuildType::Eng + ramdisk Fxfs packs netstack3,
+#   DHCPv4, paver, and gce-netboot-fetcher into a single self-contained ZBI
+#   while leaving the NVMe GPT disk untouched until paving.
+# - `no_console = True` omits console-launcher so Stage-1 never emits a `$ `
+#   serial shell prompt that could race with Stage-2 serial readiness, while
+#   `additional_serial_log_components` forwards `[gce-netboot] HANDOFF`/`ERROR`
+#   markers to serial via Archivist.
+fuchsia_product_configuration(
+    name = "product_config",
+    product_config_json = {
+        "platform": {
+            "build_type": BUILD_TYPES.ENG,
+            "feature_set_level": "utility",
+            "development_support": {
+                "include_gce_netboot_fetcher": True,
+            },
+            "diagnostics": {
+                "additional_serial_log_components": [
+                    "/core/gce-netboot-fetcher",
+                ],
+                "no_console": True,
+            },
+            "graphics": {
+                "virtual_console": {
+                    "enable": False,
+                },
+            },
+            "storage": {
+                "filesystems": {
+                    "image_mode": "ramdisk",
+                },
+            },
+        },
+        "product": {
+            "build_info": DEFAULT_PRODUCT_BUILD_INFO | {
+                "name": "gce_static_loader",
+            },
+        },
+    },
+    version = build_info_version,
+)
+
+###
+# x64
+
+fuchsia_product(
+    name = "image.x64",
+    board_config = "//boards:x64",
+    platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform",
+    product_config = ":product_config",
+)
+
+fuchsia_product_bundle(
+    name = "product_bundle.x64",
+    main = ":image.x64",
+    product_bundle_name = "gce_static_loader.x64",
+)

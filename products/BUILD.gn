@@ -17,6 +17,7 @@ group("product_bundles") {
   deps = [
     "//products/bringup",
     "//products/core",
+    "//products/gce_static_loader",
     "//products/microfuchsia",
     "//products/minimal",
     "//products/terminal",

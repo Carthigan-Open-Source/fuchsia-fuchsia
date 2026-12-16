@@ -1232,6 +1232,24 @@ assembly_input_bundle(
     ],
 )
 
+# gce_netboot_fetcher: Stage-1 GCE static bootloader component that fetches and
+# paves Stage-2 boot artifacts from GCE instance metadata. Opt-in via
+# `platform.development_support.include_gce_netboot_fetcher`.
+#
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "gce_netboot_fetcher",
+    allowed_in = [
+        "utility::eng",
+    ],
+    base_packages = [
+        "//src/developer/gce-netboot-fetcher:package",
+    ],
+    core_shards = [
+        "//src/developer/gce-netboot-fetcher:meta/gce_netboot_fetcher.core_shard.cml",
+    ],
+)
+
 # The netsvc AIB is included by all eng products.
 #
 # buildifier: leave-alone

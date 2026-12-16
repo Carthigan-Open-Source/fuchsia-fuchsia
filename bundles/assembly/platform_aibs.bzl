@@ -457,6 +457,9 @@ platform_aib_names = bringup_platform_aib_names + [
     "devscreen",
     "display_driver_development_tools",
 
+    # GCE static bootloader
+    "gce_netboot_fetcher",
+
     # Video development/debugging
     "video_development_support",
 

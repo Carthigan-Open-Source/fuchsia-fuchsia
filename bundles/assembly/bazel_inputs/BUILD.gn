@@ -463,6 +463,10 @@ group("devscreen") {
   deps = []
 }
 
+group("gce_netboot_fetcher") {
+  deps = []
+}
+
 group("netsvc") {
   deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/netsvc:package" ]
 }

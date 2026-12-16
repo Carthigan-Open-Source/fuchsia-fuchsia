@@ -60,6 +60,13 @@ pub struct DevelopmentSupportConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub include_devscreen: bool,
 
+    /// Whether to include the GCE netboot fetcher, which fetches and paves
+    /// target boot artifacts configured via GCE instance metadata.
+    ///
+    /// Off by default; only allowed on `utility` `eng` builds.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
+    pub include_gce_netboot_fetcher: bool,
+
     /// Override tracing inclusion on the target.
     ///
     // TODO(https://fxbug.dev/461878941): Soft transition to remove this in favor of
