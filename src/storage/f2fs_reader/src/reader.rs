@@ -8,8 +8,8 @@ use crate::dir::{DentryBlock, DirEntry};
 use crate::inode::{self, Inode};
 use crate::nat::{Nat, NatJournal, RawNatEntry, SummaryBlock};
 use crate::superblock::{
-    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SEGMENT_SIZE, SUPERBLOCK_OFFSET, SuperBlock,
-    f2fs_crc32,
+    BLOCK_SIZE, BLOCKS_PER_SEGMENT, F2FS_MAGIC, SEGMENT_SIZE, SUPERBLOCK_BACKUP_OFFSET,
+    SUPERBLOCK_OFFSET, SuperBlock, f2fs_crc32,
 };
 use anyhow::{Error, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -100,12 +100,9 @@ impl F2fsReader {
         let (superblock, checkpoints) =
             match Self::try_from_superblock(device.as_ref(), SUPERBLOCK_OFFSET).await {
                 Ok(x) => x,
-                Err(e) => Self::try_from_superblock(
-                    device.as_ref(),
-                    BLOCK_SIZE as u64 + SUPERBLOCK_OFFSET,
-                )
-                .await
-                .map_err(|_| e)?,
+                Err(e) => Self::try_from_superblock(device.as_ref(), SUPERBLOCK_BACKUP_OFFSET)
+                    .await
+                    .map_err(|_| e)?,
             };
 
         let mut last_error = anyhow!("No checkpoints found");
@@ -578,10 +575,9 @@ mod test {
         device.write(0, zero_block.as_ref()).await.expect("corrupt primary superblock");
 
         assert!(SuperBlock::read_from_device(device.as_ref(), SUPERBLOCK_OFFSET).await.is_err());
-        let backup_sb =
-            SuperBlock::read_from_device(device.as_ref(), BLOCK_SIZE as u64 + SUPERBLOCK_OFFSET)
-                .await
-                .expect("read backup superblock");
+        let backup_sb = SuperBlock::read_from_device(device.as_ref(), SUPERBLOCK_BACKUP_OFFSET)
+            .await
+            .expect("read backup superblock");
 
         let f2fs = F2fsReader::open_device(device.clone()).await.expect("open via backup sb");
         assert_eq!(f2fs.superblock, backup_sb);
