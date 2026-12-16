@@ -28,6 +28,7 @@ rustc_library(
         "//src/lib/diagnostics/fake-log-sink/rust:__subpackages__",
         "//src/lib/diagnostics/log:__subpackages__",
         "//src/starnix/kernel:__subpackages__",
+        "//src/starnix/modules/android_logd:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.diagnostics.types:fuchsia.diagnostics.types_rust_common",
