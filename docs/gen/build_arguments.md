@@ -3581,7 +3581,7 @@ Enables the tracing feature of mdns, which can be turned on using
 
 **Current value (from the default):** `false`
 
-From //src/connectivity/network/mdns/service/BUILD.gn:14
+From //src/connectivity/network/mdns/service/BUILD.gn:15
 
 ### enable_netboot
 
@@ -9184,7 +9184,7 @@ Use the llvm-libc implementations of string functions.
 
 **Current value (from the default):** `false`
 
-From //sdk/lib/c/libc.gni:23
+From //sdk/lib/c/libc.gni:24
 
 ### use_prebuilt_buildidtool
 
