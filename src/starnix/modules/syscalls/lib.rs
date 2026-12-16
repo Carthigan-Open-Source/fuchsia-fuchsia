@@ -7,13 +7,17 @@
 pub mod access;
 pub mod aio;
 pub mod dir;
+pub mod epoll;
 pub mod eventfd;
+pub mod fd;
 pub mod file;
+pub mod io;
 pub mod misc;
 pub mod mm;
 pub mod mount;
 pub mod open;
 pub mod pidfd;
+pub mod poll;
 pub mod reboot;
 pub mod sched;
 pub mod signals;

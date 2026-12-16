@@ -6,22 +6,16 @@ use crate::mm::MemoryAccessorExt;
 use crate::task::CurrentTask;
 use crate::task::syscalls::do_clone;
 use crate::time::utc;
-use crate::vfs::syscalls::{
-    poll_with_restart, sys_dup3, sys_epoll_create1, sys_epoll_pwait, sys_pipe2,
-};
 use crate::vfs::{DirentSink32, FdNumber};
 use starnix_logging::track_stub;
-use starnix_types::time::{
-    duration_from_poll_timeout, duration_from_timeval, timeval_from_duration,
-};
+use starnix_types::time::{duration_from_timeval, timeval_from_duration};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_HIGHEST_ADDRESS;
-use starnix_uapi::signals::{SIGCHLD, SigSet};
+use starnix_uapi::signals::SIGCHLD;
 use starnix_uapi::user_address::{UserAddress, UserRef};
-use starnix_uapi::vfs::EpollEvent;
 use starnix_uapi::{
     __kernel_time_t, ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_FS, ARCH_SET_GS, CLONE_VFORK, CLONE_VM,
-    CSIGNAL, ITIMER_REAL, clone_args, errno, error, itimerval, pid_t, pollfd, tid_t, uapi,
+    CSIGNAL, ITIMER_REAL, clone_args, errno, error, itimerval, pid_t, tid_t, uapi,
 };
 
 pub fn sys_alarm(current_task: &CurrentTask, duration: u32) -> Result<u32, Errno> {
@@ -113,44 +107,6 @@ pub fn sys_fork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {
     do_clone(current_task, &clone_args { exit_signal: uapi::SIGCHLD.into(), ..Default::default() })
 }
 
-pub fn sys_dup2(
-    current_task: &CurrentTask,
-    oldfd: FdNumber,
-    newfd: FdNumber,
-) -> Result<FdNumber, Errno> {
-    if oldfd == newfd {
-        // O_PATH allowed for:
-        //
-        //  Duplicating the file descriptor (dup(2), fcntl(2)
-        //  F_DUPFD, etc.).
-        //
-        // See https://man7.org/linux/man-pages/man2/open.2.html
-        current_task.files().get_allowing_opath(oldfd)?;
-        return Ok(newfd);
-    }
-    sys_dup3(current_task, oldfd, newfd, 0)
-}
-
-pub fn sys_epoll_create(current_task: &CurrentTask, size: i32) -> Result<FdNumber, Errno> {
-    if size < 1 {
-        // The man page for epoll_create says the size was used in a previous implementation as
-        // a hint but no longer does anything. But it's still required to be >= 1 to ensure
-        // programs are backwards-compatible.
-        return error!(EINVAL);
-    }
-    sys_epoll_create1(current_task, 0)
-}
-
-pub fn sys_epoll_wait(
-    current_task: &mut CurrentTask,
-    epfd: FdNumber,
-    events: UserRef<EpollEvent>,
-    max_events: i32,
-    timeout: i32,
-) -> Result<usize, Errno> {
-    sys_epoll_pwait(current_task, epfd, events, max_events, timeout, UserRef::<SigSet>::default())
-}
-
 pub fn sys_getdents(
     current_task: &CurrentTask,
     fd: FdNumber,
@@ -169,20 +125,6 @@ pub fn sys_getdents(
 
 pub fn sys_getpgrp(current_task: &CurrentTask) -> Result<pid_t, Errno> {
     Ok(current_task.thread_group().pgid().id)
-}
-
-pub fn sys_pipe(current_task: &CurrentTask, user_pipe: UserRef<FdNumber>) -> Result<(), Errno> {
-    sys_pipe2(current_task, user_pipe, 0)
-}
-
-pub fn sys_poll(
-    current_task: &mut CurrentTask,
-    user_fds: UserRef<pollfd>,
-    num_fds: i32,
-    timeout: i32,
-) -> Result<usize, Errno> {
-    let deadline = zx::MonotonicInstant::after(duration_from_poll_timeout(timeout)?);
-    poll_with_restart(current_task, user_fds, num_fds, deadline)
 }
 
 pub fn sys_time(
@@ -211,24 +153,7 @@ pub fn sys_vfork(current_task: &mut CurrentTask) -> Result<tid_t, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{map_memory, spawn_kernel_and_run, spawn_kernel_and_run_with_pkgfs};
-    use crate::vfs::FdFlags;
-    use starnix_uapi::open_flags::OpenFlags;
-
-    #[::fuchsia::test]
-    async fn test_sys_dup2() {
-        // Most tests are handled by test_sys_dup3, only test the case where both fds are equals.
-        spawn_kernel_and_run_with_pkgfs(async |current_task| {
-            let fd = FdNumber::from_raw(42);
-            assert_eq!(sys_dup2(current_task, fd, fd), error!(EBADF));
-            let file_handle = current_task
-                .open_file("data/testfile.txt".into(), OpenFlags::RDONLY)
-                .expect("open_file");
-            let fd = current_task.add_file(file_handle, FdFlags::empty()).expect("add");
-            assert_eq!(sys_dup2(current_task, fd, fd), Ok(fd));
-        })
-        .await;
-    }
+    use crate::testing::{map_memory, spawn_kernel_and_run};
 
     #[::fuchsia::test]
     async fn test_time() {

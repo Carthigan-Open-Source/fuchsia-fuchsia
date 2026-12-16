@@ -19,7 +19,7 @@ use starnix_core::vfs::socket::syscalls::{
     sys_sendto,
 };
 use starnix_core::vfs::syscalls::{
-    sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_write,
+    do_pread, do_pwrite, do_read as vfs_do_read, do_readv, do_write as vfs_do_write, do_writev,
 };
 use starnix_core::vfs::{
     Anon, FdNumber, FileHandle, FileObject, FileOps, fileops_impl_dataless,
@@ -27,7 +27,7 @@ use starnix_core::vfs::{
 };
 use starnix_logging::track_stub;
 use starnix_sync::{IoUringStateLock, LockDepMutex};
-use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
+use starnix_syscalls::{SUCCESS, SyscallResult};
 use starnix_types::user_buffer::{UserBuffer, UserBuffers};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
@@ -853,13 +853,14 @@ impl IoUringFileObject {
                 if entry.ioprio != 0 || entry.buf_index() != 0 {
                     return error!(EINVAL);
                 }
-                sys_preadv2(
+                let offset = entry.offset();
+                let offset = if offset == -1 { None } else { Some(offset) };
+                do_readv(
                     current_task,
                     entry.fd(),
                     entry.iovec_addr(),
                     entry.iovec_count(),
-                    entry.offset(),
-                    SyscallArg::default(),
+                    offset,
                     entry.op_flags,
                 )
                 .map(Into::into)
@@ -871,13 +872,14 @@ impl IoUringFileObject {
                 if entry.ioprio != 0 || entry.buf_index() != 0 {
                     return error!(EINVAL);
                 }
-                sys_pwritev2(
+                let offset = entry.offset();
+                let offset = if offset == -1 { None } else { Some(offset) };
+                do_writev(
                     current_task,
                     entry.fd(),
                     entry.iovec_addr(),
                     entry.iovec_count(),
-                    entry.offset(),
-                    SyscallArg::default(),
+                    offset,
                     entry.op_flags,
                 )
                 .map(Into::into)
@@ -1176,20 +1178,18 @@ impl IoUringProviderRingBuffer {
 fn do_read(current_task: &CurrentTask, entry: &SqEntry) -> Result<SyscallResult, Errno> {
     let offset = entry.offset();
     if offset == -1 {
-        sys_read(current_task, entry.fd(), entry.address(), entry.length()).map(Into::into)
+        vfs_do_read(current_task, entry.fd(), entry.address(), entry.length()).map(Into::into)
     } else {
-        sys_pread64(current_task, entry.fd(), entry.address(), entry.length(), offset)
-            .map(Into::into)
+        do_pread(current_task, entry.fd(), entry.address(), entry.length(), offset).map(Into::into)
     }
 }
 
 fn do_write(current_task: &CurrentTask, entry: &SqEntry) -> Result<SyscallResult, Errno> {
     let offset = entry.offset();
     if offset == -1 {
-        sys_write(current_task, entry.fd(), entry.address(), entry.length()).map(Into::into)
+        vfs_do_write(current_task, entry.fd(), entry.address(), entry.length()).map(Into::into)
     } else {
-        sys_pwrite64(current_task, entry.fd(), entry.address(), entry.length(), entry.offset())
-            .map(Into::into)
+        do_pwrite(current_task, entry.fd(), entry.address(), entry.length(), offset).map(Into::into)
     }
 }
 

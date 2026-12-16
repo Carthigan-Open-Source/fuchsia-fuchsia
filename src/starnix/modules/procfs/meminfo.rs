@@ -150,7 +150,6 @@ mod tests {
     use starnix_core::mm::{MemoryAccessor, PAGE_SIZE};
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use starnix_core::vfs::syscalls::sys_close;
     use starnix_core::vfs::{
         Anon, DirectoryMode, FdFlags, FdNumber, FileSystemOptions, LookupContext, Namespace,
         OpenAccessCheck, UnlinkKind, new_memfd,
@@ -533,7 +532,7 @@ mod tests {
                 0,
             )
             .expect("do_mmap DevZero MAP_SHARED");
-            sys_close(current_task, zero_fd).expect("close DevZero fd");
+            current_task.files().close(zero_fd).expect("close DevZero fd");
             current_task.write_memory(zero_addr, &data).expect("write_memory DevZero");
             let (_, after_zero) = read_meminfo(current_task);
             assert!(

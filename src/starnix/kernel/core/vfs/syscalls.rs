@@ -3,46 +3,27 @@
 // found in the LICENSE file.
 
 use crate::mm::{IOVecPtr, MemoryAccessorExt};
-use crate::security;
 use crate::task::{
     CurrentTask, EventHandler, ReadyItem, ReadyItemKey, Waiter, confirm_fs_syscall_trace_if,
 };
-use crate::time::{TimeSpecPtr, TimeValPtr};
+use crate::time::TimeSpecPtr;
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
-use crate::vfs::pipe::new_pipe;
 use crate::vfs::{
-    DirectoryMode, EpollFileObject, FdFlags, FdNumber, FileAsyncOwner, FileHandle, FlockOperation,
-    FsStr, LookupContext, NamespaceNode, RecordLockCommand, SeekTarget, StatxFlags, SymlinkMode,
-    TargetFdNumber, new_memfd,
+    DirectoryMode, FdFlags, FdNumber, FileHandle, FsStr, LookupContext, NamespaceNode, StatxFlags,
+    SymlinkMode,
 };
 use starnix_logging::{log_trace, track_stub};
 use starnix_sync::{EventHandlerReadyQueueLock, LockDepMutex};
-use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
-use starnix_types::time::{
-    duration_from_poll_timeout, duration_from_timespec, timespec_from_duration,
-};
-use starnix_uapi::auth::{CAP_BLOCK_SUSPEND, CAP_LEASE};
-use starnix_uapi::errors::{EFAULT, EINTR, ENAMETOOLONG, ETIMEDOUT, Errno, ErrnoResultExt};
-use starnix_uapi::file_lease::FileLeaseType;
-use starnix_uapi::file_mode::FileMode;
-use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::personality::PersonalityFlags;
+use starnix_types::time::duration_from_timespec;
+use starnix_uapi::errors::{EFAULT, ETIMEDOUT, Errno, ErrnoResultExt};
 use starnix_uapi::resource_limits::Resource;
-use starnix_uapi::seal_flags::SealFlags;
 use starnix_uapi::signals::SigSet;
 use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::user_value::UserValue;
-use starnix_uapi::vfs::{EpollEvent, FdEvents, ResolveFlags};
+use starnix_uapi::vfs::{FdEvents, ResolveFlags};
 use starnix_uapi::{
-    __kernel_fd_set, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW,
-    CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
-    EPOLL_CTL_MOD, F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD, F_GETFL,
-    F_GETLEASE, F_GETLK, F_GETLK64, F_GETOWN, F_GETOWN_EX, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW,
-    F_SETFD, F_SETFL, F_SETLEASE, F_SETLK, F_SETLK64, F_SETLKW, F_SETLKW64, F_SETOWN, F_SETOWN_EX,
-    F_SETSIG, FIOCLEX, FIONCLEX, MFD_ALLOW_SEALING, MFD_CLOEXEC, MFD_EXEC, MFD_HUGE_MASK,
-    MFD_HUGE_SHIFT, MFD_HUGETLB, MFD_NOEXEC_SEAL, O_CLOEXEC, O_NOFOLLOW, O_NOTIFICATION_PIPE,
-    O_PATH, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND,
-    POLLWRNORM, RWF_SUPPORTED, errno, error, iocb, off_t, pollfd, pselect6_sigmask, sigset_t, uapi,
+    AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, O_CLOEXEC, O_NOFOLLOW,
+    O_PATH, RWF_SUPPORTED, errno, error, iocb, off_t, pollfd, uapi,
 };
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -52,7 +33,7 @@ pub type OffsetPtr = UserRef<uapi::off_t>;
 pub type IocbPtr = UserRef<iocb>;
 pub type IocbPtrPtr = UserRef<IocbPtr>;
 
-pub fn sys_read(
+pub fn do_read(
     current_task: &CurrentTask,
     fd: FdNumber,
     address: UserAddress,
@@ -67,7 +48,7 @@ pub fn sys_read(
     .map_eintr(|| errno!(ERESTARTSYS))
 }
 
-pub fn sys_write(
+pub fn do_write(
     current_task: &CurrentTask,
     fd: FdNumber,
     address: UserAddress,
@@ -82,202 +63,7 @@ pub fn sys_write(
     .map_eintr(|| errno!(ERESTARTSYS))
 }
 
-pub fn sys_close(current_task: &CurrentTask, fd: FdNumber) -> Result<(), Errno> {
-    current_task.files().close(fd)?;
-    Ok(())
-}
-
-pub fn sys_close_range(
-    current_task: &CurrentTask,
-    first: u32,
-    last: u32,
-    flags: u32,
-) -> Result<(), Errno> {
-    // From close_range(2): "EINVAL: flags is not valid, or first is greater than last."
-    if first > last || flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
-        return error!(EINVAL);
-    }
-    // CLOSE_RANGE_UNSHARE: "Unshare the specified file descriptors from any other processes
-    // before closing them."
-    if flags & CLOSE_RANGE_UNSHARE != 0 {
-        current_task.running_state().unshare_files(current_task);
-    }
-    let files = current_task.files();
-    let range = first..=last;
-    if flags & CLOSE_RANGE_CLOEXEC != 0 {
-        // CLOSE_RANGE_CLOEXEC: "Set the close-on-exec flag on the specified file descriptors,
-        // rather than immediately closing them."
-        files.retain(|fd, fd_flags| {
-            if range.contains(&(fd.raw() as u32)) {
-                *fd_flags |= FdFlags::CLOEXEC;
-            }
-            true
-        });
-    } else {
-        files.retain(|fd, _| !range.contains(&(fd.raw() as u32)));
-    }
-    Ok(())
-}
-
-pub fn sys_lseek(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    offset: off_t,
-    whence: u32,
-) -> Result<off_t, Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    file.seek(current_task, SeekTarget::from_raw(whence, offset)?)
-}
-
-pub fn sys_fcntl(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    cmd: u32,
-    arg: u64,
-) -> Result<SyscallResult, Errno> {
-    let file = match cmd {
-        F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL => {
-            current_task.get_file_allowing_opath(fd)?
-        }
-        _ => current_task.get_file(fd)?,
-    };
-
-    security::check_file_fcntl_access(current_task, &file, cmd, arg)?;
-
-    match cmd {
-        F_DUPFD | F_DUPFD_CLOEXEC => {
-            let fd_number = arg as i32;
-            let flags = if cmd == F_DUPFD_CLOEXEC { FdFlags::CLOEXEC } else { FdFlags::empty() };
-            let newfd = current_task.files().duplicate(
-                current_task,
-                fd,
-                TargetFdNumber::Minimum(FdNumber::from_raw(fd_number)),
-                flags,
-            )?;
-            Ok(newfd.into())
-        }
-        F_GETOWN => Ok(file.get_async_owner().get_owner().into()),
-        F_GETOWN_EX => {
-            let owner = file.get_async_owner().get_owner_ex();
-            let user_owner = UserRef::<uapi::f_owner_ex>::new(UserAddress::from(arg));
-            current_task.write_object(user_owner, &owner)?;
-            Ok(SUCCESS)
-        }
-        F_SETOWN => {
-            let pid = (arg as u32) as i32;
-            let owner = FileAsyncOwner::new(current_task, pid)?;
-            // TODO: https://fxbug.dev/364569860 - Integrate with LSM file_setfowner hook.
-            file.set_async_owner(owner);
-            Ok(SUCCESS)
-        }
-        F_SETOWN_EX => {
-            let user_owner = UserRef::<uapi::f_owner_ex>::new(UserAddress::from(arg));
-            let requested_owner = current_task.read_object(user_owner)?;
-            let owner = FileAsyncOwner::new_ex(current_task, requested_owner)?;
-            file.set_async_owner(owner);
-            Ok(SUCCESS)
-        }
-        F_GETFD => Ok(current_task.files().get_fd_flags_allowing_opath(fd)?.into()),
-        F_SETFD => {
-            current_task
-                .files()
-                .set_fd_flags_allowing_opath(fd, FdFlags::from_bits_truncate(arg as u32))?;
-            Ok(SUCCESS)
-        }
-        F_GETFL => {
-            // O_PATH allowed for:
-            //
-            //   Retrieving open file status flags using the fcntl(2)
-            //   F_GETFL operation: the returned flags will include the
-            //   bit O_PATH.
-            //
-            // See https://man7.org/linux/man-pages/man2/open.2.html
-            Ok(file.flags().into())
-        }
-        F_SETFL => {
-            let settable_flags = OpenFlags::APPEND
-                | OpenFlags::DIRECT
-                | OpenFlags::NOATIME
-                | OpenFlags::NONBLOCK
-                | OpenFlags::ASYNC;
-            let requested_flags =
-                OpenFlags::from_bits_truncate((arg as u32) & settable_flags.bits());
-
-            // If `NOATIME` flag is being set then check that it's allowed.
-            if requested_flags.contains(OpenFlags::NOATIME)
-                && !file.flags().contains(OpenFlags::NOATIME)
-            {
-                file.name.check_o_noatime_allowed(current_task)?;
-            }
-
-            file.update_file_flags(requested_flags, settable_flags);
-            Ok(SUCCESS)
-        }
-        F_SETLK | F_SETLKW | F_GETLK => {
-            let flock_ref = UserRef::<uapi::flock>::new(UserAddress::from(arg));
-            let flock = current_task.read_object(flock_ref)?;
-            let cmd = RecordLockCommand::from_raw(cmd).ok_or_else(|| errno!(EINVAL))?;
-            if let Some(flock) = file.record_lock(current_task, cmd, flock)? {
-                current_task.write_object(flock_ref, &flock)?;
-            }
-            Ok(SUCCESS)
-        }
-        F_SETLK64 | F_SETLKW64 | F_GETLK64 | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
-            let flock_ref = UserRef::<uapi::flock>::new(UserAddress::from(arg));
-            let flock = current_task.read_object(flock_ref)?;
-            let cmd = RecordLockCommand::from_raw(cmd).ok_or_else(|| errno!(EINVAL))?;
-            if let Some(flock) = file.record_lock(current_task, cmd, flock)? {
-                current_task.write_object(flock_ref, &flock)?;
-            }
-            Ok(SUCCESS)
-        }
-        F_ADD_SEALS => {
-            if !file.can_write() {
-                // Cannot add seals if the file is not writable
-                return error!(EPERM);
-            }
-            let node = file.node();
-            let mut flags = SealFlags::from_bits_truncate(arg as u32);
-            // Hold `node.info()` across `node.write_guard_state.lock()` when adding `F_SEAL_EXEC`
-            // so concurrent `chmod` updates serialize with checking execute mode bits.
-            let _info = flags.contains(SealFlags::NO_EXEC).then(|| {
-                let info = node.info();
-                if info.mode.intersects(FileMode::IXUSR | FileMode::IXGRP | FileMode::IXOTH) {
-                    flags |= SealFlags::SHRINK
-                        | SealFlags::GROW
-                        | SealFlags::WRITE
-                        | SealFlags::FUTURE_WRITE;
-                }
-                info
-            });
-            let mut state = node.write_guard_state.lock();
-            state.try_add_seal(flags)?;
-            Ok(SUCCESS)
-        }
-        F_GET_SEALS => {
-            let state = file.name.entry.node.write_guard_state.lock();
-            Ok(state.get_seals()?.into())
-        }
-        F_SETLEASE => {
-            let fsuid = current_task.current_creds().fsuid;
-            if fsuid != file.node().info().uid {
-                security::check_task_capable(current_task, CAP_LEASE)?;
-            }
-            let lease = FileLeaseType::from_bits(arg as u32)?;
-            file.set_lease(current_task, lease)?;
-            Ok(SUCCESS)
-        }
-        F_GETLEASE => Ok(file.get_lease().into()),
-        F_SETSIG => {
-            track_stub!(TODO("https://fxbug.dev/437972675"), "F_SETSIG");
-            return error!(EINVAL);
-        }
-        _ => file.fcntl(current_task, cmd, arg),
-    }
-}
-
-pub fn sys_pread64(
+pub fn do_pread(
     current_task: &CurrentTask,
     fd: FdNumber,
     address: UserAddress,
@@ -294,7 +80,7 @@ pub fn sys_pread64(
     )
 }
 
-pub fn sys_pwrite64(
+pub fn do_pwrite(
     current_task: &CurrentTask,
     fd: FdNumber,
     address: UserAddress,
@@ -311,7 +97,7 @@ pub fn sys_pwrite64(
     )
 }
 
-fn do_readv(
+pub fn do_readv(
     current_task: &CurrentTask,
     fd: FdNumber,
     iovec_addr: IOVecPtr,
@@ -336,39 +122,7 @@ fn do_readv(
     }
 }
 
-pub fn sys_readv(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    iovec_addr: IOVecPtr,
-    iovec_count: UserValue<i32>,
-) -> Result<usize, Errno> {
-    do_readv(current_task, fd, iovec_addr, iovec_count, None, 0)
-}
-
-pub fn sys_preadv(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    iovec_addr: IOVecPtr,
-    iovec_count: UserValue<i32>,
-    offset: off_t,
-) -> Result<usize, Errno> {
-    do_readv(current_task, fd, iovec_addr, iovec_count, Some(offset), 0)
-}
-
-pub fn sys_preadv2(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    iovec_addr: IOVecPtr,
-    iovec_count: UserValue<i32>,
-    offset: off_t,
-    _unused: SyscallArg, // On 32-bit systems, holds the upper 32 bits of offset.
-    flags: u32,
-) -> Result<usize, Errno> {
-    let offset = if offset == -1 { None } else { Some(offset) };
-    do_readv(current_task, fd, iovec_addr, iovec_count, offset, flags)
-}
-
-fn do_writev(
+pub fn do_writev(
     current_task: &CurrentTask,
     fd: FdNumber,
     iovec_addr: IOVecPtr,
@@ -401,38 +155,6 @@ fn do_writev(
     }
 
     res
-}
-
-pub fn sys_writev(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    iovec_addr: IOVecPtr,
-    iovec_count: UserValue<i32>,
-) -> Result<usize, Errno> {
-    do_writev(current_task, fd, iovec_addr, iovec_count, None, 0)
-}
-
-pub fn sys_pwritev(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    iovec_addr: IOVecPtr,
-    iovec_count: UserValue<i32>,
-    offset: off_t,
-) -> Result<usize, Errno> {
-    do_writev(current_task, fd, iovec_addr, iovec_count, Some(offset), 0)
-}
-
-pub fn sys_pwritev2(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    iovec_addr: IOVecPtr,
-    iovec_count: UserValue<i32>,
-    offset: off_t,
-    _unused: SyscallArg, // On 32-bit systems, holds the upper 32 bits of offset.
-    flags: u32,
-) -> Result<usize, Errno> {
-    let offset = if offset == -1 { None } else { Some(offset) };
-    do_writev(current_task, fd, iovec_addr, iovec_count, offset, flags)
 }
 
 pub fn lookup_parent_at<T, F>(
@@ -590,151 +312,6 @@ pub fn get_fd_flags(flags: u32) -> FdFlags {
     if flags & O_CLOEXEC != 0 { FdFlags::CLOEXEC } else { FdFlags::empty() }
 }
 
-pub fn sys_pipe2(
-    current_task: &CurrentTask,
-    user_pipe: UserRef<FdNumber>,
-    flags: u32,
-) -> Result<(), Errno> {
-    let supported_file_flags = OpenFlags::NONBLOCK | OpenFlags::DIRECT;
-    // Unknown flags take precedence over `O_NOTIFICATION_PIPE` and fail with EINVAL.
-    if flags & !(O_CLOEXEC | O_NOTIFICATION_PIPE | supported_file_flags.bits()) != 0 {
-        return error!(EINVAL);
-    }
-    if flags & O_NOTIFICATION_PIPE != 0 {
-        // Since Starnix doesn't support notifications (CONFIG_WATCH_QUEUE) and
-        // O_NOTIFICATION_PIPE was passed in flags, return ENOPKG (see pipe(2)).
-        return error!(ENOPKG);
-    }
-    let (read, write) = new_pipe(current_task)?;
-
-    let file_flags = OpenFlags::from_bits_truncate(flags & supported_file_flags.bits());
-    read.update_file_flags(file_flags, supported_file_flags);
-    write.update_file_flags(file_flags, supported_file_flags);
-
-    let fd_flags = get_fd_flags(flags);
-    let fd_read = current_task.add_file(read, fd_flags)?;
-    let fd_write = current_task.add_file(write, fd_flags)?;
-    log_trace!("pipe2 -> [{:#x}, {:#x}]", fd_read.raw(), fd_write.raw());
-
-    current_task.write_object(user_pipe, &fd_read)?;
-    let user_pipe = user_pipe.next()?;
-    current_task.write_object(user_pipe, &fd_write)?;
-
-    Ok(())
-}
-
-pub fn sys_ioctl(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    request: u32,
-    arg: SyscallArg,
-) -> Result<SyscallResult, Errno> {
-    match request {
-        FIOCLEX | FIONCLEX => {
-            current_task.files().ioctl_fd_flags(current_task, fd, request)?;
-            Ok(SUCCESS)
-        }
-        _ => {
-            let file = current_task.get_file(fd)?;
-            confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-            file.ioctl(current_task, request, arg)
-        }
-    }
-}
-
-pub fn sys_dup(current_task: &CurrentTask, oldfd: FdNumber) -> Result<FdNumber, Errno> {
-    current_task.files().duplicate(current_task, oldfd, TargetFdNumber::Default, FdFlags::empty())
-}
-
-pub fn sys_dup3(
-    current_task: &CurrentTask,
-    oldfd: FdNumber,
-    newfd: FdNumber,
-    flags: u32,
-) -> Result<FdNumber, Errno> {
-    if oldfd == newfd {
-        return error!(EINVAL);
-    }
-    if flags & !O_CLOEXEC != 0 {
-        return error!(EINVAL);
-    }
-    let fd_flags = get_fd_flags(flags);
-    current_task.files().duplicate(
-        current_task,
-        oldfd,
-        TargetFdNumber::Specific(newfd),
-        fd_flags,
-    )?;
-    Ok(newfd)
-}
-
-/// A memfd file descriptor cannot have a name longer than 250 bytes, including
-/// the null terminator.
-///
-/// See Errors section of https://man7.org/linux/man-pages/man2/memfd_create.2.html
-const MEMFD_NAME_MAX_LEN: usize = 250;
-
-pub fn sys_memfd_create(
-    current_task: &CurrentTask,
-    user_name: UserCString,
-    flags: u32,
-) -> Result<FdNumber, Errno> {
-    const HUGE_SHIFTED_MASK: u32 = MFD_HUGE_MASK << MFD_HUGE_SHIFT;
-
-    if flags
-        & !(MFD_CLOEXEC
-            | MFD_ALLOW_SEALING
-            | MFD_HUGETLB
-            | HUGE_SHIFTED_MASK
-            | MFD_NOEXEC_SEAL
-            | MFD_EXEC)
-        != 0
-    {
-        track_stub!(TODO("https://fxbug.dev/322875665"), "memfd_create unknown flags", flags);
-        return error!(EINVAL);
-    }
-
-    if flags & MFD_NOEXEC_SEAL != 0 && flags & MFD_EXEC != 0 {
-        return error!(EINVAL);
-    }
-
-    let _huge_page_size = if flags & MFD_HUGETLB != 0 {
-        Some(flags & HUGE_SHIFTED_MASK)
-    } else {
-        if flags & HUGE_SHIFTED_MASK != 0 {
-            return error!(EINVAL);
-        }
-        None
-    };
-
-    let name = current_task
-        .read_c_string_to_vec(user_name, MEMFD_NAME_MAX_LEN)
-        .map_err(|e| if e == ENAMETOOLONG { errno!(EINVAL) } else { e })?;
-
-    // This behavior matches MEMFD_NOEXEC_SCOPE_EXEC, which states:
-    //   > memfd_create() without MFD_EXEC nor MFD_NOEXEC_SEAL acts like MFD_EXEC was set.
-    //
-    // This behavior can be changed on Linux via sysctl vm.memfd_noexec, which is pid namespaced.
-    // We do not currently support changing this behavior.
-    let seals = if flags & MFD_NOEXEC_SEAL != 0 {
-        SealFlags::NO_EXEC
-    } else if flags & MFD_ALLOW_SEALING != 0 {
-        SealFlags::empty()
-    } else {
-        // Forbid sealing, by sealing the seal operation.
-        SealFlags::SEAL
-    };
-
-    let file = new_memfd(current_task, name, seals, OpenFlags::RDWR)?;
-
-    let mut fd_flags = FdFlags::empty();
-    if flags & MFD_CLOEXEC != 0 {
-        fd_flags |= FdFlags::CLOEXEC;
-    }
-    let fd = current_task.add_file(file, fd_flags)?;
-    Ok(fd)
-}
-
 pub fn deadline_after_timespec(
     current_task: &CurrentTask,
     user_timespec: TimeSpecPtr,
@@ -747,410 +324,8 @@ pub fn deadline_after_timespec(
     }
 }
 
-const SELECT_BITS_PER_BYTE: usize = 8;
-
-fn select_sizeof<T>(_: &T) -> usize {
-    SELECT_BITS_PER_BYTE * std::mem::size_of::<T>()
-}
-
-fn is_fd_set(set: &__kernel_fd_set, fd: usize) -> bool {
-    let index = fd / select_sizeof(&set.fds_bits[0]);
-    let remainder = fd % select_sizeof(&set.fds_bits[0]);
-    set.fds_bits[index] & (1 << remainder) > 0
-}
-
-fn add_fd_to_set(set: &mut __kernel_fd_set, fd: usize) {
-    let index = fd / select_sizeof(&set.fds_bits[0]);
-    let remainder = fd % select_sizeof(&set.fds_bits[0]);
-    set.fds_bits[index] |= 1 << remainder;
-}
-
-fn requested_select_events(
-    sets: &[(FdEvents, &__kernel_fd_set, &mut __kernel_fd_set)],
-    fd: usize,
-) -> FdEvents {
-    let mut aggregated_events = FdEvents::empty();
-    for (events, fds, _) in sets.iter() {
-        if is_fd_set(fds, fd) {
-            aggregated_events |= *events;
-        }
-    }
-    aggregated_events
-}
-
-fn add_ready_fd_to_select_sets(
-    sets: &mut [(FdEvents, &__kernel_fd_set, &mut __kernel_fd_set)],
-    fd: usize,
-    ready_events: FdEvents,
-) -> i32 {
-    let mut num_fds = 0;
-    for (events, fds, fds_out) in sets.iter_mut() {
-        if events.intersects(ready_events) && is_fd_set(fds, fd) {
-            add_fd_to_set(fds_out, fd);
-            num_fds += 1;
-        }
-    }
-    num_fds
-}
-
-fn select(
-    current_task: &mut CurrentTask,
-    nfds: u32,
-    readfds_addr: UserRef<__kernel_fd_set>,
-    writefds_addr: UserRef<__kernel_fd_set>,
-    exceptfds_addr: UserRef<__kernel_fd_set>,
-    deadline: zx::MonotonicInstant,
-    sigmask_addr: UserRef<pselect6_sigmask>,
-) -> Result<i32, Errno> {
-    let read_fd_set = |addr: UserRef<__kernel_fd_set>| {
-        if addr.is_null() { Ok(Default::default()) } else { current_task.read_object(addr) }
-    };
-
-    if nfds as usize > SELECT_BITS_PER_BYTE * std::mem::size_of::<__kernel_fd_set>() {
-        return error!(EINVAL);
-    }
-
-    let read_events =
-        FdEvents::from_bits_truncate(POLLRDNORM | POLLRDBAND | POLLIN | POLLHUP | POLLERR);
-    let write_events = FdEvents::from_bits_truncate(POLLWRBAND | POLLWRNORM | POLLOUT | POLLERR);
-    let except_events = FdEvents::from_bits_truncate(POLLPRI);
-
-    let readfds = read_fd_set(readfds_addr)?;
-    let writefds = read_fd_set(writefds_addr)?;
-    let exceptfds = read_fd_set(exceptfds_addr)?;
-
-    let mut readfds_out: __kernel_fd_set = Default::default();
-    let mut writefds_out: __kernel_fd_set = Default::default();
-    let mut exceptfds_out: __kernel_fd_set = Default::default();
-    let mut sets = [
-        (read_events, &readfds, &mut readfds_out),
-        (write_events, &writefds, &mut writefds_out),
-        (except_events, &exceptfds, &mut exceptfds_out),
-    ];
-    let read_signal_mask = |current_task: &CurrentTask| -> Result<Option<SigSet>, Errno> {
-        if sigmask_addr.is_null() {
-            return Ok(None);
-        }
-        let sigmask = current_task.read_object(sigmask_addr)?;
-        let mask = if sigmask.ss.is_null() {
-            current_task.read().signal_mask()
-        } else {
-            if sigmask.ss_len < std::mem::size_of::<sigset_t>() {
-                return error!(EINVAL);
-            }
-            current_task.read_object(sigmask.ss.into())?
-        };
-        Ok(Some(mask))
-    };
-
-    // Like Linux, only register for notifications if the call may block.
-    let num_fds = match select_without_waiting(current_task, nfds, &mut sets)? {
-        Some(num_fds) if num_fds > 0 || deadline_has_passed(deadline) => {
-            let mask = read_signal_mask(current_task)?;
-            if num_fds == 0 {
-                finish_wait_without_waiter(current_task, mask)?;
-            }
-            num_fds
-        }
-        _ => {
-            let waiter = FileWaiter::<FdNumber>::default();
-            for fd in 0..nfds {
-                let aggregated_events = requested_select_events(&sets, fd as usize);
-                if !aggregated_events.is_empty() {
-                    let fd = FdNumber::from_raw(fd as i32);
-                    let file = current_task.get_file(fd)?;
-                    waiter.add(current_task, fd, Some(&file), aggregated_events)?;
-                }
-            }
-            let mask = read_signal_mask(current_task)?;
-            waiter.wait(current_task, mask, deadline)?;
-            let mut ready_items = waiter.ready_items.lock();
-            let mut num_fds = 0;
-            for ReadyItem { key: ready_key, events: ready_events } in ready_items.drain(..) {
-                let ready_key = assert_matches::assert_matches!(
-                    ready_key,
-                    ReadyItemKey::FdNumber(v) => v
-                );
-                num_fds +=
-                    add_ready_fd_to_select_sets(&mut sets, ready_key.raw() as usize, ready_events);
-            }
-            num_fds
-        }
-    };
-
-    let write_fd_set =
-        |addr: UserRef<__kernel_fd_set>, value: __kernel_fd_set| -> Result<(), Errno> {
-            if !addr.is_null() {
-                current_task.write_object(addr, &value)?;
-            }
-            Ok(())
-        };
-    write_fd_set(readfds_addr, readfds_out)?;
-    write_fd_set(writefds_addr, writefds_out)?;
-    write_fd_set(exceptfds_addr, exceptfds_out)?;
-    Ok(num_fds)
-}
-
-/// Queries the files monitored by select(2), without creating a waiter.
-///
-/// Populates the output `fd_set`s in `sets` and returns the number of ready descriptors, or `None`
-/// (with the output `fd_set`s cleared) if a file must be waited on before `query_events` reports
-/// its readiness.
-fn select_without_waiting(
-    current_task: &CurrentTask,
-    nfds: u32,
-    sets: &mut [(FdEvents, &__kernel_fd_set, &mut __kernel_fd_set)],
-) -> Result<Option<i32>, Errno> {
-    let mut num_fds = 0;
-    for fd in 0..nfds {
-        let fd_index = fd as usize;
-        let aggregated_events = requested_select_events(sets, fd_index);
-        if aggregated_events.is_empty() {
-            continue;
-        }
-        let file = current_task.get_file(FdNumber::from_raw(fd as i32))?;
-        if !file.can_query_events_without_wait() {
-            for (_, _, fds_out) in sets.iter_mut() {
-                **fds_out = Default::default();
-            }
-            return Ok(None);
-        }
-        let ready_events = file.query_events(current_task)? & aggregated_events;
-        if !ready_events.is_empty() {
-            num_fds += add_ready_fd_to_select_sets(sets, fd_index, ready_events);
-        }
-    }
-    Ok(Some(num_fds))
-}
-
-pub fn sys_pselect6(
-    current_task: &mut CurrentTask,
-    nfds: u32,
-    readfds_addr: UserRef<__kernel_fd_set>,
-    writefds_addr: UserRef<__kernel_fd_set>,
-    exceptfds_addr: UserRef<__kernel_fd_set>,
-    timeout_addr: TimeSpecPtr,
-    sigmask_addr: UserRef<pselect6_sigmask>,
-) -> Result<i32, Errno> {
-    let deadline = deadline_after_timespec(current_task, timeout_addr)?;
-
-    let num_fds = select(
-        current_task,
-        nfds,
-        readfds_addr,
-        writefds_addr,
-        exceptfds_addr,
-        deadline,
-        sigmask_addr,
-    )?;
-
-    if !timeout_addr.is_null()
-        && !current_task.read().personality.contains(PersonalityFlags::STICKY_TIMEOUTS)
-    {
-        let now = zx::MonotonicInstant::get();
-        let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));
-        current_task.write_object(timeout_addr, &timespec_from_duration(remaining))?;
-    }
-
-    Ok(num_fds)
-}
-
-pub fn sys_select(
-    current_task: &mut CurrentTask,
-    nfds: u32,
-    readfds_addr: UserRef<__kernel_fd_set>,
-    writefds_addr: UserRef<__kernel_fd_set>,
-    exceptfds_addr: UserRef<__kernel_fd_set>,
-    timeout_addr: TimeValPtr,
-) -> Result<i32, Errno> {
-    let start_time = zx::MonotonicInstant::get();
-
-    let deadline = if timeout_addr.is_null() {
-        zx::MonotonicInstant::INFINITE
-    } else {
-        let timeval = current_task.read_object(timeout_addr)?;
-        start_time + starnix_types::time::duration_from_timeval(timeval)?
-    };
-
-    let num_fds = select(
-        current_task,
-        nfds,
-        readfds_addr,
-        writefds_addr,
-        exceptfds_addr,
-        deadline,
-        UserRef::<pselect6_sigmask>::default(),
-    )?;
-
-    if !timeout_addr.is_null()
-        && !current_task.read().personality.contains(PersonalityFlags::STICKY_TIMEOUTS)
-    {
-        let now = zx::MonotonicInstant::get();
-        let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));
-        current_task
-            .write_object(timeout_addr, &starnix_types::time::timeval_from_duration(remaining))?;
-    }
-
-    Ok(num_fds)
-}
-
-pub fn sys_epoll_create1(current_task: &CurrentTask, flags: u32) -> Result<FdNumber, Errno> {
-    if flags & !EPOLL_CLOEXEC != 0 {
-        return error!(EINVAL);
-    }
-    let ep_file = EpollFileObject::new_file(current_task);
-    let fd_flags = if flags & EPOLL_CLOEXEC != 0 { FdFlags::CLOEXEC } else { FdFlags::empty() };
-    let fd = current_task.add_file(ep_file, fd_flags)?;
-    Ok(fd)
-}
-
-pub fn sys_epoll_ctl(
-    current_task: &CurrentTask,
-    epfd: FdNumber,
-    op: u32,
-    fd: FdNumber,
-    event: UserRef<EpollEvent>,
-) -> Result<(), Errno> {
-    // Every op except EPOLL_CTL_DEL reads the event from user memory before validating either fd,
-    // so EFAULT takes precedence over EBADF and EPERM.
-    let mut epoll_event =
-        if op != EPOLL_CTL_DEL { Some(current_task.read_object(event)?) } else { None };
-
-    let file = current_task.get_file(epfd)?;
-    let operand_file = current_task.get_file(fd)?;
-
-    // Validate target pollability before checking `epfd` type or dispatching `op`, so EPERM takes
-    // precedence over EINVAL and ENOENT.
-    if !operand_file.supports_epoll() {
-        return error!(EPERM);
-    }
-
-    if Arc::ptr_eq(&file, &operand_file) {
-        return error!(EINVAL);
-    }
-    let epoll_file = file.downcast_file::<EpollFileObject>().ok_or_else(|| errno!(EINVAL))?;
-
-    if let Some(epoll_event) = epoll_event.as_mut() {
-        // If EPOLLWAKEUP is specified in flags, but the caller does not have the CAP_BLOCK_SUSPEND
-        // capability, then the EPOLLWAKEUP flag is silently ignored.
-        // See https://man7.org/linux/man-pages/man2/epoll_ctl.2.html
-        if epoll_event.events().contains(FdEvents::EPOLLWAKEUP)
-            && !security::is_task_capable_noaudit(current_task, CAP_BLOCK_SUSPEND)
-        {
-            epoll_event.ignore(FdEvents::EPOLLWAKEUP);
-        }
-    }
-
-    match (op, epoll_event) {
-        (EPOLL_CTL_ADD, Some(epoll_event)) => {
-            epoll_file.add(current_task, &operand_file, &file, epoll_event)?;
-            operand_file.register_epfd(&file);
-        }
-        (EPOLL_CTL_MOD, Some(epoll_event)) => {
-            epoll_file.modify(current_task, &operand_file, epoll_event)?;
-        }
-        (EPOLL_CTL_DEL, None) => {
-            epoll_file.delete(current_task, &operand_file)?;
-            operand_file.unregister_epfd(&file);
-        }
-        _ => return error!(EINVAL),
-    }
-    Ok(())
-}
-
-// Backend for sys_epoll_pwait and sys_epoll_pwait2 that takes an already-decoded timeout.
-fn do_epoll_pwait(
-    current_task: &mut CurrentTask,
-    epfd: FdNumber,
-    events: UserRef<EpollEvent>,
-    unvalidated_max_events: i32,
-    timeout: zx::MonotonicDuration,
-    user_sigmask: UserRef<SigSet>,
-) -> Result<usize, Errno> {
-    let file = current_task.get_file(epfd)?;
-    let epoll_file = file.downcast_file::<EpollFileObject>().ok_or_else(|| errno!(EINVAL))?;
-
-    // Max_events must be greater than 0.
-    let max_events: usize = unvalidated_max_events.try_into().map_err(|_| errno!(EINVAL))?;
-    if max_events == 0 {
-        return error!(EINVAL);
-    }
-
-    // Return early if the user passes an obviously invalid pointer. This avoids dropping events
-    // for common pointer errors. When we catch bad pointers after the wait is complete when the
-    // memory is actually written, the events will be lost. This check is not a guarantee.
-    current_task
-        .mm()?
-        .check_plausible(events.addr(), max_events * std::mem::size_of::<EpollEvent>())?;
-
-    let wait = |current_task: &CurrentTask| -> Result<_, Errno> {
-        // Only compute the deadline if the wait blocks: waits that find events ready, the common
-        // case for busy event loops, do not read the clock.
-        let active_events = epoll_file
-            .wait_with_lazy_deadline(current_task, max_events, || epoll_deadline(timeout))?;
-        if active_events.is_empty() && timeout == zx::MonotonicDuration::ZERO {
-            // A zero timeout never blocks, so nothing checked for pending signals.
-            check_wait_not_interrupted(current_task)?;
-        }
-        Ok(active_events)
-    };
-    let active_events = if !user_sigmask.is_null() {
-        let signal_mask = current_task.read_object(user_sigmask)?;
-        current_task.wait_with_temporary_mask(signal_mask, wait)?
-    } else {
-        wait(current_task)?
-    };
-
-    current_task.write_objects(events, &active_events)?;
-    Ok(active_events.len())
-}
-
-/// Returns the deadline of an epoll wait for `timeout`, starting now.
-///
-/// A zero timeout yields `zx::MonotonicInstant::ZERO`, a deadline that has already passed, so that
-/// non-blocking waits neither read the clock nor take the blocking path of `Waiter::wait_until`.
-/// An infinite timeout yields `zx::MonotonicInstant::INFINITE` without reading the clock either.
-fn epoll_deadline(timeout: zx::MonotonicDuration) -> zx::MonotonicInstant {
-    if timeout == zx::MonotonicDuration::ZERO {
-        zx::MonotonicInstant::ZERO
-    } else if timeout == zx::MonotonicDuration::INFINITE {
-        zx::MonotonicInstant::INFINITE
-    } else {
-        zx::MonotonicInstant::after(timeout)
-    }
-}
-
-pub fn sys_epoll_pwait(
-    current_task: &mut CurrentTask,
-    epfd: FdNumber,
-    events: UserRef<EpollEvent>,
-    max_events: i32,
-    timeout: i32,
-    user_sigmask: UserRef<SigSet>,
-) -> Result<usize, Errno> {
-    let timeout = duration_from_poll_timeout(timeout)?;
-    do_epoll_pwait(current_task, epfd, events, max_events, timeout, user_sigmask)
-}
-
-pub fn sys_epoll_pwait2(
-    current_task: &mut CurrentTask,
-    epfd: FdNumber,
-    events: UserRef<EpollEvent>,
-    max_events: i32,
-    user_timespec: TimeSpecPtr,
-    user_sigmask: UserRef<SigSet>,
-) -> Result<usize, Errno> {
-    let timeout = if user_timespec.is_null() {
-        zx::MonotonicDuration::INFINITE
-    } else {
-        let timespec = current_task.read_object(user_timespec)?;
-        duration_from_timespec(timespec)?
-    };
-    do_epoll_pwait(current_task, epfd, events, max_events, timeout, user_sigmask)
-}
-
 /// Returns whether a wait until `deadline` would time out right away.
-fn deadline_has_passed(deadline: zx::MonotonicInstant) -> bool {
+pub fn deadline_has_passed(deadline: zx::MonotonicInstant) -> bool {
     deadline != zx::MonotonicInstant::INFINITE && deadline <= zx::MonotonicInstant::get()
 }
 
@@ -1159,7 +334,7 @@ fn deadline_has_passed(deadline: zx::MonotonicInstant) -> bool {
 /// Mirrors the check that `CurrentTask::run_in_state` performs before a `Waiter` blocks. Waits that
 /// do not block at all call it to keep reporting pending signals like a wait whose deadline has
 /// passed.
-fn check_wait_not_interrupted(current_task: &CurrentTask) -> Result<(), Errno> {
+pub fn check_wait_not_interrupted(current_task: &CurrentTask) -> Result<(), Errno> {
     if current_task.is_exitted()
         || current_task.is_work_cancelled()
         || current_task.is_interrupt_pending()
@@ -1172,7 +347,7 @@ fn check_wait_not_interrupted(current_task: &CurrentTask) -> Result<(), Errno> {
 /// Completes a poll(2) or select(2) call that found no file ready after its deadline passed,
 /// without the waiter that `FileWaiter::wait` would use: applies `signal_mask` and fails with
 /// EINTR if a signal is pending, exactly as `FileWaiter::wait` does in that case.
-fn finish_wait_without_waiter(
+pub fn finish_wait_without_waiter(
     current_task: &mut CurrentTask,
     signal_mask: Option<SigSet>,
 ) -> Result<(), Errno> {
@@ -1185,9 +360,9 @@ fn finish_wait_without_waiter(
     }
 }
 
-struct FileWaiter<Key: Into<ReadyItemKey>> {
+pub struct FileWaiter<Key: Into<ReadyItemKey>> {
     waiter: Waiter,
-    ready_items: Arc<LockDepMutex<VecDeque<ReadyItem>, EventHandlerReadyQueueLock>>,
+    pub ready_items: Arc<LockDepMutex<VecDeque<ReadyItem>, EventHandlerReadyQueueLock>>,
     _marker: PhantomData<Key>,
 }
 
@@ -1198,7 +373,7 @@ impl<Key: Into<ReadyItemKey>> Default for FileWaiter<Key> {
 }
 
 impl<Key: Into<ReadyItemKey>> FileWaiter<Key> {
-    fn add(
+    pub fn add(
         &self,
         current_task: &CurrentTask,
         key: Key,
@@ -1223,7 +398,7 @@ impl<Key: Into<ReadyItemKey>> FileWaiter<Key> {
         Ok(())
     }
 
-    fn wait(
+    pub fn wait(
         &self,
         current_task: &mut CurrentTask,
         signal_mask: Option<SigSet>,
@@ -1373,208 +548,14 @@ fn write_pollfds(
     Ok(())
 }
 
-/// Calls `poll` and arranges for an interrupted call to be restarted unless a signal handler runs.
-///
-/// Reporting EINTR directly would surface interruptions that userspace never asked about, as `poll`
-/// cannot tell whether the signal that interrupted it was delivered at all.
-pub fn poll_with_restart(
-    current_task: &mut CurrentTask,
-    user_fds: UserRef<pollfd>,
-    num_fds: i32,
-    deadline: zx::MonotonicInstant,
-) -> Result<usize, Errno> {
-    match poll(current_task, user_fds, num_fds, None, deadline) {
-        Err(err) if err == EINTR => {
-            // Restart through `restart_syscall` rather than through the original syscall, so that
-            // the wait resumes with the absolute deadline instead of restarting its relative
-            // timeout from scratch.
-            current_task.set_syscall_restart_func(move |current_task| {
-                poll_with_restart(current_task, user_fds, num_fds, deadline)
-            });
-            error!(ERESTART_RESTARTBLOCK)
-        }
-        result => result,
-    }
-}
-
-pub fn sys_ppoll(
-    current_task: &mut CurrentTask,
-    user_fds: UserRef<pollfd>,
-    num_fds: i32,
-    user_timespec: TimeSpecPtr,
-    user_mask: UserRef<SigSet>,
-    sigset_size: usize,
-) -> Result<usize, Errno> {
-    let start_time = zx::MonotonicInstant::get();
-
-    let timeout = if user_timespec.is_null() {
-        // Passing -1 to poll is equivalent to an infinite timeout.
-        -1
-    } else {
-        let ts = current_task.read_object(user_timespec)?;
-        duration_from_timespec::<zx::MonotonicTimeline>(ts)?.into_millis() as i32
-    };
-
-    let deadline = start_time + duration_from_poll_timeout(timeout)?;
-
-    let mask = if !user_mask.is_null() {
-        if sigset_size != std::mem::size_of::<SigSet>() {
-            return error!(EINVAL);
-        }
-        let mask = current_task.read_object(user_mask)?;
-        Some(mask)
-    } else {
-        None
-    };
-
-    let poll_result = poll(current_task, user_fds, num_fds, mask, deadline);
-
-    if !user_timespec.is_null() {
-        let now = zx::MonotonicInstant::get();
-        let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));
-        let remaining_timespec = timespec_from_duration(remaining);
-
-        if current_task.write_object(user_timespec, &remaining_timespec).is_err() {
-            // From gVisor: "ppoll is normally restartable if interrupted by something other
-            // than a signal handled by the application (i.e. returns ERESTARTNOHAND).
-            // However, if [copy out] failed, then the restarted ppoll would use the wrong
-            // timeout, so the error should be left as EINTR."
-
-            // Here the [copy out] failed, return the poll result unchanged.
-            return poll_result;
-        }
-    }
-
-    // Restart ppoll if interrupted.
-    match poll_result {
-        Err(e) if e == EINTR => {
-            error!(ERESTARTNOHAND)
-        }
-        poll_result => poll_result,
-    }
-}
-
-pub fn sys_flock(current_task: &CurrentTask, fd: FdNumber, operation: u32) -> Result<(), Errno> {
-    let file = current_task.get_file(fd)?;
-    confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
-    let operation = FlockOperation::from_flags(operation)?;
-    file.flock(current_task, operation)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mm::{MemoryAccessor, PAGE_SIZE};
-    use crate::task::WaitCanceler;
-    use crate::testing::*;
-    use crate::vfs::{
-        CloseFreeSafe, FileObject, FileOps, ProxyFileOps, fileops_impl_dataless,
-        fileops_impl_nonseekable, fileops_impl_noop_sync,
-    };
+    use crate::testing::{map_memory, spawn_kernel_and_run};
     use starnix_uapi::device_id::DeviceId;
-    use starnix_uapi::{SEEK_CUR, SEEK_END, SEEK_SET};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[::fuchsia::test]
-    async fn test_sys_lseek() -> Result<(), Errno> {
-        spawn_kernel_and_run_with_pkgfs(async |current_task| {
-            let fd = FdNumber::from_raw(10);
-            let file_handle =
-                current_task.open_file("data/testfile.txt".into(), OpenFlags::RDONLY)?;
-            let file_size = file_handle.node().stat(current_task).unwrap().st_size;
-            current_task.files().insert(current_task, fd, file_handle).unwrap();
-
-            assert_eq!(sys_lseek(current_task, fd, 0, SEEK_CUR)?, 0);
-            assert_eq!(sys_lseek(current_task, fd, 1, SEEK_CUR)?, 1);
-            assert_eq!(sys_lseek(current_task, fd, 3, SEEK_SET)?, 3);
-            assert_eq!(sys_lseek(current_task, fd, -3, SEEK_CUR)?, 0);
-            assert_eq!(sys_lseek(current_task, fd, 0, SEEK_END)?, file_size);
-            assert_eq!(sys_lseek(current_task, fd, -5, SEEK_SET), error!(EINVAL));
-
-            // Make sure that the failed call above did not change the offset.
-            assert_eq!(sys_lseek(current_task, fd, 0, SEEK_CUR)?, file_size);
-
-            // Prepare for an overflow.
-            assert_eq!(sys_lseek(current_task, fd, 3, SEEK_SET)?, 3);
-
-            // Check for overflow.
-            assert_eq!(sys_lseek(current_task, fd, i64::MAX, SEEK_CUR), error!(EINVAL));
-
-            Ok(())
-        })
-        .await
-    }
-
-    #[::fuchsia::test]
-    async fn test_sys_dup() -> Result<(), Errno> {
-        spawn_kernel_and_run_with_pkgfs(async |current_task| {
-            let file_handle =
-                current_task.open_file("data/testfile.txt".into(), OpenFlags::RDONLY)?;
-            let oldfd = current_task.add_file(file_handle, FdFlags::empty())?;
-            let newfd = sys_dup(current_task, oldfd)?;
-
-            assert_ne!(oldfd, newfd);
-            let files = current_task.files();
-            assert!(Arc::ptr_eq(&files.get(oldfd).unwrap(), &files.get(newfd).unwrap()));
-
-            assert_eq!(sys_dup(current_task, FdNumber::from_raw(3)), error!(EBADF));
-
-            Ok(())
-        })
-        .await
-    }
-
-    #[::fuchsia::test]
-    async fn test_sys_dup3() -> Result<(), Errno> {
-        spawn_kernel_and_run_with_pkgfs(async |current_task| {
-            let file_handle =
-                current_task.open_file("data/testfile.txt".into(), OpenFlags::RDONLY)?;
-            let oldfd = current_task.add_file(file_handle, FdFlags::empty())?;
-            let newfd = FdNumber::from_raw(2);
-            sys_dup3(current_task, oldfd, newfd, O_CLOEXEC)?;
-
-            assert_ne!(oldfd, newfd);
-            let files = current_task.files();
-            assert!(Arc::ptr_eq(&files.get(oldfd).unwrap(), &files.get(newfd).unwrap()));
-            assert_eq!(files.get_fd_flags_allowing_opath(oldfd).unwrap(), FdFlags::empty());
-            assert_eq!(files.get_fd_flags_allowing_opath(newfd).unwrap(), FdFlags::CLOEXEC);
-
-            assert_eq!(sys_dup3(current_task, oldfd, oldfd, O_CLOEXEC), error!(EINVAL));
-
-            // Pass invalid flags.
-            let invalid_flags = 1234;
-            assert_eq!(sys_dup3(current_task, oldfd, newfd, invalid_flags), error!(EINVAL));
-
-            // Makes sure that dup closes the old file handle before the fd points
-            // to the new file handle.
-            let second_file_handle =
-                current_task.open_file("data/testfile.txt".into(), OpenFlags::RDONLY)?;
-            let different_file_fd = current_task.add_file(second_file_handle, FdFlags::empty())?;
-            assert!(!Arc::ptr_eq(
-                &files.get(oldfd).unwrap(),
-                &files.get(different_file_fd).unwrap()
-            ));
-            sys_dup3(current_task, oldfd, different_file_fd, O_CLOEXEC)?;
-            assert!(Arc::ptr_eq(
-                &files.get(oldfd).unwrap(),
-                &files.get(different_file_fd).unwrap()
-            ));
-
-            Ok(())
-        })
-        .await
-    }
-
-    #[::fuchsia::test]
-    async fn test_sys_epoll() -> Result<(), Errno> {
-        spawn_kernel_and_run_with_pkgfs(async |current_task| {
-            let epoll_fd = sys_epoll_create1(current_task, 0).expect("sys_epoll_create1 failed");
-            sys_close(current_task, epoll_fd).expect("sys_close failed");
-
-            Ok(())
-        })
-        .await
-    }
+    use starnix_uapi::file_mode::FileMode;
+    use starnix_uapi::open_flags::OpenFlags;
 
     #[::fuchsia::test]
     fn test_fstatat_lookup_flags_imply_no_automount() {
@@ -1662,425 +643,6 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error, errno!(ENOTDIR));
-        })
-        .await;
-    }
-
-    struct TestPollFile {
-        can_query_without_wait: bool,
-        events_before_wait: FdEvents,
-        events_after_wait: FdEvents,
-        enqueued_wait_events: Vec<FdEvents>,
-        waited: std::sync::atomic::AtomicBool,
-    }
-
-    impl TestPollFile {
-        fn new_file(
-            current_task: &CurrentTask,
-            can_query_without_wait: bool,
-            events_before_wait: FdEvents,
-            events_after_wait: FdEvents,
-        ) -> FileHandle {
-            crate::vfs::Anon::new_private_file(
-                current_task,
-                Box::new(Self {
-                    can_query_without_wait,
-                    events_before_wait,
-                    events_after_wait,
-                    enqueued_wait_events: Vec::new(),
-                    waited: std::sync::atomic::AtomicBool::new(false),
-                }),
-                OpenFlags::RDWR,
-                "[test_poll]",
-            )
-        }
-
-        fn new_file_with_wait_events(
-            current_task: &CurrentTask,
-            enqueued_wait_events: Vec<FdEvents>,
-            events_after_wait: FdEvents,
-        ) -> FileHandle {
-            crate::vfs::Anon::new_private_file(
-                current_task,
-                Box::new(Self {
-                    can_query_without_wait: false,
-                    events_before_wait: FdEvents::empty(),
-                    events_after_wait,
-                    enqueued_wait_events,
-                    waited: std::sync::atomic::AtomicBool::new(false),
-                }),
-                OpenFlags::RDWR,
-                "[test_poll]",
-            )
-        }
-    }
-
-    impl crate::vfs::FileOps for TestPollFile {
-        crate::vfs::fileops_impl_nonseekable!();
-        crate::vfs::fileops_impl_dataless!();
-        crate::vfs::fileops_impl_noop_sync!();
-
-        fn wait_async(
-            &self,
-            _file: &crate::vfs::FileObject,
-            _current_task: &CurrentTask,
-            _waiter: &Waiter,
-            _events: FdEvents,
-            handler: EventHandler,
-        ) -> Option<crate::task::WaitCanceler> {
-            self.waited.store(true, std::sync::atomic::Ordering::Relaxed);
-            for events in &self.enqueued_wait_events {
-                handler.clone().handle(*events);
-            }
-            None
-        }
-
-        fn query_events(
-            &self,
-            _file: &crate::vfs::FileObject,
-            _current_task: &CurrentTask,
-        ) -> Result<FdEvents, Errno> {
-            if self.waited.load(std::sync::atomic::Ordering::Relaxed) {
-                Ok(self.events_after_wait)
-            } else {
-                Ok(self.events_before_wait)
-            }
-        }
-
-        fn can_query_events_without_wait(&self) -> bool {
-            self.can_query_without_wait
-        }
-    }
-
-    #[::fuchsia::test]
-    async fn test_poll_and_select_mixed_can_query_events_without_wait() {
-        spawn_kernel_and_run(async |current_task| {
-            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-
-            // In `poll`: an earlier fd that is only ready during `poll_without_waiting`, an
-            // invalid fd that sets `POLLNVAL`, a persistently ready fd, and a later fd with
-            // `can_query_events_without_wait() == false` that only becomes ready after
-            // `wait_async`. `poll_without_waiting` must roll back the earlier `revents` before
-            // falling back to `FileWaiter`.
-            let transient_fd = current_task
-                .add_file(
-                    TestPollFile::new_file(current_task, true, FdEvents::POLLIN, FdEvents::empty()),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-            let persistent_fd = current_task
-                .add_file(
-                    TestPollFile::new_file(
-                        current_task,
-                        true,
-                        FdEvents::POLLOUT,
-                        FdEvents::POLLOUT,
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-            let wait_required_fd = current_task
-                .add_file(
-                    TestPollFile::new_file(
-                        current_task,
-                        false,
-                        FdEvents::empty(),
-                        FdEvents::POLLIN,
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-
-            let user_pollfds = UserRef::<pollfd>::new(addr);
-            let pollfds_in = [
-                pollfd { fd: transient_fd.raw(), events: POLLIN as i16, revents: 0 },
-                pollfd { fd: 99, events: POLLIN as i16, revents: 0 },
-                pollfd { fd: persistent_fd.raw(), events: POLLOUT as i16, revents: 0 },
-                pollfd { fd: wait_required_fd.raw(), events: POLLIN as i16, revents: 0 },
-            ];
-            current_task.write_objects(user_pollfds, &pollfds_in).unwrap();
-
-            let num_ready = poll(
-                current_task,
-                user_pollfds,
-                pollfds_in.len() as i32,
-                None,
-                zx::MonotonicInstant::INFINITE,
-            )
-            .unwrap();
-            assert_eq!(num_ready, 3);
-            let pollfds_out: [pollfd; 4] = current_task.read_object(UserRef::new(addr)).unwrap();
-            assert_eq!(pollfds_out[0].revents, 0);
-            assert_eq!(pollfds_out[1].revents, starnix_uapi::POLLNVAL as i16);
-            assert_eq!(pollfds_out[2].revents, POLLOUT as i16);
-            assert_eq!(pollfds_out[3].revents, POLLIN as i16);
-
-            // In `select`: the same mix must clear the output `fd_set` bits populated before
-            // encountering the descriptor with `can_query_events_without_wait() == false`, and
-            // then fall back to `FileWaiter`.
-            let transient_select_fd = current_task
-                .add_file(
-                    TestPollFile::new_file(current_task, true, FdEvents::POLLIN, FdEvents::empty()),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-            let persistent_select_fd = current_task
-                .add_file(
-                    TestPollFile::new_file(
-                        current_task,
-                        true,
-                        FdEvents::POLLOUT,
-                        FdEvents::POLLOUT,
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-            let wait_required_select_fd = current_task
-                .add_file(
-                    TestPollFile::new_file(
-                        current_task,
-                        false,
-                        FdEvents::empty(),
-                        FdEvents::POLLIN,
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-
-            let mut readfds: __kernel_fd_set = Default::default();
-            add_fd_to_set(&mut readfds, transient_select_fd.raw() as usize);
-            add_fd_to_set(&mut readfds, wait_required_select_fd.raw() as usize);
-            let mut writefds: __kernel_fd_set = Default::default();
-            add_fd_to_set(&mut writefds, persistent_select_fd.raw() as usize);
-
-            let readfds_addr = UserRef::<__kernel_fd_set>::new(addr);
-            let writefds_addr = readfds_addr.next().unwrap();
-            current_task.write_object(readfds_addr, &readfds).unwrap();
-            current_task.write_object(writefds_addr, &writefds).unwrap();
-
-            let nfds = (wait_required_select_fd.raw() + 1) as u32;
-            let num_fds = select(
-                current_task,
-                nfds,
-                readfds_addr,
-                writefds_addr,
-                UserRef::default(),
-                zx::MonotonicInstant::INFINITE,
-                UserRef::default(),
-            )
-            .unwrap();
-            assert_eq!(num_fds, 2);
-            let readfds_out = current_task.read_object(readfds_addr).unwrap();
-            let writefds_out = current_task.read_object(writefds_addr).unwrap();
-            assert!(!is_fd_set(&readfds_out, transient_select_fd.raw() as usize));
-            assert!(is_fd_set(&readfds_out, wait_required_select_fd.raw() as usize));
-            assert!(is_fd_set(&writefds_out, persistent_select_fd.raw() as usize));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_poll_duplicate_ready_events() {
-        spawn_kernel_and_run(async |current_task| {
-            let addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-
-            // Enqueues POLLOUT from `wait_async` and POLLIN from `query_events` for the same key.
-            let union_fd = current_task
-                .add_file(
-                    TestPollFile::new_file_with_wait_events(
-                        current_task,
-                        vec![FdEvents::POLLOUT],
-                        FdEvents::POLLIN,
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-
-            // Enqueues POLLIN followed by an unsought POLLOUT where `return_events == 0`, which
-            // must not clear the earlier POLLIN bit.
-            let trailing_empty_fd = current_task
-                .add_file(
-                    TestPollFile::new_file_with_wait_events(
-                        current_task,
-                        vec![FdEvents::POLLIN, FdEvents::POLLOUT],
-                        FdEvents::empty(),
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-
-            // Enqueues only an unsought POLLOUT where `return_events == 0`, which must leave
-            // `revents` at 0 and not increment `num_ready`.
-            let empty_only_fd = current_task
-                .add_file(
-                    TestPollFile::new_file_with_wait_events(
-                        current_task,
-                        vec![FdEvents::POLLOUT],
-                        FdEvents::empty(),
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-
-            // Enqueues three identical POLLIN items for the same descriptor, which must count once.
-            let repeated_fd = current_task
-                .add_file(
-                    TestPollFile::new_file_with_wait_events(
-                        current_task,
-                        vec![FdEvents::POLLIN, FdEvents::POLLIN],
-                        FdEvents::POLLIN,
-                    ),
-                    FdFlags::empty(),
-                )
-                .unwrap();
-
-            let user_pollfds = UserRef::<pollfd>::new(addr);
-            let pollfds_in = [
-                pollfd { fd: union_fd.raw(), events: (POLLIN | POLLOUT) as i16, revents: 0 },
-                pollfd { fd: trailing_empty_fd.raw(), events: POLLIN as i16, revents: 0 },
-                pollfd { fd: empty_only_fd.raw(), events: POLLIN as i16, revents: 0 },
-                pollfd { fd: repeated_fd.raw(), events: POLLIN as i16, revents: 0 },
-            ];
-            current_task.write_objects(user_pollfds, &pollfds_in).unwrap();
-
-            let num_ready = poll(
-                current_task,
-                user_pollfds,
-                pollfds_in.len() as i32,
-                None,
-                zx::MonotonicInstant::INFINITE,
-            )
-            .unwrap();
-            assert_eq!(num_ready, 3);
-
-            let pollfds_out: [pollfd; 4] = current_task.read_object(UserRef::new(addr)).unwrap();
-            assert_eq!(pollfds_out[0].revents, (POLLIN | POLLOUT) as i16);
-            assert_eq!(pollfds_out[1].revents, POLLIN as i16);
-            assert_eq!(pollfds_out[2].revents, 0);
-            assert_eq!(pollfds_out[3].revents, POLLIN as i16);
-        })
-        .await;
-    }
-
-    struct ProbeEpollFile {
-        supports_epoll: bool,
-        wait_async_calls: AtomicUsize,
-    }
-
-    impl ProbeEpollFile {
-        fn new_file(current_task: &CurrentTask, supports_epoll: bool) -> FileHandle {
-            crate::testing::anon_test_file(
-                current_task,
-                Box::new(Self { supports_epoll, wait_async_calls: AtomicUsize::new(0) }),
-                OpenFlags::RDWR,
-            )
-        }
-    }
-
-    impl FileOps for ProbeEpollFile {
-        fileops_impl_nonseekable!();
-        fileops_impl_dataless!();
-        fileops_impl_noop_sync!();
-
-        fn supports_epoll(&self) -> bool {
-            self.supports_epoll
-        }
-
-        fn wait_async(
-            &self,
-            _file: &FileObject,
-            _current_task: &CurrentTask,
-            _waiter: &Waiter,
-            _events: FdEvents,
-            _handler: EventHandler,
-        ) -> Option<WaitCanceler> {
-            self.wait_async_calls.fetch_add(1, Ordering::Relaxed);
-            None
-        }
-    }
-
-    impl CloseFreeSafe for ProbeEpollFile {}
-
-    #[::fuchsia::test]
-    async fn test_supports_epoll_default_and_override() {
-        spawn_kernel_and_run(async |current_task| {
-            struct DefaultFile;
-            impl FileOps for DefaultFile {
-                fileops_impl_nonseekable!();
-                fileops_impl_dataless!();
-                fileops_impl_noop_sync!();
-            }
-            let default_file = crate::testing::anon_test_file(
-                current_task,
-                Box::new(DefaultFile),
-                OpenFlags::RDWR,
-            );
-            assert!(!default_file.supports_epoll());
-
-            for expected in [true, false] {
-                let file = ProbeEpollFile::new_file(current_task, expected);
-                let probe = file.downcast_file::<ProbeEpollFile>().unwrap();
-                assert_eq!(file.supports_epoll(), expected);
-                assert_eq!(probe.wait_async_calls.load(Ordering::Relaxed), 0);
-
-                // `ProxyFileOps` forwards `supports_epoll` without probing `wait_async`.
-                let proxy = crate::testing::anon_test_file(
-                    current_task,
-                    Box::new(ProxyFileOps(file.clone())),
-                    OpenFlags::RDWR,
-                );
-                assert_eq!(proxy.supports_epoll(), expected);
-                assert_eq!(probe.wait_async_calls.load(Ordering::Relaxed), 0);
-
-                // `Deref` (`Arc<T: CloseFreeSafe>`) forwards `supports_epoll` without probing.
-                let arc_probe = Arc::new(ProbeEpollFile {
-                    supports_epoll: expected,
-                    wait_async_calls: AtomicUsize::new(0),
-                });
-                let arc_file = crate::testing::anon_test_file(
-                    current_task,
-                    Box::new(Arc::clone(&arc_probe)),
-                    OpenFlags::RDWR,
-                );
-                assert_eq!(arc_file.supports_epoll(), expected);
-                assert_eq!(arc_probe.wait_async_calls.load(Ordering::Relaxed), 0);
-            }
-
-            // `EPOLL_CTL_DEL` on an unregistered pollable file with declared `supports_epoll`
-            // returns `ENOENT` without invoking `wait_async`.
-            let epfd = sys_epoll_create1(current_task, 0).unwrap();
-            let pollable_file = ProbeEpollFile::new_file(current_task, true);
-            let pollable_fd =
-                current_task.add_file(Arc::clone(&pollable_file), FdFlags::empty()).unwrap();
-            assert_eq!(
-                sys_epoll_ctl(
-                    current_task,
-                    epfd,
-                    EPOLL_CTL_DEL,
-                    pollable_fd,
-                    UserRef::<EpollEvent>::default(),
-                ),
-                error!(ENOENT)
-            );
-            let pollable_probe = pollable_file.downcast_file::<ProbeEpollFile>().unwrap();
-            assert_eq!(pollable_probe.wait_async_calls.load(Ordering::Relaxed), 0);
-
-            // Non-pollable files reject `ADD`/`MOD`/`DEL` with `EPERM` without invoking
-            // `wait_async`.
-            let non_pollable_file = ProbeEpollFile::new_file(current_task, false);
-            let non_pollable_fd =
-                current_task.add_file(Arc::clone(&non_pollable_file), FdFlags::empty()).unwrap();
-            let addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let event_ref = UserRef::<EpollEvent>::new(addr);
-            current_task.write_object(event_ref, &EpollEvent::new(FdEvents::POLLIN, 1)).unwrap();
-            for op in [EPOLL_CTL_ADD, EPOLL_CTL_MOD, EPOLL_CTL_DEL] {
-                assert_eq!(
-                    sys_epoll_ctl(current_task, epfd, op, non_pollable_fd, event_ref),
-                    error!(EPERM)
-                );
-            }
-            let non_pollable_probe = non_pollable_file.downcast_file::<ProbeEpollFile>().unwrap();
-            assert_eq!(non_pollable_probe.wait_async_calls.load(Ordering::Relaxed), 0);
         })
         .await;
     }
