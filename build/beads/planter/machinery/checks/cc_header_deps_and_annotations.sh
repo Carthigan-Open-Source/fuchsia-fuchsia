@@ -830,6 +830,53 @@ def _build_upstream_header_remediation(inc_pkg, up_bz_rel, rel_hdr, missing_in_g
     )
 
 
+# Return True when rel_hdr appears only in exports_files() (not in any rule's attributes).
+def _is_exports_files_only_header(bz_text, rel_hdr):
+    try:
+        tree = ast.parse(bz_text)
+    except SyntaxError:
+        return False
+    var_strings = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            vals = {
+                n.value
+                for n in ast.walk(stmt.value)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            }
+            if vals:
+                var_strings[stmt.targets[0].id] = vals
+
+    def _call_has_hdr(call_node):
+        for node in list(call_node.args) + [kw.value for kw in call_node.keywords]:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Constant) and sub.value == rel_hdr:
+                    return True
+                if isinstance(sub, ast.Name) and rel_hdr in var_strings.get(sub.id, ()):
+                    return True
+        return False
+
+    in_exports = False
+    in_other_rule = False
+    for stmt in tree.body:
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+            continue
+        call = stmt.value
+        fn = call.func.id if isinstance(call.func, ast.Name) else ""
+        if fn in ("load", "package", "licenses"):
+            continue
+        if fn == "exports_files":
+            if _call_has_hdr(call):
+                in_exports = True
+        elif _call_has_hdr(call):
+            in_other_rule = True
+    return in_exports and not in_other_rule
+
+
 # Check #included headers omitted from hdrs (or skipped from GN public) in upstream packages.
 def check_undeclared_upstream_cc_headers(d, rel, text):
     cc_call_re = re.compile(
@@ -900,6 +947,7 @@ def check_undeclared_upstream_cc_headers(d, rel, text):
                 not missing_in_bz
                 and has_sentinel
                 and f'"{rel_hdr}"' not in up_gn_text
+                and not _is_exports_files_only_header(up_bz_text, rel_hdr)
             )
             if not missing_in_bz and not missing_in_gn_only:
                 continue
