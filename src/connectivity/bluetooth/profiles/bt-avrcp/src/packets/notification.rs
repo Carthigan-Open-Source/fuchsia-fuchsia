@@ -400,6 +400,10 @@ impl Encodable for TrackChangedNotificationResponse {
     }
 }
 
+/// Sentinel value indicating no track is selected or playback position is unsupported.
+/// See AVRCP 1.6.2 Section 6.7.2.
+pub const UNKNOWN_PLAYBACK_POSITION_MS: u32 = u32::MAX;
+
 #[derive(Debug)]
 /// AVRCP 1.6.1 section 6.7.2 RegisterNotification
 pub struct PlaybackPosChangedNotificationResponse {
