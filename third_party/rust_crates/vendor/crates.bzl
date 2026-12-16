@@ -349,7 +349,7 @@ _NORMAL_DEPENDENCIES = {
             "bt-pacs": Label("//third_party/rust_crates/vendor/bt-pacs-0.0.1:bt_pacs"),
             "bt-vcs": Label("//third_party/rust_crates/vendor/bt-vcs-0.0.1:bt_vcs"),
             "bumpalo": Label("//third_party/rust_crates/vendor/bumpalo-3.20.4:bumpalo"),
-            "byteorder": Label("//third_party/rust_crates/vendor/byteorder-1.5.0:byteorder"),
+            "byteorder": Label("//third_party/rust_crates/vendor/byteorder-1.5.1:byteorder"),
             "bytes": Label("//third_party/rust_crates/vendor/bytes-1.12.2:bytes"),
             "camino": Label("//third_party/rust_crates/vendor/camino-1.2.6:camino"),
             "cbc": Label("//third_party/rust_crates/vendor/cbc-0.2.1:cbc"),

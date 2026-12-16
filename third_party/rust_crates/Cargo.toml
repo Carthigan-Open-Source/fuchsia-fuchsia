@@ -63,7 +63,7 @@ bt-gatt = "0.0.1"
 bt-pacs = "0.0.1"
 bt-vcs = "0.0.1"
 bumpalo = { version = "3.20.4", features = [ "collections" ] }
-byteorder = "1.5.0"
+byteorder = "1.5.1"
 bytes = "1.12.2"
 camino = { version = "1.2.6", features = ["serde1"] }
 cbc = "0.2.1"

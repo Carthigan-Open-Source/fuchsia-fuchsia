@@ -308,11 +308,11 @@ group("bumpalo-3.20.4") {
 }
 
 group("byteorder") {
-  public_deps = [ ":byteorder-v1_5_0" ]
+  public_deps = [ ":byteorder-v1_5_1" ]
 }
 
-group("byteorder-1.5.0") {
-  public_deps = [ ":byteorder-v1_5_0" ]
+group("byteorder-1.5.1") {
+  public_deps = [ ":byteorder-v1_5_1" ]
 }
 
 group("bytes") {
@@ -5516,16 +5516,16 @@ rustc_library("bytemuck-v1_25_2") {
   applicable_licenses = [ ":bytemuck-v1_25_2.license" ]
 }
 
-license("byteorder-v1_5_0.license") {
+license("byteorder-v1_5_1.license") {
   public_package_name = "byteorder"
   license_files =
       [ "//third_party/rust_crates/ask2patch/byteorder/LICENSE-MIT" ]
 }
 
-rustc_library("byteorder-v1_5_0") {
+rustc_library("byteorder-v1_5_1") {
   crate_name = "byteorder"
   source_root = "//third_party/rust_crates/ask2patch/byteorder/src/lib.rs"
-  output_name = "byteorder-73ae1ac5d4f8be7b"
+  output_name = "byteorder-19fbb34b26624042"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -5537,15 +5537,15 @@ rustc_library("byteorder-v1_5_0") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=73ae1ac5d4f8be7b",
-    "-Cextra-filename=-73ae1ac5d4f8be7b",
+    "-Cmetadata=19fbb34b26624042",
+    "-Cextra-filename=-19fbb34b26624042",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":byteorder-v1_5_0.license" ]
+  applicable_licenses = [ ":byteorder-v1_5_1.license" ]
 }
 
 license("bytes-v1_12_2.license") {
@@ -9153,7 +9153,7 @@ rustc_library("fatfs-v0_3_6") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":byteorder-v1_5_0" ]
+  deps += [ ":byteorder-v1_5_1" ]
   deps += [ ":bitflags-v1_3_2" ]
   deps += [ ":chrono-v0_4_45" ]
   deps += [ ":log-v0_4_35" ]
@@ -9436,7 +9436,7 @@ rustc_library("flyweights-v0_1_5") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":byteorder-v1_5_0" ]
+  deps += [ ":byteorder-v1_5_1" ]
   deps += [ ":ahash-v0_8_15" ]
   deps += [ ":bstr-v1_14_0" ]
   deps += [ ":serde-v1_0_229" ]
