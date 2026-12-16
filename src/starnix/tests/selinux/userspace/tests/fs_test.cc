@@ -843,6 +843,50 @@ TEST(FsTest, ChownNoOpOnSuidFileChecksSetattrBeforeCapFowner) {
   EXPECT_NE(st.st_mode & S_ISUID, 0u);
 }
 
+// Verify that explicit-timestamp (and single-`UTIME_NOW`) `utimensat()` by a non-owner enforces
+// SELinux `file { setattr }` (`EACCES`) before `CAP_FOWNER` (`EPERM`).
+// Regression test for https://fxbug.dev/592580871.
+TEST(FsTest, UtimensatExplicitChecksSetattrBeforeCapFowner) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  ASSERT_THAT(fchown(test_file.fd(), 1, 1), SyscallSucceeds());
+
+  const struct timespec explicit_times[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 2000, .tv_nsec = 0},
+  };
+  const struct timespec single_now_times[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_NOW},
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+  };
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), single_now_times, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_TRUE(RunSubprocessAsWithoutCaps("test_u:test_r:test_fs_t:s0", {CAP_FOWNER}, [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  auto auditallow_file =
+      ScopedTempFDWithLabel("test_u:object_r:test_fs_auditallow_setattr_file_t:s0");
+  ASSERT_TRUE(auditallow_file.is_valid());
+
+  // Control: with `file { setattr }` permitted, non-owner fails with `EPERM` from `CAP_FOWNER`,
+  // and an owner update on an `auditallow` file succeeds with a single granted `setattr` AVC.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(utimensat(AT_FDCWD, auditallow_file.name().c_str(), explicit_times, 0),
+                SyscallSucceeds());
+  }));
+}
+
 // Verify non-owner `utimensat(..., nullptr, 0)` check ordering and AVC auditing across writable
 // and read-only modes, held vs. dropped capabilities, and permissive mode (no duplicate `write`
 // AVC).

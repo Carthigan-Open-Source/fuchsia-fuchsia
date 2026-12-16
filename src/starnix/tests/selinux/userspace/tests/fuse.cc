@@ -696,9 +696,9 @@ TEST_P(FuseAccessTest, UtimensatNowRefreshesExpiredFileUid) {
   EXPECT_EQ(fuse.state().setattr_count.load(), 0);
 }
 
-// Verify that `chmod()` and `chown()` by a non-owner enforce SELinux `file { setattr }` (`EACCES`)
-// before DAC/capability checks and before sending `FUSE_SETATTR`, both with and without
-// `default_permissions`.
+// Verify that `chmod()`, `chown()`, and explicit-timestamp `utimensat()` by a non-owner enforce
+// SELinux `file { setattr }` (`EACCES`) before DAC/capability checks and before sending
+// `FUSE_SETATTR`, both with and without `default_permissions`.
 // Regression test for https://fxbug.dev/592580871.
 TEST_P(FuseAccessTest, SetattrChecksSelinuxBeforeDacAndDaemon) {
   const bool default_permissions = GetParam();
@@ -709,11 +709,16 @@ TEST_P(FuseAccessTest, SetattrChecksSelinuxBeforeDacAndDaemon) {
   ASSERT_TRUE(fuse.is_valid());
 
   std::string file_path = fuse.path() + "/other_owner_file";
+  const struct timespec times[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 2000, .tv_nsec = 0},
+  };
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
   EXPECT_TRUE(RunSubprocessAs(kCallerDomain, [&] {
     EXPECT_THAT(chmod(file_path.c_str(), 0600), SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(chown(file_path.c_str(), 2, 2), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(utimensat(AT_FDCWD, file_path.c_str(), times, 0), SyscallFailsWithErrno(EACCES));
   }));
 
   EXPECT_EQ(fuse.state().setattr_count.load(), 0);

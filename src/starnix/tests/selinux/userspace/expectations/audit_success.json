@@ -949,6 +949,16 @@
             ]
         },
         {
+            "name": "FsTest.UtimensatExplicitChecksSetattrBeforeCapFowner",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"proc_test_file_NLuWx8\" dev=\"tmpfs\" ino=27 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_NLuWx8\" dev=\"tmpfs\" ino=27 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_NLuWx8\" dev=\"tmpfs\" ino=27 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tcontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tclass=capability permissive=0",
+                "avc:  granted  { setattr } for name=\"proc_test_file_NLuWx8\" dev=\"tmpfs\" ino=28 scontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tcontext=test_u:object_r:test_fs_auditallow_setattr_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "FsTest.UtimensatNowNonOwnerOrderingAndAuditing",
             "audit_expectations": [
                 "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:test_r:test_fs_t:s0 tclass=capability permissive=0",
@@ -1013,12 +1023,14 @@
             "name": "FuseAccessTests/FuseAccessTest.SetattrChecksSelinuxBeforeDacAndDaemon/WithDefaultPermissions",
             "audit_expectations": [
                 "avc:  denied  { setattr } for name=\"other_owner_file\" dev=\"fuse\" ino=3 scontext=test_u:test_r:test_fuse_caller_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"other_owner_file\" dev=\"fuse\" ino=3 scontext=test_u:test_r:test_fuse_caller_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { setattr } for name=\"other_owner_file\" dev=\"fuse\" ino=3 scontext=test_u:test_r:test_fuse_caller_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "FuseAccessTests/FuseAccessTest.SetattrChecksSelinuxBeforeDacAndDaemon/WithoutDefaultPermissions",
             "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"other_owner_file\" dev=\"fuse\" ino=3 scontext=test_u:test_r:test_fuse_caller_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { setattr } for name=\"other_owner_file\" dev=\"fuse\" ino=3 scontext=test_u:test_r:test_fuse_caller_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { setattr } for name=\"other_owner_file\" dev=\"fuse\" ino=3 scontext=test_u:test_r:test_fuse_caller_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0"
             ]
@@ -2069,13 +2081,16 @@
             "audit_expectations": [
                 "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:test_r:test_overlayfs_caller_t:s0 tclass=capability permissive=0",
                 "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:test_r:test_overlayfs_caller_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:test_r:test_overlayfs_caller_t:s0 tclass=capability permissive=0",
                 "avc:  denied  { setattr } for name=\"#360\" dev=\"tmpfs\" ino=360 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { setattr } for name=\"#361\" dev=\"tmpfs\" ino=361 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { setattr } for name=\"#361\" dev=\"tmpfs\" ino=361 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"#362\" dev=\"tmpfs\" ino=362 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.SetattrChecksCallerSetattrBeforeDacAndCopyUp",
             "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"file\" dev=\"overlay\" ino=342 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_caller_read_only_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { setattr } for name=\"file\" dev=\"overlay\" ino=342 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_caller_read_only_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { setattr } for name=\"file\" dev=\"overlay\" ino=342 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_caller_read_only_file_t:s0 tclass=file permissive=0"
             ]
