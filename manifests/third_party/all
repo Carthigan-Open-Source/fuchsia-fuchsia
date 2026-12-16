@@ -164,7 +164,7 @@
              path="third_party/shac-project/generic-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/generic-checks"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="e0b5f7c18286739809636e0fbb74bbadcc49d1de"/>
+             revision="e34de3c9a773fbf084d1703d8cd6fc5a029468e9"/>
     <project name="third_party/shac-project/fuchsia-checks"
              path="third_party/shac-project/fuchsia-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/fuchsia-checks"
