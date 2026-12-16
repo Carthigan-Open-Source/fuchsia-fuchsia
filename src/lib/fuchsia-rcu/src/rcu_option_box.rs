@@ -2,11 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::rcu_box::replace_box;
+use crate::rcu_droppable::RcuDroppable;
 use crate::rcu_ptr::{RcuPtr, RcuReadGuard};
 use crate::rcu_read_scope::RcuReadScope;
-use crate::state_machine::rcu_drop;
-
-use crate::rcu_droppable::RcuDroppable;
 
 /// An RCU (Read-Copy-Update) wrapper around `Option<Box>`.
 ///
@@ -55,22 +54,8 @@ impl<T: RcuDroppable + Sync> RcuOptionBox<T> {
     /// made sufficient progress to ensure that no concurrent readers are holding read guards.
     pub fn update(&self, data: Option<T>) {
         let ptr = data.map(|data| Box::into_raw(Box::new(data))).unwrap_or(std::ptr::null_mut());
-        // SAFETY: We can pass `Box::into_raw` to `Self::replace`.
-        unsafe { self.replace(ptr) };
-    }
-
-    /// Replace the pointer in the RCU wrapper with a new pointer.
-    ///
-    /// # Safety
-    ///
-    /// The pointer must have been created by `Box::into_raw` or from `std::ptr::null_mut`.
-    unsafe fn replace(&self, ptr: *mut T) {
-        let old_ptr = self.ptr.replace(ptr);
-        if !old_ptr.is_null() {
-            // SAFETY: `old_ptr` was created by `Box::into_raw`.
-            let object = unsafe { Box::from_raw(old_ptr) };
-            rcu_drop(object);
-        }
+        // SAFETY: `ptr` was created by `Box::into_raw` or is null, matching `self.ptr`.
+        unsafe { replace_box(&self.ptr, ptr) };
     }
 }
 
@@ -85,8 +70,9 @@ impl<T: Clone + RcuDroppable + Sync> RcuOptionBox<T> {
 
 impl<T: RcuDroppable + Sync> Drop for RcuOptionBox<T> {
     fn drop(&mut self) {
-        // SAFETY: We can pass `std::ptr::null_mut` to `Self::replace`.
-        unsafe { self.replace(std::ptr::null_mut()) };
+        // SAFETY: Passing `std::ptr::null_mut()` clears `self.ptr` and schedules any displaced
+        // `Box<T>` for deferred reclamation.
+        unsafe { replace_box(&self.ptr, std::ptr::null_mut()) };
     }
 }
 
@@ -133,8 +119,12 @@ mod tests {
     #[test]
     fn test_rcu_option_cell_set_deferred() {
         let value = RcuOptionBox::new(Some(42));
+        let old_scope = RcuReadScope::new();
+        let old_val = value.as_ref(&old_scope);
         value.update(Some(43));
+        assert_eq!(old_val, Some(&42));
         assert_eq!(value.read().unwrap().deref(), &43);
+        drop(old_scope);
 
         value.update(None);
         assert!(value.read().is_none());
