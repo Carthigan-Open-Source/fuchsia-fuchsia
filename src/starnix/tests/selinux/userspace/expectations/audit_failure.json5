@@ -8,6 +8,7 @@
         "CapabilitiesTest.ChmodSgidChecksFsgid",
         "CapabilitiesTest.ChmodSgidDifferentOwnerAndGroup",
         "CapabilitiesTest.ChmodSgidSameOwnerDifferentGroup",
+        "FsTest.ChmodSgidWithSetattrAuditsFsetid",
 
         // TODO: https://fxbug.dev/578845986 - Check `reparent` on the moving directory before
         // checking `add_name` on the target parent directory.

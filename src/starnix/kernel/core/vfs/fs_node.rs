@@ -876,9 +876,11 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// Performs filesystem-specific access checks before `current_task` updates attributes
     /// indicated by `has` on `node` (including size changes via truncation).
     ///
-    /// Called by [`FsNode::check_setattr_access`] after the LSM check on `node` itself. Layered
-    /// filesystems (such as OverlayFS) override this to also verify access on the underlying node
-    /// before privilege bits are cleared or the operation mutates the node.
+    /// Called by [`FsNode::check_setattr_access`] after the LSM check on `node` itself (and by
+    /// [`FsNode::update_attributes`] after the caller's [`security::check_fs_node_setattr_access`]
+    /// check, DAC/capability checks, and seal checks). Layered filesystems (such as OverlayFS)
+    /// override this to also verify access on the underlying node before privilege bits are
+    /// cleared or the operation mutates the node.
     ///
     /// When called from [`FsNode::update_attributes`], `node.info` is write-locked by the caller,
     /// so implementations must not lock `node.info`.
@@ -2799,6 +2801,14 @@ impl FsNode {
     /// Passing [`FsNodeAttrFlags::empty`] or [`FsNodeAttrFlags::FORCE`] alone still returns early
     /// if `info` is unchanged.
     ///
+    /// When `requested` is non-empty and omits [`FsNodeAttrFlags::FORCE`], the caller's
+    /// [`security::check_fs_node_setattr_access`] hook runs *before* `mutator` on `requested` (so
+    /// caller MAC checks precede DAC, capability, and `SealFlags::NO_EXEC` checks), while
+    /// backing/layered filesystem checks ([`FsNodeOps::check_setattr_access`], such as OverlayFS
+    /// mounter checks) run *after* `mutator` and `SealFlags::NO_EXEC` on the diffed flags. When
+    /// `requested` is empty, both checks run after `mutator` and `SealFlags::NO_EXEC` on the
+    /// diffed flags.
+    ///
     /// Preconditions on `requested`:
     /// - [`FsNodeAttrFlags::SIZE`] is disallowed.
     /// - [`FsNodeAttrFlags::TIMES_NOW`] requires both [`FsNodeAttrFlags::TIME_ACCESS`] and
@@ -2838,30 +2848,77 @@ impl FsNode {
         self.update_attributes_internal(
             current_task,
             requested,
+            |_| FsNodeAttrFlags::empty(),
             /* kill_priv = */ false,
             mutator,
         )
     }
 
-    fn update_attributes_internal<F>(
+    fn update_attributes_internal<P, F>(
         &self,
         current_task: &CurrentTask,
         requested: FsNodeAttrFlags,
+        precheck_flags: P,
         kill_priv: bool,
         mutator: F,
     ) -> Result<(), Errno>
     where
+        P: FnOnce(&FsNodeInfo) -> FsNodeAttrFlags,
         F: FnOnce(&mut FsNodeInfo) -> Result<(), Errno>,
     {
         const BOTH_TIMES: FsNodeAttrFlags =
             FsNodeAttrFlags::TIME_ACCESS.union(FsNodeAttrFlags::TIME_MODIFY);
+        const CURRENT_TIME_TOUCH: FsNodeAttrFlags =
+            BOTH_TIMES.union(FsNodeAttrFlags::TIMES_NOW);
+        let requires_setattr_permission = |flags: FsNodeAttrFlags| {
+            let has_explicit_time_update = flags.intersects(BOTH_TIMES)
+                && !flags.contains(CURRENT_TIME_TOUCH);
+            flags.intersects(
+                FsNodeAttrFlags::MODE
+                    | FsNodeAttrFlags::UID
+                    | FsNodeAttrFlags::GID
+                    | FsNodeAttrFlags::CASEFOLD,
+            ) || has_explicit_time_update
+        };
         debug_assert!(!requested.contains(FsNodeAttrFlags::SIZE));
         debug_assert!(
             !requested.contains(FsNodeAttrFlags::TIMES_NOW) || requested.contains(BOTH_TIMES),
             "TIMES_NOW requires both TIME_ACCESS and TIME_MODIFY"
         );
+        let force = requested.contains(FsNodeAttrFlags::FORCE);
+        let requested_attrs = requested.difference(FsNodeAttrFlags::FORCE);
+
         let mut info = self.info.write();
         self.ops().validate_update_attributes()?;
+
+        if requested_attrs.contains(FsNodeAttrFlags::CASEFOLD) && !self.fs().has_casefold_support()
+        {
+            return error!(ENOTSUP);
+        }
+
+        // Run the caller's `check_fs_node_setattr_access` hook before `mutator` (which evaluates
+        // DAC and capability checks) and `check_no_exec_seal` to match Linux ordering so denied
+        // callers fail with `EACCES` instead of `EPERM` or spurious capability AVCs, while keeping
+        // backing/layered filesystem checks (`FsNodeOps::check_setattr_access`, such as OverlayFS
+        // mounter checks) after caller DAC and `check_no_exec_seal` checks.
+        let prechecked_flags = if force {
+            None
+        } else {
+            let flags = precheck_flags(&info) | requested_attrs;
+            if !flags.is_empty() {
+                security::check_fs_node_setattr_access(
+                    current_task,
+                    self,
+                    flags,
+                    None,
+                    security::Auditable::None,
+                )?;
+                Some(flags)
+            } else {
+                None
+            }
+        };
+
         let mut new_info = info.clone();
         mutator(&mut new_info)?;
 
@@ -2871,7 +2928,6 @@ impl FsNode {
         // or the file type (`FileMode::IFMT`), which is immutable after node creation.
         assert_eq!(info.time_status_change, new_info.time_status_change);
         debug_assert_eq!(self.file_type, new_info.mode.fmt());
-        let requested_attrs = requested.difference(FsNodeAttrFlags::FORCE);
         if *info == new_info && requested_attrs.is_empty() {
             debug_assert!(!kill_priv);
             return Ok(());
@@ -2897,9 +2953,26 @@ impl FsNode {
         if persisted.contains(FsNodeAttrFlags::CASEFOLD) && !self.fs().has_casefold_support() {
             return error!(ENOTSUP);
         }
-        let force = requested.contains(FsNodeAttrFlags::FORCE);
         if !force {
-            self.check_setattr_access(current_task, persisted, None, security::Auditable::None)?;
+            let caller_checked = prechecked_flags.is_some_and(|prechecked| {
+                requires_setattr_permission(prechecked) || !requires_setattr_permission(persisted)
+            });
+            if caller_checked {
+                self.ops().check_setattr_access(
+                    self,
+                    current_task,
+                    persisted,
+                    None,
+                    security::Auditable::None,
+                )?;
+            } else {
+                self.check_setattr_access(
+                    current_task,
+                    persisted,
+                    None,
+                    security::Auditable::None,
+                )?;
+            }
         }
 
         // Advance `time_status_change` strictly past `info.time_status_change` for
@@ -2994,21 +3067,36 @@ impl FsNode {
         //
         //   When the owner or group of an executable file is changed (by any user),
         //   all capability sets for the file are cleared.
-        self.update_attributes_internal(current_task, flags, /* kill_priv = */ true, |info| {
-            apply_chown(current_task, info, owner, group)
-        })
+        self.update_attributes_internal(
+            current_task,
+            flags,
+            |info| {
+                if owner.is_none()
+                    && group.is_none()
+                    && info.mode.is_reg()
+                    && info.mode.intersects(FileMode::ISUID | FileMode::ISGID)
+                {
+                    FsNodeAttrFlags::MODE
+                } else {
+                    FsNodeAttrFlags::empty()
+                }
+            },
+            /* kill_priv = */ true,
+            |info| apply_chown(current_task, info, owner, group),
+        )
     }
 
     /// Validates and applies a combination of POSIX attribute updates (`chown`, `chmod`, and/or
     /// explicit `utimens`) to this node.
     ///
     /// Rejects sentinel IDs (`owner == Some(u32::MAX)` or `group == Some(u32::MAX)`) with `EINVAL`
-    /// before checking read-only mounts. Enforces read-only mounts, DAC/ownership and capability
-    /// checks (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`), `SealFlags::NO_EXEC`, SELinux `setattr`
-    /// checks (including for no-op updates matching current values), backing filesystem
-    /// persistence, and privilege bit clearing. When `update.mode` is `Some(_)`, only
-    /// [`FileMode::PERMISSIONS`] bits are updated and the node's [`FileMode::IFMT`] file-type bits
-    /// are preserved.
+    /// before checking read-only mounts. Enforces read-only mounts, the caller's SELinux `setattr`
+    /// check (including for no-op updates matching current values, evaluated before DAC/capability
+    /// and seal checks), DAC/ownership and capability checks (`CAP_CHOWN`, `CAP_FOWNER`,
+    /// `CAP_FSETID`), `SealFlags::NO_EXEC`, layered-filesystem access checks (such as OverlayFS
+    /// mounter checks), backing filesystem persistence, and privilege bit clearing. When
+    /// `update.mode` is `Some(_)`, only [`FileMode::PERMISSIONS`] bits are updated and the node's
+    /// [`FileMode::IFMT`] file-type bits are preserved.
     ///
     /// Updates to `owner`, `group`, `mode`, `atime`, and `mtime` are validated and persisted
     /// together (rolling back on error), with `security.capability` cleared before persisting
@@ -3047,6 +3135,7 @@ impl FsNode {
         self.update_attributes_internal(
             current_task,
             requested,
+            |_| FsNodeAttrFlags::empty(),
             /* kill_priv = */ changing_owner,
             |info| {
                 // Security-critical ordering: run `apply_chown` on the cloned `FsNodeInfo` before
@@ -6388,6 +6477,88 @@ mod tests {
             )
             .expect("permissive chmod");
             assert_eq!(node.info().mode, mode!(IFREG, 0o600));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_attributes_checks_selinux_before_dac() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            let policy_bytes =
+                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
+                    .to_vec();
+            security_server.set_enforcing(false);
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+            let root = current_task.fs().root();
+            let node = &root
+                .create_node(
+                    current_task,
+                    "selinux_order".into(),
+                    mode!(IFREG, 0o4755),
+                    DeviceId::NONE,
+                )
+                .expect("create_node")
+                .entry
+                .node;
+            let mount = &root.mount;
+
+            node.update_info(|info| {
+                info.uid = 1;
+                info.gid = 1;
+                info.mode = mode!(IFREG, 0o4755);
+            });
+
+            let mut non_owner_creds = Credentials::with_ids(1000, 1000);
+            non_owner_creds.cap_effective = Capabilities::empty();
+
+            security_server.set_enforcing(true);
+            current_task.set_creds(non_owner_creds);
+
+            // Unprivileged non-owner lacking `file { setattr }` gets `EACCES` (not `EPERM`)
+            // across combined and `atime`-only `set_attributes` calls.
+            assert_eq!(
+                node.set_attributes(
+                    current_task,
+                    mount,
+                    FsNodeAttributesUpdate {
+                        owner: Some(2),
+                        mode: Some(FileMode::from_bits(0o600)),
+                        atime: Some(UtcInstant::from_nanos(2000)),
+                        ..Default::default()
+                    },
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                node.set_attributes(
+                    current_task,
+                    mount,
+                    FsNodeAttributesUpdate {
+                        atime: Some(UtcInstant::from_nanos(2000)),
+                        ..Default::default()
+                    },
+                ),
+                error!(EACCES)
+            );
+
+            // Control: in permissive mode, SELinux passes and DAC returns `EPERM`.
+            security_server.set_enforcing(false);
+            assert_eq!(
+                node.set_attributes(
+                    current_task,
+                    mount,
+                    FsNodeAttributesUpdate {
+                        owner: Some(2),
+                        mode: Some(FileMode::from_bits(0o600)),
+                        ..Default::default()
+                    },
+                ),
+                error!(EPERM)
+            );
+            assert_eq!(node.info().uid, 1);
+            assert_eq!(node.info().gid, 1);
+            assert_eq!(node.info().mode, mode!(IFREG, 0o4755));
         })
         .await;
     }

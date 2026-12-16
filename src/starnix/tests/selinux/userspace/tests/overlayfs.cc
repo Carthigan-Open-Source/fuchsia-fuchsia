@@ -989,4 +989,75 @@ TEST_F(OverlayFsTest, PosixAclSetAndRemoveDeniedIfMounterLacksSetattr) {
               SyscallResultIsOk(initial_acl));
 }
 
+// Verify that `chmod()` and `chown()` on a lower file owned by another UID enforce the caller's
+// SELinux `file { setattr }` (`EACCES`) before DAC/capability checks and without copying the file
+// up.
+// Regression test for https://fxbug.dev/592580871.
+TEST_F(OverlayFsTest, SetattrChecksCallerSetattrBeforeDacAndCopyUp) {
+  ASSERT_TRUE(files::WriteFile(lower_ + "/file", "lower_data"));
+  ASSERT_THAT(chmod((lower_ + "/file").c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(chown((lower_ + "/file").c_str(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(
+      SetLabel(lower_ + "/file", "test_u:object_r:test_overlayfs_caller_read_only_file_t:s0"),
+      SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(chmod((overlay_ + "/file").c_str(), 0600), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(chown((overlay_ + "/file").c_str(), 2, 2), SyscallFailsWithErrno(EACCES));
+  }));
+
+  EXPECT_FALSE(files::IsFile(upper_ + "/file"));
+}
+
+// Verify that `chmod()` and `chown()` check caller DAC ownership/capabilities before mounter
+// `file { setattr }`, and check mounter `file { setattr }` before copying up a lower file when
+// caller checks succeed.
+// Regression test for https://fxbug.dev/592580871.
+TEST_F(OverlayFsTest, SetattrChecksCallerDacBeforeMounterSetattrAndCopyUp) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/upper_other_owner", "upper_data"));
+  ASSERT_THAT(chmod((upper_ + "/upper_other_owner").c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(chown((upper_ + "/upper_other_owner").c_str(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(SetLabel(upper_ + "/upper_other_owner",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_owned", "lower_data"));
+  ASSERT_THAT(chmod((lower_ + "/lower_owned").c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(SetLabel(lower_ + "/lower_owned",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_owned_gid", "lower_data"));
+  ASSERT_THAT(chown((lower_ + "/lower_owned_gid").c_str(), 0, 1), SyscallSucceeds());
+  ASSERT_THAT(chmod((lower_ + "/lower_owned_gid").c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(SetLabel(lower_ + "/lower_owned_gid",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    // Caller has `file { setattr }` on `upper_other_owner` but is not the owner and lacks
+    // `CAP_FOWNER`/`CAP_CHOWN`: caller DAC fails with `EPERM` before mounter `file { setattr }`.
+    EXPECT_THAT(chmod((overlay_ + "/upper_other_owner").c_str(), 0600),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(chown((overlay_ + "/upper_other_owner").c_str(), 2, 2),
+                SyscallFailsWithErrno(EPERM));
+
+    // Caller (uid 0, gid 0) owns `lower_owned` (uid 0, gid 0) and `lower_owned_gid` (uid 0, gid 1)
+    // and has `file { setattr }`, while mounter lacks `file { setattr }`: mounter
+    // `file { setattr }` fails with `EACCES` before copy-up.
+    EXPECT_THAT(chmod((overlay_ + "/lower_owned").c_str(), 0600), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(chown((overlay_ + "/lower_owned_gid").c_str(), -1, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  EXPECT_FALSE(files::IsFile(upper_ + "/lower_owned"));
+  EXPECT_FALSE(files::IsFile(upper_ + "/lower_owned_gid"));
+}
+
 }  // namespace
