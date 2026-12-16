@@ -4,13 +4,15 @@
 
 //! Wrapper types for the endpoints of a connection.
 
+#[cfg(target_os = "fuchsia")]
 use crate::epitaph::ChannelEpitaphExt;
+#[cfg(target_os = "fuchsia")]
 use crate::{
     AsHandleRef, AsyncChannel, Channel, Epitaph, Error, HandleRef, NullableHandle, OnSignalsRef,
     ServeInner,
 };
 use futures::{Stream, TryStream};
-use std::marker::PhantomData;
+#[cfg(target_os = "fuchsia")]
 use std::sync::Arc;
 
 /// A marker for a particular FIDL protocol.
@@ -60,6 +62,7 @@ pub trait Proxy: Sized + Send + Sync {
     type Protocol: ProtocolMarker<Proxy = Self>;
 
     /// Create a proxy over the given channel.
+    #[cfg(target_os = "fuchsia")]
     fn from_channel(inner: AsyncChannel) -> Self;
 
     /// Attempt to convert the proxy back into a channel.
@@ -67,6 +70,7 @@ pub trait Proxy: Sized + Send + Sync {
     /// This will only succeed if there are no active clones of this proxy
     /// and no currently-alive `EventStream` or response futures that came from
     /// this proxy.
+    #[cfg(target_os = "fuchsia")]
     fn into_channel(self) -> Result<AsyncChannel, Self>;
 
     /// Attempt to convert the proxy back into a client end.
@@ -74,6 +78,7 @@ pub trait Proxy: Sized + Send + Sync {
     /// This will only succeed if there are no active clones of this proxy
     /// and no currently-alive `EventStream` or response futures that came from
     /// this proxy.
+    #[cfg(target_os = "fuchsia")]
     fn into_client_end(self) -> Result<ClientEnd<Self::Protocol>, Self> {
         match self.into_channel() {
             Ok(channel) => Ok(ClientEnd::new(channel.into_zx_channel())),
@@ -86,15 +91,18 @@ pub trait Proxy: Sized + Send + Sync {
     /// This should only be used for non-effectful operations. Reading or
     /// writing to the channel is unsafe because the proxy assumes it has
     /// exclusive control over these operations.
+    #[cfg(target_os = "fuchsia")]
     fn as_channel(&self) -> &AsyncChannel;
 
     /// Returns true if the proxy has received the `PEER_CLOSED` signal.
+    #[cfg(target_os = "fuchsia")]
     fn is_closed(&self) -> bool {
         self.as_channel().is_closed()
     }
 
     /// Returns a future that completes when the proxy receives the
     /// `PEER_CLOSED` signal.
+    #[cfg(target_os = "fuchsia")]
     fn on_closed(&self) -> OnSignalsRef<'_> {
         self.as_channel().on_closed()
     }
@@ -103,6 +111,7 @@ pub trait Proxy: Sized + Send + Sync {
 /// This gives native Zircon proxies a domain method like FDomain proxies have.
 /// This makes it easier in some cases to build the same code for both FDomain
 /// and regular FIDL.
+#[cfg(target_os = "fuchsia")]
 pub trait ProxyHasDomain {
     /// Get a "client" for this proxy. This is just an object which has methods
     /// for a few common handle creation operations.
@@ -111,11 +120,14 @@ pub trait ProxyHasDomain {
     }
 }
 
+#[cfg(target_os = "fuchsia")]
 impl<T: Proxy> ProxyHasDomain for T {}
 
 /// The fake "client" produced by `ProxyHasDomain`. Analogous to an FDomain client.
+#[cfg(target_os = "fuchsia")]
 pub struct ZirconClient;
 
+#[cfg(target_os = "fuchsia")]
 impl ZirconClient {
     /// Equivalent to [`EventPair::create`]
     pub fn create_event_pair(&self) -> (crate::EventPair, crate::EventPair) {
@@ -216,15 +228,19 @@ pub trait RequestStream: Sized + Send + Stream + TryStream<Error = crate::Error>
     fn control_handle(&self) -> Self::ControlHandle;
 
     /// Create a request stream from the given channel.
+    #[cfg(target_os = "fuchsia")]
     fn from_channel(inner: AsyncChannel) -> Self;
 
     /// Convert this channel into its underlying components.
+    #[cfg(target_os = "fuchsia")]
     fn into_inner(self) -> (Arc<ServeInner>, bool);
 
     /// Create this channel from its underlying components.
+    #[cfg(target_os = "fuchsia")]
     fn from_inner(inner: Arc<ServeInner>, is_terminated: bool) -> Self;
 
     /// Convert this FIDL request stream into a request stream of another FIDL protocol.
+    #[cfg(target_os = "fuchsia")]
     fn cast_stream<T: RequestStream>(self) -> T {
         let inner = self.into_inner();
         T::from_inner(inner.0, inner.1)
@@ -245,6 +261,7 @@ pub trait ControlHandle {
     /// Sets the server to shutdown with an epitaph. The underlying channel is
     /// only closed the next time the stream is polled.
     // TODO(https://fxbug.dev/42161447): Fix behavior or above docs.
+    #[cfg(target_os = "fuchsia")]
     fn shutdown_with_epitaph(&self, status: Epitaph);
 
     /// Returns true if the server has received the `PEER_CLOSED` signal.
@@ -252,6 +269,7 @@ pub trait ControlHandle {
 
     /// Returns a future that completes when the server receives the
     /// `PEER_CLOSED` signal.
+    #[cfg(target_os = "fuchsia")]
     fn on_closed(&self) -> OnSignalsRef<'_>;
 
     /// Sets and clears the signals provided on peer handle.
@@ -330,278 +348,287 @@ pub trait MemberOpener: Send + Sync {
     fn instance_name(&self) -> &str;
 }
 
-/// The `Client` end of a FIDL connection.
-#[derive(Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct ClientEnd<T> {
-    inner: Channel,
-    phantom: PhantomData<T>,
-}
+#[cfg(target_os = "fuchsia")]
+pub use fuchsia_endpoints::*;
 
-impl<T> ClientEnd<T> {
-    /// Create a new client from the provided channel.
-    pub fn new(inner: Channel) -> Self {
-        ClientEnd { inner, phantom: PhantomData }
+#[cfg(target_os = "fuchsia")]
+mod fuchsia_endpoints {
+    use super::*;
+    use std::marker::PhantomData;
+
+    /// The `Client` end of a FIDL connection.
+    #[derive(Eq, PartialEq, Ord, PartialOrd, Hash)]
+    pub struct ClientEnd<T> {
+        inner: Channel,
+        phantom: PhantomData<T>,
     }
 
-    /// Get a reference to the underlying channel
-    pub fn channel(&self) -> &Channel {
-        &self.inner
+    impl<T> ClientEnd<T> {
+        /// Create a new client from the provided channel.
+        pub fn new(inner: Channel) -> Self {
+            ClientEnd { inner, phantom: PhantomData }
+        }
+
+        /// Get a reference to the underlying channel
+        pub fn channel(&self) -> &Channel {
+            &self.inner
+        }
+
+        /// Extract the underlying channel.
+        pub fn into_channel(self) -> Channel {
+            self.inner
+        }
     }
 
-    /// Extract the underlying channel.
-    pub fn into_channel(self) -> Channel {
-        self.inner
-    }
-}
+    impl<T: ProtocolMarker> ClientEnd<T> {
+        /// Convert the `ClientEnd` into a `Proxy` through which FIDL calls may be made.
+        ///
+        /// # Panics
+        ///
+        /// If called outside the context of an active async executor.
+        pub fn into_proxy(self) -> T::Proxy {
+            T::Proxy::from_channel(AsyncChannel::from_channel(self.inner))
+        }
 
-impl<T: ProtocolMarker> ClientEnd<T> {
-    /// Convert the `ClientEnd` into a `Proxy` through which FIDL calls may be made.
+        /// Convert the `ClientEnd` into a `SynchronousProxy` through which thread-blocking FIDL calls
+        /// may be made.
+        #[cfg(target_os = "fuchsia")]
+        pub fn into_sync_proxy(self) -> T::SynchronousProxy {
+            T::SynchronousProxy::from_channel(self.inner)
+        }
+    }
+
+    impl<T> AsHandleRef for ClientEnd<T> {
+        fn as_handle_ref(&self) -> HandleRef<'_> {
+            self.inner.as_handle_ref()
+        }
+    }
+
+    impl<T> From<ClientEnd<T>> for NullableHandle {
+        fn from(client: ClientEnd<T>) -> NullableHandle {
+            client.into_channel().into()
+        }
+    }
+
+    impl<T> From<ClientEnd<T>> for Channel {
+        fn from(client: ClientEnd<T>) -> Channel {
+            client.into_channel()
+        }
+    }
+
+    impl<T> From<NullableHandle> for ClientEnd<T> {
+        fn from(handle: NullableHandle) -> Self {
+            ClientEnd { inner: handle.into(), phantom: PhantomData }
+        }
+    }
+
+    impl<T> From<Channel> for ClientEnd<T> {
+        fn from(chan: Channel) -> Self {
+            ClientEnd { inner: chan, phantom: PhantomData }
+        }
+    }
+
+    impl<T: ProtocolMarker> ::std::fmt::Debug for ClientEnd<T> {
+        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+            write!(f, "ClientEnd(name={}, channel={:?})", T::DEBUG_NAME, self.inner)
+        }
+    }
+
+    /// Trait implemented by types that can be converted from a client.
+    pub trait FromClient {
+        /// The protocol.
+        type Protocol: ProtocolMarker;
+
+        /// Converts from a client.
+        fn from_client(value: ClientEnd<Self::Protocol>) -> Self;
+    }
+
+    impl<T: ProtocolMarker> FromClient for ClientEnd<T> {
+        type Protocol = T;
+
+        fn from_client(value: ClientEnd<Self::Protocol>) -> Self {
+            value
+        }
+    }
+
+    // NOTE: We can only have one blanket implementation. Synchronous proxies have an implementation
+    // that is generated by the compiler.
+    impl<T: Proxy> FromClient for T {
+        type Protocol = T::Protocol;
+
+        fn from_client(value: ClientEnd<Self::Protocol>) -> Self {
+            Self::from_channel(AsyncChannel::from_channel(value.into_channel()))
+        }
+    }
+
+    /// The `Server` end of a FIDL connection.
+    #[derive(Eq, PartialEq, Ord, PartialOrd, Hash)]
+    pub struct ServerEnd<T> {
+        inner: Channel,
+        phantom: PhantomData<T>,
+    }
+
+    impl<T> ServerEnd<T> {
+        /// Create a new `ServerEnd` from the provided channel.
+        pub fn new(inner: Channel) -> ServerEnd<T> {
+            ServerEnd { inner, phantom: PhantomData }
+        }
+
+        /// Get a reference to the underlying channel
+        pub fn channel(&self) -> &Channel {
+            &self.inner
+        }
+
+        /// Extract the inner channel.
+        pub fn into_channel(self) -> Channel {
+            self.inner
+        }
+
+        /// Create a stream of requests off of the channel.
+        ///
+        /// # Panics
+        ///
+        /// If called outside the context of an active async executor.
+        pub fn into_stream(self) -> T::RequestStream
+        where
+            T: ProtocolMarker,
+        {
+            T::RequestStream::from_channel(AsyncChannel::from_channel(self.inner))
+        }
+
+        /// Create a stream of requests and an event-sending handle
+        /// from the channel.
+        ///
+        /// # Panics
+        ///
+        /// If called outside the context of an active async executor.
+        pub fn into_stream_and_control_handle(
+            self,
+        ) -> (T::RequestStream, <T::RequestStream as RequestStream>::ControlHandle)
+        where
+            T: ProtocolMarker,
+        {
+            let stream = self.into_stream();
+            let control_handle = stream.control_handle();
+            (stream, control_handle)
+        }
+
+        /// Writes an epitaph into the underlying channel before closing it.
+        pub fn close_with_epitaph(
+            self,
+            status: impl Into<Result<(), zx_status::Status>>,
+        ) -> Result<(), Error> {
+            self.inner.close_with_epitaph(status)
+        }
+    }
+
+    impl<T> AsHandleRef for ServerEnd<T> {
+        fn as_handle_ref(&self) -> HandleRef<'_> {
+            self.inner.as_handle_ref()
+        }
+    }
+
+    impl<T> From<ServerEnd<T>> for NullableHandle {
+        fn from(server: ServerEnd<T>) -> NullableHandle {
+            server.into_channel().into()
+        }
+    }
+
+    impl<T> From<ServerEnd<T>> for Channel {
+        fn from(server: ServerEnd<T>) -> Channel {
+            server.into_channel()
+        }
+    }
+
+    impl<T> From<NullableHandle> for ServerEnd<T> {
+        fn from(handle: NullableHandle) -> Self {
+            ServerEnd { inner: handle.into(), phantom: PhantomData }
+        }
+    }
+
+    impl<T> From<Channel> for ServerEnd<T> {
+        fn from(chan: Channel) -> Self {
+            ServerEnd { inner: chan, phantom: PhantomData }
+        }
+    }
+
+    impl<T: ProtocolMarker> ::std::fmt::Debug for ServerEnd<T> {
+        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+            write!(f, "ServerEnd(name={}, channel={:?})", T::DEBUG_NAME, self.inner)
+        }
+    }
+
+    /// Creates client and server endpoints connected to by a channel.
+    pub fn create_endpoints<T: ProtocolMarker>() -> (ClientEnd<T>, ServerEnd<T>) {
+        let (client, server) = Channel::create();
+        let client_end = ClientEnd::<T>::new(client);
+        let server_end = ServerEnd::new(server);
+        (client_end, server_end)
+    }
+
+    /// Create a client proxy and a server endpoint connected to it by a channel.
+    ///
+    /// Useful for sending channel handles to calls that take arguments
+    /// of type `server_end:SomeProtocol`
     ///
     /// # Panics
     ///
     /// If called outside the context of an active async executor.
-    pub fn into_proxy(self) -> T::Proxy {
-        T::Proxy::from_channel(AsyncChannel::from_channel(self.inner))
+    pub fn create_proxy<T: ProtocolMarker>() -> (T::Proxy, ServerEnd<T>) {
+        let (client, server) = create_endpoints();
+        (client.into_proxy(), server)
     }
 
-    /// Convert the `ClientEnd` into a `SynchronousProxy` through which thread-blocking FIDL calls
-    /// may be made.
+    /// Create a synchronous client proxy and a server endpoint connected to it by a channel.
+    ///
+    /// Useful for sending channel handles to calls that take arguments
+    /// of type `server_end:SomeProtocol`
     #[cfg(target_os = "fuchsia")]
-    pub fn into_sync_proxy(self) -> T::SynchronousProxy {
-        T::SynchronousProxy::from_channel(self.inner)
-    }
-}
-
-impl<T> AsHandleRef for ClientEnd<T> {
-    fn as_handle_ref(&self) -> HandleRef<'_> {
-        self.inner.as_handle_ref()
-    }
-}
-
-impl<T> From<ClientEnd<T>> for NullableHandle {
-    fn from(client: ClientEnd<T>) -> NullableHandle {
-        client.into_channel().into()
-    }
-}
-
-impl<T> From<ClientEnd<T>> for Channel {
-    fn from(client: ClientEnd<T>) -> Channel {
-        client.into_channel()
-    }
-}
-
-impl<T> From<NullableHandle> for ClientEnd<T> {
-    fn from(handle: NullableHandle) -> Self {
-        ClientEnd { inner: handle.into(), phantom: PhantomData }
-    }
-}
-
-impl<T> From<Channel> for ClientEnd<T> {
-    fn from(chan: Channel) -> Self {
-        ClientEnd { inner: chan, phantom: PhantomData }
-    }
-}
-
-impl<T: ProtocolMarker> ::std::fmt::Debug for ClientEnd<T> {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        write!(f, "ClientEnd(name={}, channel={:?})", T::DEBUG_NAME, self.inner)
-    }
-}
-
-/// Trait implemented by types that can be converted from a client.
-pub trait FromClient {
-    /// The protocol.
-    type Protocol: ProtocolMarker;
-
-    /// Converts from a client.
-    fn from_client(value: ClientEnd<Self::Protocol>) -> Self;
-}
-
-impl<T: ProtocolMarker> FromClient for ClientEnd<T> {
-    type Protocol = T;
-
-    fn from_client(value: ClientEnd<Self::Protocol>) -> Self {
-        value
-    }
-}
-
-// NOTE: We can only have one blanket implementation. Synchronous proxies have an implementation
-// that is generated by the compiler.
-impl<T: Proxy> FromClient for T {
-    type Protocol = T::Protocol;
-
-    fn from_client(value: ClientEnd<Self::Protocol>) -> Self {
-        Self::from_channel(AsyncChannel::from_channel(value.into_channel()))
-    }
-}
-
-/// The `Server` end of a FIDL connection.
-#[derive(Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct ServerEnd<T> {
-    inner: Channel,
-    phantom: PhantomData<T>,
-}
-
-impl<T> ServerEnd<T> {
-    /// Create a new `ServerEnd` from the provided channel.
-    pub fn new(inner: Channel) -> ServerEnd<T> {
-        ServerEnd { inner, phantom: PhantomData }
+    pub fn create_sync_proxy<T: ProtocolMarker>() -> (T::SynchronousProxy, ServerEnd<T>) {
+        let (client, server) = create_endpoints();
+        (client.into_sync_proxy(), server)
     }
 
-    /// Get a reference to the underlying channel
-    pub fn channel(&self) -> &Channel {
-        &self.inner
-    }
-
-    /// Extract the inner channel.
-    pub fn into_channel(self) -> Channel {
-        self.inner
-    }
-
-    /// Create a stream of requests off of the channel.
+    /// Create a request stream and a client endpoint connected to it by a channel.
+    ///
+    /// Useful for sending channel handles to calls that take arguments
+    /// of type `client_end:SomeProtocol`
     ///
     /// # Panics
     ///
     /// If called outside the context of an active async executor.
-    pub fn into_stream(self) -> T::RequestStream
-    where
-        T: ProtocolMarker,
-    {
-        T::RequestStream::from_channel(AsyncChannel::from_channel(self.inner))
+    pub fn create_request_stream<T: ProtocolMarker>() -> (ClientEnd<T>, T::RequestStream) {
+        let (client, server) = create_endpoints();
+        (client, server.into_stream())
     }
 
-    /// Create a stream of requests and an event-sending handle
-    /// from the channel.
+    /// Create a request stream and proxy connected to one another.
+    ///
+    /// Useful for testing where both the request stream and proxy are
+    /// used in the same process.
     ///
     /// # Panics
     ///
     /// If called outside the context of an active async executor.
-    pub fn into_stream_and_control_handle(
-        self,
-    ) -> (T::RequestStream, <T::RequestStream as RequestStream>::ControlHandle)
-    where
-        T: ProtocolMarker,
-    {
-        let stream = self.into_stream();
-        let control_handle = stream.control_handle();
-        (stream, control_handle)
+    pub fn create_proxy_and_stream<T: ProtocolMarker>() -> (T::Proxy, T::RequestStream) {
+        let (client, server) = create_endpoints::<T>();
+        (client.into_proxy(), server.into_stream())
     }
 
-    /// Writes an epitaph into the underlying channel before closing it.
-    pub fn close_with_epitaph(
-        self,
-        status: impl Into<Result<(), zx_status::Status>>,
-    ) -> Result<(), Error> {
-        self.inner.close_with_epitaph(status)
+    /// Create a request stream and synchronous proxy connected to one another.
+    ///
+    /// Useful for testing where both the request stream and proxy are
+    /// used in the same process.
+    ///
+    /// # Panics
+    ///
+    /// If called outside the context of an active async executor.
+    #[cfg(target_os = "fuchsia")]
+    pub fn create_sync_proxy_and_stream<T: ProtocolMarker>()
+    -> (T::SynchronousProxy, T::RequestStream) {
+        let (client, server) = create_endpoints::<T>();
+        (client.into_sync_proxy(), server.into_stream())
     }
-}
-
-impl<T> AsHandleRef for ServerEnd<T> {
-    fn as_handle_ref(&self) -> HandleRef<'_> {
-        self.inner.as_handle_ref()
-    }
-}
-
-impl<T> From<ServerEnd<T>> for NullableHandle {
-    fn from(server: ServerEnd<T>) -> NullableHandle {
-        server.into_channel().into()
-    }
-}
-
-impl<T> From<ServerEnd<T>> for Channel {
-    fn from(server: ServerEnd<T>) -> Channel {
-        server.into_channel()
-    }
-}
-
-impl<T> From<NullableHandle> for ServerEnd<T> {
-    fn from(handle: NullableHandle) -> Self {
-        ServerEnd { inner: handle.into(), phantom: PhantomData }
-    }
-}
-
-impl<T> From<Channel> for ServerEnd<T> {
-    fn from(chan: Channel) -> Self {
-        ServerEnd { inner: chan, phantom: PhantomData }
-    }
-}
-
-impl<T: ProtocolMarker> ::std::fmt::Debug for ServerEnd<T> {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        write!(f, "ServerEnd(name={}, channel={:?})", T::DEBUG_NAME, self.inner)
-    }
-}
-
-/// Creates client and server endpoints connected to by a channel.
-pub fn create_endpoints<T: ProtocolMarker>() -> (ClientEnd<T>, ServerEnd<T>) {
-    let (client, server) = Channel::create();
-    let client_end = ClientEnd::<T>::new(client);
-    let server_end = ServerEnd::new(server);
-    (client_end, server_end)
-}
-
-/// Create a client proxy and a server endpoint connected to it by a channel.
-///
-/// Useful for sending channel handles to calls that take arguments
-/// of type `server_end:SomeProtocol`
-///
-/// # Panics
-///
-/// If called outside the context of an active async executor.
-pub fn create_proxy<T: ProtocolMarker>() -> (T::Proxy, ServerEnd<T>) {
-    let (client, server) = create_endpoints();
-    (client.into_proxy(), server)
-}
-
-/// Create a synchronous client proxy and a server endpoint connected to it by a channel.
-///
-/// Useful for sending channel handles to calls that take arguments
-/// of type `server_end:SomeProtocol`
-#[cfg(target_os = "fuchsia")]
-pub fn create_sync_proxy<T: ProtocolMarker>() -> (T::SynchronousProxy, ServerEnd<T>) {
-    let (client, server) = create_endpoints();
-    (client.into_sync_proxy(), server)
-}
-
-/// Create a request stream and a client endpoint connected to it by a channel.
-///
-/// Useful for sending channel handles to calls that take arguments
-/// of type `client_end:SomeProtocol`
-///
-/// # Panics
-///
-/// If called outside the context of an active async executor.
-pub fn create_request_stream<T: ProtocolMarker>() -> (ClientEnd<T>, T::RequestStream) {
-    let (client, server) = create_endpoints();
-    (client, server.into_stream())
-}
-
-/// Create a request stream and proxy connected to one another.
-///
-/// Useful for testing where both the request stream and proxy are
-/// used in the same process.
-///
-/// # Panics
-///
-/// If called outside the context of an active async executor.
-pub fn create_proxy_and_stream<T: ProtocolMarker>() -> (T::Proxy, T::RequestStream) {
-    let (client, server) = create_endpoints::<T>();
-    (client.into_proxy(), server.into_stream())
-}
-
-/// Create a request stream and synchronous proxy connected to one another.
-///
-/// Useful for testing where both the request stream and proxy are
-/// used in the same process.
-///
-/// # Panics
-///
-/// If called outside the context of an active async executor.
-#[cfg(target_os = "fuchsia")]
-pub fn create_sync_proxy_and_stream<T: ProtocolMarker>() -> (T::SynchronousProxy, T::RequestStream)
-{
-    let (client, server) = create_endpoints::<T>();
-    (client.into_sync_proxy(), server.into_stream())
 }
 
 /// The type of a client-initiated method.

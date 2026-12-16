@@ -4,10 +4,14 @@
 
 //! An implementation of a server for a fidl interface.
 
+#[cfg(target_os = "fuchsia")]
+use crate::encoding::DefaultFuchsiaResourceDialect;
+#[cfg(not(target_os = "fuchsia"))]
+use crate::encoding::NoHandleResourceDialect as DefaultFuchsiaResourceDialect;
 use crate::encoding::{
-    DefaultFuchsiaResourceDialect, DynamicFlags, EmptyStruct, Encode, Encoder, Flexible,
-    FlexibleType, FrameworkErr, HandleFor, ProxyChannelBox, ProxyChannelFor, ResourceDialect,
-    TransactionHeader, TransactionMessage, TransactionMessageType, TypeMarker,
+    DynamicFlags, EmptyStruct, Encode, Encoder, Flexible, FlexibleType, FrameworkErr, HandleFor,
+    ProxyChannelBox, ProxyChannelFor, ResourceDialect, TransactionHeader, TransactionMessage,
+    TransactionMessageType, TypeMarker,
 };
 use crate::{Error, epitaph};
 use futures::task::{AtomicWaker, Context};

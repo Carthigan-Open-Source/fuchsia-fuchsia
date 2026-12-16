@@ -46,6 +46,7 @@ rustc_library(
         "//zircon/system/ulib/kernel-debug:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
     deps = [
+        "//sdk/rust/zx",
         "//sdk/rust/zx-status",
         "//sdk/rust/zx-types",
         "//src/lib/fidl/rust_constants",
@@ -57,10 +58,9 @@ rustc_library(
         "//third_party/rust_crates/vendor:thiserror",
     ] + select({
         "@platforms//os:fuchsia": [
-            "//sdk/rust/zx",
             "//src/lib/fuchsia-async",
         ],
-        "//conditions:default": ["//src/lib/fuchsia-emulated-handle"],
+        "//conditions:default": [],
     }),
 )
 
@@ -70,11 +70,11 @@ rustc_test(
     edition = "2024",
     tags = ["manual"],
     deps = [
+        "//sdk/rust/zx",
         "//sdk/rust/zx-status",
         "//sdk/rust/zx-types",
         "//src/lib/fidl/rust_constants",
         "//src/lib/fuchsia-sync",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:bitflags",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:slab",
@@ -82,12 +82,12 @@ rustc_test(
         "//third_party/rust_crates/vendor:thiserror",
     ] + select({
         "@platforms//os:fuchsia": [
-            "//sdk/rust/zx",
             "//src/lib/fuchsia-async",
             "//third_party/rust_crates/vendor:anyhow",
+            "//third_party/rust_crates/vendor:assert_matches",
             "//third_party/rust_crates/vendor:futures-test",
         ],
-        "//conditions:default": ["//src/lib/fuchsia-emulated-handle"],
+        "//conditions:default": [],
     }),
 )
 

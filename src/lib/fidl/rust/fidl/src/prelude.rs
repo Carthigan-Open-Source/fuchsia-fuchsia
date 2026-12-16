@@ -18,4 +18,5 @@ pub use crate::endpoints::{
     MemberOpener as _, ServiceMarker as _, ServiceProxy as _, ServiceRequest as _,
 };
 
+#[cfg(target_os = "fuchsia")]
 pub use crate::handle::AsHandleRef as _;
