@@ -21,7 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Context;
 use std::thread::ThreadId;
@@ -53,24 +53,31 @@ enum PollReadyTasksResult {
     MainTaskCompleted,
 }
 
-///  24           16           8            0
-///  +------------+------------+------------+
-///  |  foreign   |  notified  |  sleeping  |
-///  +------------+------------+------------+
+///  32           24           16           8            0
+///  +------------+------------+------------+------------+
+///  |    done    |  foreign   |  notified  |  sleeping  |
+///  +------------+------------+------------+------------+
 ///
 ///  sleeping : the number of threads sleeping
 ///  notified : the number of notifications posted to wake sleeping threads
 ///  foreign  : the number of foreign threads processing tasks
+///  done     : bit 24 is set when the executor has been marked done
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct ThreadsState(u32);
 
 impl ThreadsState {
+    const DONE: u32 = 1 << 24;
+
     const fn sleeping(&self) -> u8 {
         self.0 as u8
     }
 
     const fn notified(&self) -> u8 {
         (self.0 >> 8) as u8
+    }
+
+    const fn is_done(&self) -> bool {
+        self.0 & Self::DONE != 0
     }
 
     const fn with_sleeping(self, sleeping: u8) -> Self {
@@ -84,6 +91,10 @@ impl ThreadsState {
     const fn with_foreign(self, foreign: u8) -> Self {
         Self(self.0 & !0xff0000 | (foreign as u32) << 16)
     }
+
+    const fn with_done(self) -> Self {
+        Self(self.0 | Self::DONE)
+    }
 }
 
 #[cfg(test)]
@@ -93,14 +104,13 @@ pub(crate) struct Executor {
     pub(super) port: zx::Port,
     monotonic_timers: Arc<Timers<MonotonicInstant>>,
     boot_timers: Arc<Timers<BootInstant>>,
-    pub(super) done: AtomicBool,
     is_local: bool,
     pub(crate) receivers: PacketReceiverMap,
 
     pub(super) ready_tasks: SegQueue<TaskHandle>,
     time: ExecutorTime,
-    // The low byte is the number of threads currently sleeping. The high byte is the number of
-    // of wake-up notifications pending.
+
+    // Packed worker coordination state; see `ThreadsState`.
     pub(super) threads_state: AtomicU32,
     pub(super) num_threads: u8,
     pub(super) polled: AtomicU64,
@@ -138,7 +148,6 @@ impl Executor {
             port,
             monotonic_timers: Arc::new(Timers::<MonotonicInstant>::new(is_fake)),
             boot_timers: Arc::new(Timers::<BootInstant>::new(is_fake)),
-            done: AtomicBool::new(false),
             is_local,
             receivers: PacketReceiverMap::new(),
             ready_tasks: SegQueue::new(),
@@ -199,8 +208,8 @@ impl Executor {
             // notification to wake one up.
             let mut threads_state = ThreadsState(self.threads_state.load(Ordering::Relaxed));
             loop {
-                if threads_state.sleeping() == 0 {
-                    // All threads are awake now. Prevent starvation.
+                if threads_state.sleeping() == 0 || threads_state.is_done() {
+                    // All threads are awake now (or shutting down). Prevent starvation.
                     return PollReadyTasksResult::MoreReady;
                 }
                 if threads_state.notified() >= threads_state.sleeping() {
@@ -360,27 +369,29 @@ impl Executor {
     /// so that future receivers that attempt to deregister themselves
     /// know that it's okay if their entries are already missing.
     pub fn mark_done(&self) {
-        self.done.store(true, Ordering::SeqCst);
-
-        // Make sure there's at least one notification outstanding per thread to wake up all
-        // workers. This might be more notifications than required, but this way we don't have to
-        // worry about races where tasks are just about to sleep; when a task receives the
-        // notification, it will check done and terminate.
+        // Atomically set `done` and make sure there's at least one notification outstanding per
+        // thread if any workers are sleeping. Keeping `done` in `threads_state` ensures workers
+        // cannot miss `done` while `mark_done` observes a stale `notified` count from before a
+        // worker decremented it. Posting up to `num_threads` might send more notifications than
+        // strictly required, but ensures sleeping workers still wake up even if awake workers
+        // dequeue notifications before observing `done`.
         let mut threads_state = ThreadsState(self.threads_state.load(Ordering::Relaxed));
         let num_threads = self.num_threads;
         loop {
-            let notified = threads_state.notified();
-            if notified >= num_threads {
-                break;
+            if threads_state.is_done() {
+                return;
             }
+            let notified = threads_state.notified();
+            let target_notified =
+                if threads_state.sleeping() == 0 { notified } else { notified.max(num_threads) };
             match self.threads_state.compare_exchange_weak(
                 threads_state.0,
-                threads_state.with_notified(num_threads).0,
+                threads_state.with_done().with_notified(target_notified).0,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    for _ in notified..num_threads {
+                    for _ in notified..target_notified {
                         self.notify_id(TASK_READY_WAKEUP_ID);
                     }
                     return;
@@ -388,6 +399,10 @@ impl Executor {
                 Err(old) => threads_state = ThreadsState(old),
             }
         }
+    }
+
+    pub fn clear_done(&self) {
+        self.threads_state.fetch_and(!ThreadsState::DONE, Ordering::Relaxed);
     }
 
     /// Notes about the lifecycle of an Executor.
@@ -508,7 +523,14 @@ impl Executor {
                     // want this change here to happen *before* we check ready_tasks below. This
                     // synchronizes with notify_task_ready which is called *after* a task is added
                     // to ready_tasks.
-                    self.threads_state.fetch_add(ONE_SLEEPING.0, Ordering::SeqCst);
+                    let prev = ThreadsState(
+                        self.threads_state.fetch_add(ONE_SLEEPING.0, Ordering::SeqCst),
+                    );
+                    if prev.is_done() {
+                        self.threads_state.fetch_sub(ONE_SLEEPING.0, Ordering::Relaxed);
+                        return;
+                    }
+
                     // Check ready tasks again. If a task got posted, wake up. This has to be done
                     // because a notification won't get sent if there is at least one active thread
                     // so there's a window between the preceding two lines where a task could be
@@ -518,19 +540,20 @@ impl Executor {
                         sleeping = true;
                     } else {
                         // We lost a race, we're no longer sleeping.
-                        self.threads_state.fetch_sub(ONE_SLEEPING.0, Ordering::Relaxed);
+                        let prev = ThreadsState(
+                            self.threads_state.fetch_sub(ONE_SLEEPING.0, Ordering::Relaxed),
+                        );
+                        if prev.is_done() {
+                            return;
+                        }
                     }
                 }
-                PollReadyTasksResult::MoreReady => {}
-                PollReadyTasksResult::MainTaskCompleted => return,
-            }
-
-            // Check done here after updating threads_state to avoid shutdown races.
-            if self.done.load(Ordering::SeqCst) {
-                if sleeping {
-                    self.threads_state.fetch_sub(ONE_SLEEPING.0, Ordering::Relaxed);
+                PollReadyTasksResult::MoreReady => {
+                    if ThreadsState(self.threads_state.load(Ordering::Relaxed)).is_done() {
+                        return;
+                    }
                 }
-                return;
+                PollReadyTasksResult::MainTaskCompleted => return,
             }
 
             enum Work {
@@ -573,14 +596,21 @@ impl Executor {
 
             let threads_state_sub =
                 ThreadsState(0).with_sleeping(sleeping as u8).with_notified(notified as u8);
-            if threads_state_sub.0 > 0 {
-                self.threads_state.fetch_sub(threads_state_sub.0, Ordering::Relaxed);
-            }
+            let done = if threads_state_sub.0 > 0 {
+                ThreadsState(self.threads_state.fetch_sub(threads_state_sub.0, Ordering::Relaxed))
+                    .is_done()
+            } else {
+                false
+            };
 
             match work {
                 Work::Packet(packet) => self.receivers.receive_packet(packet.key(), packet),
                 Work::None => {}
                 Work::Stalled => return,
+            }
+
+            if done {
+                return;
             }
         }
     }
@@ -847,7 +877,7 @@ impl TaskHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{ACTIVE_EXECUTORS, EHandle};
+    use super::{ACTIVE_EXECUTORS, EHandle, TASK_READY_WAKEUP_ID, ThreadsState};
     use crate::{LocalExecutorBuilder, SendExecutorBuilder};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -894,5 +924,64 @@ mod tests {
             ehandle.spawn_local_detached(async {});
         })
         .join();
+    }
+
+    #[test]
+    fn mark_done_threads_state() {
+        let exec = SendExecutorBuilder::new().num_threads(3).build();
+        let executor = exec.root_scope().executor();
+
+        // No workers sleeping: `mark_done` sets `done` without queuing any wakeup packets.
+        executor.mark_done();
+        let state = ThreadsState(executor.threads_state.load(Ordering::Relaxed));
+        assert!(state.is_done());
+        assert_eq!(state.notified(), 0);
+        assert_eq!(executor.port.wait(zx::Instant::INFINITE_PAST), Err(zx::Status::TIMED_OUT));
+
+        // Clearing `done` resets only the `done` bit.
+        executor.clear_done();
+        assert!(!ThreadsState(executor.threads_state.load(Ordering::Relaxed)).is_done());
+
+        // Sleeping worker with 1 pending notification: `mark_done` raises `notified` to
+        // `num_threads` (3) and queues the 2 missing packets.
+        executor
+            .threads_state
+            .store(ThreadsState(0).with_sleeping(1).with_notified(1).0, Ordering::Relaxed);
+        executor.mark_done();
+        let state = ThreadsState(executor.threads_state.load(Ordering::Relaxed));
+        assert!(state.is_done());
+        assert_eq!(state.sleeping(), 1);
+        assert_eq!(state.notified(), 3);
+        for _ in 0..2 {
+            let packet = executor.port.wait(zx::Instant::INFINITE_PAST).unwrap();
+            assert_eq!(packet.key(), TASK_READY_WAKEUP_ID);
+        }
+        assert_eq!(executor.port.wait(zx::Instant::INFINITE_PAST), Err(zx::Status::TIMED_OUT));
+
+        // Calling `mark_done` again while already done is a no-op even if `notified` dropped.
+        executor.threads_state.store(
+            ThreadsState(0).with_done().with_sleeping(1).with_notified(0).0,
+            Ordering::Relaxed,
+        );
+        executor.mark_done();
+        assert_eq!(executor.port.wait(zx::Instant::INFINITE_PAST), Err(zx::Status::TIMED_OUT));
+
+        // `notify_task_ready` does not queue packets while `done` is set.
+        executor
+            .threads_state
+            .store(ThreadsState(0).with_done().with_sleeping(3).0, Ordering::Relaxed);
+        executor.notify_task_ready();
+        assert_eq!(executor.port.wait(zx::Instant::INFINITE_PAST), Err(zx::Status::TIMED_OUT));
+
+        // `clear_done` preserves pending `notified` count.
+        executor
+            .threads_state
+            .store(ThreadsState(0).with_done().with_notified(2).0, Ordering::Relaxed);
+        executor.clear_done();
+        let state = ThreadsState(executor.threads_state.load(Ordering::Relaxed));
+        assert!(!state.is_done());
+        assert_eq!(state.notified(), 2);
+
+        executor.threads_state.store(0, Ordering::Relaxed);
     }
 }
