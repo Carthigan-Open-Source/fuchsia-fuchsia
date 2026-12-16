@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import typing
 import unittest
 import warnings
 import weakref
@@ -534,7 +535,7 @@ class TestDebuggerTest(unittest.IsolatedAsyncioTestCase):
             gate_ref.append(weakref.ref(fut))
             started_ev.set()
             await fut
-            return mgr
+            return typing.cast(daemon_manager.DaemonManager, mgr)
 
         p_d = mock.patch.object(
             debugger, "_start_zxdb_daemon", autospec=True, side_effect=fake_d
@@ -630,7 +631,7 @@ class TestDebuggerTest(unittest.IsolatedAsyncioTestCase):
             race_in.set()
             with contextlib.suppress(asyncio.CancelledError):
                 await race_out.wait()
-            return late_mgr
+            return typing.cast(daemon_manager.DaemonManager, late_mgr)
 
         with (
             mock.patch.object(

@@ -97,67 +97,68 @@ class TestListFileParsingTest(unittest.TestCase):
         tools/test_list_tool serializes Rust Option<bool> no_cases_equals_success
         (and other optional fields) as explicit JSON null when unset.
         """
-        contents = {
-            "schema_id": "experimental",
-            "data": [
-                {
-                    "name": "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm",
-                    "labels": [
-                        "//src/sys:default_test(//build/toolchain/fuchsia:x64)"
-                    ],
-                    "tags": [],
-                    "execution": {
-                        "type": "fuchsia_component",
-                        "component_url": "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm",
-                        "test_args": [],
-                        "timeout_seconds": None,
-                        "test_filters": None,
-                        "no_cases_equals_success": None,
-                        "also_run_disabled_tests": False,
-                        "parallel": None,
-                        "max_severity_logs": None,
-                        "min_severity_logs": None,
-                        "realm": None,
-                        "create_no_exception_channel": False,
-                    },
-                },
-                {
-                    "name": "fuchsia-pkg://fuchsia.com/true-test#meta/true_test.cm",
-                    "labels": [],
-                    "tags": [],
-                    "execution": {
-                        "type": "fuchsia_component",
-                        "component_url": "fuchsia-pkg://fuchsia.com/true-test#meta/true_test.cm",
-                        "test_filters": ["-disabled_case"],
-                        "no_cases_equals_success": True,
-                    },
-                },
-                {
-                    "name": "fuchsia-pkg://fuchsia.com/false-test#meta/false_test.cm",
-                    "labels": [],
-                    "tags": [],
-                    "execution": {
-                        "type": "fuchsia_component",
-                        "component_url": "fuchsia-pkg://fuchsia.com/false-test#meta/false_test.cm",
-                        "no_cases_equals_success": False,
-                    },
-                },
-                {
-                    "name": "fuchsia-pkg://fuchsia.com/omitted-test#meta/omitted_test.cm",
-                    "labels": [],
-                    "tags": [],
-                    "execution": {
-                        "type": "fuchsia_component",
-                        "component_url": "fuchsia-pkg://fuchsia.com/omitted-test#meta/omitted_test.cm",
-                    },
-                },
-            ],
-        }
-
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "test-list.json")
             with open(path, "w") as f:
-                json.dump(contents, f)
+                json.dump(
+                    {
+                        "schema_id": "experimental",
+                        "data": [
+                            {
+                                "name": "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm",
+                                "labels": [
+                                    "//src/sys:default_test(//build/toolchain/fuchsia:x64)"
+                                ],
+                                "tags": [],
+                                "execution": {
+                                    "type": "fuchsia_component",
+                                    "component_url": "fuchsia-pkg://fuchsia.com/default-test#meta/default_test.cm",
+                                    "test_args": [],
+                                    "timeout_seconds": None,
+                                    "test_filters": None,
+                                    "no_cases_equals_success": None,
+                                    "also_run_disabled_tests": False,
+                                    "parallel": None,
+                                    "max_severity_logs": None,
+                                    "min_severity_logs": None,
+                                    "realm": None,
+                                    "create_no_exception_channel": False,
+                                },
+                            },
+                            {
+                                "name": "fuchsia-pkg://fuchsia.com/true-test#meta/true_test.cm",
+                                "labels": [],
+                                "tags": [],
+                                "execution": {
+                                    "type": "fuchsia_component",
+                                    "component_url": "fuchsia-pkg://fuchsia.com/true-test#meta/true_test.cm",
+                                    "test_filters": ["-disabled_case"],
+                                    "no_cases_equals_success": True,
+                                },
+                            },
+                            {
+                                "name": "fuchsia-pkg://fuchsia.com/false-test#meta/false_test.cm",
+                                "labels": [],
+                                "tags": [],
+                                "execution": {
+                                    "type": "fuchsia_component",
+                                    "component_url": "fuchsia-pkg://fuchsia.com/false-test#meta/false_test.cm",
+                                    "no_cases_equals_success": False,
+                                },
+                            },
+                            {
+                                "name": "fuchsia-pkg://fuchsia.com/omitted-test#meta/omitted_test.cm",
+                                "labels": [],
+                                "tags": [],
+                                "execution": {
+                                    "type": "fuchsia_component",
+                                    "component_url": "fuchsia-pkg://fuchsia.com/omitted-test#meta/omitted_test.cm",
+                                },
+                            },
+                        ],
+                    },
+                    f,
+                )
 
             entries = TestListFile.entries_from_file(path)
 

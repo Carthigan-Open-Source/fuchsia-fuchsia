@@ -99,9 +99,6 @@ host_test_data_map(
         ],
         imports = ["."],
         main = "tests/{}_test.py".format(test_name),
-        # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-        # gce.py and main.py (and any test files) and remove "no-pyrefly".
-        tags = ["no-pyrefly"],
         test_args = ["-v"],
         test_data = (
             [

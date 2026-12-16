@@ -47,7 +47,7 @@ def _make_tempdir_mock(name: str) -> mock.MagicMock:
         tempfile.TemporaryDirectory, instance=True
     )
     mock_tempdir.name = name
-    return mock_tempdir
+    return typing.cast(mock.MagicMock, mock_tempdir)
 
 
 def _extract_warnings(recorder: event.EventRecorder) -> list[str]:
