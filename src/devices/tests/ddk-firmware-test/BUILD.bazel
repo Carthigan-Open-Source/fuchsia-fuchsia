@@ -1,0 +1,161 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.device.firmware.test",
+    testonly = True,
+    srcs = ["firmware.test.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+dml_outputs(
+    name = "ddk-firmware-test-driver-dml",
+    testonly = True,
+    dml = "meta/ddk-firmware-test-driver.dml",
+    driver_name = "ddk-firmware-test-driver",
+)
+
+driver_bind_bytecode(
+    name = "ddk-firmware-test-bind",
+    testonly = True,
+    bind_output = "test-driver-bind.bindbc",
+    dml = ":ddk-firmware-test-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "ddk-firmware-test",
+    testonly = True,
+    srcs = ["test-driver.cc"],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+    deps = [
+        ":fuchsia.device.firmware.test_cpp",
+        "//sdk/lib/fdio",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/files",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "ddk-firmware-test-driver",
+    testonly = True,
+    dml = ":ddk-firmware-test-driver-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":ddk-firmware-test",
+        ":ddk-firmware-test-bind",
+    ],
+)
+
+resource(
+    name = "test-firmware-file",
+    srcs = ["test-firmware.txt"],
+    outputs = ["lib/firmware/test-firmware"],
+)
+
+rustc_test(
+    name = "ddk_firmware_test",
+    srcs = ["test.rs"],
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.device.firmware.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "ddk-firmware-test-component",
+    binary = ":ddk_firmware_test",
+    component_name = "ddk-firmware-test-component",
+)
+
+fx_component_manifest(
+    name = "driver-manager-realm-manifest",
+    testonly = True,
+    component_name = "driver-manager-realm",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/driver-manager-realm.cml",
+)
+
+fx_component(
+    name = "driver-manager-realm",
+    testonly = True,
+    compiled_manifest = ":driver-manager-realm-manifest",
+)
+
+fx_package(
+    name = "ddk-firmware-test-package",
+    package_name = "ddk-firmware-test",
+    testonly = True,
+    components = [
+        ":ddk-firmware-test-driver",
+        ":driver-manager-realm",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        ":test-firmware-file",
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":ddk-firmware-test-component"],
+)
+
+fx_test(
+    name = "ddk-firmware-test-test",
+    package = ":ddk-firmware-test-package",
+)
