@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_fuzzer(
+    name = "f2fs_reader_fuzzer",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    link_deps = ["//third_party/zstd"],
+    proc_macro_deps = [
+        "//src/lib/fuzzing/rust:fuzz",
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    rustfunction = "f2fs_reader_fuzzer",
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-runtime",
+        "//src/storage/f2fs_reader",
+        "//src/storage/lib/storage_device",
+        "//src/storage/lib/units",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:arbitrary",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:zstd",
+    ],
+)
+
+fuzzer_component(
+    name = "f2fs_reader_fuzzer_component",
+    manifest = "meta/f2fs_reader_fuzzer.cml",
+    deps = [":f2fs_reader_fuzzer"],
+)
+
+# Stays private per bazel_test_visibility while GN dual-builds f2fs_reader-fuzzers-gn via bazel2gn (see build/bazel/rules/fuzzing/README.md).
+fuzzer_package(
+    name = "f2fs_reader-fuzzers",
+    resources = ["//src/storage/f2fs_reader/testdata:images"],
+    rust_fuzzer_components = [":f2fs_reader_fuzzer_component"],
+)
