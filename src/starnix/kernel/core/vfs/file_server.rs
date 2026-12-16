@@ -761,8 +761,52 @@ impl StarnixNodeConnection {
         object_request: ObjectRequestRef<'_>,
     ) -> Result<(), zx::Status> {
         debug_assert!(self.is_dir());
+
+        enum CreationKind {
+            Never,
+            CreateDirAlways,
+            CreateDirAllowExisting,
+            CreateFile,
+        }
+
+        let creation_mode = flags.creation_mode();
+        let creation_kind = match &creation_mode {
+            vfs::CreationMode::Always | vfs::CreationMode::AllowExisting => {
+                // Match `BaseConnection::handle_open`: creating an object requires specifying
+                // exactly one protocol, and only directory or file objects can be created.
+                match flags & fio::MASK_KNOWN_PROTOCOLS {
+                    fio::Flags::PROTOCOL_DIRECTORY => {
+                        if creation_mode == vfs::CreationMode::Always {
+                            CreationKind::CreateDirAlways
+                        } else {
+                            CreationKind::CreateDirAllowExisting
+                        }
+                    }
+                    fio::Flags::PROTOCOL_FILE => CreationKind::CreateFile,
+                    protocol_flags if protocol_flags.bits().count_ones() != 1 => {
+                        return Err(zx::Status::INVALID_ARGS);
+                    }
+                    _ => return Err(zx::Status::NOT_SUPPORTED),
+                }
+            }
+            vfs::CreationMode::UnnamedTemporary | vfs::CreationMode::UnlinkableUnnamedTemporary => {
+                if !flags.intersects(fio::Flags::PROTOCOL_FILE) {
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+                CreationKind::CreateFile
+            }
+            vfs::CreationMode::Never => CreationKind::Never,
+        };
         validate_node_flags(flags)?;
-        if path.is_dot() {
+        if path.is_empty() {
+            match creation_mode {
+                vfs::CreationMode::Always => return Err(zx::Status::ALREADY_EXISTS),
+                vfs::CreationMode::UnnamedTemporary
+                | vfs::CreationMode::UnlinkableUnnamedTemporary => {
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+                vfs::CreationMode::AllowExisting | vfs::CreationMode::Never => {}
+            }
             // Validate flags before spawning a reopen task and `StarnixNodeConnection` kthread
             // so invalid directory flags (e.g. `PROTOCOL_FILE`, `FILE_TRUNCATE`, or
             // `FILE_APPEND`) fail early. Linux directories are opened `O_PATH` when the
@@ -790,7 +834,6 @@ impl StarnixNodeConnection {
             },
         }
 
-        let creation_mode = flags.creation_mode();
         if flags.is_file_allowed()
             && flags.is_truncate()
             && !flags.rights().unwrap_or_default().contains(fio::Operations::WRITE_BYTES)
@@ -802,17 +845,24 @@ impl StarnixNodeConnection {
         // file-only create paths avoid unused validation while resolved directories either open
         // with `O_PATH | O_DIRECTORY` / `O_RDONLY | O_DIRECTORY` or fail before invoking
         // `create_file_ops`, `security::file_open`, or `from_opened_file`.
-        let strategy = match creation_mode {
-            vfs::CreationMode::Always if flags.create_directory() => {
+        let strategy = match creation_kind {
+            CreationKind::CreateDirAlways => {
                 OpenStrategy::CreateDirAlways(try_directory_open_flags(flags)?)
             }
-            vfs::CreationMode::AllowExisting if flags.create_directory() => {
+            CreationKind::CreateDirAllowExisting => {
                 OpenStrategy::CreateDirAllowExisting(try_directory_open_flags(flags)?)
             }
-            mode if !flags.is_file_allowed() && mode != vfs::CreationMode::Never => {
-                return Err(zx::Status::NOT_SUPPORTED);
+            CreationKind::CreateFile => {
+                OpenStrategy::OpenAt { open_flags: to_open_flags(flags), dir_fallback_err: None }
             }
-            vfs::CreationMode::Never if !(flags.is_file_allowed() && flags.is_truncate()) => {
+            CreationKind::Never if flags.is_file_allowed() && flags.is_truncate() => {
+                let dir_fallback_err = Some(
+                    try_directory_open_flags(flags)
+                        .expect_err("FILE_TRUNCATE is invalid for directories"),
+                );
+                OpenStrategy::OpenAt { open_flags: to_open_flags(flags), dir_fallback_err }
+            }
+            CreationKind::Never => {
                 // Resolve non-creating, non-truncating opens (including `PROTOCOL_NODE`,
                 // `PERM_GET_ATTRIBUTES`, writable directory opens, and non-file/multi-protocol
                 // opens) via `lookup_open_node_at` first so resolved directories open directly
@@ -829,14 +879,6 @@ impl StarnixNodeConnection {
                     file_open_flags,
                     dir_open_flags: try_directory_open_flags(flags),
                 }
-            }
-            _ => {
-                let open_flags = to_open_flags(flags);
-                let dir_fallback_err = (creation_mode == vfs::CreationMode::Never).then(|| {
-                    try_directory_open_flags(flags)
-                        .expect_err("FILE_TRUNCATE is invalid for directories")
-                });
-                OpenStrategy::OpenAt { open_flags, dir_fallback_err }
             }
         };
 
@@ -2057,6 +2099,27 @@ mod tests {
             .open(path, flags, &fio::Options::default(), server.into_channel())
             .expect("open fidl");
         proxy
+    }
+
+    fn direct_open<P: fidl::endpoints::ProtocolMarker>(
+        dir: &Arc<StarnixNodeConnection>,
+        scope: &execution_scope::ExecutionScope,
+        path: path::Path,
+        flags: fio::Flags,
+    ) -> (P::Proxy, Result<(), zx::Status>) {
+        let (proxy, server) = fidl::endpoints::create_proxy::<P>();
+        let mut open_result = Ok(());
+        flags.to_object_request(server.into_channel()).handle(|object_request| {
+            open_result = directory::entry_container::Directory::open(
+                dir.clone(),
+                scope.clone(),
+                path,
+                flags,
+                object_request,
+            );
+            open_result
+        });
+        (proxy, open_result)
     }
 
     async fn update_file_attrs(
@@ -6708,18 +6771,12 @@ mod tests {
                     zx::Status::INVALID_ARGS,
                 ),
             ] {
-                let (_client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
-                let mut open_result = Ok(());
-                bad_create_flags.to_object_request(server).handle(|object_request| {
-                    open_result = directory::entry_container::Directory::open(
-                        direct_dir.clone(),
-                        direct_scope.clone(),
-                        path::Path::validate_and_split("direct_missing").expect("valid path"),
-                        bad_create_flags,
-                        object_request,
-                    );
-                    open_result
-                });
+                let (_proxy, open_result) = direct_open::<fio::NodeMarker>(
+                    &direct_dir,
+                    &direct_scope,
+                    path::Path::validate_and_split("direct_missing").expect("valid path"),
+                    bad_create_flags,
+                );
                 assert_eq!(
                     open_result,
                     Err(expected_status),
@@ -8510,6 +8567,9 @@ mod tests {
             let parent_file = parent
                 .open(current_task, OpenAccessCheck::skip(OpenFlags::RDONLY | OpenFlags::DIRECTORY))
                 .expect("open parent");
+            let readable_dir_file = readable_dir
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::PATH | OpenFlags::DIRECTORY))
+                .expect("open readable_dir");
             let watch_key = WeakKey::from(&parent_file);
             for (wd, watched) in [(1, &reg_file), (2, &readable_dir), (3, &no_read_dir)] {
                 watched.entry.node.ensure_watchers().add(
@@ -8518,6 +8578,272 @@ mod tests {
                     watch_key.clone(),
                 );
             }
+
+            // Direct `Directory::open` calls with invalid or non-creatable creation flags
+            // (bypassing `BaseConnection::handle_open`) must fail upfront without creating an
+            // entry, reopening an existing directory, or emitting inotify events.
+            let direct_dir = StarnixNodeConnection::new(
+                &kernel,
+                parent_file.clone(),
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                Credentials::root(),
+                FileServerRegistry::get(&kernel).get_stats("test"),
+            );
+            let direct_watched_dir = StarnixNodeConnection::from_opened_file(
+                &kernel,
+                readable_dir_file.clone(),
+                Credentials::root(),
+                FileServerRegistry::get(&kernel).get_stats("test"),
+            );
+            let direct_scope = execution_scope::ExecutionScope::new();
+            for (target, bad_create_flags, expected_status) in [
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_SYMLINK
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_SYMLINK | fio::Flags::FLAG_MAYBE_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "should_not_exist",
+                    fio::Flags::PROTOCOL_SERVICE | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_SERVICE | fio::Flags::FLAG_MAYBE_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_SERVICE | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "should_not_exist",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_SYMLINK
+                        | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    "should_not_exist",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PERM_ENUMERATE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    "reg_file",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_READABLE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    "should_not_exist",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_WRITABLE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                ("should_not_exist", fio::Flags::FLAG_MAYBE_CREATE, zx::Status::INVALID_ARGS),
+                (
+                    "readable_dir",
+                    fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY | fio::PERM_WRITABLE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY | fio::Flags::FILE_TRUNCATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "should_not_exist",
+                    fio::Flags::PROTOCOL_NODE | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_NODE | fio::Flags::FLAG_MAYBE_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_NODE | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    "readable_dir",
+                    fio::Flags::PROTOCOL_NODE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::PERM_WRITABLE,
+                    zx::Status::INVALID_ARGS,
+                ),
+            ] {
+                let (_proxy, open_result) = direct_open::<fio::NodeMarker>(
+                    &direct_dir,
+                    &direct_scope,
+                    path::Path::validate_and_split(target).expect("valid path"),
+                    bad_create_flags,
+                );
+                assert_eq!(
+                    open_result,
+                    Err(expected_status),
+                    "direct Directory::open({target:?}, {bad_create_flags:?}) should fail upfront"
+                );
+            }
+            let drained_path = || {
+                let mut path = path::Path::validate_and_split("sub").expect("valid path");
+                assert_eq!(path.next(), Some("sub"));
+                assert!(!path.is_dot() && path.is_empty());
+                path
+            };
+            for (bad_empty_flags, expected_status) in [
+                (fio::Flags::FLAG_MUST_CREATE, zx::Status::INVALID_ARGS),
+                (
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::Flags::PERM_ENUMERATE,
+                    zx::Status::ALREADY_EXISTS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::ALREADY_EXISTS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+                    zx::Status::NOT_FILE,
+                ),
+                (
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PERM_ENUMERATE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::Flags::PERM_ENUMERATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::Flags::PERM_ENUMERATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::PERM_WRITABLE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_NODE | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_SYMLINK | fio::Flags::FLAG_MAYBE_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_SERVICE | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_FILE | fio::Flags::FILE_TRUNCATE,
+                    zx::Status::NOT_FILE,
+                ),
+            ] {
+                for (label, empty_path) in
+                    [(".", path::Path::dot()), ("drained_path", drained_path())]
+                {
+                    let (_proxy, open_result) = direct_open::<fio::NodeMarker>(
+                        &direct_watched_dir,
+                        &direct_scope,
+                        empty_path,
+                        bad_empty_flags,
+                    );
+                    assert_eq!(
+                        open_result,
+                        Err(expected_status),
+                        "direct Directory::open({label}, {bad_empty_flags:?}) should fail upfront"
+                    );
+                }
+            }
+            assert_child_enoent(current_task, &parent, "should_not_exist");
+            assert_child_enoent(current_task, &readable_dir, "sub");
+            drop(direct_watched_dir);
+            assert!(
+                open_close_events.try_recv().is_err(),
+                "rejected non-file creation opens must not emit IN_OPEN or IN_CLOSE_NOWRITE"
+            );
+
+            // Reopening "." or a drained `Path` via direct `Directory::open` with `AllowExisting`
+            // and `PROTOCOL_DIRECTORY` succeeds.
+            let reopen_flags = fio::Flags::PROTOCOL_DIRECTORY
+                | fio::Flags::FLAG_MAYBE_CREATE
+                | fio::Flags::PERM_ENUMERATE;
+            for reopen_path in [path::Path::dot(), drained_path()] {
+                let (reopened_proxy, reopen_result) = direct_open::<fio::DirectoryMarker>(
+                    &direct_dir,
+                    &direct_scope,
+                    reopen_path,
+                    reopen_flags,
+                );
+                assert_eq!(reopen_result, Ok(()));
+                let entries = fuchsia_fs::directory::readdir(&reopened_proxy)
+                    .await
+                    .expect("readdir reopened direct_dir");
+                assert!(
+                    entries.iter().any(|entry| entry.name == "readable_dir"),
+                    "reopened direct_dir should enumerate parent entries: {entries:?}"
+                );
+                drop(reopened_proxy);
+            }
+            drop(direct_dir);
+            direct_scope.shutdown();
+            direct_scope.wait().await;
+            assert!(
+                open_close_events.try_recv().is_err(),
+                "reopening unwatched parent must not emit watched child IN_OPEN or IN_CLOSE_NOWRITE"
+            );
 
             // 1. Rejected non-file / mismatched-protocol opens (including writable permissions) on
             // files and directories, and a DAC-denied `PROTOCOL_DIRECTORY | PROTOCOL_SYMLINK |
