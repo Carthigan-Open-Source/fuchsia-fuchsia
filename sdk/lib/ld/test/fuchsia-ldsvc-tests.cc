@@ -593,6 +593,116 @@ TEST(LdTests, LoaderServiceObjectCallProtocolViolations) {
   });
 }
 
+TEST(LdTests, LoaderServiceClone) {
+  MockLoaderService mock;
+  ASSERT_NO_FATAL_FAILURE(mock.Init());
+  zx::channel channel = mock.client().TakeChannel();
+
+  // Successful Clone returns a working client channel bound to the mock server.
+  mock.ExpectClone(zx::ok());
+  const zx_koid_t cloned_koid = ExpectTaggedVmo(mock, "via-clone.so", 321);
+  // Service error is reported in the inner zx::result and keeps the channel usable.
+  mock.ExpectClone(zx::error{ZX_ERR_NOT_SUPPORTED});
+  const zx_koid_t orig_koid = ExpectTaggedVmo(mock, "after-failed-clone.so", 322);
+
+  {
+    auto cloned = ld::LoaderServiceClone(channel.borrow());
+    ASSERT_TRUE(cloned.is_ok()) << cloned.status_string();
+    ASSERT_TRUE((*cloned).is_ok()) << (*cloned).status_string();
+    ASSERT_TRUE((**cloned).is_valid());
+
+    auto obj = ld::LoaderServiceObjectCall((**cloned).borrow(), "via-clone.so");
+    ASSERT_TRUE(obj.is_ok()) << obj.status_string();
+    ASSERT_TRUE((*obj).is_ok()) << (*obj).status_string();
+    EXPECT_EQ(GetKoid(**obj), cloned_koid);
+  }
+
+  {
+    auto failed = ld::LoaderServiceClone(channel.borrow());
+    ASSERT_TRUE(failed.is_ok()) << failed.status_string();
+    ASSERT_TRUE((*failed).is_error());
+    EXPECT_EQ((*failed).error_value(), ZX_ERR_NOT_SUPPORTED);
+
+    auto obj = ld::LoaderServiceObjectCall(channel.borrow(), "after-failed-clone.so");
+    ASSERT_TRUE(obj.is_ok()) << obj.status_string();
+    ASSERT_TRUE((*obj).is_ok()) << (*obj).status_string();
+    EXPECT_EQ(GetKoid(**obj), orig_koid);
+  }
+
+  // Invalid channel fails locally with ZX_ERR_BAD_HANDLE.
+  {
+    zx::channel invalid;
+    auto res = ld::LoaderServiceClone(invalid.borrow());
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value(), ZX_ERR_BAD_HANDLE);
+  }
+
+  // Peer-closed channel reports ZX_ERR_PEER_CLOSED as an outer transport error.
+  {
+    zx::channel client, server;
+    ASSERT_EQ(zx::channel::create(0, &client, &server), ZX_OK);
+    server.reset();
+    auto res = ld::LoaderServiceClone(client.borrow());
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value(), ZX_ERR_PEER_CLOSED);
+  }
+
+  // Protocol violations on Clone replies report ZX_ERR_IO_INVALID.
+  auto expect_clone_io_invalid = [](std::string_view label, auto reply_fn,
+                                    std::source_location loc = std::source_location::current()) {
+    ::testing::ScopedTrace trace(loc.file_name(), static_cast<int>(loc.line()), label);
+    zx::channel client, server;
+    ASSERT_EQ(zx::channel::create(0, &client, &server), ZX_OK);
+
+    std::thread responder([server = std::move(server), reply_fn = std::move(reply_fn)] mutable {
+      zx_signals_t pending = 0;
+      ASSERT_EQ(server.wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(),
+                                &pending),
+                ZX_OK);
+      std::array<std::byte, 64> req{};
+      zx::handle cloned_server;
+      uint32_t bytes = 0;
+      uint32_t handles = 0;
+      ASSERT_EQ(server.read(0, req.data(), cloned_server.reset_and_get_address(),
+                            static_cast<uint32_t>(req.size()), 1, &bytes, &handles),
+                ZX_OK);
+      ASSERT_EQ(bytes, 24u);
+      ASSERT_EQ(handles, 1u);
+      fidl_message_header_t req_hdr{};
+      memcpy(&req_hdr, req.data(), sizeof(req_hdr));
+      EXPECT_EQ(req_hdr.ordinal, fuchsia_ldsvc::Loader::Clone::kOrdinal);
+      reply_fn(server, req_hdr.txid);
+    });
+
+    auto result = ld::LoaderServiceClone(client.borrow());
+    responder.join();
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error_value(), ZX_ERR_IO_INVALID);
+  };
+
+  expect_clone_io_invalid("wrong ordinal", [](zx::channel& server, zx_txid_t txid) {
+    RawReply msg = MakeRawReply(txid, kFidlOrdinalEpitaph, ZX_OK, FIDL_HANDLE_ABSENT);
+    WriteRawReply(server, msg);
+  });
+  expect_clone_io_invalid("unexpected handle in reply", [](zx::channel& server, zx_txid_t txid) {
+    RawReply msg =
+        MakeRawReply(txid, fuchsia_ldsvc::Loader::Clone::kOrdinal, ZX_OK, FIDL_HANDLE_PRESENT);
+    WriteRawReply(server, msg, MakeTestEvent());
+  });
+  expect_clone_io_invalid("oversized reply", [](zx::channel& server, zx_txid_t txid) {
+    std::array<std::byte, sizeof(RawReply) + 8> big{};
+    fidl_message_header_t hdr{};
+    fidl_init_txn_header(&hdr, txid, fuchsia_ldsvc::Loader::Clone::kOrdinal, 0);
+    memcpy(big.data(), &hdr, sizeof(hdr));
+    ASSERT_EQ(server.write(0, big.data(), static_cast<uint32_t>(big.size()), nullptr, 0), ZX_OK);
+  });
+  expect_clone_io_invalid("header-only 16-byte reply", [](zx::channel& server, zx_txid_t txid) {
+    fidl_message_header_t hdr{};
+    fidl_init_txn_header(&hdr, txid, fuchsia_ldsvc::Loader::Clone::kOrdinal, 0);
+    ASSERT_EQ(server.write(0, &hdr, sizeof(hdr), nullptr, 0), ZX_OK);
+  });
+}
+
 TEST(LdTests, LoaderServiceConfigReplySkippedSynchronously) {
   // With synchronous MockLoaderService, the Config reply is guaranteed to
   // arrive before the LoadObject reply on every run/seed.
