@@ -367,26 +367,23 @@ mod tests {
 
     use assert_matches::assert_matches;
     use async_utils::PollExt;
-    use bt_channel_test_support::{
-        Transport, create_test_channels, create_test_channels_with_max_tx,
-    };
     use bt_rfcomm::frame::mux_commands::*;
     use bt_rfcomm::frame::*;
     use bt_rfcomm::{DLCI, Role};
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
-    use fuchsia_bluetooth::types::Channel;
     use futures::channel::{mpsc, oneshot};
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
-    use test_case::test_case;
 
     use crate::rfcomm::test_util::{
-        expect_frame_received_by_peer, expect_peer_frame, inspect, send_peer_frame,
+        FakeChannel, expect_frame_received_by_peer, expect_peer_frame, inspect, send_peer_frame,
     };
 
-    fn inbound_channel_relay()
-    -> (InboundChannelFn<Channel>, mpsc::UnboundedReceiver<(PeerId, ServerChannel, Channel)>) {
+    fn inbound_channel_relay() -> (
+        InboundChannelFn<FakeChannel>,
+        mpsc::UnboundedReceiver<(PeerId, ServerChannel, FakeChannel)>,
+    ) {
         let (tx, rx) = mpsc::unbounded();
         let f = Box::new(move |peer_id, server_channel, channel| {
             tx.unbounded_send((peer_id, server_channel, channel))
@@ -395,7 +392,7 @@ mod tests {
         (f, rx)
     }
 
-    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<Channel, ()>) {
+    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<FakeChannel, ()>) {
         let exec = fasync::TestExecutor::new();
         let rfcomm = RfcommServer::new();
         (exec, rfcomm)
@@ -403,7 +400,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_allocate_server_channel() {
-        let mut rfcomm = RfcommServer::<Channel, ()>::new();
+        let mut rfcomm = RfcommServer::<FakeChannel, ()>::new();
 
         let expected_free_channels = ServerChannel::all().count();
         assert_eq!(rfcomm.available_server_channels().await, expected_free_channels);
@@ -457,14 +454,12 @@ mod tests {
         );
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn test_new_l2cap_connection(transport: Transport) {
+    fn test_new_l2cap_connection() {
         let (mut exec, mut rfcomm) = setup_rfcomm_manager();
 
         let id = PeerId(123);
-        let (mut remote, channel) = create_test_channels(transport);
+        let (mut remote, channel) = FakeChannel::create();
         let mut session_fut = rfcomm
             .new_l2cap_connection(id, channel, SecurityRequirements::default())
             .expect("new connection should succeed");
@@ -492,10 +487,8 @@ mod tests {
         assert!(!rfcomm.is_active_session(&id));
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn test_new_rfcomm_channel_is_relayed_to_client(transport: Transport) {
+    fn test_new_rfcomm_channel_is_relayed_to_client() {
         let (mut exec, mut rfcomm) = setup_rfcomm_manager();
 
         // Profile-client reserves a server channel.
@@ -516,7 +509,7 @@ mod tests {
 
         // Start up a session with remote peer.
         let id = PeerId(1);
-        let (local, mut remote) = create_test_channels(transport);
+        let (local, mut remote) = FakeChannel::create();
         let mut session_fut = rfcomm
             .new_l2cap_connection(id, local, SecurityRequirements::default())
             .expect("new connection should succeed");
@@ -547,13 +540,11 @@ mod tests {
         );
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn test_register_and_deliver_inbound_channel_to_clients(transport: Transport) {
+    fn test_register_and_deliver_inbound_channel_to_clients() {
         let mut exec = fasync::TestExecutor::new();
         exec.run_singlethreaded(async move {
-            let clients = Clients::<Channel, ()>::new();
+            let clients = Clients::<FakeChannel, ()>::new();
 
             // Initial capacity is the range of all valid Server Channels (1..30).
             let mut expected_space = 30;
@@ -562,7 +553,7 @@ mod tests {
             // Attempting to deliver an inbound channel for an unregistered ServerChannel should be
             // an error.
             let random_server_channel = ServerChannel::try_from(10).unwrap();
-            let (local, _remote) = create_test_channels(transport);
+            let (local, _remote) = FakeChannel::create();
             assert!(
                 clients
                     .deliver_channel(
@@ -583,7 +574,7 @@ mod tests {
             assert_eq!(clients.available_space().await, expected_space);
 
             // Delivering channel to registered client should be OK.
-            let (local, _remote) = create_test_channels(transport);
+            let (local, _remote) = FakeChannel::create();
             assert!(
                 clients
                     .deliver_channel(
@@ -598,7 +589,7 @@ mod tests {
 
             // Client disconnects - delivering a new channel should fail.
             drop(rx);
-            let (local, _remote) = create_test_channels(transport);
+            let (local, _remote) = FakeChannel::create();
             assert!(
                 clients
                     .deliver_channel(
@@ -618,7 +609,7 @@ mod tests {
                 secure_connections_required: true,
             };
             let sec_channel = clients.new_client(deliver_sec, reqs).await.unwrap();
-            let (local, _remote) = create_test_channels(transport);
+            let (local, _remote) = FakeChannel::create();
             assert!(
                 clients
                     .deliver_channel(
@@ -632,7 +623,7 @@ mod tests {
             );
             assert!(sec_rx.next().now_or_never().is_none());
 
-            let (local, _remote) = create_test_channels(transport);
+            let (local, _remote) = FakeChannel::create();
             assert!(clients.deliver_channel(PeerId(1), sec_channel, local, reqs).await.is_ok());
             assert_matches!(
                 sec_rx.next().await,
@@ -690,24 +681,21 @@ mod tests {
     /// Returns a `OutboundChannelFn` and a `oneshot::Receiver` that resolves with the requested
     /// channel or error.
     fn make_channel_request()
-    -> (OutboundChannelFn<Channel>, oneshot::Receiver<Result<Channel, RfcommError>>) {
+    -> (OutboundChannelFn<FakeChannel>, oneshot::Receiver<Result<FakeChannel, RfcommError>>) {
         let (tx, rx) = oneshot::channel();
         let f =
             Box::new(move |res| tx.send(res).map_err(|e| RfcommError::from(format_err!("{e:?}"))));
         (f, rx)
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn test_request_outbound_connection_succeeds(transport: Transport) {
+    fn test_request_outbound_connection_succeeds() {
         let (mut exec, mut rfcomm) = setup_rfcomm_manager();
 
         // Start up a session with remote peer.
         let id = PeerId(1);
         let local_max_packet_size: usize = 700;
-        let (local, mut remote) =
-            create_test_channels_with_max_tx(transport, local_max_packet_size);
+        let (local, mut remote) = FakeChannel::create_with_max_tx(local_max_packet_size);
         let mut session_fut = rfcomm
             .new_l2cap_connection(id, local, SecurityRequirements::default())
             .expect("new connection should succeed");
@@ -784,10 +772,8 @@ mod tests {
         // Responder should be notified of failure.
         assert_matches!(exec.run_until_stalled(&mut connect_request_fut), Poll::Ready(Ok(Err(_))));
     }
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn test_server_inspect_hierarchy(transport: Transport) {
+    fn test_server_inspect_hierarchy() {
         let mut exec = fasync::TestExecutor::new();
         let inspect = inspect::Inspector::default();
         let mut rfcomm = RfcommServer::new();
@@ -795,7 +781,7 @@ mod tests {
 
         // Start up a session with remote peer.
         let id = PeerId(1);
-        let (local, _remote) = create_test_channels(transport);
+        let (local, _remote) = FakeChannel::create();
         let _session_fut = rfcomm
             .new_l2cap_connection(id, local, SecurityRequirements::default())
             .expect("new connection should succeed");
@@ -812,29 +798,25 @@ mod tests {
         });
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn dropping_session_future_detaches_and_closes_session(transport: Transport) {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+    fn dropping_session_future_detaches_and_closes_session() {
+        let (_exec, mut rfcomm) = setup_rfcomm_manager();
 
         let id = PeerId(1);
-        let (local, remote) = create_test_channels(transport);
+        let (local, remote) = FakeChannel::create();
         let session_fut = rfcomm
             .new_l2cap_connection(id, local, SecurityRequirements::default())
             .expect("new connection should succeed");
         assert!(rfcomm.is_active_session(&id));
-
-        let mut remote_closed = pin!(remote.closed());
-        exec.run_until_stalled(&mut remote_closed).expect_pending("session active");
+        assert!(!remote.is_closed());
 
         // Dropping `SessionFuture` detaches the session from `RfcommServer` and closes L2CAP.
         drop(session_fut);
         assert!(!rfcomm.is_active_session(&id));
-        let _ = exec.run_until_stalled(&mut remote_closed).expect("L2CAP channel closed on drop");
+        assert!(remote.is_closed());
 
         // Peer can reconnect cleanly after the previous `SessionFuture` was dropped.
-        let (local2, _remote2) = create_test_channels(transport);
+        let (local2, _remote2) = FakeChannel::create();
         let _session_fut2 = rfcomm
             .new_l2cap_connection(id, local2, SecurityRequirements::default())
             .expect("reconnection should succeed");
@@ -857,7 +839,7 @@ mod tests {
         let id = PeerId(1);
 
         // Start a session and establish the session multiplexer.
-        let (local, mut remote) = create_test_channels(Transport::Socket);
+        let (local, mut remote) = FakeChannel::create();
         let mut session_fut = rfcomm
             .new_l2cap_connection(id, local, SecurityRequirements::default())
             .expect("new connection should succeed");
@@ -909,7 +891,7 @@ mod tests {
         };
 
         // Start a session, establish the multiplexer, and open the DLC.
-        let (local, mut remote) = create_test_channels(Transport::Socket);
+        let (local, mut remote) = FakeChannel::create();
         let mut session_fut = rfcomm
             .new_l2cap_connection(id, local, SecurityRequirements::default())
             .expect("new connection should succeed");

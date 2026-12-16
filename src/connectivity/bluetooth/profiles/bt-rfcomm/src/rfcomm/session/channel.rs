@@ -707,48 +707,44 @@ mod tests {
     use assert_matches::assert_matches;
     use async_test_helpers::run_while;
     use async_utils::PollExt;
-    use bt_channel_test_support::{Transport, create_test_channels};
     use bt_rfcomm::frame::{FrameData, UIHData};
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use fuchsia_async::DurationExt;
-    use fuchsia_bluetooth::types::Channel;
     use fuchsia_sync::Mutex;
     use futures::future::FusedFuture;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
-    use test_case::test_case;
 
     use crate::rfcomm::inspect::FLOW_CONTROLLER;
     use crate::rfcomm::test_util::{
-        assert_user_data_frame, expect_frame, expect_user_data_frame, inspect, poll_stream,
+        FakeChannel, FakeChannelError, assert_user_data_frame, expect_frame,
+        expect_user_data_frame, inspect, poll_stream,
     };
 
     fn establish_channel<D: Diagnostics>(
         session_channel: &mut SessionChannel<D>,
-        transport: Transport,
-    ) -> (Channel, mpsc::Receiver<Frame>, ChannelRunner) {
+    ) -> (FakeChannel, mpsc::Receiver<Frame>, ChannelRunner) {
         let (frame_sender, frame_receiver) = mpsc::channel(0);
-        let (local, remote) = create_test_channels(transport);
+        let (local, remote) = FakeChannel::create();
         let runner = session_channel.establish(local, frame_sender).unwrap();
         (remote, frame_receiver, runner)
     }
 
     /// Creates and establishes a SessionChannel. If provided, sets the flow control mode to
     /// `flow_control`.
-    /// Returns the SessionChannel, the client end of the fuchsia_bluetooth::Channel, a frame
+    /// Returns the SessionChannel, the client end of the FakeChannel, a frame
     /// receiver that can be used to verify outgoing (i.e to the remote peer) frames being sent
     /// correctly, and the [`ChannelRunner`] that drives the channel.
     fn create_and_establish(
         role: Role,
         dlci: DLCI,
         flow_control: FlowControlMode,
-        transport: Transport,
     ) -> (
         inspect::Inspector,
         SessionChannel<inspect::Node>,
-        Channel,
+        FakeChannel,
         mpsc::Receiver<Frame>,
         ChannelRunner,
     ) {
@@ -763,20 +759,18 @@ mod tests {
         // Arbitrary max packet size since tests don't do any size specific things.
         assert!(session_channel.set_parameters(1000, flow_control).is_ok());
 
-        let (remote, frame_receiver, runner) = establish_channel(&mut session_channel, transport);
+        let (remote, frame_receiver, runner) = establish_channel(&mut session_channel);
         assert!(session_channel.is_established());
 
         (inspect, session_channel, remote, frame_receiver, runner)
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn establish_fails_if_parameters_not_set(transport: Transport) {
+    fn establish_fails_if_parameters_not_set() {
         let _exec = fasync::TestExecutor::new();
         let dlci = DLCI::try_from(8).unwrap();
         let mut session_channel = SessionChannel::<()>::new(dlci, Role::Responder);
-        let (local, _remote) = create_test_channels(transport);
+        let (local, _remote) = FakeChannel::create();
         let (frame_sender, _frame_receiver) = mpsc::channel(0);
 
         // Should fail because parameters haven't been set.
@@ -786,10 +780,8 @@ mod tests {
         );
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn set_parameters_after_termination(transport: Transport) {
+    fn set_parameters_after_termination() {
         let mut exec = fasync::TestExecutor::new();
         let inspect = inspect::Inspector::default();
         let dlci = DLCI::try_from(8).unwrap();
@@ -799,7 +791,7 @@ mod tests {
             "channel_",
             dlci,
         ));
-        let (local, remote) = create_test_channels(transport);
+        let (local, remote) = FakeChannel::create();
         let (frame_sender, mut frame_receiver) = mpsc::channel(0);
 
         // Set parameters and establish.
@@ -830,20 +822,18 @@ mod tests {
         assert!(session_channel.set_parameters(new_max_packet_size, new_flow_control).is_ok());
 
         // Establish again.
-        let (local2, _remote2) = create_test_channels(transport);
+        let (local2, _remote2) = FakeChannel::create();
         let (frame_sender2, _frame_receiver2) = mpsc::channel(0);
         let _runner2 = session_channel.establish(local2, frame_sender2).expect("can re-establish");
         assert!(session_channel.is_established());
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn establish_succeeds_with_parameters(transport: Transport) {
+    fn establish_succeeds_with_parameters() {
         let _exec = fasync::TestExecutor::new();
         let dlci = DLCI::try_from(8).unwrap();
         let mut session_channel = SessionChannel::<()>::new(dlci, Role::Responder);
-        let (local, _remote) = create_test_channels(transport);
+        let (local, _remote) = FakeChannel::create();
         let (frame_sender, _frame_receiver) = mpsc::channel(0);
 
         assert!(session_channel.set_parameters(1024, FlowControlMode::None).is_ok());
@@ -851,16 +841,14 @@ mod tests {
         assert!(session_channel.is_established());
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn establish_channel_and_send_data_with_no_flow_control(transport: Transport) {
+    fn establish_channel_and_send_data_with_no_flow_control() {
         let mut exec = fasync::TestExecutor::new();
 
         let role = Role::Responder;
         let dlci = DLCI::try_from(8).unwrap();
         let (_inspect, mut session_channel, mut client, mut outgoing_frames, mut runner) =
-            create_and_establish(role, dlci, FlowControlMode::None, transport);
+            create_and_establish(role, dlci, FlowControlMode::None);
         exec.run_until_stalled(&mut runner).expect_pending("runner active");
         // Trying to change the flow control mode after establishment should fail.
         assert!(
@@ -917,21 +905,14 @@ mod tests {
     }
 
     /// Tests the SessionChannel relay with default flow control parameters
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn session_channel_with_default_credit_flow_control(transport: Transport) {
+    fn session_channel_with_default_credit_flow_control() {
         let mut exec = fasync::TestExecutor::new();
 
         let role = Role::Responder;
         let dlci = DLCI::try_from(8).unwrap();
         let (_inspect, mut session_channel, mut client, mut outgoing_frames, mut runner) =
-            create_and_establish(
-                role,
-                dlci,
-                FlowControlMode::CreditBased(Credits::default()),
-                transport,
-            );
+            create_and_establish(role, dlci, FlowControlMode::CreditBased(Credits::default()));
         exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         exec.run_until_stalled(&mut client.next()).expect_pending("no application data");
@@ -997,10 +978,8 @@ mod tests {
         assert_eq!(received_data2, user_data2);
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn session_channel_with_negotiated_credit_flow_control(transport: Transport) {
+    fn session_channel_with_negotiated_credit_flow_control() {
         let mut exec = fasync::TestExecutor::new();
 
         let role = Role::Responder;
@@ -1013,7 +992,6 @@ mod tests {
                     12, // Arbitrary
                     6,  // Arbitrary
                 )),
-                transport,
             );
         exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
@@ -1321,10 +1299,8 @@ mod tests {
         assert_matches!(send_result, Ok(_));
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn channel_runner_resolves_when_session_channel_dropped(transport: Transport) {
+    fn channel_runner_resolves_when_session_channel_dropped() {
         let mut exec = fasync::TestExecutor::new();
 
         let (_inspect, session_channel, _client, _outgoing_frames, mut runner) =
@@ -1332,7 +1308,6 @@ mod tests {
                 Role::Initiator,
                 DLCI::try_from(8).unwrap(),
                 FlowControlMode::None,
-                transport,
             );
 
         // Runner is pending while the channel is active.
@@ -1346,10 +1321,8 @@ mod tests {
         assert!(runner.is_terminated());
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn channel_runner_resolves_when_client_disconnects(transport: Transport) {
+    fn channel_runner_resolves_when_client_disconnects() {
         let mut exec = fasync::TestExecutor::new();
 
         let dlci = DLCI::try_from(19).unwrap();
@@ -1358,7 +1331,6 @@ mod tests {
                 Role::Responder,
                 dlci,
                 FlowControlMode::CreditBased(Credits::new(0, 0)),
-                transport,
             );
 
         // Runner is pending while the channel is active.
@@ -1381,22 +1353,19 @@ mod tests {
         assert!(!session_channel.is_established());
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn dropping_channel_runner_marks_channel_unestablished(transport: Transport) {
+    fn dropping_channel_runner_marks_channel_unestablished() {
         let mut exec = fasync::TestExecutor::new();
 
         let dlci = DLCI::try_from(19).unwrap();
         let (_inspect, mut session_channel, client, _outgoing_frames, mut runner) =
-            create_and_establish(Role::Responder, dlci, FlowControlMode::None, transport);
+            create_and_establish(Role::Responder, dlci, FlowControlMode::None);
         exec.run_until_stalled(&mut runner).expect_pending("runner active");
-        let mut client_closed = pin!(client.closed());
-        exec.run_until_stalled(&mut client_closed).expect_pending("client channel open");
+        assert!(!client.is_closed());
 
         drop(runner);
         assert!(!session_channel.is_established());
-        let _ = exec.run_until_stalled(&mut client_closed).expect("client closed on runner drop");
+        assert!(client.is_closed());
 
         let mut receive_fut =
             pin!(session_channel.receive_user_data(FlowControlledData::new_no_credits(vec![1])));
@@ -1406,10 +1375,8 @@ mod tests {
         );
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn channel_runner_resolves_with_multiple_establishments(transport: Transport) {
+    fn channel_runner_resolves_with_multiple_establishments() {
         let mut exec = fasync::TestExecutor::new();
 
         let dlci = DLCI::try_from(19).unwrap();
@@ -1418,14 +1385,12 @@ mod tests {
                 Role::Responder,
                 dlci,
                 FlowControlMode::CreditBased(Credits::new(0, 0)),
-                transport,
             );
 
         assert_matches!(exec.run_until_stalled(&mut runner), Poll::Pending);
 
         // Establishment occurs again.
-        let (_remote, _frame_receiver, mut runner2) =
-            establish_channel(&mut session_channel, transport);
+        let (_remote, _frame_receiver, mut runner2) = establish_channel(&mut session_channel);
 
         // Runner from previous establishment should abort and resolve.
         assert_matches!(exec.run_until_stalled(&mut runner), Poll::Ready(()));
@@ -1435,15 +1400,13 @@ mod tests {
         assert!(!runner2.is_terminated());
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    async fn simple_controller_send_and_receive(transport: Transport) {
+    async fn simple_controller_send_and_receive() {
         let dlci = DLCI::try_from(15).unwrap();
         let role = Role::Initiator;
         let controller = Box::new(SimpleController::<()>::new(role, dlci));
 
-        let (local, mut application) = create_test_channels(transport);
+        let (local, mut application) = FakeChannel::create();
         let (data_to_peer_sender, mut data_to_peer_receiver) = mpsc::channel(0);
 
         let (mut handle, runner) =
@@ -1561,12 +1524,12 @@ mod tests {
     }
 
     impl Sink<Vec<u8>> for MockApplication {
-        type Error = zx::Status;
+        type Error = FakeChannelError;
 
         fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             let mut locked = self.0.lock();
             if locked.should_error {
-                return Poll::Ready(Err(zx::Status::PEER_CLOSED));
+                return Poll::Ready(Err(FakeChannelError::Closed));
             }
 
             let write_buffer_len: usize = locked.write_buffer.iter().map(|v| v.len()).sum();
@@ -1589,7 +1552,7 @@ mod tests {
         ) -> Poll<Result<(), Self::Error>> {
             let locked = self.0.lock();
             if locked.should_error {
-                return Poll::Ready(Err(zx::Status::PEER_CLOSED));
+                return Poll::Ready(Err(FakeChannelError::Closed));
             }
             Poll::Ready(Ok(()))
         }
@@ -1600,19 +1563,19 @@ mod tests {
         ) -> Poll<Result<(), Self::Error>> {
             let locked = self.0.lock();
             if locked.should_error {
-                return Poll::Ready(Err(zx::Status::PEER_CLOSED));
+                return Poll::Ready(Err(FakeChannelError::Closed));
             }
             Poll::Ready(Ok(()))
         }
     }
 
     impl Stream for MockApplication {
-        type Item = Result<Vec<u8>, zx::Status>;
+        type Item = Result<Vec<u8>, FakeChannelError>;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             let mut locked = self.0.lock();
             if locked.should_error {
-                return Poll::Ready(Some(Err(zx::Status::PEER_CLOSED)));
+                return Poll::Ready(Some(Err(FakeChannelError::Closed)));
             }
 
             if let Some(data) = locked.read_buffer.pop_front() {
@@ -1859,10 +1822,8 @@ mod tests {
         });
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn session_channel_inspect_updates_when_established(transport: Transport) {
+    fn session_channel_inspect_updates_when_established() {
         let mut exec = fasync::TestExecutor::new_with_fake_time();
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7_000_000));
 
@@ -1872,12 +1833,8 @@ mod tests {
             12, // Arbitrary
             15, // Arbitrary
         ));
-        let (inspect, _channel, _client, mut outgoing_frames, mut runner) = create_and_establish(
-            Role::Initiator,
-            DLCI::try_from(8).unwrap(),
-            flow_control,
-            transport,
-        );
+        let (inspect, _channel, _client, mut outgoing_frames, mut runner) =
+            create_and_establish(Role::Initiator, DLCI::try_from(8).unwrap(), flow_control);
         exec.run_until_stalled(&mut runner).expect_pending("runner active");
         // Upon establishment, the inspect tree should have a `flow_controller` node.
         assert_data_tree!(@executor exec, inspect, root: {

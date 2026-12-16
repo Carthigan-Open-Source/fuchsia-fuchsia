@@ -82,3 +82,95 @@ impl BrEdrChannel for Channel {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use assert_matches::assert_matches;
+    use bt_channel_test_support::{Transport, create_test_channels};
+    use futures::{SinkExt, StreamExt};
+    use test_case::test_case;
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn config_and_create_pair_preserve_backend_and_max_tx(transport: Transport) {
+        let _exec = fuchsia_async::TestExecutor::new();
+        let (l2cap_local, _l2cap_remote) = create_test_channels(transport);
+        let config = l2cap_local.config();
+
+        let expected_config = match transport {
+            Transport::Socket => ConnectionBackendType::Socket,
+            Transport::Fidl => ConnectionBackendType::FidlClient,
+        };
+        assert_eq!(config, expected_config);
+
+        let max_tx_size: u16 = 512;
+        let (local, remote) = Channel::create_pair(&config, max_tx_size);
+        assert_eq!(local.max_tx_packet_size(), usize::from(max_tx_size));
+        assert_eq!(remote.max_tx_packet_size(), usize::from(max_tx_size));
+        match transport {
+            Transport::Socket => {
+                assert_eq!(local.connection_type(), ConnectionBackendType::Socket);
+                assert_eq!(remote.connection_type(), ConnectionBackendType::Socket);
+            }
+            Transport::Fidl => {
+                assert_eq!(local.connection_type(), ConnectionBackendType::FidlServer);
+                assert_eq!(remote.connection_type(), ConnectionBackendType::FidlClient);
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    fn fidl_server_config_falls_back_to_fidl_pair() {
+        let _exec = fuchsia_async::TestExecutor::new();
+        let (_l2cap_local, l2cap_remote) = create_test_channels(Transport::Fidl);
+        let config = l2cap_remote.config();
+        assert_eq!(config, ConnectionBackendType::FidlServer);
+
+        let max_tx_size: u16 = 512;
+        let (local, remote) = Channel::create_pair(&config, max_tx_size);
+        assert_eq!(local.max_tx_packet_size(), usize::from(max_tx_size));
+        assert_eq!(remote.max_tx_packet_size(), usize::from(max_tx_size));
+        assert_eq!(local.connection_type(), ConnectionBackendType::FidlServer);
+        assert_eq!(remote.connection_type(), ConnectionBackendType::FidlClient);
+    }
+
+    #[test_case(ConnectionBackendType::Socket ; "socket")]
+    #[test_case(ConnectionBackendType::FidlClient ; "fidl")]
+    #[fuchsia::test]
+    async fn bidirectional_data_and_close_propagation(config: ConnectionBackendType) {
+        let (mut local, mut remote) = Channel::create_pair(&config, 672);
+
+        // Local -> remote and remote -> local via `BrEdrChannel::write`.
+        let local_write_payload = vec![0x01, 0x02, 0x03];
+        BrEdrChannel::write(&mut local, &local_write_payload).expect("local write succeeds");
+        assert_eq!(remote.next().await, Some(Ok(local_write_payload)));
+
+        let remote_write_payload = vec![0x04, 0x05];
+        BrEdrChannel::write(&mut remote, &remote_write_payload).expect("remote write succeeds");
+        assert_eq!(local.next().await, Some(Ok(remote_write_payload)));
+
+        // Local -> remote and remote -> local via `SinkExt::send`.
+        let local_send_payload = vec![0x10, 0x20, 0x30];
+        local.send(local_send_payload.clone()).await.expect("local send succeeds");
+        assert_eq!(remote.next().await, Some(Ok(local_send_payload)));
+
+        let remote_send_payload = vec![0xAA, 0xBB, 0xCC, 0xDD];
+        remote.send(remote_send_payload.clone()).await.expect("remote send succeeds");
+        assert_eq!(local.next().await, Some(Ok(remote_send_payload)));
+
+        // Dropping `remote` closes `local`: `next()` yields `None` and `write()` returns `Err`.
+        drop(remote);
+        assert_matches!(local.next().await, None);
+        assert!(BrEdrChannel::write(&mut local, &[0xFF]).is_err());
+
+        // Dropping `local` closes `remote`: `next()` yields `None` and `send()` returns `Err`.
+        let (local, mut remote) = Channel::create_pair(&config, 672);
+        drop(local);
+        assert_matches!(remote.next().await, None);
+        assert!(remote.is_closed());
+        assert!(remote.send(vec![0xFF]).await.is_err());
+    }
+}
