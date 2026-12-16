@@ -7,6 +7,7 @@
 
 import argparse
 import contextlib
+import errno
 import os
 import pwd
 import shutil
@@ -29,6 +30,8 @@ from build.scripts import luci  # noqa: E402
 
 _TERMINATE_GRACE_SECONDS = 5.0
 _BUILD_AUTH_CONFIG_RELPATH = Path(".fx", "config", "build-auth")
+_MIN_TEMP_STAGE_FREE_BYTES = 8 * 1024 * 1024 * 1024
+_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
 
 
 def _is_machine_build_auth(fuchsia_dir: Path) -> bool:
@@ -158,6 +161,51 @@ def _validate_allowed_path(
         )
 
 
+def _is_casfs_path(path: Path) -> bool:
+    """Return True if `path` resides on a `casfs` FUSE mount."""
+    try:
+        dev = os.stat(path).st_dev
+    except OSError:
+        return False
+    dev_id = f"{os.major(dev)}:{os.minor(dev)}"
+    try:
+        mountinfo = _MOUNTINFO_PATH.read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+    for line in mountinfo.splitlines():
+        before_sep, sep, after_sep = line.rpartition(" - ")
+        if not sep:
+            continue
+        fields = before_sep.split()
+        after_fields = after_sep.split()
+        if len(fields) >= 3 and after_fields and fields[2] == dev_id:
+            return after_fields[0] == "casfs"
+    return False
+
+
+def _select_stage_parent(output_parent: Path) -> Path:
+    """Return the parent directory for temporary `jiri` package staging.
+
+    Keep staging next to `output_parent` on standard filesystems so fetched
+    files can be hardlinked into `bazel-out/`. When `output_parent` is on
+    `casfs`, stage in a non-`casfs` temporary directory with sufficient free
+    space to avoid multi-minute CASFS FUSE unlink storms on large packages.
+    """
+    if not _is_casfs_path(output_parent):
+        return output_parent
+    temp_root = Path(tempfile.gettempdir())
+    if not temp_root.is_dir() or _is_casfs_path(temp_root):
+        return output_parent
+    try:
+        if shutil.disk_usage(temp_root).free < _MIN_TEMP_STAGE_FREE_BYTES:
+            return output_parent
+    except OSError:
+        return output_parent
+    return temp_root
+
+
 def _link_or_copy_file(src: str | Path, dst: str | Path) -> None:
     """Materialize a file from `src` to `dst` using a hardlink, falling back to copy."""
     src_path = Path(src).resolve()
@@ -171,6 +219,35 @@ def _link_or_copy_file(src: str | Path, dst: str | Path) -> None:
         shutil.copy2(src_path, dst_path)
 
 
+def _link_or_copy_resolved_file(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    allow_hardlink: bool,
+) -> bool:
+    """Materialize an already-resolved regular file into a freshly created dir.
+
+    Returns whether hardlinking remains viable for sibling entries.
+    """
+    if allow_hardlink:
+        try:
+            os.link(src, dst)
+            return True
+        except FileExistsError:
+            os.unlink(dst)
+            try:
+                os.link(src, dst)
+                return True
+            except OSError as err:
+                shutil.copy2(src, dst)
+                return err.errno != errno.EXDEV
+        except OSError as err:
+            shutil.copy2(src, dst)
+            return err.errno != errno.EXDEV
+    shutil.copy2(src, dst)
+    return False
+
+
 def _make_dirs_writable(root: Path) -> None:
     """Ensure all real directories under `root` are user-accessible for deletion.
 
@@ -178,22 +255,22 @@ def _make_dirs_writable(root: Path) -> None:
     does not mutate the mode of hardlinked outputs/cache files or dereference
     symlinks outside `root`.
     """
-    stack: list[Path] = [root]
+    stack = [os.fspath(root)]
     while stack:
         current = stack.pop()
         try:
-            mode = current.stat(follow_symlinks=False).st_mode
+            mode = os.lstat(current).st_mode
             if not stat.S_ISDIR(mode):
                 continue
             if (mode & stat.S_IRWXU) != stat.S_IRWXU:
-                current.chmod(stat.S_IMODE(mode) | stat.S_IRWXU)
+                os.chmod(current, stat.S_IMODE(mode) | stat.S_IRWXU)
         except OSError:
             continue
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
+                        stack.append(entry.path)
         except OSError:
             continue
 
@@ -215,7 +292,9 @@ def _materialize_tree(
     dst_dir: Path,
     allowed_roots: Collection[Path],
     active_dirs: frozenset[Path],
-) -> None:
+    *,
+    allow_hardlink: bool = True,
+) -> bool:
     """Recursively materialize `src_dir` into `dst_dir`.
 
     Relative symlinks whose resolved targets remain inside `src_root` are
@@ -227,49 +306,62 @@ def _materialize_tree(
     via hardlink or copy so they remain valid inside `bazel-out/`. Strips
     `.jiri_cache_hash` stamps.
     """
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for entry in src_dir.iterdir():
-        if entry.name == ".jiri_cache_hash":
-            continue
-        dst_entry = dst_dir / entry.name
-        if entry.is_symlink():
-            link_target = os.readlink(entry)
-            resolved = entry.resolve()
-            if not os.path.isabs(link_target) and resolved.is_relative_to(
-                src_root
-            ):
-                os.symlink(link_target, dst_entry)
+    os.makedirs(dst_dir, exist_ok=True)
+    hardlink_viable = allow_hardlink
+    with os.scandir(src_dir) as entries:
+        for entry in entries:
+            if entry.name == ".jiri_cache_hash":
                 continue
+            dst_entry = dst_dir / entry.name
+            if entry.is_symlink():
+                link_target = os.readlink(entry.path)
+                resolved = Path(entry.path).resolve()
+                if not os.path.isabs(link_target) and resolved.is_relative_to(
+                    src_root
+                ):
+                    os.symlink(link_target, dst_entry)
+                    continue
 
-            _validate_allowed_path(resolved, allowed_roots)
-            if resolved.is_dir():
-                if resolved in active_dirs:
-                    raise ValueError(
-                        f"Circular directory symlink detected: {entry} -> {resolved}"
+                _validate_allowed_path(resolved, allowed_roots)
+                if resolved.is_dir():
+                    if resolved in active_dirs:
+                        raise ValueError(
+                            f"Circular directory symlink detected: {entry.path} -> {resolved}"
+                        )
+                    hardlink_viable = _materialize_tree(
+                        resolved,
+                        resolved,
+                        dst_entry,
+                        allowed_roots,
+                        active_dirs | {resolved},
+                        allow_hardlink=hardlink_viable,
                     )
-                _materialize_tree(
-                    resolved,
-                    resolved,
+                elif resolved.is_file():
+                    hardlink_viable = _link_or_copy_resolved_file(
+                        resolved,
+                        dst_entry,
+                        allow_hardlink=hardlink_viable,
+                    )
+                else:
+                    raise ValueError(
+                        f"Dangling external symlink in prebuilt directory: {entry.path} -> {link_target}"
+                    )
+            elif entry.is_dir(follow_symlinks=False):
+                hardlink_viable = _materialize_tree(
+                    src_root,
+                    Path(entry.path),
                     dst_entry,
                     allowed_roots,
-                    active_dirs | {resolved},
+                    active_dirs | {Path(entry.path)},
+                    allow_hardlink=hardlink_viable,
                 )
-            elif resolved.is_file():
-                _link_or_copy_file(resolved, dst_entry)
             else:
-                raise ValueError(
-                    f"Dangling external symlink in prebuilt directory: {entry} -> {link_target}"
+                hardlink_viable = _link_or_copy_resolved_file(
+                    entry.path,
+                    dst_entry,
+                    allow_hardlink=hardlink_viable,
                 )
-        elif entry.is_dir():
-            _materialize_tree(
-                src_root,
-                entry,
-                dst_entry,
-                allowed_roots,
-                active_dirs | {entry},
-            )
-        else:
-            _link_or_copy_file(entry, dst_entry)
+    return hardlink_viable
 
 
 def _materialize_directory(
@@ -367,8 +459,9 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     assert output_target is not None
     output_parent = Path(os.path.abspath(output_target)).parent
     output_parent.mkdir(parents=True, exist_ok=True)
+    stage_parent = _select_stage_parent(output_parent)
     stage_dir = Path(
-        tempfile.mkdtemp(prefix=".cipd_stage_", dir=str(output_parent))
+        tempfile.mkdtemp(prefix=".cipd_stage_", dir=str(stage_parent))
     )
     prev_sigterm = None
     try:
