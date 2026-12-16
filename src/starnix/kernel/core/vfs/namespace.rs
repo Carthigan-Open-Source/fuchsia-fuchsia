@@ -2189,7 +2189,7 @@ impl NamespaceNode {
     /// A task may have a custom root set by `chroot`.
     pub fn path_from_root(&self, root: Option<&NamespaceNode>) -> PathWithReachability {
         if self.mount.is_none() {
-            return self.unrooted_path();
+            return self.unmounted_path(root);
         }
 
         let mut path = PathBuilder::new();
@@ -2237,21 +2237,47 @@ impl NamespaceNode {
         }
     }
 
-    fn unrooted_path(&self) -> PathWithReachability {
-        let anon_path = {
+    fn unmounted_path(&self, root: Option<&NamespaceNode>) -> PathWithReachability {
+        let fs = self.entry.node.fs();
+        let (custom_name, is_named) = {
             let scope = RcuReadScope::new();
             let local_name = self.entry.local_name(&scope);
-            (!local_name.is_empty()).then(|| format!("anon_inode:{}", local_name))
-        };
-        let path = anon_path.unwrap_or_else(|| {
-            if self.entry.node.is_sock() {
-                format!("socket:[{}]", self.entry.node.ino)
-            } else if self.entry.node.is_fifo() {
-                format!("pipe:[{}]", self.entry.node.ino)
+            if !local_name.is_empty() {
+                (fs.format_unmounted_name(local_name), true)
             } else {
-                format!("file:[{}]", self.entry.node.ino)
+                (None, false)
             }
-        });
+        };
+
+        if let Some(name) = custom_name {
+            return PathWithReachability::Reachable(name);
+        }
+
+        // Entries belonging to a filesystem hierarchy (for example, backing `DirEntry`s opened
+        // via `DirEntry::open_anonymous()` in OverlayFS, or internal filesystems traversed
+        // without a `Mount`) still carry a `DirEntry` tree even though `self.mount` is `None`.
+        // Format their filesystem-relative path rather than treating them as anonymous
+        // pseudo-nodes.
+        if is_named || fs.maybe_root().is_some_and(|fs_root| Arc::ptr_eq(&self.entry, fs_root)) {
+            let mut absolute_path = self.entry.fs_relative_path();
+            if self.entry.is_dead() {
+                absolute_path.extend_from_slice(b" (deleted)");
+            }
+            // TODO(https://fxbug.dev/596925164): Check reachability against unmounted roots.
+            return if root.is_some() {
+                PathWithReachability::Unreachable(absolute_path)
+            } else {
+                PathWithReachability::Reachable(absolute_path)
+            };
+        }
+
+        let path = if self.entry.node.is_sock() {
+            format!("socket:[{}]", self.entry.node.ino)
+        } else if self.entry.node.is_fifo() {
+            format!("pipe:[{}]", self.entry.node.ino)
+        } else {
+            format!("file:[{}]", self.entry.node.ino)
+        };
         PathWithReachability::Reachable(path.into())
     }
 
@@ -2793,8 +2819,12 @@ mod test {
     use crate::mm::PAGE_SIZE;
     use crate::task::CurrentTask;
     use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::eventfd::{EventFdType, new_eventfd};
     use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::namespace::DeviceId;
+    use crate::vfs::pipe::new_pipe;
+    use crate::vfs::pseudo::simple_file::SimpleFileNode;
+    use crate::vfs::socket::{SocketDomain, SocketFile, SocketProtocol, SocketType};
     use crate::vfs::{
         CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
         FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
@@ -3049,6 +3079,127 @@ mod test {
             assert_eq!(
                 doomed.path_from_root(Some(&outside)),
                 PathWithReachability::Unreachable("/dev/pts/doomed (deleted)".into())
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_unmounted_path() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let ns = Namespace::new(TmpFs::new_fs(&kernel));
+            let fs = TmpFs::new_fs(&kernel);
+            let overlay =
+                fs.root().create_dir(&current_task, "overlay".into()).expect("mkdir overlay");
+            let vendor = overlay.create_dir(&current_task, "vendor".into()).expect("mkdir vendor");
+            let work_base = vendor.create_dir(&current_task, "work".into()).expect("mkdir work");
+            let work = work_base.create_dir(&current_task, "work".into()).expect("mkdir work/work");
+
+            // Backing `DirEntry`s opened via `open_anonymous()` drop their `Mount`, but still
+            // belong to a filesystem tree and must report their filesystem-relative path rather
+            // than `anon_inode:<basename>`.
+            let work_file = work
+                .open_anonymous(&current_task, OpenFlags::DIRECTORY)
+                .expect("open_anonymous work");
+            assert_eq!(
+                PathWithReachability::Reachable("/overlay/vendor/work/work".into()),
+                work_file.name.path_from_root(None)
+            );
+            assert_eq!(
+                PathWithReachability::Unreachable("/overlay/vendor/work/work".into()),
+                work_file.name.path_from_root(Some(&ns.root()))
+            );
+
+            // Unlinking the backing directory marks it dead while keeping its path.
+            work_base
+                .unlink(
+                    &current_task,
+                    &MountInfo::detached(),
+                    "work".into(),
+                    UnlinkKind::Directory,
+                    DirectoryMode::AllowAny,
+                )
+                .expect("unlink work");
+            assert_eq!(
+                PathWithReachability::Reachable("/overlay/vendor/work/work (deleted)".into()),
+                work_file.name.path_from_root(None)
+            );
+            assert_eq!(
+                PathWithReachability::Unreachable("/overlay/vendor/work/work (deleted)".into()),
+                work_file.name.path_from_root(Some(&ns.root()))
+            );
+
+            // An unmounted filesystem root formats as `/`.
+            let root_file = fs
+                .root()
+                .open_anonymous(&current_task, OpenFlags::DIRECTORY)
+                .expect("open_anonymous root");
+            assert_eq!(
+                PathWithReachability::Reachable("/".into()),
+                root_file.name.path_from_root(None)
+            );
+            assert_eq!(
+                PathWithReachability::Unreachable("/".into()),
+                root_file.name.path_from_root(Some(&ns.root()))
+            );
+
+            // A parentless named entry on a non-`anon_inodefs` filesystem (such as
+            // `selinuxfs/null`) formats as `/<name>`, not `anon_inode:<name>`.
+            let detached_named = NamespaceNode::new_anonymous(DirEntry::new(
+                fs.root().node.clone(),
+                None,
+                "null".into(),
+            ));
+            assert_eq!(
+                PathWithReachability::Reachable("/null".into()),
+                detached_named.path_from_root(None)
+            );
+
+            // Real `anon_inodefs` descriptors keep the `anon_inode:<name>` format.
+            let eventfd = new_eventfd(
+                &current_task,
+                /* value = */ 0,
+                EventFdType::Counter,
+                /* blocking = */ false,
+            );
+            assert_eq!(
+                PathWithReachability::Reachable("anon_inode:[eventfd]".into()),
+                eventfd.name.path_from_root(None)
+            );
+
+            // Unnamed unrooted pseudo-nodes keep their `<kind>:[<ino>]` format.
+            let (pipe_read, _pipe_write) = new_pipe(&current_task).expect("new_pipe");
+            let expected_pipe = format!("pipe:[{}]", pipe_read.node().ino);
+            assert_eq!(
+                PathWithReachability::Reachable(expected_pipe.into()),
+                pipe_read.name.path_from_root(None)
+            );
+
+            let sock_file = SocketFile::new_socket(
+                &current_task,
+                SocketDomain::Unix,
+                SocketType::Stream,
+                OpenFlags::RDWR,
+                SocketProtocol::default(),
+                /* kernel_private = */ false,
+            )
+            .expect("new_socket");
+            let expected_sock = format!("socket:[{}]", sock_file.node().ino);
+            assert_eq!(
+                PathWithReachability::Reachable(expected_sock.into()),
+                sock_file.name.path_from_root(None)
+            );
+
+            let reg_node = fs.create_node_and_allocate_node_id(
+                SimpleFileNode::new(|_| Ok(MemoryDirectoryFile::new())),
+                FsNodeInfo::new(mode!(IFREG, 0o600), FsCred::root()),
+            );
+            let expected_file = format!("file:[{}]", reg_node.ino);
+            let reg_ns = NamespaceNode::new_anonymous_unrooted(&current_task, reg_node);
+            assert_eq!(
+                PathWithReachability::Reachable(expected_file.into()),
+                reg_ns.path_from_root(None)
             );
         })
         .await;

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::security;
-use crate::task::CurrentTask;
+use crate::task::{CurrentTask, register_delayed_call};
 use crate::vfs::{
     CheckAccessReason, DirectoryMode, FileHandle, FileObject, FileSystemHandle,
     FileSystemRenameToken, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo,
@@ -414,11 +414,15 @@ impl DirEntry {
     }
 
     fn clear_canonical_dir_entry(&self) {
+        self.clear_canonical_dir_entry_at(self);
+    }
+
+    fn clear_canonical_dir_entry_at(&self, self_ptr: *const DirEntry) {
         if !self.node.is_dir() {
             return;
         }
         let mut canonical = self.node.canonical_dir_entry.lock();
-        if std::ptr::eq(canonical.entry.as_ptr(), self) {
+        if std::ptr::eq(canonical.entry.as_ptr(), self_ptr) {
             *canonical = Default::default();
         }
     }
@@ -451,31 +455,58 @@ impl DirEntry {
         self.prepend_path_components(path, false);
     }
 
+    /// Returns this entry's `/`-prefixed path within its filesystem, ignoring mounts and deletion.
+    pub(super) fn fs_relative_path(&self) -> FsString {
+        let mut path = PathBuilder::new();
+        self.prepend_path_components(&mut path, /* include_root_name = */ true);
+        path.build_absolute()
+    }
+
+    /// Releases `entry`, deferring destruction via `register_delayed_call` if this is the final
+    /// strong reference so callers holding an `RcuReadScope` or locks at or after any `DirEntry`
+    /// children lock level do not run `DirEntry::drop` inline.
+    fn drop_deferred(entry: DirEntryHandle) {
+        // Hold a `Weak` across `Arc::into_inner` so `weak.as_ptr()` stays pinned to the original
+        // `Arc` allocation (preventing reuse) until the deferred unlink matches it against the
+        // parent's child cache and `canonical_dir_entry`.
+        let weak = Arc::downgrade(&entry);
+        if let Some(entry) = Arc::into_inner(entry) {
+            register_delayed_call(move |_| {
+                entry.unlink_from_parent(weak.as_ptr());
+                drop(entry);
+                drop(weak);
+            });
+        }
+    }
+
+    /// Removes this entry from its parent's child cache and clears `canonical_dir_entry` when
+    /// either still references `self_ptr`. `self_ptr` is never dereferenced and must stay pinned
+    /// (via a live `Arc` or `Weak`) to the entry's original `Arc` address to prevent reuse.
+    fn unlink_from_parent(&self, self_ptr: *const DirEntry) {
+        if let Some(parent) = self.parent.swap(None) {
+            parent.internal_remove_child(self, self_ptr);
+        }
+    }
+
     fn prepend_path_components(&self, path: &mut PathBuilder, include_root_name: bool) {
-        // Defer dropping intermediate `DirEntryHandle`s until after `RcuReadScope` exits, since
-        // `DirEntry::drop` acquires `parent.children.write()`.
-        let mut deferred = SmallVec::<[DirEntryHandle; 8]>::new();
-        {
-            let scope = RcuReadScope::new();
-            loop {
-                let current: &DirEntry = deferred.last().map_or(self, |e| e.as_ref());
-                match current.parent() {
-                    Some(parent) => {
-                        path.prepend_element(current.local_name(&scope));
-                        deferred.push(parent);
-                    }
-                    None => {
-                        if include_root_name {
-                            // Root and unnamed unrooted entries have an empty `local_name`.
-                            let name = current.local_name(&scope);
-                            if !name.is_empty() {
-                                path.prepend_element(name);
-                            }
-                        }
-                        break;
-                    }
-                }
+        let scope = RcuReadScope::new();
+        let mut parent_holder: Option<DirEntryHandle> = None;
+        let mut current = self;
+        // TODO(https://fxbug.dev/597313991): Synchronize this walk with `DirEntry::rename()` via a
+        // shared rename sequence lock so concurrent renames cannot tear the returned path.
+        loop {
+            let next = current.parent();
+            let name = current.local_name(&scope);
+            if next.is_some() || (include_root_name && !name.is_empty()) {
+                path.prepend_element(name);
             }
+            if let Some(prev) = parent_holder.take() {
+                Self::drop_deferred(prev);
+            }
+            let Some(parent) = next else {
+                break;
+            };
+            current = parent_holder.insert(parent);
         }
     }
 
@@ -1798,12 +1829,12 @@ impl DirEntry {
         }
     }
 
-    fn internal_remove_child(&self, child: &DirEntry) {
+    fn internal_remove_child(&self, child: &DirEntry, child_ptr: *const DirEntry) {
         let mut children = self.write_children();
         let scope = RcuReadScope::new();
         let local_name = child.local_name.read(&scope);
-        children.remove_if_child_matches(local_name, child);
-        child.clear_canonical_dir_entry();
+        children.remove_if_child_matches(local_name, child_ptr);
+        child.clear_canonical_dir_entry_at(child_ptr);
     }
 
     /// Notifies watchers on the current node and its parent about an event.
@@ -2192,9 +2223,11 @@ impl<G: DerefMut<Target = DirEntryChildren>> DirEntryChildrenGuard<G> {
         }
     }
 
-    /// Removes a child entry if the cached positive weak reference matches `expected_child`.
-    /// Returns `true` if the entry was found and removed.
-    fn remove_if_child_matches(&mut self, name: &FsStr, expected_child: &DirEntry) -> bool {
+    /// Removes a child entry if the cached positive weak reference matches `expected_child`,
+    /// which is never dereferenced and must stay pinned (via a live `Arc` or `Weak`) to the
+    /// child's original `Arc` address to prevent reuse. Returns `true` if the entry was found and
+    /// removed.
+    fn remove_if_child_matches(&mut self, name: &FsStr, expected_child: *const DirEntry) -> bool {
         self.remove_if(name, |child| {
             child
                 .as_positive()
@@ -2360,7 +2393,7 @@ impl<'a> DirEntryLockedChildren<'a> {
                 (current_name != name).then(|| current_name.to_owned())
             };
             if let Some(old_name) = old_name {
-                self.children.remove_if_child_matches(old_name.as_ref(), &entry);
+                self.children.remove_if_child_matches(old_name.as_ref(), Arc::as_ptr(&entry));
                 entry.local_name.update(name.to_owned());
             }
             entry
@@ -2406,11 +2439,9 @@ impl<'a> DirEntryLockedChildren<'a> {
 
 impl fmt::Debug for DirEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut path = PathBuilder::new();
-        self.prepend_path_components(&mut path, true);
         f.debug_struct("DirEntry")
             .field("fs", &self.node.fs().name())
-            .field("path", &path.build_absolute())
+            .field("path", &self.fs_relative_path())
             .finish()
     }
 }
@@ -2694,11 +2725,7 @@ impl<'a> RenameContext<'a> {
 /// lock on the parent's child list.
 impl Drop for DirEntry {
     fn drop(&mut self) {
-        let maybe_parent = self.parent();
-        self.parent.update(None);
-        if let Some(parent) = maybe_parent {
-            parent.internal_remove_child(self);
-        }
+        self.unlink_from_parent(self);
     }
 }
 
@@ -2715,6 +2742,7 @@ mod tests {
         LookupContext, MemoryDirectoryFile, Namespace, SymlinkNode, WdNumber, WhatToMount,
         fs_node_impl_not_dir,
     };
+    use assert_matches::assert_matches;
     use fs_args::MountParams;
     use starnix_crypt::CryptService;
     use starnix_sync::Mutex;
@@ -3007,19 +3035,83 @@ mod tests {
             let child = root.create_dir(current_task, "child".into()).expect("create dir");
             let other = root.create_dir(current_task, "other".into()).expect("create dir");
 
-            assert!(!root.write_children().remove_if_child_matches("child".into(), &other));
+            assert!(
+                !root.write_children().remove_if_child_matches("child".into(), Arc::as_ptr(&other))
+            );
             assert!(root.read_children().get("child".into()).is_some());
 
             // Negative entry is preserved and does not match any positive child.
             root.write_children().insert_negative("neg_child".into());
-            assert!(!root.write_children().remove_if_child_matches("neg_child".into(), &child));
+            assert!(
+                !root
+                    .write_children()
+                    .remove_if_child_matches("neg_child".into(), Arc::as_ptr(&child))
+            );
             assert!(matches!(
                 root.read_children().entry("neg_child".into()),
                 Some(DirEntryChild::Negative)
             ));
 
-            assert!(root.write_children().remove_if_child_matches("child".into(), &child));
+            assert!(
+                root.write_children().remove_if_child_matches("child".into(), Arc::as_ptr(&child))
+            );
             assert!(root.read_children().get("child".into()).is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_drop_deferred() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let root = fs.root();
+            let node = SimpleDirectory::new().into_node(&fs, 0o755);
+            let child = DirEntry::new_uncached(node.clone(), Some(root.clone()), "deferred".into());
+            let child_weak = Arc::downgrade(&child);
+            root.write_children().insert("deferred".into(), child_weak.clone());
+            *node.canonical_dir_entry.lock() =
+                CanonicalDirEntry { parent: Arc::downgrade(root), entry: child_weak.clone() };
+
+            // Dropping a non-unique handle releases it immediately without unlinking.
+            DirEntry::drop_deferred(Arc::clone(&child));
+            assert_eq!(Arc::strong_count(&child), 1);
+
+            // Dropping the final handle while holding the parent's child write lock must defer
+            // unlinking rather than deadlocking, then still match the original `Arc` address once
+            // delayed release runs.
+            let children = root.write_children();
+            DirEntry::drop_deferred(child);
+            assert!(child_weak.upgrade().is_none());
+            assert_matches!(children.entry("deferred".into()), Some(DirEntryChild::Positive(_)));
+            assert!(Weak::ptr_eq(&node.canonical_dir_entry.lock().entry, &child_weak));
+            drop(children);
+
+            current_task.trigger_delayed_releaser();
+            assert!(root.read_children().entry("deferred".into()).is_none());
+            assert!(Weak::ptr_eq(&node.canonical_dir_entry.lock().entry, &Weak::new()));
+
+            // Replacing the cached child and canonical entry with a new `DirEntry` for the same
+            // node before delayed release runs must leave both pointing at the replacement.
+            let stale = DirEntry::new_uncached(node.clone(), Some(root.clone()), "replaced".into());
+            let stale_weak = Arc::downgrade(&stale);
+            root.write_children().insert("replaced".into(), stale_weak.clone());
+            *node.canonical_dir_entry.lock() =
+                CanonicalDirEntry { parent: Arc::downgrade(root), entry: stale_weak };
+
+            DirEntry::drop_deferred(stale);
+            let replacement =
+                DirEntry::new_uncached(node.clone(), Some(root.clone()), "replaced".into());
+            let replacement_weak = Arc::downgrade(&replacement);
+            root.write_children().insert("replaced".into(), replacement_weak.clone());
+            *node.canonical_dir_entry.lock() =
+                CanonicalDirEntry { parent: Arc::downgrade(root), entry: replacement_weak.clone() };
+
+            current_task.trigger_delayed_releaser();
+            assert_matches!(
+                root.read_children().entry("replaced".into()),
+                Some(DirEntryChild::Positive(cached)) if Weak::ptr_eq(cached, &replacement_weak)
+            );
+            assert!(Weak::ptr_eq(&node.canonical_dir_entry.lock().entry, &replacement_weak));
         })
         .await;
     }

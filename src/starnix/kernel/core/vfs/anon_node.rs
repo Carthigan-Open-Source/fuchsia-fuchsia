@@ -7,7 +7,7 @@ use crate::task::{CurrentTask, Kernel};
 use crate::vfs::{
     CacheMode, DirEntry, FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle,
     FileSystemOps, FileSystemOptions, FsNode, FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps,
-    FsStr, NamespaceNode, fs_node_impl_not_dir,
+    FsStr, FsString, NamespaceNode, fs_node_impl_not_dir,
 };
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
@@ -96,6 +96,9 @@ impl FileSystemOps for AnonFs {
     }
     fn name(&self) -> &'static FsStr {
         "anon_inodefs".into()
+    }
+    fn format_unmounted_name(&self, local_name: &FsStr) -> Option<FsString> {
+        Some(format!("anon_inode:{}", local_name).into())
     }
 }
 

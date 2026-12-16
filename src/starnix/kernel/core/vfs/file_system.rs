@@ -692,6 +692,10 @@ impl FileSystem {
         self.ops.name()
     }
 
+    pub fn format_unmounted_name(&self, local_name: &FsStr) -> Option<FsString> {
+        self.ops.format_unmounted_name(local_name)
+    }
+
     pub fn is_storage_backed(&self) -> bool {
         self.ops.is_storage_backed()
     }
@@ -904,6 +908,12 @@ pub trait FileSystemOps: AsAny + Send + Sync + 'static {
     }
 
     fn name(&self) -> &'static FsStr;
+
+    /// Formats the path for an unmounted entry with a non-empty `local_name`, if this filesystem
+    /// uses a custom label rather than its `/`-prefixed filesystem-relative path.
+    fn format_unmounted_name(&self, _local_name: &FsStr) -> Option<FsString> {
+        None
+    }
 
     /// Returns whether this filesystem is backed by storage (such as `ext4`) as opposed to an
     /// in-memory or pseudo filesystem (such as `tmpfs` or `procfs`). Used to filter
