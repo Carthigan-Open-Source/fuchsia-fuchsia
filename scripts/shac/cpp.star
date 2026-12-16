@@ -13,12 +13,16 @@ load(
     "os_exec",
 )
 
-# Paths excluded from C/C++ formatting and static analysis checks.
-_IGNORED_GLOBS = [
+# Non-third_party paths excluded from C/C++ formatting and static analysis checks.
+_COMMON_IGNORED_GLOBS = [
     "!/build/bazel/fuchsia_idk/validation_data/**",
     "!/build/sdk/generate_prebuild_idk/validation_data/**",
     "!/src/devices/tools/fidlgen_banjo/tests/**",
     "!**/goldens/**",
+]
+
+# Paths excluded from C/C++ formatting and static analysis checks.
+_IGNORED_GLOBS = _COMMON_IGNORED_GLOBS + [
     "!**/third_party/**",
 ]
 
@@ -289,7 +293,115 @@ def _clang_tidy(ctx):
                 filepath = filepath,
             )
 
+# Files scanned by _cpp_angled_root_includes.
+#
+# Unlike _IGNORED_GLOBS, only the top-level //third_party tree is excluded:
+# first-party Fuchsia drivers living under nested `third_party/`
+# directories (for example //src/connectivity/.../third_party/...) are compiled
+# with Fuchsia include roots and must follow the Fuchsia include style too.
+_CPP_INCLUDE_GLOBS = [
+    "*.c",
+    "*.cc",
+    "*.cpp",
+    "*.cxx",
+    "*.h",
+    "*.hh",
+    "*.hpp",
+    "*.inc",
+    "*.inl",
+    "*.m",
+    "*.mm",
+    "*.S",
+    "!/third_party/**",
+] + _COMMON_IGNORED_GLOBS
+
+# Matches `#include <...>` directives whose path starts at the checkout root.
+#
+# The Fuchsia C++ style guide
+# (//docs/development/languages/c-cpp/cpp-style.md, "Includes") and the C/C++
+# naming guide (//docs/development/languages/c-cpp/naming.md, "Include paths")
+# reserve `<angle brackets>` for:
+#   - system headers (`<zircon/...>` vDSO headers, C/C++ standard library),
+#   - global headers (`<fuchsia/...>`, `<fidl/...>` FIDL bindings),
+#   - library headers exported through a dedicated include root
+#     (`<lib/...>`, `<fbl/...>`, `<ktl/...>`, ...), and
+#   - third-party headers under their canonical names (`<gtest/gtest.h>`).
+# Implementation headers, including generated ones, must instead be included
+# with `"quotes"` and their full path from the root of the source tree (for
+# example `"src/lib/fxl/macros.h"`), and root-relative third-party paths must
+# also be quoted (`"third_party/..."`).
+#
+# An angled include that starts with a top-level checkout directory (`src/`,
+# `sdk/`, `vendor/`, ...) or a physical Zircon source subtree
+# (`zircon/system/`, `zircon/kernel/`, ..., as opposed to vDSO `<zircon/...>`
+# system headers) violates both rules. It only compiles in GN because
+# //build/config:default_include_dirs passes `-I//` and `-I$root_gen_dir` to
+# every target. Bazel exposes the workspace root only through `-iquote .`, so
+# such includes break the GN-to-Bazel migration and force per-target
+# `copts = ["-I."]` workarounds.
+_ROOT_ANGLED_INCLUDE_RE = (
+    r"^\s*#\s*include\s*<(" +
+    r"(?:boards|build|bundles|examples|products|scripts|sdk|src|third_party|tools|vendor)/|" +
+    r"zircon/(?:kernel|system|third_party|tools)/" +
+    r")([^>]*)>"
+)
+
+def _cpp_angled_root_includes(ctx):
+    """Rejects `#include <...>` directives rooted at the checkout root.
+
+    See the comment on _ROOT_ANGLED_INCLUDE_RE for the style-guide rules this
+    enforces and why they matter for the Bazel migration.
+
+    Args:
+      ctx: A ctx instance.
+    """
+    for filepath, meta in ctx.scm.affected_files(glob = _CPP_INCLUDE_GLOBS).items():
+        for line_num, line in meta.affected_lines():
+            match = ctx.re.match(_ROOT_ANGLED_INCLUDE_RE, line)
+            if not match:
+                continue
+            prefix = match.groups[1]
+            path = prefix + match.groups[2]
+            if prefix == "examples/" and (
+                path.endswith("/cpp/fidl.h") or path.endswith("/cpp/fidl_test_base.h")
+            ):
+                continue
+            if prefix == "sdk/":
+                hint = (
+                    "For SDK library headers exported with `include_base = \"//sdk\"`, " +
+                    "include `<%s>` instead; otherwise use `\"%s\"`." % (path[len("sdk/"):], path)
+                )
+            elif prefix.startswith("zircon/"):
+                hint = (
+                    "Include the header through its exported include root (for example " +
+                    "`<zircon/...>` or `<lib/...>`), or use `\"%s\"` for an " % path +
+                    "implementation header."
+                )
+            elif prefix == "third_party/":
+                hint = (
+                    "Include the header by its canonical name (for example " +
+                    "`<gtest/gtest.h>`) or use `\"%s\"`." % path
+                )
+            else:
+                hint = "Use `\"%s\"` instead." % path
+            ctx.emit.finding(
+                level = "error",
+                message = (
+                    "`<%s>` is included with angle brackets " % path +
+                    "from the checkout root. Per the Fuchsia C++ style guide " +
+                    "(//docs/development/languages/c-cpp/cpp-style.md#includes), angle " +
+                    "brackets are only for system, global, library, and canonical " +
+                    "third-party headers, and such includes do not build in Bazel. " +
+                    hint + " Then run `fx format-code` to re-sort includes."
+                ),
+                filepath = filepath,
+                line = line_num,
+                col = match.offset + 1,
+                end_col = match.offset + len(match.groups[0]) + 1,
+            )
+
 def register_cpp_checks():
     shac.register_check(shac.check(_clang_format, formatter = True))
     shac.register_check(shac.check(_clang_tidy))
+    shac.register_check(shac.check(_cpp_angled_root_includes))
     shac.register_check(shac.check(_header_guards, formatter = True))

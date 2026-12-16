@@ -4,7 +4,7 @@
 
 """Tests for the checks in //scripts/shac/cpp.star."""
 
-load("//scripts/shac/cpp.star", "_clang_tidy")
+load("//scripts/shac/cpp.star", "_clang_tidy", "_cpp_angled_root_includes")
 
 _VARS = {
     "fuchsia_dir": ".",
@@ -374,3 +374,133 @@ def test_clang_tidy_multiline_span_filtering():
             ),
         ),
     )
+
+def _run_angled_root_includes(files):
+    return testing.run(_cpp_angled_root_includes, files = files)
+
+def _flagged_angled_root_includes(res):
+    """Returns (filepath, line, message prefix) for each finding."""
+    return [(f.filepath, f.line, f.message.split(" is included ")[0]) for f in res.findings]
+
+def test_cpp_angled_root_includes_flags_root_prefixed():
+    """Flags `#include <...>` directives starting at checkout root directories."""
+    res = _run_angled_root_includes({
+        "src/foo/foo.cc": "\n".join([
+            "#include <src/lib/fxl/macros.h>",
+            "#include <sdk/lib/syslog/cpp/macros.h>",
+            "#include <zircon/system/public/zircon/syscalls.h>",
+            "#include <zircon/kernel/lib/ktl/include/ktl/algorithm.h>",
+            "#include <third_party/pigweed/src/pw_bluetooth/public/pw_bluetooth/hci_h4.emb.h>",
+            "#include <vendor/google/foo.h>",
+            "#  include   <examples/fidl/foo.h>",
+            "",
+        ]),
+    })
+    asserts.eq(_flagged_angled_root_includes(res), [
+        ("src/foo/foo.cc", 1, "`<src/lib/fxl/macros.h>`"),
+        ("src/foo/foo.cc", 2, "`<sdk/lib/syslog/cpp/macros.h>`"),
+        ("src/foo/foo.cc", 3, "`<zircon/system/public/zircon/syscalls.h>`"),
+        ("src/foo/foo.cc", 4, "`<zircon/kernel/lib/ktl/include/ktl/algorithm.h>`"),
+        ("src/foo/foo.cc", 5, "`<third_party/pigweed/src/pw_bluetooth/public/pw_bluetooth/hci_h4.emb.h>`"),
+        ("src/foo/foo.cc", 6, "`<vendor/google/foo.h>`"),
+        ("src/foo/foo.cc", 7, "`<examples/fidl/foo.h>`"),
+    ])
+    for f in res.findings:
+        asserts.eq(f.level, "error")
+
+def test_cpp_angled_root_includes_finding_hints():
+    """Emits prefix-specific remediation hints and exact column spans."""
+    res = _run_angled_root_includes({
+        "foo.cc": "\n".join([
+            "#include <sdk/lib/syslog/cpp/macros.h>",
+            "#include <src/lib/fxl/macros.h>",
+            "#include <zircon/system/ulib/foo/foo.h>",
+            "#include <third_party/foo/bar.h>",
+            "",
+        ]),
+    })
+    asserts.eq(len(res.findings), 4)
+    asserts.true(
+        "include `<lib/syslog/cpp/macros.h>` instead" in res.findings[0].message,
+        res.findings[0].message,
+    )
+    asserts.true(
+        "cpp-style.md#includes" in res.findings[0].message,
+        res.findings[0].message,
+    )
+    asserts.true(
+        'Use `"src/lib/fxl/macros.h"` instead.' in res.findings[1].message,
+        res.findings[1].message,
+    )
+    asserts.eq(res.findings[1].col, 1)
+    asserts.eq(res.findings[1].end_col, len("#include <src/lib/fxl/macros.h>") + 1)
+    asserts.true(
+        "`<zircon/...>` or `<lib/...>`" in res.findings[2].message,
+        res.findings[2].message,
+    )
+    asserts.true(
+        "`<gtest/gtest.h>`" in res.findings[3].message,
+        res.findings[3].message,
+    )
+
+def test_cpp_angled_root_includes_allows_valid_includes():
+    """Allows system, global, library, canonical third-party, and quoted includes."""
+    res = _run_angled_root_includes({
+        "src/foo/foo.cc": "\n".join([
+            "#include <lib/zx/vmo.h>",
+            "#include <zircon/syscalls.h>",
+            "#include <zircon/hw/gpt.h>",
+            "#include <fidl/fuchsia.io/cpp/wire.h>",
+            "#include <fuchsia/io/cpp/fidl.h>",
+            "#include <examples/foo/bar/cpp/fidl.h>",
+            "#include <examples/foo/bar/cpp/fidl_test_base.h>",
+            "#include <gtest/gtest.h>",
+            "#include <ktl/algorithm.h>",
+            "#include <string>",
+            '#include "src/lib/fxl/macros.h"',
+            '#include "third_party/skia/include/core/SkPaint.h"',
+            '#include "sdk/lib/foo/generated.h"',
+            "// #include <src/lib/fxl/macros.h> in a comment is fine",
+            "",
+        ]),
+    })
+    asserts.eq(res.findings, ())
+
+def test_cpp_angled_root_includes_checks_all_cpp_extensions():
+    """Covers every configured C/C++/ObjC/assembly extension and skips others."""
+    files = {}
+    for ext in ["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "inc", "inl", "m", "mm", "S"]:
+        files["src/foo/foo." + ext] = "#include <src/foo/bar.h>\n"
+    files["src/foo/foo.rs"] = "#include <src/foo/bar.h>\n"
+    files["src/foo/foo.cc.template"] = "#include <src/foo/bar.h>\n"
+    res = _run_angled_root_includes(files)
+    asserts.eq(len(res.findings), 12)
+
+def test_cpp_angled_root_includes_ignored_paths():
+    """Skips top-level third_party, goldens, banjo tests, and IDK validation data."""
+    res = _run_angled_root_includes({
+        "third_party/foo/foo.cc": "#include <third_party/foo/bar.h>\n",
+        "src/foo/goldens/foo.h": "#include <src/foo/bar.h>\n",
+        "src/devices/tools/fidlgen_banjo/tests/foo.h": "#include <src/foo/bar.h>\n",
+        "build/bazel/fuchsia_idk/validation_data/foo.h": "#include <src/foo/bar.h>\n",
+        "build/sdk/generate_prebuild_idk/validation_data/foo.h": "#include <src/foo/bar.h>\n",
+    })
+    asserts.eq(res.findings, ())
+
+def test_cpp_angled_root_includes_nested_third_party_is_checked():
+    """Checks first-party drivers living under nested third_party/ directories."""
+    res = _run_angled_root_includes({
+        "src/connectivity/foo/third_party/bar/bar.cc": "#include <src/foo/bar.h>\n",
+        "zircon/third_party/ulib/foo/foo.cc": "#include <zircon/system/ulib/foo/foo.h>\n",
+    })
+    asserts.eq(len(res.findings), 2)
+
+def test_cpp_angled_root_includes_only_affected_lines():
+    """Ignores root-prefixed angled includes on unaffected lines."""
+    res = _run_angled_root_includes({
+        "foo.cc": testing.file(
+            content = '#include <src/foo/bar.h>\n#include "src/foo/baz.h"\n',
+            affected_lines = [(2, '#include "src/foo/baz.h"')],
+        ),
+    })
+    asserts.eq(res.findings, ())
