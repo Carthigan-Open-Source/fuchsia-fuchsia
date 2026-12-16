@@ -52,10 +52,11 @@ pub trait Device: Send + Sync {
     /// Returns the path in the local namespace.
     fn path(&self) -> &str;
 
-    /// Returns the source of this block device. This is primarily a debugging path, and it's
-    /// different for different device types. More specifically, for services it starts with the
-    /// service path in the fshost namespace, and for component sources it starts with the
-    /// component moniker.
+    /// Returns the source of this block device. This is used for debugging and to track device
+    /// lifetimes across watch/publish/unpublish events, so it must be unique among active devices
+    /// for the lifetime of the device. More specifically, for services it starts with the service
+    /// path in the fshost namespace, and for component sources it starts with the component
+    /// moniker.
     fn source(&self) -> &str;
 
     /// Get the parent of this block device. This is determined by the watch source when the device
@@ -116,13 +117,12 @@ pub struct VolumeServiceDevice {
 impl VolumeServiceDevice {
     pub async fn new(
         service_dir: &DirectoryProxy,
-        instance_name: String,
+        instance_name: &str,
         source: String,
         parent: Parent,
     ) -> Result<Self, Error> {
-        let source = format!("{source}/{instance_name}");
         let instance_dir =
-            fuchsia_fs::directory::open_directory(&service_dir, &instance_name, fio::PERM_READABLE)
+            fuchsia_fs::directory::open_directory(&service_dir, instance_name, fio::PERM_READABLE)
                 .await
                 .context("Failed to open service instance")?;
         let connector = Box::new(DirBasedBlockConnector::new(instance_dir, "volume".to_string()));
@@ -488,14 +488,10 @@ mod tests {
         };
 
         let dir_proxy = vfs::directory::serve_read_only(service_dir, ExecutionScope::new());
-        let device = VolumeServiceDevice::new(
-            &dir_proxy,
-            "000".to_string(),
-            "source".to_string(),
-            Parent::Dev,
-        )
-        .await
-        .unwrap();
+        let device =
+            VolumeServiceDevice::new(&dir_proxy, "000", "source/000".to_string(), Parent::Dev)
+                .await
+                .unwrap();
         assert!(!device.is_removable().await);
     }
 
@@ -519,8 +515,8 @@ mod tests {
         let dir_proxy = vfs::directory::serve_read_only(service_dir, ExecutionScope::new());
         let device = VolumeServiceDevice::new(
             &dir_proxy,
-            "000".to_string(),
-            "source".to_string(),
+            "000",
+            "source/000".to_string(),
             Parent::SystemPartitionTable,
         )
         .await
@@ -552,14 +548,10 @@ mod tests {
         };
 
         let dir_proxy = vfs::directory::serve_read_only(service_dir, ExecutionScope::new());
-        let mut device = VolumeServiceDevice::new(
-            &dir_proxy,
-            "000".to_string(),
-            "source".to_string(),
-            Parent::Dev,
-        )
-        .await
-        .unwrap();
+        let mut device =
+            VolumeServiceDevice::new(&dir_proxy, "000", "source/000".to_string(), Parent::Dev)
+                .await
+                .unwrap();
 
         assert_eq!(device.content_format().await.unwrap(), DiskFormat::Fxfs);
         let connections_after_first = connections.load(Ordering::SeqCst);

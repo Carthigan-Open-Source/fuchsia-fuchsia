@@ -326,6 +326,7 @@ template("fshost_integration_test_package") {
       "//src/lib/fuchsia-component",
       "//src/lib/fuchsia-fs",
       "//src/storage/crypt/policy",
+      "//third_party/rust_crates:futures",
     ]
     if (data_filesystem_variant == "fxblob") {
       deps += [ "//src/storage/lib/fs_management/rust:fs_management" ]

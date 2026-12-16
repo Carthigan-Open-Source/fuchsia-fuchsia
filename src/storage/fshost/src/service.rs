@@ -477,6 +477,9 @@ mod tests {
         ) -> Result<(), Error> {
             unreachable!()
         }
+        fn unpublish_device(&mut self, _device_source: &str) {
+            unreachable!()
+        }
         async fn provision_fxfs(&mut self, _device: &mut dyn Device) -> Result<(), Error> {
             unreachable!()
         }

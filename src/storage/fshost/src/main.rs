@@ -4,7 +4,7 @@
 
 use crate::environment::{DevicePublisher, Environment, FshostEnvironment};
 use crate::inspect::register_stats;
-use crate::watcher::{DirSource, WatchSource, Watcher};
+use crate::watcher::{DeviceEvent, DirSource, WatchSource, Watcher};
 use anyhow::{Context as _, Error, format_err};
 use device::Parent;
 use fidl::prelude::*;
@@ -219,7 +219,10 @@ async fn main() -> Result<(), Error> {
             .ok_or_else(|| format_err!("shutdown signal stream ended unexpectedly"))?
     } else {
         fs_manager
-            .device_handler(stream::iter(ramdisk_device).chain(device_stream), shutdown_rx)
+            .device_handler(
+                stream::iter(ramdisk_device.map(DeviceEvent::Added)).chain(device_stream),
+                shutdown_rx,
+            )
             .await?
     };
 

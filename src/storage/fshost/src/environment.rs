@@ -11,6 +11,8 @@ use fuchsia_component::client::connect::{
 pub use fvm_container::FvmContainer;
 pub use fxfs_container::FxfsContainer;
 pub use publisher::{DevicePublisher, SinglePublisher};
+#[cfg(test)]
+pub(crate) use publisher::{entry_names, wait_for_event};
 
 use crate::crypt::fxfs::CryptService;
 use crate::device::constants::DATA_VOLUME_LABEL;
@@ -104,6 +106,13 @@ pub trait Environment: Send + Sync {
         device: &dyn Device,
         name: &str,
     ) -> Result<(), Error>;
+
+    /// Unpublish any entries for the device identified by `device_source` (matching
+    /// [`Device::source`]) from `/block` and `/debug_block`. Note that `device_source` is not the
+    /// directory entry `name` passed to `publish_device` or `publish_device_to_debug_block`, since
+    /// `/block` and `/debug_block` assign independent entry names and the watcher identifies
+    /// removals by `Device::source`.
+    fn unpublish_device(&mut self, device_source: &str);
 
     /// When called, attempt to provision the device with Fxfs.
     async fn provision_fxfs(&mut self, device: &mut dyn Device) -> Result<(), Error>;
@@ -652,6 +661,9 @@ impl Environment for FshostEnvironment {
     }
 
     async fn shutdown(&mut self) -> Result<(), Error> {
+        // Stop watching for device events before shutting down filesystems and GPT so teardown
+        // doesn't race with watcher streams or emit removal events after `device_handler` exits.
+        self.watcher.stop();
         // If we encounter an error, log it, but continue trying to shut down the remaining
         // filesystems.
         self.blobfs.shutdown().await.unwrap_or_else(|error| {
@@ -692,7 +704,7 @@ impl Environment for FshostEnvironment {
     }
 
     fn publish_device(&mut self, device: &mut dyn Device, name: &str) -> Result<(), Error> {
-        self.device_publisher.publish(device.block_connector()?, name)
+        self.device_publisher.publish(device, name)
     }
 
     fn publish_device_to_debug_block(
@@ -701,6 +713,10 @@ impl Environment for FshostEnvironment {
         name: &str,
     ) -> Result<(), Error> {
         self.device_publisher.publish_to_debug_block_dir(device, name)
+    }
+
+    fn unpublish_device(&mut self, device_source: &str) {
+        self.device_publisher.unpublish(device_source);
     }
 
     async fn provision_fxfs(&mut self, device: &mut dyn Device) -> Result<(), Error> {

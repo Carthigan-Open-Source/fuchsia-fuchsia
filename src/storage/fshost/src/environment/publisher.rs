@@ -12,8 +12,11 @@ use fidl_fuchsia_storage_block::BlockMarker;
 use fs_management::filesystem::{BlockConnector, DirBasedBlockConnector};
 use itertools::Itertools as _;
 use pseudo_fs::{LazyPseudoDirectoryAsync, PseudoDirectory, PseudoFile, ToPseudoDirectoryAsync};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use vfs::ExecutionScope;
+use vfs::directory::entry::DirectoryEntry;
 use vfs::directory::helper::DirectlyMutable;
 use vfs::service::endpoint;
 
@@ -37,20 +40,82 @@ impl StagedPublisher {
     }
 }
 
+fn block_entry(device: &dyn Device) -> Result<Arc<PseudoDirectory>, Error> {
+    let volume = device.block_connector()?;
+    Ok(vfs::pseudo_directory! {
+        BlockMarker::PROTOCOL_NAME => endpoint(move |_scope, channel| {
+            volume.connect_channel_to_block(channel.into_zx_channel().into()).unwrap_or_else(
+                |error| {
+                    log::error!(error:%; "failed to open volume");
+                },
+            );
+        }),
+    })
+}
+
 impl SinglePublisher for StagedPublisher {
     fn publish(self: Box<Self>, device: &dyn Device) -> Result<(), Error> {
-        let volume = device.block_connector()?;
-        let entry = vfs::pseudo_directory! {
-            BlockMarker::PROTOCOL_NAME => endpoint(move |_scope, channel| {
-                volume.connect_channel_to_block(channel.into_zx_channel().into())
-                    .unwrap_or_else(|error| {
-                        log::error!(error:%; "failed to open volume");
-                    });
-            }),
-        };
+        let entry = block_entry(device)?;
         vfs::directory::serve_on(entry, fio::PERM_READABLE, self.scope, self.server_end);
 
         Ok(())
+    }
+}
+
+struct TrackedDir {
+    label: &'static str,
+    dir: Arc<PseudoDirectory>,
+    // Maps `Device::source()` to the published entry name in `dir`.
+    entries: HashMap<String, String>,
+}
+
+impl TrackedDir {
+    fn new(label: &'static str) -> Self {
+        Self { label, dir: PseudoDirectory::new(), entries: HashMap::new() }
+    }
+
+    fn dir(&self) -> Arc<PseudoDirectory> {
+        self.dir.clone()
+    }
+
+    fn publish(
+        &mut self,
+        device_source: String,
+        name: &str,
+        entry: Arc<dyn DirectoryEntry>,
+    ) -> Result<(), Error> {
+        self.dir.add_entry(name, entry)?;
+        match self.entries.entry(device_source) {
+            Entry::Vacant(entry) => {
+                entry.insert(name.to_string());
+            }
+            Entry::Occupied(mut entry) => {
+                let old_name = entry.insert(name.to_string());
+                log::warn!(
+                    dir:% = self.label,
+                    device_source:% = entry.key(),
+                    old_name:%,
+                    name:%;
+                    "Replacing existing entry for device",
+                );
+                self.dir
+                    .remove_entry(old_name, false)
+                    .expect("previously added entry failed to remove");
+            }
+        }
+        Ok(())
+    }
+
+    fn unpublish(&mut self, device_source: &str) {
+        if let Some(name) = self.entries.remove(device_source) {
+            log::info!(
+                dir:% = self.label,
+                name:%,
+                device_source:%;
+                "Unpublishing device",
+            );
+            self.dir.remove_entry(name, false).expect("previously added entry failed to remove");
+        }
     }
 }
 
@@ -61,31 +126,37 @@ pub struct DevicePublisher {
     // because this directory is exposed from fshost and component_manager calls
     // fuchsia.unknown/Cloneable.Clone on it. The Clone call would force LazyPseudoDirectory to
     // materialize the directory eliminating any of the potential savings.
-    debug_block_dir: Arc<PseudoDirectory>,
+    debug_block_dir: TrackedDir,
 
-    block_dir: Arc<PseudoDirectory>,
+    block_dir: TrackedDir,
 }
 
 impl DevicePublisher {
     pub fn new(scope: ExecutionScope) -> Self {
-        Self { scope, debug_block_dir: PseudoDirectory::new(), block_dir: PseudoDirectory::new() }
+        Self {
+            scope,
+            debug_block_dir: TrackedDir::new("debug_block"),
+            block_dir: TrackedDir::new("block"),
+        }
     }
 
     /// Publishes *all* block devices.  Only suitable for routing outside of fshost on eng
     /// configurations.
     pub fn debug_block_dir(&self) -> Arc<PseudoDirectory> {
-        self.debug_block_dir.clone()
+        self.debug_block_dir.dir()
     }
 
     /// Publishes block devices which are not already managed by fshost (i.e. block devices from the
     /// low-level storage drivers).
     pub fn block_dir(&self) -> Arc<PseudoDirectory> {
-        self.block_dir.clone()
+        self.block_dir.dir()
     }
 
-    pub fn publish_to_debug_block_dir(&self, device: &dyn Device, name: &str) -> Result<(), Error> {
-        let name = name.to_string();
-        let debug_block_dir = self.debug_block_dir.clone();
+    pub fn publish_to_debug_block_dir(
+        &mut self,
+        device: &dyn Device,
+        name: &str,
+    ) -> Result<(), Error> {
         let source = device.source().to_string();
 
         let connector = match device.service_instance_directory() {
@@ -99,14 +170,16 @@ impl DevicePublisher {
             }
         };
 
-        let info = BlockDirectoryInfo { connector, source: source.into_bytes().into_boxed_slice() };
-        debug_block_dir.add_entry(&name, LazyPseudoDirectoryAsync::new(info))?;
-        Ok(())
+        let info = BlockDirectoryInfo {
+            connector,
+            source: source.clone().into_bytes().into_boxed_slice(),
+        };
+        self.debug_block_dir.publish(source, name, LazyPseudoDirectoryAsync::new(info))
     }
 
     pub fn stage(&self, name: &str) -> Result<StagedPublisher, Error> {
         let (proxy, staged_publisher) = StagedPublisher::new(self.scope.clone());
-        let mut dir = self.block_dir.clone();
+        let mut dir = self.block_dir.dir();
         let mut components = name.split('/').peekable();
         while let Some(component) = components.next() {
             if components.peek().is_some() {
@@ -124,19 +197,21 @@ impl DevicePublisher {
         Ok(staged_publisher)
     }
 
-    pub fn publish(&mut self, volume: Box<dyn BlockConnector>, name: &str) -> Result<(), Error> {
-        self.block_dir.add_entry(
-            name,
-            vfs::pseudo_directory! {
-                BlockMarker::PROTOCOL_NAME => endpoint(move |_scope, channel| {
-                    volume.connect_channel_to_block(channel.into_zx_channel().into())
-                        .unwrap_or_else(|error| {
-                            log::error!(error:%; "failed to open volume");
-                        });
-                }),
-            },
-        )?;
-        Ok(())
+    pub fn publish(&mut self, device: &dyn Device, name: &str) -> Result<(), Error> {
+        let entry = block_entry(device)?;
+        self.block_dir.publish(device.source().to_string(), name, entry)
+    }
+
+    /// Removes any dynamically published entries associated with `device_source` (matching
+    /// [`Device::source`]) from `debug_block_dir` and `block_dir`.
+    ///
+    /// Note that this only tracks entries added via `publish_to_debug_block_dir` and `publish`
+    /// (i.e. `PublisherMatcher`). Entries pre-staged under `block_dir` via `stage` /
+    /// `StagedPublisher` for `ConfigMatcher` are intentionally left untouched, since they pipeline
+    /// open requests before matching and `ConfigMatcher` remains fused after matching once.
+    pub fn unpublish(&mut self, device_source: &str) {
+        self.debug_block_dir.unpublish(device_source);
+        self.block_dir.unpublish(device_source);
     }
 }
 
@@ -286,6 +361,9 @@ impl ToPseudoDirectoryAsync for BlockDirectoryInfo {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{entry_names, wait_for_event};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Parent;
@@ -294,15 +372,22 @@ mod tests {
     use fidl_fuchsia_io::DirectoryProxy;
     use fidl_fuchsia_storage_block::BlockProxy;
     use fs_management::format::DiskFormat;
-    use fuchsia_fs::directory::read_file_to_string;
+    use fuchsia_fs::directory::{WatchEvent, Watcher, read_file_to_string, readdir};
     use futures::StreamExt;
     use futures::channel::mpsc;
-    use zx::AsHandleRef;
+    use zx::{AsHandleRef, Peered as _};
 
     struct MockDevice {
         source: &'static str,
         scope: ExecutionScope,
         dir: Arc<PseudoDirectory>,
+        service_dir_tx: Option<mpsc::UnboundedSender<ServerEnd<fio::DirectoryMarker>>>,
+    }
+
+    impl MockDevice {
+        fn new(source: &'static str, scope: ExecutionScope, dir: Arc<PseudoDirectory>) -> Self {
+            Self { source, scope, dir, service_dir_tx: None }
+        }
     }
 
     #[async_trait]
@@ -333,12 +418,16 @@ mod tests {
         }
         fn service_instance_directory(&self) -> Result<DirectoryProxy, Error> {
             let (proxy, server_end) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
-            vfs::directory::serve_on(
-                self.dir.clone(),
-                fio::PERM_READABLE,
-                self.scope.clone(),
-                server_end,
-            );
+            if let Some(tx) = &self.service_dir_tx {
+                tx.unbounded_send(server_end).unwrap();
+            } else {
+                vfs::directory::serve_on(
+                    self.dir.clone(),
+                    fio::PERM_READABLE,
+                    self.scope.clone(),
+                    server_end,
+                );
+            }
             Ok(proxy)
         }
         fn block_connector(&self) -> Result<Box<dyn BlockConnector>, Error> {
@@ -359,7 +448,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_publish_to_debug_block_dir() {
         let scope = ExecutionScope::new();
-        let device_publisher = DevicePublisher::new(scope.clone());
+        let mut device_publisher = DevicePublisher::new(scope.clone());
         let (client, server_end) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
         vfs::directory::serve_on(
             device_publisher.debug_block_dir(),
@@ -373,7 +462,7 @@ mod tests {
                 sender.unbounded_send(channel.into_zx_channel().into()).unwrap();
             }),
         };
-        let mock_device = MockDevice { source: "mock-source", scope: scope.clone(), dir };
+        let mock_device = MockDevice::new("mock-source", scope.clone(), dir);
         device_publisher.publish_to_debug_block_dir(&mock_device, "001").unwrap();
 
         // Check that the "source" file is correct.
@@ -425,12 +514,186 @@ mod tests {
                 sender.unbounded_send(channel.into_zx_channel().into()).unwrap();
             }),
         };
-        let mock_device = MockDevice { source: "mock-source", scope: scope.clone(), dir };
+        let mock_device = MockDevice::new("mock-source", scope.clone(), dir);
         Box::new(staged_a).publish(&mock_device).unwrap();
 
         let path = format!("ota/zircon_a/{}", BlockMarker::PROTOCOL_NAME);
         let volume = fuchsia_fs::directory::open_async::<BlockMarker>(
             &client,
+            &path,
+            fio::Flags::PROTOCOL_SERVICE,
+        )
+        .unwrap();
+        let volume_server_end: fidl::endpoints::ServerEnd<BlockMarker> =
+            receiver.next().await.unwrap();
+        assert_eq!(
+            volume.as_channel().as_handle_ref().basic_info().unwrap().related_koid,
+            volume_server_end.channel().as_handle_ref().koid().unwrap()
+        );
+    }
+
+    pub(crate) async fn entry_names(dir: &DirectoryProxy) -> Vec<String> {
+        readdir(dir).await.expect("readdir failed").into_iter().map(|e| e.name).collect()
+    }
+
+    pub(crate) async fn wait_for_event(
+        watcher: &mut Watcher,
+        expected_event: WatchEvent,
+        expected_name: &str,
+    ) {
+        loop {
+            let message = watcher.next().await.expect("watcher closed").expect("watcher error");
+            if message.event == expected_event && message.filename.as_os_str() == expected_name {
+                return;
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_unpublish_removes_entries_and_closes_handles() {
+        let scope = ExecutionScope::new();
+        let mut device_publisher = DevicePublisher::new(scope.clone());
+        let debug_block_dir =
+            vfs::directory::serve_read_only(device_publisher.debug_block_dir(), scope.clone());
+        let block_dir =
+            vfs::directory::serve_read_only(device_publisher.block_dir(), scope.clone());
+
+        let (service_dir_tx, mut service_dir_rx) = mpsc::unbounded();
+        let dev_a = MockDevice {
+            source: "source/a",
+            scope: scope.clone(),
+            dir: PseudoDirectory::new(),
+            service_dir_tx: Some(service_dir_tx),
+        };
+        let dev_b = MockDevice::new("source/b", scope.clone(), PseudoDirectory::new());
+        let dev_c = MockDevice::new("source/c", scope.clone(), PseudoDirectory::new());
+
+        // Publish dev_a to both directories, dev_b only to debug_block, and dev_c to both with
+        // distinct indices.
+        device_publisher.publish_to_debug_block_dir(&dev_a, "000").unwrap();
+        device_publisher.publish(&dev_a, "000").unwrap();
+        device_publisher.publish_to_debug_block_dir(&dev_b, "001").unwrap();
+        device_publisher.publish_to_debug_block_dir(&dev_c, "002").unwrap();
+        device_publisher.publish(&dev_c, "001").unwrap();
+
+        let dev_a_debug_server = service_dir_rx.next().await.unwrap();
+        let dev_a_block_server = service_dir_rx.next().await.unwrap();
+        assert!(!dev_a_debug_server.channel().is_closed().unwrap());
+        assert!(!dev_a_block_server.channel().is_closed().unwrap());
+
+        assert_eq!(entry_names(&debug_block_dir).await, ["000", "001", "002"]);
+        assert_eq!(entry_names(&block_dir).await, ["000", "001"]);
+
+        let mut debug_watcher =
+            Watcher::new_with_mask(&debug_block_dir, fio::WatchMask::REMOVED).await.unwrap();
+        let mut block_watcher =
+            Watcher::new_with_mask(&block_dir, fio::WatchMask::REMOVED).await.unwrap();
+
+        // Unpublishing dev_a removes it from both directories and drops its service channels.
+        device_publisher.unpublish("source/a");
+        wait_for_event(&mut debug_watcher, WatchEvent::REMOVE_FILE, "000").await;
+        wait_for_event(&mut block_watcher, WatchEvent::REMOVE_FILE, "000").await;
+        assert!(dev_a_debug_server.channel().is_closed().unwrap());
+        assert!(dev_a_block_server.channel().is_closed().unwrap());
+        assert_eq!(entry_names(&debug_block_dir).await, ["001", "002"]);
+        assert_eq!(entry_names(&block_dir).await, ["001"]);
+
+        // Remaining entries are unaffected.
+        assert_eq!(read_file_to_string(&debug_block_dir, "002/source").await.unwrap(), "source/c");
+
+        // Unpublishing a debug-only device removes only its debug_block entry.
+        device_publisher.unpublish("source/b");
+        wait_for_event(&mut debug_watcher, WatchEvent::REMOVE_FILE, "001").await;
+        assert_eq!(entry_names(&debug_block_dir).await, ["002"]);
+        assert_eq!(entry_names(&block_dir).await, ["001"]);
+
+        // Unpublishing dev_c removes its differently-indexed entries from both directories.
+        device_publisher.unpublish("source/c");
+        wait_for_event(&mut debug_watcher, WatchEvent::REMOVE_FILE, "002").await;
+        wait_for_event(&mut block_watcher, WatchEvent::REMOVE_FILE, "001").await;
+        assert!(entry_names(&debug_block_dir).await.is_empty());
+        assert!(entry_names(&block_dir).await.is_empty());
+
+        // Unpublishing an unknown source is a no-op.
+        device_publisher.unpublish("source/nonexistent");
+    }
+
+    #[fuchsia::test]
+    async fn test_duplicate_source_replaces_existing_entry() {
+        let scope = ExecutionScope::new();
+        let mut device_publisher = DevicePublisher::new(scope.clone());
+        let debug_block_dir =
+            vfs::directory::serve_read_only(device_publisher.debug_block_dir(), scope.clone());
+        let block_dir =
+            vfs::directory::serve_read_only(device_publisher.block_dir(), scope.clone());
+
+        let (service_dir_tx, mut service_dir_rx) = mpsc::unbounded();
+        let dev = MockDevice {
+            source: "source/dup",
+            scope: scope.clone(),
+            dir: PseudoDirectory::new(),
+            service_dir_tx: Some(service_dir_tx),
+        };
+
+        device_publisher.publish_to_debug_block_dir(&dev, "000").unwrap();
+        device_publisher.publish(&dev, "000").unwrap();
+        let old_debug_server = service_dir_rx.next().await.unwrap();
+        let old_block_server = service_dir_rx.next().await.unwrap();
+
+        // Publishing the same source under a new name replaces and removes the previous entry.
+        device_publisher.publish_to_debug_block_dir(&dev, "001").unwrap();
+        device_publisher.publish(&dev, "001").unwrap();
+        let new_debug_server = service_dir_rx.next().await.unwrap();
+        let new_block_server = service_dir_rx.next().await.unwrap();
+
+        assert!(old_debug_server.channel().is_closed().unwrap());
+        assert!(old_block_server.channel().is_closed().unwrap());
+        assert!(!new_debug_server.channel().is_closed().unwrap());
+        assert!(!new_block_server.channel().is_closed().unwrap());
+        assert_eq!(entry_names(&debug_block_dir).await, ["001"]);
+        assert_eq!(entry_names(&block_dir).await, ["001"]);
+
+        // Subsequent unpublish removes the replacement entry.
+        device_publisher.unpublish("source/dup");
+        assert!(new_debug_server.channel().is_closed().unwrap());
+        assert!(new_block_server.channel().is_closed().unwrap());
+        assert!(entry_names(&debug_block_dir).await.is_empty());
+        assert!(entry_names(&block_dir).await.is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_unpublish_preserves_staged_entries() {
+        let scope = ExecutionScope::new();
+        let mut device_publisher = DevicePublisher::new(scope.clone());
+        let debug_block_dir =
+            vfs::directory::serve_read_only(device_publisher.debug_block_dir(), scope.clone());
+        let block_dir =
+            vfs::directory::serve_read_only(device_publisher.block_dir(), scope.clone());
+
+        let staged = device_publisher.stage("ota/zircon_a").unwrap();
+
+        let (sender, mut receiver) = mpsc::unbounded();
+        let dir = vfs::pseudo_directory! {
+            "volume" => endpoint(move |_scope, channel| {
+                sender.unbounded_send(channel.into_zx_channel().into()).unwrap();
+            }),
+        };
+        let mock_device = MockDevice::new("source/staged", scope.clone(), dir);
+
+        device_publisher.publish_to_debug_block_dir(&mock_device, "000").unwrap();
+        Box::new(staged).publish(&mock_device).unwrap();
+
+        assert_eq!(entry_names(&debug_block_dir).await, ["000"]);
+        assert_eq!(entry_names(&block_dir).await, ["ota"]);
+
+        // Unpublishing removes the /debug_block entry while leaving the pre-staged /block entry.
+        device_publisher.unpublish("source/staged");
+        assert!(entry_names(&debug_block_dir).await.is_empty());
+        assert_eq!(entry_names(&block_dir).await, ["ota"]);
+
+        let path = format!("ota/zircon_a/{}", BlockMarker::PROTOCOL_NAME);
+        let volume = fuchsia_fs::directory::open_async::<BlockMarker>(
+            &block_dir,
             &path,
             fio::Flags::PROTOCOL_SERVICE,
         )
