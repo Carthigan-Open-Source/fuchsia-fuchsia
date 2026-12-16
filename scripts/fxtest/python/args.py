@@ -23,7 +23,9 @@ LOG_TO_STDOUT_OPTION = "-"
 _DEPRECATED_FLAGS = frozenset({"--use-test-pilot"})
 _REMOVED_FLAGS = frozenset({"--no-use-test-pilot"})
 ZERO_ARG_SHORT_FLAGS = frozenset({"d", "f", "o", "q", "r", "v"})
-_TIMESTAMP_SUFFIX_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2}\Z")
+_TIMESTAMP_SUFFIX_RE = re.compile(
+    r"\A\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2}\.\d{6}\Z"
+)
 _RFC1035_NAME_RE = re.compile(r"\A[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 _PROFILER_LIFECYCLE_FLAGS = frozenset(
     {"--duration", "--abort", "--background", "--on-boot"}
@@ -373,9 +375,10 @@ class Flags:
                 os.path.normpath(self.artifact_output_directory)
             )
             if not _TIMESTAMP_SUFFIX_RE.match(basename):
+                # Microseconds keep runs that start in the same second apart.
                 self.artifact_output_directory = os.path.join(
                     self.artifact_output_directory,
-                    datetime.datetime.now().strftime("%Y-%m-%d-%H:%M:%S"),
+                    datetime.datetime.now().strftime("%Y-%m-%d-%H:%M:%S.%f"),
                 )
 
         if self.remote_suggestion_builder and not self.remote_suggestions:
@@ -1103,9 +1106,9 @@ def parse_args(
     )
     output.add_argument(
         "--timestamp-artifacts",
-        default=False,
+        default=True,
         action=argparse.BooleanOptionalAction,
-        help="Output artifacts in a timestamped subdirectory under --outdir.",
+        help="Output artifacts in a timestamped subdirectory under --outdir (defaults to on).",
     )
     output.add_argument(
         "--outdir",

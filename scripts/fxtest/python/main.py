@@ -273,7 +273,9 @@ def _resolve_previous_style(flags: args.Flags) -> bool:
     return bool(raw_style)
 
 
-def _validate_artifact_output_directory(outdir: str) -> str | None:
+def _validate_artifact_output_directory(
+    outdir: str, *, timestamp_artifacts: bool
+) -> str | None:
     """Validate an expanded artifact output directory path."""
     probe = os.path.abspath(outdir)
     while True:
@@ -297,11 +299,15 @@ def _validate_artifact_output_directory(outdir: str) -> str | None:
                 f"Failed to inspect artifact output directory '{outdir}': {e}"
             )
         if len(entries) > 0:
-            return (
-                "Your output directory already exists and is not empty.\n"
-                "Use --timestamp-artifacts to create new subdirectories for each run, "
-                "and use `fx test --prev artifact-path` to get the path from the previous run."
-            )
+            message = f"Your output directory already exists and is not empty: {outdir}"
+            if not timestamp_artifacts:
+                return (
+                    f"{message}\n"
+                    "Omit --no-timestamp-artifacts (or pass --timestamp-artifacts to override ~/.fxtestrc) "
+                    "to create a new subdirectory for each run, and use `fx test --prev artifact-path` "
+                    "to get the path from the previous run."
+                )
+            return message
     return None
 
 
@@ -914,28 +920,14 @@ class AsyncMain:
                 else None
             )
 
-            if (
-                flags.artifact_output_directory
-                and not flags.timestamp_artifacts
-                and not {
-                    "--timestamp-artifacts",
-                    "--no-timestamp-artifacts",
-                }.intersection(self._effective_cli_args())
-            ):
-                recorder.emit_warning_message(
-                    "You have not specified --[no-]timestamp-artifacts.\nArtifact output will overwrite previous runs.\nThe default will soon change to support timestamped directories."
-                )
-                recorder.emit_instruction_message(
-                    "Specify --timestamp-artifacts to output in timestamped subdirectories. This will soon become the default."
-                )
-
             # Validate the artifact output directory before opening the log
             # file so placing --logpath inside --outdir does not falsely
             # trigger the non-empty check, while still logging any pre-existing
             # error below.
             outdir_error = (
                 _validate_artifact_output_directory(
-                    flags.artifact_output_directory
+                    flags.artifact_output_directory,
+                    timestamp_artifacts=flags.timestamp_artifacts,
                 )
                 if flags.artifact_output_directory
                 else None

@@ -3491,7 +3491,9 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("did not specify --artifact-output-directory", err)
 
         art2 = os.path.join(td, "artifacts")
-        log2, f2 = await run_logged("log2", "--outdir", art2)
+        log2, f2 = await run_logged(
+            "log2", "--outdir", art2, "--no-timestamp-artifacts"
+        )
         self.assertEqual(self._read_artifact_path_from_log(f2), art2)
         self.assertTrue(os.path.isdir(art2))
         shutil.rmtree(art2)
@@ -3503,13 +3505,14 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((rc, out.splitlines()), (0, [art2]))
 
         art3 = os.path.join(td, "ts_artifacts")
-        _, f3 = await run_logged(
-            "log3", "--outdir", art3, "--timestamp-artifacts"
-        )
+        _write_text(os.path.join(art3, "some_file"), "Demo data")
+        log3, f3 = await run_logged("log3", "--outdir", art3)
         ts_path = self._read_artifact_path_from_log(f3)
         assert ts_path is not None
-        self.assertNotEqual(ts_path, art3)
-        self.assertEqual(os.path.commonprefix([ts_path, art3]), art3)
+        self.assertEqual(os.path.dirname(ts_path), art3)
+        self.assertTrue(os.path.isdir(ts_path))
+        rc, out, _ = prev_artifact(log3)
+        self.assertEqual((rc, out), (0, ts_path + "\n"))
 
         art4 = os.path.join(td, "non_empty")
         _write_text(os.path.join(art4, "some_file"), "Demo data")
@@ -3528,9 +3531,30 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                 e.log_event
                 and e.log_event.error
                 and "Your output directory already exists" in e.log_event.error
+                and art4 in e.log_event.error
+                and "--no-timestamp-artifacts" in e.log_event.error
                 for e in log.LogSource.from_env(env4).read_log()
             )
         )
+
+        with self.subTest(
+            "the error has no opt-out hint when timestamps are on"
+        ):
+            # A timestamped --outdir is used as it is.
+            art5 = os.path.join(td, "2026-01-02-03:04:05.678901")
+            _write_text(os.path.join(art5, "some_file"), "Demo data")
+            _, f5 = await run_logged("log5", "--outdir", art5, expected_rc=1)
+            env5 = environment.ExecutionEnvironment.initialize_from_args(
+                f5, create_log_file=False
+            )
+            error_messages = tuple(
+                e.log_event.error
+                for e in log.LogSource.from_env(env5).read_log()
+                if e.log_event is not None and e.log_event.error is not None
+            )
+            self.assertEqual(len(error_messages), 1)
+            self.assertIn(art5, error_messages[0])
+            self.assertNotIn("--no-timestamp-artifacts", error_messages[0])
 
         with self.subTest(
             "placing --logpath inside an empty or new --outdir succeeds"
@@ -5450,7 +5474,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
             (
                 "unreadable_dir",
                 "$FUCHSIA_OUT/unreadable_dir",
-                (),
+                ("--no-timestamp-artifacts",),
                 "Failed to inspect artifact output directory",
             ),
         ]

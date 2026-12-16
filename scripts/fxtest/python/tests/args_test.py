@@ -761,14 +761,19 @@ class TestArgs(unittest.TestCase):
                 ).validate()
 
     def test_expand_output_variable_and_idempotent_timestamp(self) -> None:
+        # By default the expanded path ends in a timestamped subdirectory.
         flags = args.parse_args(["--outdir", "$FUCHSIA_OUT/test_out"])
         flags.validate()
         flags.update_artifacts_directory_with_out_path("out/default")
+        assert flags.artifact_output_directory is not None
         self.assertEqual(
-            flags.artifact_output_directory, "out/default/test_out"
+            os.path.dirname(flags.artifact_output_directory),
+            "out/default/test_out",
         )
 
-        flags = args.parse_args(["--outdir", "${FUCHSIA_OUT}/test_out2"])
+        flags = args.parse_args(
+            ["--outdir", "${FUCHSIA_OUT}/test_out2", "--no-timestamp-artifacts"]
+        )
         flags.validate()
         flags.update_artifacts_directory_with_out_path("out/default2")
         self.assertEqual(
@@ -778,7 +783,13 @@ class TestArgs(unittest.TestCase):
         # Backslashes and $FUCHSIA_OUT inside path expand literally without
         # regex escape errors or double-expansion.
         tricky_path = r"out\1\u\x/$FUCHSIA_OUT"
-        flags = args.parse_args(["--outdir", "${FUCHSIA_OUT}/sub/$FUCHSIA_OUT"])
+        flags = args.parse_args(
+            [
+                "--outdir",
+                "${FUCHSIA_OUT}/sub/$FUCHSIA_OUT",
+                "--no-timestamp-artifacts",
+            ]
+        )
         flags.validate()
         flags.update_artifacts_directory_with_out_path(tricky_path)
         self.assertEqual(
@@ -797,6 +808,51 @@ class TestArgs(unittest.TestCase):
         self.assertNotEqual(first_dir, "out/artifacts")
         ts_flags.validate()
         self.assertEqual(ts_flags.artifact_output_directory, first_dir)
+
+    @parameterized.expand(
+        (
+            ("timestamped by default", (), (), True),
+            (
+                "--no-timestamp-artifacts on the command line",
+                ("--no-timestamp-artifacts",),
+                (),
+                False,
+            ),
+            (
+                "--no-timestamp-artifacts in the config file",
+                (),
+                ("--no-timestamp-artifacts",),
+                False,
+            ),
+            (
+                "--timestamp-artifacts overrides the config file",
+                ("--timestamp-artifacts",),
+                ("--no-timestamp-artifacts",),
+                True,
+            ),
+        )
+    )
+    def test_timestamp_artifacts(
+        self,
+        _unused_name: str,
+        arguments: Sequence[str],
+        config_arguments: Sequence[str],
+        timestamped: bool,
+    ) -> None:
+        config_file = config.ConfigFile(
+            "path", args.parse_args(config_arguments)
+        )
+        flags = args.parse_args(
+            ["--outdir", "test_out", *arguments], config_file.default_flags
+        )
+        flags.validate()
+        assert flags.artifact_output_directory is not None
+        self.assertRegex(
+            flags.artifact_output_directory,
+            r"^test_out/\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2}\.\d{6}$"
+            if timestamped
+            else r"^test_out$",
+        )
 
     def test_default_merging_and_non_mutation(self) -> None:
         defaults = args.parse_args(
