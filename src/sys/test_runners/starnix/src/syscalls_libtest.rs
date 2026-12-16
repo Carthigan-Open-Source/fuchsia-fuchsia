@@ -7,6 +7,7 @@ use crate::helpers::{self, clone_start_info};
 use anyhow::{Context, Error, anyhow, bail};
 use fidl_fuchsia_component_runner as frunner;
 use fidl_fuchsia_test as ftest;
+use fidl_fuchsia_virtualization_guest_interaction::EnvironmentVariable;
 use fuchsia_async as fasync;
 use futures::{AsyncReadExt, TryFutureExt};
 use std::collections::HashSet;
@@ -30,8 +31,10 @@ pub(crate) async fn get_cases_list_for_libtests_on_guest(
     debian_guest: &DebianGuest,
 ) -> Result<Vec<ftest::Case>, Error> {
     let guest_binary = helpers::prepare_guest_syscall_test(start_info, debian_guest).await?;
-    let all_tests = run_guest_list_command(debian_guest, &guest_binary, false).await?;
-    let disabled_tests = run_guest_list_command(debian_guest, &guest_binary, true).await?;
+    let env_vars = helpers::guest_syscall_test_env_vars(start_info)?;
+    let all_tests = run_guest_list_command(debian_guest, &guest_binary, &env_vars, false).await?;
+    let disabled_tests =
+        run_guest_list_command(debian_guest, &guest_binary, &env_vars, true).await?;
     Ok(build_libtest_cases(all_tests, disabled_tests))
 }
 
@@ -49,6 +52,7 @@ pub(crate) async fn get_cases_list_for_libtests_on_starnix(
 async fn run_guest_list_command(
     debian_guest: &DebianGuest,
     guest_binary: &Path,
+    env_vars: &[EnvironmentVariable],
     ignored_only: bool,
 ) -> Result<Vec<String>, Error> {
     let command = if ignored_only {
@@ -66,7 +70,7 @@ async fn run_guest_list_command(
     let ((), _) = futures::try_join!(
         async {
             let return_code =
-                debian_guest.execute(&command, &[], None, Some(guest_stdout), None).await?;
+                debian_guest.execute(&command, env_vars, None, Some(guest_stdout), None).await?;
             if return_code != 0 {
                 bail!(
                     "Failed to list tests on guest (command: '{}', exit code {})",
@@ -138,6 +142,7 @@ pub(crate) async fn run_libtests_on_debian_guest(
 ) -> Result<(), Error> {
     let guest_binary =
         helpers::prepare_guest_syscall_test(&mut test_start_info, debian_guest).await?;
+    let env_vars = helpers::guest_syscall_test_env_vars(&test_start_info)?;
 
     for test in tests {
         let test_name = test.name.clone().ok_or_else(|| anyhow!("Invocation missing test name"))?;
@@ -167,8 +172,9 @@ pub(crate) async fn run_libtests_on_debian_guest(
         }
         let command =
             format!("{} {} --exact --nocapture{}", guest_binary.display(), test_name, extra_args);
-        let exec_result =
-            debian_guest.execute(&command, &[], None, Some(test_stdout), Some(test_stderr)).await;
+        let exec_result = debian_guest
+            .execute(&command, &env_vars, None, Some(test_stdout), Some(test_stderr))
+            .await;
 
         let status = match exec_result {
             Ok(0) => ftest::Status::Passed,

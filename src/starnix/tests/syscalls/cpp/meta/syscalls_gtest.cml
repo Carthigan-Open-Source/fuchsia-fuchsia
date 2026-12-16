@@ -10,7 +10,10 @@
     program: {
         uid: "0",
         test_type: "syscall_gtest",
-        environ: [ "MUTABLE_STORAGE=/data" ],
+        environ: [
+            "MUTABLE_STORAGE=/data",
+            "TEST_REQUIRE_PRIVILEGES=1",
+        ],
     },
     children: [
         {

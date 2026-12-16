@@ -363,7 +363,9 @@ mod tests {
     use super::*;
     use crate::debian_guest::test_helpers::{MockDebianGuest, send_command_exit};
     use fidl::endpoints::{ClientEnd, create_proxy_and_stream, create_request_stream};
-    use fidl_fuchsia_virtualization_guest_interaction::InteractiveGuestRequest;
+    use fidl_fuchsia_virtualization_guest_interaction::{
+        EnvironmentVariable, InteractiveGuestRequest,
+    };
     use fuchsia_async as fasync;
 
     /// Returns a `ftest::CaseIteratorProxy` that is served by `super::handle_case_iterator`.
@@ -421,44 +423,6 @@ mod tests {
         })
         .detach();
         proxy
-    }
-
-    #[derive(Debug, PartialEq)]
-    struct RunListenerResults {
-        cases: Vec<(Option<String>, Option<ftest::Status>)>,
-        on_finished: bool,
-    }
-
-    /// Drains the run listener stream until closure and returns each started case's
-    /// `(invocation.name, finished_status)` alongside whether `OnFinished` was observed.
-    async fn listen_to_test_results(
-        mut run_listener_stream: ftest::RunListenerRequestStream,
-    ) -> RunListenerResults {
-        let mut cases = Vec::new();
-        let mut on_finished = false;
-        while let Some(request) = run_listener_stream.try_next().await.expect("run_listener stream")
-        {
-            match request {
-                ftest::RunListenerRequest::OnTestCaseStarted { invocation, listener, .. } => {
-                    assert!(!on_finished, "OnTestCaseStarted received after OnFinished");
-                    let status = match listener
-                        .into_stream()
-                        .try_next()
-                        .await
-                        .expect("Failed to get case listener stream request")
-                    {
-                        Some(ftest::CaseListenerRequest::Finished { result, .. }) => result.status,
-                        None => None,
-                    };
-                    cases.push((invocation.name, status));
-                }
-                ftest::RunListenerRequest::OnFinished { .. } => {
-                    assert!(!on_finished, "RunListener::OnFinished sent more than once");
-                    on_finished = true;
-                }
-            }
-        }
-        RunListenerResults { cases, on_finished }
     }
 
     /// Spawns a task that calls `super::run_test_cases` with the provided `run_listener` and
@@ -540,10 +504,18 @@ mod tests {
         // Provide only `/pkg` in the namespace (no `/svc` or `#container` ComponentRunner).
         const BINARY_PATH: &str = "data/tests/linux_suite_bin";
         let pkg = TestPackageDir::with_guest_binary(BINARY_PATH);
-        let start_info = pkg.start_info(
+        let mut start_info = pkg.start_info(
             "fuchsia-pkg://fuchsia.com/pkg#meta/linux_suite.cm",
             BINARY_PATH,
             &[("test_type", "syscall_libtest"), ("test_target_kernel", "linux")],
+        );
+        start_info.program.as_mut().unwrap().entries.as_mut().unwrap().push(
+            fidl_fuchsia_data::DictionaryEntry {
+                key: "environ".to_string(),
+                value: Some(Box::new(fidl_fuchsia_data::DictionaryValue::StrVec(vec![
+                    "TEST_REQUIRE_PRIVILEGES=1".to_string(),
+                ]))),
+            },
         );
 
         let mock = MockDebianGuest::with_request_handler(|request| match request {
@@ -552,8 +524,19 @@ mod tests {
                 responder.send(zx::sys::ZX_OK).expect("send PutFile response");
             }
             InteractiveGuestRequest::ExecuteCommand {
-                command, stdout, command_listener, ..
+                command,
+                env,
+                stdout,
+                command_listener,
+                ..
             } => {
+                assert_eq!(
+                    env,
+                    vec![EnvironmentVariable {
+                        key: "TEST_REQUIRE_PRIVILEGES".to_string(),
+                        value: "1".to_string(),
+                    }]
+                );
                 let output = if command.ends_with(" --list --ignored") {
                     "ignored_case: test\n"
                 } else if command.ends_with(" --list") {

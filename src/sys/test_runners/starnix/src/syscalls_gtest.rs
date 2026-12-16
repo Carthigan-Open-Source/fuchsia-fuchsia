@@ -36,7 +36,8 @@ pub(crate) async fn get_cases_list_for_syscall_gtests_on_guest(
     let (exec_command, guest_output_filename) =
         format_exec_command(&guest_binary_location, &list_tests_arg);
 
-    let return_code = debian_guest.execute(&exec_command, &[], None, None, None).await?;
+    let env_vars = helpers::guest_syscall_test_env_vars(test_start_info)?;
+    let return_code = debian_guest.execute(&exec_command, &env_vars, None, None, None).await?;
     if return_code != 0 {
         bail!(
             "Failed to list tests on guest (command: '{}', exit code {})",
@@ -69,10 +70,11 @@ pub(crate) async fn run_syscall_gtests_on_guest(
 
     // Execute the tests and retrieve the results. The command's overall return code is ignored, as
     // the gTest results are parsed from the stdout in get_test_results.
+    let env_vars = helpers::guest_syscall_test_env_vars(test_start_info)?;
     let _ = debian_guest
         .execute(
             &exec_command,
-            &[],
+            &env_vars,
             None,
             Some(test_runner_report.stdout),
             Some(test_runner_report.stderr),
@@ -202,7 +204,10 @@ fn initialize_test_runner_reporting(
 mod tests {
     use super::*;
     use crate::debian_guest::test_helpers::{MockDebianGuest, send_command_exit};
-    use fidl_fuchsia_virtualization_guest_interaction::InteractiveGuestRequest;
+    use fidl_fuchsia_data as fdata;
+    use fidl_fuchsia_virtualization_guest_interaction::{
+        EnvironmentVariable, InteractiveGuestRequest,
+    };
     use std::io::Write;
 
     #[fuchsia::test]
@@ -214,15 +219,30 @@ mod tests {
             BINARY_PATH,
             &[],
         );
+        start_info.program.as_mut().unwrap().entries.as_mut().unwrap().push(
+            fdata::DictionaryEntry {
+                key: "environ".to_string(),
+                value: Some(Box::new(fdata::DictionaryValue::StrVec(vec![
+                    "TEST_REQUIRE_PRIVILEGES=1".to_string(),
+                ]))),
+            },
+        );
 
         let mock = MockDebianGuest::with_request_handler(|request| match request {
             InteractiveGuestRequest::PutFile { remote_path, responder, .. } => {
                 assert!(remote_path.starts_with("/linux_foo_test_bin_"));
                 responder.send(zx::sys::ZX_OK).expect("send PutFile response");
             }
-            InteractiveGuestRequest::ExecuteCommand { command, command_listener, .. } => {
+            InteractiveGuestRequest::ExecuteCommand { command, env, command_listener, .. } => {
                 assert!(command.contains("--gtest_list_tests"));
                 assert!(command.contains("--gtest_output=json:/test_result-"));
+                assert_eq!(
+                    env,
+                    vec![EnvironmentVariable {
+                        key: "TEST_REQUIRE_PRIVILEGES".to_string(),
+                        value: "1".to_string(),
+                    }]
+                );
                 send_command_exit(command_listener, 0);
             }
             InteractiveGuestRequest::GetFile { remote_path, local_file, responder } => {
