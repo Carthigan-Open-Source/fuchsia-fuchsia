@@ -30,6 +30,7 @@ use futures::future::{self, BoxFuture, FusedFuture, Future, Shared};
 use log::{debug, error, info, trace, warn};
 use slab::Slab;
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 use zx::{AsHandleRef, MonotonicDuration};
@@ -559,6 +560,7 @@ impl HostDispatcherInspect {
 struct HostEntry {
     device: HostDevice,
     _gas_proxy_task: fasync::Task<()>,
+    stop_watch_events: Option<oneshot::Sender<()>>,
 }
 
 struct ActivePairingDispatcher {
@@ -716,9 +718,10 @@ impl HostDispatcherState {
                 warn!("Error passing message through Generic Access proxy: {:?}", err);
             })
         }));
-        let replaced = self
-            .host_devices
-            .insert(id, HostEntry { device: host, _gas_proxy_task: gas_proxy_task });
+        let replaced = self.host_devices.insert(
+            id,
+            HostEntry { device: host, _gas_proxy_task: gas_proxy_task, stop_watch_events: None },
+        );
         if replaced.is_some() {
             warn!("Host replaced: {}", id)
         } else {
@@ -1857,6 +1860,12 @@ impl HostDispatcher {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_alive_probe(&self) -> impl Fn() -> bool + use<> {
+        let weak = Arc::downgrade(&self.state);
+        move || weak.upgrade().is_some()
+    }
+
     pub async fn add_host_component(&self, proxy: HostProxy) -> types::Result<()> {
         info!("Adding host component");
 
@@ -1867,21 +1876,31 @@ impl HostDispatcher {
         info!("Successfully started host device: {:?}", host_device.info());
         self.add_host_device(&host_device).await?;
 
-        // Start listening to Host interface events.
-        fasync::Task::spawn({
-            let this = self.clone();
-            async move {
-                match host_device.watch_events(this.clone()).await {
-                    Ok(()) => (),
-                    Err(e) => {
-                        warn!("Error handling host event: {e:?}");
-                        let host_path = proxy_handle.as_str();
-                        this.rm_device(&host_path).await;
+        // Start listening to Host interface events if the host is still registered.
+        let host_id = host_device.id();
+        let mut state = self.state.write();
+        if let Some(entry) = state.host_devices.get_mut(&host_id)
+            && entry.device.path() == proxy_handle
+        {
+            let (stop_tx, stop_rx) = oneshot::channel();
+            entry.stop_watch_events = Some(stop_tx);
+            let weak_hd = WeakHostDispatcher(Arc::downgrade(&self.state));
+            let _ = state.scope.spawn(async move {
+                let mut watch_events = pin!(host_device.watch_events(weak_hd.clone()).fuse());
+                let mut stop_rx = stop_rx.fuse();
+                futures::select_biased! {
+                    _ = stop_rx => {}
+                    res = watch_events => {
+                        if let Err(e) = res {
+                            warn!("Error handling host event: {e:?}");
+                            if let Some(hd) = weak_hd.upgrade() {
+                                hd.rm_device(&proxy_handle).await;
+                            }
+                        }
                     }
                 }
-            }
-        })
-        .detach();
+            });
+        }
 
         Ok(())
     }
@@ -1901,26 +1920,51 @@ async fn init_host(path: &str, node: inspect::Node, proxy: HostProxy) -> Result<
     Ok(HostDevice::new(path.to_string(), proxy, host_info))
 }
 
-impl HostListener for HostDispatcher {
+#[derive(Clone)]
+struct WeakHostDispatcher(Weak<RwLock<HostDispatcherState>>);
+
+impl WeakHostDispatcher {
+    fn upgrade(&self) -> Option<HostDispatcher> {
+        self.0.upgrade().map(|state| HostDispatcher { state })
+    }
+}
+
+impl HostListener for WeakHostDispatcher {
     type PeerUpdatedFut = future::Ready<()>;
     fn on_peer_updated(&mut self, peer: Peer) -> Self::PeerUpdatedFut {
-        self.on_device_updated(peer);
+        if let Some(hd) = self.upgrade() {
+            hd.on_device_updated(peer);
+        }
         future::ready(())
-    }
-    type PeerRemovedFut = future::Ready<()>;
-    fn on_peer_removed(&mut self, id: PeerId) -> Self::PeerRemovedFut {
-        self.on_device_removed(id);
-        future::ready(())
-    }
-    type HostBondFut = BoxFuture<'static, Result<(), anyhow::Error>>;
-    fn on_new_host_bond(&mut self, data: BondingData) -> Self::HostBondFut {
-        future::ready(self.store_bond(data)).boxed()
     }
 
-    type HostInfoFut = BoxFuture<'static, Result<(), anyhow::Error>>;
+    type PeerRemovedFut = future::Ready<()>;
+    fn on_peer_removed(&mut self, id: PeerId) -> Self::PeerRemovedFut {
+        if let Some(hd) = self.upgrade() {
+            hd.on_device_removed(id);
+        }
+        future::ready(())
+    }
+
+    type HostBondFut = future::Ready<Result<(), anyhow::Error>>;
+    fn on_new_host_bond(&mut self, data: BondingData) -> Self::HostBondFut {
+        let res = match self.upgrade() {
+            Some(hd) => hd.store_bond(data),
+            None => Err(format_err!("HostDispatcher dropped")),
+        };
+        future::ready(res)
+    }
+
+    type HostInfoFut = future::Ready<Result<(), anyhow::Error>>;
     fn on_host_updated(&mut self, _info: HostInfo) -> Self::HostInfoFut {
-        self.notify_host_watchers();
-        async { Ok(()) }.boxed()
+        let res = match self.upgrade() {
+            Some(hd) => {
+                hd.notify_host_watchers();
+                Ok(())
+            }
+            None => Err(format_err!("HostDispatcher dropped")),
+        };
+        future::ready(res)
     }
 }
 
