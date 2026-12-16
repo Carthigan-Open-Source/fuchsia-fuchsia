@@ -6,6 +6,11 @@ use enumn::N;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
 
 pub const XATTR_MAGIC: u32 = 0xF2F52011;
+/// Default number of 4-byte `i_addr` slots reserved for inline xattrs when
+/// `FEATURE_FLEXIBLE_INLINE_XATTR` is not enabled (`DEFAULT_INLINE_XATTR_ADDRS` in Linux).
+pub const DEFAULT_INLINE_XATTR_ADDRS: usize = 50;
+/// Default byte size reserved for inline xattrs (`DEFAULT_INLINE_XATTR_ADDRS * 4`).
+pub const DEFAULT_INLINE_XATTR_SIZE: usize = DEFAULT_INLINE_XATTR_ADDRS * 4;
 
 #[repr(C, packed)]
 #[derive(Copy, Clone, Debug, Immutable, KnownLayout, FromBytes, IntoBytes, Unaligned)]

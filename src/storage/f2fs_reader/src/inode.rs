@@ -4,14 +4,14 @@
 use crate::crypto;
 use crate::dir::InlineDentry;
 use crate::reader::{NEW_ADDR, NULL_ADDR, Reader};
-use crate::superblock::BLOCK_SIZE;
-use crate::xattr::{XattrEntry, decode_xattr};
+use crate::superblock::{BLOCK_SIZE, FEATURE_FLEXIBLE_INLINE_XATTR};
+use crate::xattr::{DEFAULT_INLINE_XATTR_SIZE, XattrEntry, XattrHeader, decode_xattr};
 use anyhow::{Error, anyhow, ensure};
 use bitflags::bitflags;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use storage_device::buffer::Buffer;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Ref, Unaligned};
 
 const NAME_MAX: usize = 255;
 // The number of addresses that fit in an Inode block with a header and footer.
@@ -263,21 +263,58 @@ impl Inode {
             let rest = &rest[..INODE_BLOCK_MAX_ADDR * 4];
 
             let (extra, rest) = if header.inline_flags.contains(InlineFlags::ExtraAttr) {
-                let (extra, _): (Ref<_, InodeExtraAttr>, _) = Ref::from_prefix(rest).unwrap();
-                let extra_size = extra.extra_size as usize;
-                ensure!(extra_size <= rest.len(), "Bad extra_size in inode");
-                (Some((*extra).clone()), &rest[extra_size..])
+                ensure!(rest.len() >= 2, "Insufficient space for extra_size");
+                let extra_size = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+                ensure!(
+                    extra_size >= 4 && extra_size % 4 == 0 && extra_size <= rest.len(),
+                    "Bad extra_size in inode: {extra_size}"
+                );
+                // Copy only `extra_size` bytes so trailing `i_addrs[]` words do not alias
+                // optional extra-attribute fields when `extra_size < size_of::<InodeExtraAttr>()`.
+                let mut extra = InodeExtraAttr::new_zeroed();
+                let copy_len = extra_size.min(std::mem::size_of::<InodeExtraAttr>());
+                extra.as_mut_bytes()[..copy_len].copy_from_slice(&rest[..copy_len]);
+                (Some(extra), &rest[extra_size..])
             } else {
                 (None, rest)
             };
-            let rest = if header.inline_flags.contains(InlineFlags::Xattr) {
-                // xattr always take up the last 50 i_addr slots. i.e. 200 bytes.
+
+            let has_flexible_inline_xattr =
+                f2fs.superblock_features() & FEATURE_FLEXIBLE_INLINE_XATTR != 0;
+            let inline_xattr_bytes =
+                if let Some(extra) = extra.filter(|_| has_flexible_inline_xattr) {
+                    // With FEATURE_FLEXIBLE_INLINE_XATTR and InlineFlags::ExtraAttr,
+                    // `i_inline_xattr_size` (in 4-byte slots) determines how much of the tail of
+                    // `i_addr` is reserved, even when `InlineFlags::Xattr` is unset.
+                    let addrs = extra.inline_xattr_size as usize;
+                    let bytes = addrs * 4;
+                    ensure!(
+                        !header.inline_flags.contains(InlineFlags::Xattr)
+                            || bytes >= std::mem::size_of::<XattrHeader>(),
+                        "Invalid inline_xattr_size {addrs} for inline xattr"
+                    );
+                    bytes
+                } else if header.inline_flags.contains(InlineFlags::Xattr)
+                    || header.inline_flags.contains(InlineFlags::Dentry)
+                {
+                    // Without flexible inline xattr (or on legacy inodes without ExtraAttr), both
+                    // inline xattr and inline dentry reserve the fixed 50-slot (200-byte) tail of
+                    // `i_addr`.
+                    DEFAULT_INLINE_XATTR_SIZE
+                } else {
+                    0
+                };
+
+            let rest = if inline_xattr_bytes > 0 {
                 ensure!(
-                    rest.len() >= 200,
-                    "Insufficient space for inline xattr. Likely bad extra_size."
+                    rest.len() >= inline_xattr_bytes,
+                    "Insufficient space for inline xattr ({} < {inline_xattr_bytes}). Likely bad extra_size.",
+                    rest.len()
                 );
-                raw_xattr.extend_from_slice(&rest[rest.len() - 200..]);
-                &rest[..rest.len() - 200]
+                if header.inline_flags.contains(InlineFlags::Xattr) {
+                    raw_xattr.extend_from_slice(&rest[rest.len() - inline_xattr_bytes..]);
+                }
+                &rest[..rest.len() - inline_xattr_bytes]
             } else {
                 rest
             };
@@ -625,12 +662,15 @@ mod test {
     use async_trait::async_trait;
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_units::BlockSize;
-    use zerocopy::FromZeros;
+
+    use crate::superblock::FEATURE_EXTRA_ATTR;
+    use crate::xattr::{Index as XattrIndex, XATTR_MAGIC};
 
     /// A simple reader that can be filled explicitly with blocks to exercise inode.
     struct FakeReader {
         data: HashMap<u32, Box<[u8; 4096]>>,
         nids: HashMap<u32, Box<[u8; 4096]>>,
+        features: u32,
         allocator: BufferAllocator,
     }
 
@@ -662,6 +702,10 @@ mod test {
             &[0; 16]
         }
 
+        fn superblock_features(&self) -> u32 {
+            self.features
+        }
+
         async fn get_nat_entry(&self, nid: u32) -> Result<RawNatEntry, Error> {
             Ok(RawNatEntry { ino: nid, block_addr: 0, ..Default::default() })
         }
@@ -689,11 +733,17 @@ mod test {
         Box::new(out)
     }
 
+    fn update_inode_header(block: &mut [u8; BLOCK_SIZE], update: impl FnOnce(&mut InodeHeader)) {
+        let (header, _) = Ref::<_, InodeHeader>::from_prefix(&mut block[..]).unwrap();
+        update(Ref::into_mut(header));
+    }
+
     #[fuchsia::test]
     async fn test_xattr_bounds() {
         let mut reader = FakeReader {
             data: [].into(),
             nids: [(1, build_inode(1)), (2, [0u8; 4096].into()), (3, [0u8; 4096].into())].into(),
+            features: 0,
             allocator: BufferAllocator::new(
                 const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
                 BufferSource::new(BLOCK_SIZE * 10),
@@ -722,12 +772,218 @@ mod test {
             .copy_from_slice(&extra.as_bytes());
         assert!(Inode::try_load(&reader, 1).await.is_err());
     }
+
+    #[fuchsia::test]
+    async fn test_flexible_inline_xattr_size_and_nid_boundary() {
+        let header_len = std::mem::size_of::<InodeHeader>();
+        let extra_len = std::mem::size_of::<InodeExtraAttr>();
+        let inline_xattr_addrs: u16 = 60; // 240 bytes (non-default > 50 slots)
+        let inline_xattr_bytes = inline_xattr_addrs as usize * 4;
+        let expected_addrs = INODE_BLOCK_MAX_ADDR - (extra_len / 4) - inline_xattr_addrs as usize;
+
+        // Build a direct node block for `nids[0]` holding block address 9001 at slot 0.
+        let mut direct_node = RawAddrBlock::new_zeroed();
+        direct_node.addrs[0] = 9001;
+        direct_node.footer.nid = 10;
+        direct_node.footer.ino = 1;
+        let mut direct_block = Box::new([0u8; BLOCK_SIZE]);
+        direct_block.copy_from_slice(direct_node.as_bytes());
+
+        // Build an inode with InlineFlags::Xattr and a real inline xattr at the 240-byte tail,
+        // plus a data block at the last `i_addrs` slot and `nids[0] = 10`.
+        let mut inode_block = build_inode(1);
+        let mut extra = InodeExtraAttr::new_zeroed();
+        extra.extra_size = extra_len as u16;
+        extra.inline_xattr_size = inline_xattr_addrs;
+        inode_block[header_len..header_len + extra_len].copy_from_slice(extra.as_bytes());
+
+        // Write `i_addrs[expected_addrs - 1] = 5000`.
+        let last_addr_offset = header_len + extra_len + (expected_addrs - 1) * 4;
+        inode_block[last_addr_offset..last_addr_offset + 4].copy_from_slice(&5000u32.to_le_bytes());
+
+        // Write a valid inline xattr ("user.k" = "v") at the start of the 240-byte tail.
+        let xattr_offset = header_len + INODE_BLOCK_MAX_ADDR * 4 - inline_xattr_bytes;
+        let mut xattr_header = XattrHeader::new_zeroed();
+        xattr_header.magic = XATTR_MAGIC;
+        inode_block[xattr_offset..xattr_offset + std::mem::size_of::<XattrHeader>()]
+            .copy_from_slice(xattr_header.as_bytes());
+        let entry_offset = xattr_offset + std::mem::size_of::<XattrHeader>();
+        // RawXattrEntry: index=User(1), name_len=1, value_size=1, followed by b"kv" + 2 pad bytes.
+        inode_block[entry_offset] = XattrIndex::User as u8;
+        inode_block[entry_offset + 1] = 1;
+        inode_block[entry_offset + 2..entry_offset + 4].copy_from_slice(&1u16.to_le_bytes());
+        inode_block[entry_offset + 4] = b'k';
+        inode_block[entry_offset + 5] = b'v';
+
+        // Write `nids[0] = 10`.
+        let nids_offset = header_len + INODE_BLOCK_MAX_ADDR * 4;
+        inode_block[nids_offset..nids_offset + 4].copy_from_slice(&10u32.to_le_bytes());
+
+        let mut reader = FakeReader {
+            data: [].into(),
+            nids: [(1, inode_block.clone()), (10, direct_block.clone())].into(),
+            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+            allocator: BufferAllocator::new(
+                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                BufferSource::new(BLOCK_SIZE * 10),
+            ),
+        };
+
+        let inode = Inode::try_load(&reader, 1).await.expect("flexible inline xattr inode loads");
+        assert_eq!(inode.i_addrs.len(), expected_addrs);
+        assert_eq!(inode.data_block_addr((expected_addrs - 1) as u32), 5000);
+        assert_eq!(inode.data_block_addr(expected_addrs as u32), 9001);
+        assert_eq!(inode.xattr.len(), 1);
+        assert_eq!(inode.xattr[0].index, XattrIndex::User);
+        assert_eq!(&*inode.xattr[0].name, b"k");
+        assert_eq!(&*inode.xattr[0].value, b"v");
+
+        // Even with InlineFlags::Xattr cleared, FEATURE_FLEXIBLE_INLINE_XATTR still reserves
+        // `inline_xattr_size` slots so `i_addrs.len()` and `nids[0]` alignment stay identical.
+        let mut no_xattr_block = inode_block.clone();
+        update_inode_header(&mut no_xattr_block, |header| {
+            header.inline_flags.set(InlineFlags::Xattr, false);
+        });
+        reader.nids.insert(2, no_xattr_block);
+        let footer_offset = BLOCK_SIZE - std::mem::size_of::<InodeFooter>();
+        let mut footer = InodeFooter::new_zeroed();
+        footer.ino = 2;
+        reader.nids.get_mut(&2).unwrap()[footer_offset..].copy_from_slice(footer.as_bytes());
+
+        let inode_no_xattr =
+            Inode::try_load(&reader, 2).await.expect("inode without InlineFlags::Xattr loads");
+        assert_eq!(inode_no_xattr.i_addrs.len(), expected_addrs);
+        assert_eq!(inode_no_xattr.data_block_addr((expected_addrs - 1) as u32), 5000);
+        assert_eq!(inode_no_xattr.data_block_addr(expected_addrs as u32), 9001);
+        assert!(inode_no_xattr.xattr.is_empty());
+
+        // Reject InlineFlags::Xattr with inline_xattr_size too small for XattrHeader.
+        let mut bad_xattr_block = inode_block;
+        extra.inline_xattr_size = 0;
+        bad_xattr_block[header_len..header_len + extra_len].copy_from_slice(extra.as_bytes());
+        reader.nids.insert(3, bad_xattr_block);
+        footer.ino = 3;
+        reader.nids.get_mut(&3).unwrap()[footer_offset..].copy_from_slice(footer.as_bytes());
+        assert!(Inode::try_load(&reader, 3).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_flexible_feature_falls_back_without_extra_attr() {
+        let header_len = std::mem::size_of::<InodeHeader>();
+        let xattr_offset = header_len + INODE_BLOCK_MAX_ADDR * 4 - DEFAULT_INLINE_XATTR_SIZE;
+
+        // Legacy inode (InlineFlags::ExtraAttr unset) with InlineFlags::Xattr on a superblock
+        // advertising FEATURE_FLEXIBLE_INLINE_XATTR should fall back to DEFAULT_INLINE_XATTR_SIZE.
+        let mut xattr_block = build_inode(1);
+        update_inode_header(&mut xattr_block, |header| {
+            header.inline_flags.set(InlineFlags::ExtraAttr, false);
+            header.inline_flags.set(InlineFlags::Xattr, true);
+        });
+        let mut xattr_header = XattrHeader::new_zeroed();
+        xattr_header.magic = XATTR_MAGIC;
+        xattr_block[xattr_offset..xattr_offset + std::mem::size_of::<XattrHeader>()]
+            .copy_from_slice(xattr_header.as_bytes());
+        let entry_offset = xattr_offset + std::mem::size_of::<XattrHeader>();
+        xattr_block[entry_offset] = XattrIndex::User as u8;
+        xattr_block[entry_offset + 1] = 1;
+        xattr_block[entry_offset + 2..entry_offset + 4].copy_from_slice(&1u16.to_le_bytes());
+        xattr_block[entry_offset + 4] = b'k';
+        xattr_block[entry_offset + 5] = b'v';
+
+        // Legacy inline dentry inode (InlineFlags::ExtraAttr and InlineFlags::Xattr unset)
+        // on the same superblock should still reserve the default 200-byte xattr tail.
+        let mut dentry_block = build_inode(2);
+        update_inode_header(&mut dentry_block, |header| {
+            header.mode = Mode::Directory;
+            header.inline_flags.set(InlineFlags::ExtraAttr, false);
+            header.inline_flags.set(InlineFlags::Xattr, false);
+            header.inline_flags.set(InlineFlags::Dentry, true);
+        });
+
+        let reader = FakeReader {
+            data: [].into(),
+            nids: [(1, xattr_block), (2, dentry_block)].into(),
+            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+            allocator: BufferAllocator::new(
+                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                BufferSource::new(BLOCK_SIZE * 10),
+            ),
+        };
+
+        let xattr_inode = Inode::try_load(&reader, 1)
+            .await
+            .expect("legacy inline xattr inode loads under flexible feature");
+        assert_eq!(xattr_inode.i_addrs.len(), INODE_BLOCK_MAX_ADDR - DEFAULT_INLINE_XATTR_SIZE / 4);
+        assert_eq!(xattr_inode.xattr.len(), 1);
+        assert_eq!(&*xattr_inode.xattr[0].name, b"k");
+        assert_eq!(&*xattr_inode.xattr[0].value, b"v");
+
+        let dentry_inode = Inode::try_load(&reader, 2)
+            .await
+            .expect("legacy inline dentry inode loads under flexible feature");
+        let dentry = dentry_inode.inline_dentry.expect("inline_dentry parsed");
+        assert_eq!(dentry.dentry.len(), 182);
+    }
+
+    #[fuchsia::test]
+    async fn test_short_extra_size_does_not_alias_i_addrs() {
+        let header_len = std::mem::size_of::<InodeHeader>();
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |header| {
+            header.inline_flags.set(InlineFlags::Xattr, false);
+        });
+
+        // Only 4 bytes of extra attrs (`extra_size = 4`, `inline_xattr_size = 0`); the next word
+        // at offset +4 is `i_addrs[0]`, not `project_id`.
+        inode_block[header_len..header_len + 2].copy_from_slice(&4u16.to_le_bytes());
+        inode_block[header_len + 2..header_len + 4].copy_from_slice(&0u16.to_le_bytes());
+        inode_block[header_len + 4..header_len + 8].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let reader = FakeReader {
+            data: [].into(),
+            nids: [(1, inode_block)].into(),
+            features: FEATURE_EXTRA_ATTR | FEATURE_FLEXIBLE_INLINE_XATTR,
+            allocator: BufferAllocator::new(
+                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                BufferSource::new(BLOCK_SIZE * 10),
+            ),
+        };
+        let inode = Inode::try_load(&reader, 1).await.expect("short extra_size inode loads");
+        let extra = inode.extra.expect("extra attrs present");
+        assert_eq!({ extra.extra_size }, 4);
+        assert_eq!({ extra.project_id }, 0);
+        assert_eq!(inode.data_block_addr(0), 0x1234_5678);
+    }
+
+    #[fuchsia::test]
+    async fn test_legacy_inline_dentry_reserves_default_xattr_tail() {
+        let mut inode_block = build_inode(1);
+        update_inode_header(&mut inode_block, |header| {
+            header.mode = Mode::Directory;
+            header.inline_flags.set(InlineFlags::ExtraAttr, false);
+            header.inline_flags.set(InlineFlags::Xattr, false);
+            header.inline_flags.set(InlineFlags::Dentry, true);
+        });
+
+        let reader = FakeReader {
+            data: [].into(),
+            nids: [(1, inode_block)].into(),
+            features: 0,
+            allocator: BufferAllocator::new(
+                const { BlockSize::new(BLOCK_SIZE as u64).unwrap() },
+                BufferSource::new(BLOCK_SIZE * 10),
+            ),
+        };
+        let inode = Inode::try_load(&reader, 1).await.expect("legacy inline dentry loads");
+        let dentry = inode.inline_dentry.expect("inline_dentry parsed");
+        // (923 * 4 - 200 - 4) = 3488 bytes -> 8 * 3488 / (8 * 19 + 1) = 182 entries
+        // (without the 200-byte reservation, this would be 192 entries).
+        assert_eq!(dentry.dentry.len(), 182);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use zerocopy::FromZeros;
-
     use super::*;
 
     fn last_addr_block(addr: u32) -> Box<RawAddrBlock> {

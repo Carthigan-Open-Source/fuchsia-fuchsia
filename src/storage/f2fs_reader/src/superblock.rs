@@ -83,7 +83,11 @@ pub struct SuperBlock {
 pub const FEATURE_ENCRYPT: u32 = 0x00000001;
 pub const FEATURE_EXTRA_ATTR: u32 = 0x00000008;
 pub const FEATURE_PROJECT_QUOTA: u32 = 0x00000010;
+pub const FEATURE_INODE_CHKSUM: u32 = 0x00000020;
+pub const FEATURE_FLEXIBLE_INLINE_XATTR: u32 = 0x00000040;
 pub const FEATURE_QUOTA_INO: u32 = 0x00000080;
+pub const FEATURE_INODE_CRTIME: u32 = 0x00000100;
+pub const FEATURE_LOST_FOUND: u32 = 0x00000200;
 pub const FEATURE_VERITY: u32 = 0x00000400;
 pub const FEATURE_SB_CHKSUM: u32 = 0x00000800;
 pub const FEATURE_CASEFOLD: u32 = 0x00001000;
@@ -91,7 +95,11 @@ pub const FEATURE_CASEFOLD: u32 = 0x00001000;
 pub const SUPPORTED_FEATURES: u32 = FEATURE_ENCRYPT
     | FEATURE_EXTRA_ATTR
     | FEATURE_PROJECT_QUOTA
+    | FEATURE_INODE_CHKSUM
+    | FEATURE_FLEXIBLE_INLINE_XATTR
     | FEATURE_QUOTA_INO
+    | FEATURE_INODE_CRTIME
+    | FEATURE_LOST_FOUND
     | FEATURE_VERITY
     | FEATURE_SB_CHKSUM
     | FEATURE_CASEFOLD;
@@ -127,6 +135,10 @@ impl SuperBlock {
 
         let feature = superblock.feature;
         ensure!(feature & !SUPPORTED_FEATURES == 0, "Unsupported feature set {feature:08x}");
+        ensure!(
+            (feature & FEATURE_FLEXIBLE_INLINE_XATTR) == 0 || (feature & FEATURE_EXTRA_ATTR) != 0,
+            "FEATURE_FLEXIBLE_INLINE_XATTR requires FEATURE_EXTRA_ATTR"
+        );
         if superblock.feature & FEATURE_ENCRYPT != 0 {
             // We don't support encryption_level > 0 or salts.
             ensure!(
@@ -187,5 +199,57 @@ impl SuperBlock {
     /// Gets the total size of the filesystem in bytes.
     pub fn get_total_size(&self) -> u64 {
         (self.block_count as u64) * BLOCK_SIZE as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage_device::fake_device::FakeDevice;
+    use zerocopy::FromZeros;
+
+    fn make_superblock_device(feature: u32) -> FakeDevice {
+        let mut superblock = SuperBlock::new_zeroed();
+        superblock.magic = F2FS_MAGIC;
+        superblock.log_blocksize = 12;
+        superblock.log_blocks_per_seg = 9;
+        superblock.feature = feature;
+        superblock.segment_count_sit = 2;
+        superblock.segment_count_nat = 2;
+        if feature & FEATURE_SB_CHKSUM != 0 {
+            let offset = std::mem::offset_of!(SuperBlock, crc);
+            superblock.checksum_offset = offset as u32;
+            superblock.crc = f2fs_crc32(F2FS_MAGIC, &superblock.as_bytes()[..offset]);
+        }
+        let mut image = vec![0u8; BLOCK_SIZE * 2];
+        let start = SUPERBLOCK_OFFSET as usize;
+        image[start..start + std::mem::size_of::<SuperBlock>()]
+            .copy_from_slice(superblock.as_bytes());
+        FakeDevice::from_vec(image, BLOCK_SIZE as u32)
+    }
+
+    #[fuchsia::test]
+    async fn test_standard_extra_attr_features_accepted() {
+        let features = FEATURE_ENCRYPT
+            | FEATURE_EXTRA_ATTR
+            | FEATURE_PROJECT_QUOTA
+            | FEATURE_INODE_CHKSUM
+            | FEATURE_FLEXIBLE_INLINE_XATTR
+            | FEATURE_QUOTA_INO
+            | FEATURE_INODE_CRTIME
+            | FEATURE_LOST_FOUND
+            | FEATURE_VERITY
+            | FEATURE_SB_CHKSUM;
+        let device = make_superblock_device(features);
+        let superblock = SuperBlock::read_from_device(&device, SUPERBLOCK_OFFSET)
+            .await
+            .expect("standard extra-attr features should be accepted");
+        assert_eq!({ superblock.feature }, features);
+    }
+
+    #[fuchsia::test]
+    async fn test_flexible_inline_xattr_requires_extra_attr() {
+        let device = make_superblock_device(FEATURE_FLEXIBLE_INLINE_XATTR);
+        assert!(SuperBlock::read_from_device(&device, SUPERBLOCK_OFFSET).await.is_err());
     }
 }

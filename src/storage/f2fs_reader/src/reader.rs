@@ -45,6 +45,11 @@ pub(super) trait Reader {
     /// Returns the filesystem UUID. This is needed for some decryption policies.
     fn fs_uuid(&self) -> &[u8; 16];
 
+    /// Returns the superblock feature flags (`SuperBlock::feature`).
+    fn superblock_features(&self) -> u32 {
+        0
+    }
+
     /// Attempt to obtain a decryptor for a given crypto context.
     /// Will return None if the main key is not known.
     fn get_decryptor_for_inode(&self, inode: &Inode) -> Option<crypto::PerFileDecryptor> {
@@ -513,6 +518,10 @@ impl Reader for F2fsReader {
 
     fn fs_uuid(&self) -> &[u8; 16] {
         &self.superblock.uuid
+    }
+
+    fn superblock_features(&self) -> u32 {
+        self.superblock.feature
     }
 
     async fn get_nat_entry(&self, nid: u32) -> Result<RawNatEntry, Error> {
