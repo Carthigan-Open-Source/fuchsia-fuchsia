@@ -16,7 +16,8 @@ use crate::types::program::ContextProgram;
 use crate::types::r#use::ContextUse;
 use crate::{
     CanonicalizeContext, Capability, CapabilityFromRef, Child, Collection, ConfigKey,
-    ConfigValueType, Environment, Error, Expose, Location, Offer, Program, Use, merge_spanned_vec,
+    ConfigValueType, Environment, Error, Expose, Location, Offer, OneOrMany, Program, Use,
+    merge_spanned_vec,
 };
 
 pub use cm_types::{
@@ -601,6 +602,89 @@ fn dedup_service_uses(uses: &mut Vec<ContextSpanned<ContextUse>>) {
     });
 }
 
+/// Removes service routes from `offer` or `expose` declarations that are identical to an earlier
+/// route of the same service, and then drops any declarations that are left without routes.
+///
+/// An `offer` or `expose` declaration routes each of its service names from each of its sources
+/// to each of its targets, and `split_routes` splits a declaration into copies of itself that each
+/// contain a single one of those routes. Routing the same service from the same source to the same
+/// target twice with identical fields is redundant, and would make the target aggregate that
+/// source's service instances twice, so only the first such route is kept. This also applies to
+/// declarations that only partly overlap, such as two offers of the same service to different but
+/// overlapping sets of targets. Service routes that differ in any other field (e.g.
+/// `availability`) are left alone.
+fn dedup_service_routes<T: ContextCapabilityClause>(
+    declarations: &mut Vec<ContextSpanned<T>>,
+    split_routes: impl Fn(&T) -> Vec<T>,
+) {
+    // Every service routed so far, as a copy of its declaration containing only that route.
+    let mut seen: Vec<T> = Vec::new();
+    let mut deduped = Vec::with_capacity(declarations.len());
+    for declaration in declarations.drain(..) {
+        if !matches!(declaration.value.capability_type(None), Ok("service")) {
+            deduped.push(declaration);
+            continue;
+        }
+        let routes = split_routes(&declaration.value);
+        let num_routes = routes.len();
+        let mut unique_routes = Vec::with_capacity(num_routes);
+        for route in routes {
+            if !seen.contains(&route) {
+                seen.push(route.clone());
+                unique_routes.push(route);
+            }
+        }
+        if unique_routes.len() == num_routes {
+            deduped.push(declaration);
+        } else {
+            // Replace the declaration with its routes that aren't duplicates. Any of these that
+            // differ only in their names are merged back together during canonicalization.
+            let origin = declaration.origin;
+            deduped.extend(
+                unique_routes
+                    .into_iter()
+                    .map(|value| ContextSpanned { value, origin: origin.clone() }),
+            );
+        }
+    }
+    *declarations = deduped;
+}
+
+/// Splits a service `offer` declaration into copies of itself that each offer a single service
+/// name from a single source to a single target.
+fn split_service_offer(offer: &ContextOffer) -> Vec<ContextOffer> {
+    let names = offer.names();
+    let mut single_offers = Vec::new();
+    for from in &offer.from.value {
+        for to in &offer.to.value {
+            for name in &names {
+                let mut single_offer = offer.clone();
+                single_offer.set_names(vec![name.clone()]);
+                single_offer.from.value = OneOrMany::One(from.clone());
+                single_offer.to.value = OneOrMany::One(to.clone());
+                single_offers.push(single_offer);
+            }
+        }
+    }
+    single_offers
+}
+
+/// Splits a service `expose` declaration into copies of itself that each expose a single service
+/// name from a single source. An `expose` declaration only has a single target.
+fn split_service_expose(expose: &ContextExpose) -> Vec<ContextExpose> {
+    let names = expose.names();
+    let mut single_exposes = Vec::new();
+    for from in &expose.from.value {
+        for name in &names {
+            let mut single_expose = expose.clone();
+            single_expose.set_names(vec![name.clone()]);
+            single_expose.from.value = OneOrMany::One(from.clone());
+            single_exposes.push(single_expose);
+        }
+    }
+    single_exposes
+}
+
 /// Trait that allows us to merge `serde_json::Map`s into `indexmap::IndexMap`s and vice versa.
 trait ValueMap {
     fn get_mut(&mut self, key: &str) -> Option<&mut Value>;
@@ -687,9 +771,11 @@ impl DocumentContext {
             capabilities.canonicalize_context();
         }
         if let Some(offers) = &mut self.offer {
+            dedup_service_routes(offers, split_service_offer);
             offers.canonicalize_context();
         }
         if let Some(expose) = &mut self.expose {
+            dedup_service_routes(expose, split_service_expose);
             expose.canonicalize_context();
         }
         if let Some(r#use) = &mut self.r#use {
@@ -1132,7 +1218,6 @@ pub fn parse_and_hydrate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OneOrMany;
     use difference::Changeset;
     use serde_json::{json, to_string_pretty, to_value};
     use std::path;
@@ -1652,6 +1737,92 @@ mod tests {
                     { "service": ["a", "b"] },
                     { "service": "b", "availability": "optional" },
                     { "service": "c", "path": "/svc/c" },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_dedups_identical_service_offers() {
+        let mut some = document_context(
+            &json!({
+                "offer": [
+                    { "service": "a", "from": "#x", "to": "#y" },
+                    // Will be removed, because it is identical to the offer above.
+                    { "service": "a", "from": "#x", "to": "#y" },
+                    // "a" is a duplicate of the offer above and will be removed.
+                    { "service": ["a", "b"], "from": "#x", "to": "#y" },
+                    // Only offering "a" to "#y" is a duplicate, so "a" will still be offered to
+                    // "#z".
+                    { "service": "a", "from": "#x", "to": ["#y", "#z"] },
+                    // Only offering "a" from "#x" is a duplicate, so "a" will still be offered
+                    // from "#w".
+                    { "service": "a", "from": ["#w", "#x"], "to": "#y" },
+                    // Will be kept, because its availability is different.
+                    { "service": "a", "from": "#x", "to": "#y", "availability": "optional" },
+                    // Will be kept as is, because none of its offers are duplicates.
+                    { "service": "e", "from": "#x", "to": ["#y", "#z"] },
+                    // Only services are deduplicated. These will be merged as usual, and then
+                    // rejected for being a duplicate offer during validation.
+                    { "protocol": "p", "from": "#x", "to": "#y" },
+                    { "protocol": "p", "from": "#x", "to": "#y" },
+                ],
+            })
+            .to_string(),
+        );
+        some.canonicalize();
+
+        assert_eq!(
+            to_value(&some).unwrap(),
+            json!({
+                "offer": [
+                    { "protocol": ["p", "p"], "from": "#x", "to": "#y" },
+                    { "service": ["a", "b"], "from": "#x", "to": "#y" },
+                    { "service": "a", "from": "#x", "to": "#z" },
+                    { "service": "a", "from": "#w", "to": "#y" },
+                    { "service": "a", "from": "#x", "to": "#y", "availability": "optional" },
+                    { "service": "e", "from": "#x", "to": ["#y", "#z"] },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_dedups_identical_service_exposes() {
+        let mut some = document_context(
+            &json!({
+                "expose": [
+                    { "service": "a", "from": "#x" },
+                    // Will be removed, because it is identical to the expose above.
+                    { "service": "a", "from": "#x" },
+                    // "a" is a duplicate of the expose above and will be removed.
+                    { "service": ["a", "b"], "from": "#x" },
+                    // Only exposing "a" from "#x" is a duplicate, so "a" will still be exposed
+                    // from "#w".
+                    { "service": "a", "from": ["#w", "#x"] },
+                    // Will be kept, because its availability is different.
+                    { "service": "a", "from": "#x", "availability": "optional" },
+                    // Will be kept as is, because none of its exposes are duplicates.
+                    { "service": "c", "from": ["#w", "#x"] },
+                    // Only services are deduplicated. These will be merged as usual, and then
+                    // rejected for being a duplicate expose during validation.
+                    { "protocol": "p", "from": "#x" },
+                    { "protocol": "p", "from": "#x" },
+                ],
+            })
+            .to_string(),
+        );
+        some.canonicalize();
+
+        assert_eq!(
+            to_value(&some).unwrap(),
+            json!({
+                "expose": [
+                    { "protocol": ["p", "p"], "from": "#x" },
+                    { "service": ["a", "b"], "from": "#x" },
+                    { "service": "a", "from": "#w" },
+                    { "service": "a", "from": "#x", "availability": "optional" },
+                    { "service": "c", "from": ["#w", "#x"] },
                 ],
             })
         );
