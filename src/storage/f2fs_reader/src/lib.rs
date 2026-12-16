@@ -13,8 +13,8 @@ mod superblock;
 mod xattr;
 
 pub use checkpoint::{
-    CKPT_FLAG_COMPACT_SUMMARY, CP_ORPHAN_PRESENT_FLAG, CheckpointHeader, ORPHANS_PER_BLOCK,
-    OrphanBlock,
+    CKPT_FLAG_COMPACT_SUMMARY, CP_CRC_RECOVERY_FLAG, CP_ORPHAN_PRESENT_FLAG, CheckpointHeader,
+    ORPHANS_PER_BLOCK, OrphanBlock,
 };
 pub use dir::{DirEntry, FileType};
 pub use fsverity::FsVerityDescriptor;

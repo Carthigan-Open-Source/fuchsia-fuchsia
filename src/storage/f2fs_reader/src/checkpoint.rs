@@ -10,6 +10,9 @@ const MAX_ACTIVE_DATA_LOGS: usize = 8;
 const MAX_ACTIVE_LOGS: usize = 16;
 pub const CP_ORPHAN_PRESENT_FLAG: u32 = 0x2;
 pub const CKPT_FLAG_COMPACT_SUMMARY: u32 = 0x4;
+/// Indicates the active checkpoint's CRC32 is embedded in the upper 32 bits of
+/// `node_footer.cp_ver` for roll-forward recovery of fsync'd dnodes.
+pub const CP_CRC_RECOVERY_FLAG: u32 = 0x40;
 pub const ORPHANS_PER_BLOCK: usize = 1020;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, FromBytes, Immutable, IntoBytes, KnownLayout)]

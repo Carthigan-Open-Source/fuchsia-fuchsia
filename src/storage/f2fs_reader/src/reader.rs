@@ -262,21 +262,11 @@ impl F2fsReader {
                 .read::<SummaryBlock>()
                 .ok_or_else(|| anyhow!("Block size too small"))?;
             ensure!(summary.footer.entry_type == 0u8, "sum_type != 0 in summary footer");
-            #[cfg(not(fuzz))]
-            {
-                let data = block.to_vec();
-                let actual_checksum = f2fs_crc32(F2FS_MAGIC, &data[..BLOCK_SIZE - 4]);
-                let expected_checksum = summary.footer.check_sum;
-                if actual_checksum != expected_checksum {
-                    // TODO(b/487023899): Confirm semantics.
-                    log::warn!(
-                        "Summary block checksum mismatch (actual: 0x{:x}, expected: 0x{:x}). \
-                     This is normal for checkpoints with CP_CRC_RECOVERY_FLAG.",
-                        actual_checksum,
-                        expected_checksum
-                    );
-                }
-            }
+            // `summary.footer.check_sum` is unused in Linux F2FS (zeroed in `reset_curseg` and
+            // never populated on write or validated in `read_normal_summaries`).
+            // `CP_CRC_RECOVERY_FLAG` only stores the checkpoint CRC32 in the upper 32 bits of
+            // `node_footer.cp_ver` for roll-forward recovery of fsync'd dnodes, and is unrelated to
+            // summary blocks.
             let n_nats = summary.n_nats;
             ensure!(
                 (n_nats as usize) <= summary.nat_journal.entries.len(),
@@ -545,10 +535,12 @@ impl Reader for F2fsReader {
 mod test {
     use super::*;
     use crate::dir::FileType;
+    use crate::nat::NatJournalEntry;
     use crate::{open_f2fs_test_image, xattr};
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use zerocopy::{FromZeros, IntoBytes};
 
     #[fuchsia::test]
     async fn test_open_fs() {
@@ -967,5 +959,104 @@ mod test {
                 entry.ino
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_non_compact_summary_block() {
+        let device: Arc<dyn Device> = Arc::new(open_f2fs_test_image());
+        let orig = F2fsReader::open_device(device.clone()).await.expect("open ok");
+        let cp_start_block = orig.checkpoint_start_addr();
+        let orig_ver = orig.checkpoint().header.checkpoint_ver;
+        let cp_total_blocks = orig.checkpoint().header.cp_pack_total_block_count;
+        let summary_addr = orig.summary_block_addr();
+        let mut expected_journal = orig.nat().nat_journal.clone();
+        let checkpoint_a_addr = orig.superblock().cp_blkaddr;
+        let checkpoint_b_addr = checkpoint_a_addr + BLOCKS_PER_SEGMENT as u32;
+        let other_cp_addr =
+            if cp_start_block == checkpoint_a_addr { checkpoint_b_addr } else { checkpoint_a_addr };
+        drop(orig);
+
+        assert!(summary_addr < cp_start_block + cp_total_blocks - 1);
+
+        // Invalidate the inactive checkpoint so open_device cannot silently fall back to it.
+        let mut block = device.allocate_buffer(BLOCK_SIZE).await;
+        block.fill(0);
+        device
+            .write(other_cp_addr as u64 * BLOCK_SIZE as u64, block.as_ref())
+            .await
+            .expect("zero inactive checkpoint");
+
+        // Rewrite the active checkpoint header and its backup copy with CKPT_FLAG_COMPACT_SUMMARY
+        // cleared and CP_CRC_RECOVERY_FLAG set, updating the checkpoint CRC.
+        let update_cp_header = |buf: &mut [u8]| {
+            let mut header =
+                CheckpointHeader::read_from_bytes(&buf[..std::mem::size_of::<CheckpointHeader>()])
+                    .expect("parse checkpoint header");
+            header.ckpt_flags =
+                (header.ckpt_flags & !CKPT_FLAG_COMPACT_SUMMARY) | CP_CRC_RECOVERY_FLAG;
+            buf[..std::mem::size_of::<CheckpointHeader>()].copy_from_slice(header.as_bytes());
+            let checksum_offset = header.checksum_offset as usize;
+            let crc = f2fs_crc32(F2FS_MAGIC, &buf[..checksum_offset]);
+            buf[checksum_offset..checksum_offset + std::mem::size_of::<u32>()]
+                .copy_from_slice(crc.as_bytes());
+        };
+
+        for cp_blk in [cp_start_block, cp_start_block + cp_total_blocks - 1] {
+            let offset = cp_blk as u64 * BLOCK_SIZE as u64;
+            device.read(offset, block.as_mut()).await.expect("read checkpoint block");
+            let mut data = block.to_vec();
+            update_cp_header(&mut data);
+            block.copy_from_slice(&data);
+            device.write(offset, block.as_ref()).await.expect("write checkpoint block");
+        }
+
+        // Write a non-compact SummaryBlock at `summary_addr` with `footer.check_sum == 0`
+        // (matching Linux F2FS `reset_curseg` / `write_current_sum_page` behavior).
+        let mut summary = SummaryBlock::new_zeroed();
+        const SENTINEL_NID: u32 = 0x00ff_ffff;
+        assert!(expected_journal.len() < summary.nat_journal.entries.len());
+        assert!(
+            expected_journal
+                .insert(
+                    SENTINEL_NID,
+                    RawNatEntry { version: 7, ino: SENTINEL_NID, block_addr: 0x1234 },
+                )
+                .is_none()
+        );
+        summary.n_nats = expected_journal.len() as u16;
+        for (i, (&ino, &entry)) in expected_journal.iter().enumerate() {
+            summary.nat_journal.entries[i] = NatJournalEntry { ino, entry };
+        }
+        summary.footer.entry_type = 0; // SUM_TYPE_DATA
+        summary.footer.check_sum = 0;
+
+        block.copy_from_slice(summary.as_bytes());
+        device
+            .write(summary_addr as u64 * BLOCK_SIZE as u64, block.as_ref())
+            .await
+            .expect("write non-compact summary block");
+
+        // Opening the image must succeed on the non-compact summary path with
+        // CP_CRC_RECOVERY_FLAG set and summary.footer.check_sum == 0.
+        let f2fs = F2fsReader::open_device(device.clone()).await.expect("open non-compact ok");
+        let reopened_ver = f2fs.checkpoint().header.checkpoint_ver;
+        let reopened_flags = f2fs.checkpoint().header.ckpt_flags;
+        assert_eq!(f2fs.checkpoint_start_addr(), cp_start_block);
+        assert_eq!(reopened_ver, orig_ver);
+        assert_eq!(reopened_flags & CKPT_FLAG_COMPACT_SUMMARY, 0);
+        assert_ne!(reopened_flags & CP_CRC_RECOVERY_FLAG, 0);
+        assert_eq!(f2fs.nat().nat_journal, expected_journal);
+        let root_entries = f2fs.readdir(f2fs.root_ino()).await.expect("readdir ok");
+        assert!(!root_entries.is_empty());
+
+        // An invalid summary footer entry_type (SUM_TYPE_NODE instead of SUM_TYPE_DATA) must fail.
+        summary.footer.entry_type = 1;
+        block.copy_from_slice(summary.as_bytes());
+        device
+            .write(summary_addr as u64 * BLOCK_SIZE as u64, block.as_ref())
+            .await
+            .expect("write invalid summary block");
+        drop(block);
+        assert!(F2fsReader::open_device(device).await.is_err());
     }
 }

@@ -8,7 +8,19 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// A mapping from logical node ID to block address.
 #[repr(C, packed)]
-#[derive(Copy, Clone, Default, Debug, Immutable, Unaligned, KnownLayout, FromBytes, IntoBytes)]
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    Debug,
+    Eq,
+    PartialEq,
+    Immutable,
+    Unaligned,
+    KnownLayout,
+    FromBytes,
+    IntoBytes,
+)]
 pub struct RawNatEntry {
     pub version: u8,
     pub ino: u32,
@@ -86,6 +98,7 @@ pub struct Summary {
 #[derive(Copy, Clone, Debug, Immutable, KnownLayout, FromBytes, IntoBytes, Unaligned)]
 pub struct SummaryFooter {
     pub entry_type: u8,
+    /// Unused in Linux F2FS (zeroed in `reset_curseg` and never populated or checked on read).
     pub check_sum: u32,
 }
 
