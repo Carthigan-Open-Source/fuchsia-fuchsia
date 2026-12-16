@@ -801,7 +801,7 @@ TEST_F(NullRendererTest, AsyncEventSignalTest) {
 
 VK_TEST_F(VulkanRendererTest, ImportCollectionTest) {
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   ImportCollectionTest(loop, renderer.get(), sysmem_allocator);
 }
@@ -814,7 +814,7 @@ VK_TEST_F(VulkanRendererTest, ImportCollectionTest) {
 // rather than crashing Scenic via ESCHER_CHECKED_VK_RESULT.
 VK_TEST_F(VulkanRendererTest, ImportCollectionHandlesCreateBufferCollectionFailure) {
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
 
   struct ScopedCreateBufferCollectionHook {
@@ -885,28 +885,28 @@ VK_TEST_F(VulkanRendererTest, ImportCollectionHandlesCreateBufferCollectionFailu
 
 VK_TEST_F(VulkanRendererTest, SameTokenTwiceTest) {
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   SameTokenTwiceTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
 
 VK_TEST_F(VulkanRendererTest, BadImageInputTest) {
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   BadImageInputTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
 
 VK_TEST_F(VulkanRendererTest, ImportImageTest) {
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   ImportImageTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
 
 VK_TEST_F(VulkanRendererTest, DeregistrationTest) {
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   DeregistrationTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
@@ -924,7 +924,7 @@ VK_TEST_F(VulkanRendererTest, RenderAfterImageReleasedTest) {
   // TODO(https://fxbug.dev/42178670): Re-enable on FEMU once it doesn't flake.
   SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   RenderAfterImageReleasedTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
@@ -932,7 +932,7 @@ VK_TEST_F(VulkanRendererTest, RenderAfterImageReleasedTest) {
 VK_TEST_F(VulkanRendererTest, AsyncEventSignalTest) {
   SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
   async::TestLoop loop;
-  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   AsyncEventSignalTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
@@ -3256,8 +3256,10 @@ class VkRendererGpuSlotTest : public RendererTest {
     RendererTest::TearDown();
   }
 
-  bool InitRenderer(bool use_protected_memory = false) {
-    auto [escher, renderer] = CreateEscherAndPrewarmedRenderer(use_protected_memory);
+  bool InitRenderer(bool use_protected_memory = false, bool prewarm_pipelines = true) {
+    auto [escher, renderer] = prewarm_pipelines
+                                  ? CreateEscherAndPrewarmedRenderer(use_protected_memory)
+                                  : CreateEscherAndRenderer(use_protected_memory);
     if (!escher) {
       return false;
     }
@@ -3493,7 +3495,7 @@ VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageOffMainConcurrentWithRenderWrapsA
 
 VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageValidatesBoundsAndDestroysUnwrappedSlotCleanly) {
   SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
-  ASSERT_TRUE(InitRenderer());
+  ASSERT_TRUE(InitRenderer(/*use_protected_memory=*/false, /*prewarm_pipelines=*/false));
 
   // Invalid `CreateGpuCollection()` arguments return `kCollectionFailed`.
   auto [unused_dup, unused_local] = SysmemTokens::Create(sysmem_allocator_);
@@ -3781,7 +3783,7 @@ VK_TEST_F(VkRendererGpuSlotTest, RenderSkipsReleasedGpuImageWithoutCounting) {
 VK_TEST_F(VkRendererGpuSlotTest,
           RequiresRenderInProtectedHandlesUnprotectedReadyReleasedAndFailedImages) {
   SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
-  ASSERT_TRUE(InitRenderer());
+  ASSERT_TRUE(InitRenderer(/*use_protected_memory=*/false, /*prewarm_pipelines=*/false));
 
   AllocatedClientCollection client_col;
   ASSERT_NO_FATAL_FAILURE(
@@ -4109,7 +4111,7 @@ VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageWrapsAndRendersNv12WithYuvSampler
 // cached).
 VK_TEST_F(VkRendererGpuSlotTest, WeakCollectionStrongVmosDroppedBeforeCreateGpuImage) {
   SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
-  ASSERT_TRUE(InitRenderer());
+  ASSERT_TRUE(InitRenderer(/*use_protected_memory=*/false, /*prewarm_pipelines=*/false));
 
   constexpr uint32_t kDim = 16;
 
