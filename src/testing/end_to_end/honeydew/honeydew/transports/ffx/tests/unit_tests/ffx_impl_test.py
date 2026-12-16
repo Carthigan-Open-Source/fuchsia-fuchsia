@@ -1297,6 +1297,7 @@ class FfxTests(unittest.TestCase):
         with self.assertRaises(ffx_errors.FfxTargetStatusError) as cm:
             self.ffx_obj_with_ip.get_target_status()
 
+        self.assertNotIsInstance(cm.exception, errors.HostCmdError)
         self.assertIsInstance(cm.exception.__cause__, errors.HostCmdError)
         self.assertIn("ffx target status failed output", str(cm.exception))
 

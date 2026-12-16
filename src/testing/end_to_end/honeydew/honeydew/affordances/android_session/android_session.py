@@ -145,7 +145,7 @@ class AndroidSession(affordance.Affordance):
                 )
             except (
                 adb_errors.AdbUnauthorizedError,
-                adb_errors.InitializationError,
+                adb_errors.AdbInitializationError,
             ) as err:
                 fatal_err = err
                 return True

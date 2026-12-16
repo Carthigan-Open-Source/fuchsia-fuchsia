@@ -12,7 +12,3 @@ class FastbootError(errors.TransportError):
 
 class FastbootCommandError(FastbootError):
     """Exception for errors raised by Fastboot commands."""
-
-
-class FastbootConnectionError(errors.TransportConnectionError, FastbootError):
-    """Raised when Fastboot transport's check_connection fails."""

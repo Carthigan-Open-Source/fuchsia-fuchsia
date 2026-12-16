@@ -110,12 +110,13 @@ class FfxWithMonitorTests(unittest.TestCase):
                 return_value=False,
                 autospec=True,
             ),
-            self.assertRaises(ffx_errors.FfxMonitorNotRunningError),
+            self.assertRaises(ffx_errors.FfxMonitorNotRunningError) as cm,
         ):
             ffx_with_monitor.FFXWithMonitor(
                 target_name=_INPUT_ARGS["target_query"],
                 config_data=_INPUT_ARGS["ffx_config_data"],
             )
+        self.assertIsInstance(cm.exception, ffx_errors.FfxConnectionError)
 
     @mock.patch.object(
         ffx_with_monitor.FFXWithMonitor,

@@ -820,7 +820,7 @@ class AssertBatteryStatusTest(unittest.TestCase):
     ) -> None:
         for err in (
             adb_errors.AdbUnauthorizedError("unauthorized"),
-            adb_errors.InitializationError("adb init failed"),
+            adb_errors.AdbInitializationError("adb init failed"),
         ):
             with self.subTest(error=type(err).__name__):
                 mock_time.reset_mock()

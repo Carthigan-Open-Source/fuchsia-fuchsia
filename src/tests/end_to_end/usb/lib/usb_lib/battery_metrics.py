@@ -42,7 +42,7 @@ _DUMPSYS_KEY_MAP = types.MappingProxyType(
 )
 _DUMPSYS_REQUIRED_FIELDS = tuple(_DUMPSYS_KEY_MAP.values())
 _NON_RETRIABLE_ADB_ERRORS = (
-    adb_errors.InitializationError,
+    adb_errors.AdbInitializationError,
     adb_errors.AdbUnauthorizedError,
 )
 

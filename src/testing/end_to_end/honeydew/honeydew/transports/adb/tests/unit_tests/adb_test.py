@@ -626,9 +626,9 @@ class AdbTests(unittest.TestCase):
     def test_get_adb_binary_not_found_fail(
         self, mock_as_file: mock.Mock, mock_which: mock.Mock
     ) -> None:
-        """Test _get_adb_binary raises InitializationError when binary is not found anywhere."""
+        """Test _get_adb_binary raises AdbInitializationError when binary is not found anywhere."""
         with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(adb_errors.InitializationError):
+            with self.assertRaises(adb_errors.AdbInitializationError):
                 adb._get_adb_binary()
             mock_which.assert_called_once_with("adb")
 
@@ -676,9 +676,9 @@ class AdbTests(unittest.TestCase):
         mock_which: mock.Mock,
         mock_verify_supported: mock.Mock,
     ) -> None:
-        """Test init raises InitializationError when adb binary is not found anywhere."""
+        """Test init raises AdbInitializationError when adb binary is not found anywhere."""
         with mock.patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(adb_errors.InitializationError):
+            with self.assertRaises(adb_errors.AdbInitializationError):
                 adb.Adb(
                     device_name=_DEVICE_NAME,
                     serial_number=_SERIAL_NUMBER,
@@ -857,14 +857,14 @@ class AdbTests(unittest.TestCase):
         mock_adb_server_cls: mock.Mock,
         mock_verify_supported: mock.Mock,
     ) -> None:
-        """Test init raises InitializationError when isolated server fails to start."""
+        """Test init raises AdbInitializationError when isolated server fails to start."""
         mock_server = mock.Mock()
         mock_server.start.side_effect = adb_errors.AdbServerError(
             "Failed to start server"
         )
         mock_adb_server_cls.return_value = mock_server
 
-        with self.assertRaises(adb_errors.InitializationError):
+        with self.assertRaises(adb_errors.AdbInitializationError):
             adb.Adb(
                 device_name=_DEVICE_NAME,
                 serial_number=_SERIAL_NUMBER,

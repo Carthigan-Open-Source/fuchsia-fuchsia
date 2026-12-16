@@ -189,7 +189,7 @@ def _get_adb_binary() -> str:
         Absolute path to `adb` binary.
 
     Raises:
-        adb_errors.InitializationError: If ADB binary is not found.
+        adb_errors.AdbInitializationError: If ADB binary is not found.
     """
 
     bin_path: str | None = os.getenv(_ADB_PATH_ENV_VAR)
@@ -215,7 +215,7 @@ def _get_adb_binary() -> str:
     if bin_path is not None:
         return bin_path
 
-    raise adb_errors.InitializationError(
+    raise adb_errors.AdbInitializationError(
         "ADB binary was not found in Python data resources, in PATH, or via "
         f"`{_ADB_PATH_ENV_VAR}`."
     )
@@ -405,7 +405,7 @@ class Adb(transport.Transport):
 
     Raises:
         NotSupportedError: If ADB transport is not supported on the device.
-        InitializationError: If ADB binary is not found or isolated ADB server fails to start.
+        AdbInitializationError: If ADB binary is not found or isolated ADB server fails to start.
         AdbConnectionError: If ADB fails to connect to the device.
     """
 
@@ -471,7 +471,7 @@ class Adb(transport.Transport):
                     )
                     self._adb_server.start()
                 except errors.HoneydewError as err:
-                    raise adb_errors.InitializationError(
+                    raise adb_errors.AdbInitializationError(
                         f"Failed to start isolated ADB server for {self._device_name}: {err}"
                     ) from err
 

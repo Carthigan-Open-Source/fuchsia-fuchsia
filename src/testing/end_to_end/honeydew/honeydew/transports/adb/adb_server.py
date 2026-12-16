@@ -246,8 +246,9 @@ class AdbServer:
         (which generates a unique ID for each server process).
 
         Raises:
-            RuntimeError: If the server crashes too many times in a row, this method gives up and
-                          raises RuntimeError. This exception does not propagate across threads.
+            adb_errors.AdbServerError: If the server crashes too many times in a row, this method
+                gives up and raises AdbServerError. This exception does not propagate across
+                threads.
         """
         # Handle adb server crashes by restarting the server.
         # TODO(b/331678515): Remove auto-restart once
@@ -260,7 +261,7 @@ class AdbServer:
                 _LOGGER.error(
                     "Giving up running ADB server due to repeated crashes"
                 )
-                raise RuntimeError(
+                raise adb_errors.AdbServerError(
                     "ADB server failed to start multiple times. Giving up."
                 )
             if adb_server_restarts > 0:

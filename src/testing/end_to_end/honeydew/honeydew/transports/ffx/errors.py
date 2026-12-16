@@ -22,9 +22,13 @@ class FfxCommandError(FfxError):
     """Exception for errors raised by ffx commands running on host machine."""
 
 
-class FfxMonitorNotRunningError(FfxError):
+class FfxMonitorNotRunningError(FfxConnectionError):
     """Raised when ffx monitor is not running."""
 
 
-class FfxTargetStatusError(FfxError, errors.HostCmdError):
+class FfxTargetStatusError(FfxError):
     """Exception to be raised for ffx target status command failures."""
+
+
+class FfxConfigError(FfxError):
+    """Raised by FfxConfig class."""
