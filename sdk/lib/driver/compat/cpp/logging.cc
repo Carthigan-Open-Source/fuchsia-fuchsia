@@ -7,7 +7,7 @@
 #include <cstdarg>
 
 bool driver_log_severity_enabled_internal(FuchsiaLogSeverity severity) {
-  return fdf::Logger::GlobalInstance()->GetSeverity() <= severity;
+  return fdf_internal::GlobalLoggerRef()->GetSeverity() <= severity;
 }
 
 void driver_logf_internal(FuchsiaLogSeverity severity, const char* tag, const char* file, int line,
@@ -20,5 +20,5 @@ void driver_logf_internal(FuchsiaLogSeverity severity, const char* tag, const ch
 
 void driver_logvf_internal(FuchsiaLogSeverity severity, const char* tag, const char* file, int line,
                            const char* msg, va_list args) {
-  fdf::Logger::GlobalInstance()->logvf(severity, tag, file, line, msg, args);
+  fdf_internal::GlobalLoggerRef()->logvf(severity, tag, file, line, msg, args);
 }
