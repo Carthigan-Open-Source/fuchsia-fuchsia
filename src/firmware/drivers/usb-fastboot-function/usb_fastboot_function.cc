@@ -382,6 +382,9 @@ zx_status_t UsbFastbootFunction::DisableEndpoints() {
 }
 
 zx_status_t UsbFastbootFunction::ConfigureEndpoints() {
+  if (endpoints_enabled_ && configured_) {
+    return ZX_OK;
+  }
   if (endpoints_enabled_ && !configured_) {
     if (zx_status_t status = DisableEndpoints(); status != ZX_OK) {
       return status;
@@ -424,6 +427,26 @@ zx_status_t UsbFastbootFunction::ConfigureEndpoints() {
     configured_eps.push_back(ep_desc->b_endpoint_address);
   }
   endpoints_enabled_ = true;
+
+  auto rollback = [&] {
+    (void)DisableEndpoints();
+    (void)bulk_out_ep_.DeleteFreeRequests();
+    (void)bulk_in_ep_.DeleteFreeRequests();
+  };
+
+  if (bulk_out_ep_.GetTotalCount() == 0 &&
+      bulk_out_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
+    fdf::error("Failed to allocate RX requests");
+    rollback();
+    return ZX_ERR_NO_MEMORY;
+  }
+  if (bulk_in_ep_.GetTotalCount() == 0 &&
+      bulk_in_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
+    fdf::error("Failed to allocate TX requests");
+    rollback();
+    return ZX_ERR_NO_MEMORY;
+  }
+
   configured_ = true;
 
   return ZX_OK;
@@ -566,15 +589,6 @@ zx::result<> UsbFastbootFunction::Start(fdf::DriverContext context) {
     CheckTeardownComplete();
   });
 
-  if (bulk_out_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
-    fdf::error("Failed to allocate RX requests");
-    return zx::error(ZX_ERR_INTERNAL);
-  }
-  if (bulk_in_ep_.AddRequests(kMaxRequestCount, kBulkRequestSize) != kMaxRequestCount) {
-    fdf::error("Failed to allocate TX requests");
-    return zx::error(ZX_ERR_INTERNAL);
-  }
-
   auto serve_result = outgoing()->AddService<fuchsia_hardware_fastboot::Service>(
       fuchsia_hardware_fastboot::Service::InstanceHandler({
           .fastboot = bindings_.CreateHandler(
@@ -650,6 +664,8 @@ void UsbFastbootFunction::CheckTeardownComplete() {
   if (endpoints_enabled_) {
     disable_status = DisableEndpoints();
   }
+  (void)bulk_out_ep_.DeleteFreeRequests();
+  (void)bulk_in_ep_.DeleteFreeRequests();
 
   if (set_configured_completer_.has_value()) {
     auto completer = std::move(*set_configured_completer_);
@@ -667,6 +683,8 @@ void UsbFastbootFunction::CheckTeardownComplete() {
   if (stop_completer_.has_value()) {
     bulk_out_ep_.SetOnUnbind(nullptr);
     bulk_in_ep_.SetOnUnbind(nullptr);
+    bulk_in_ep_.Close();
+    bulk_out_ep_.Close();
     auto completer = std::move(*stop_completer_);
     stop_completer_.reset();
     completer(zx::ok());

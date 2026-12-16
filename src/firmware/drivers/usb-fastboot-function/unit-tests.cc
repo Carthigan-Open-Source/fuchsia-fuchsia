@@ -41,13 +41,22 @@ class TestEndpoint : public fake_usb_endpoint::FakeEndpoint {
     fake_usb_endpoint::FakeEndpoint::CancelAll(completer);
   }
 
+  void RegisterVmos(RegisterVmosRequest& request, RegisterVmosCompleter::Sync& completer) override {
+    if (register_vmo_limit_.has_value() && request.vmo_ids().size() > *register_vmo_limit_) {
+      request.vmo_ids().resize(*register_vmo_limit_);
+    }
+    fake_usb_endpoint::FakeEndpoint::RegisterVmos(request, completer);
+  }
+
   void SetOnQueueRequests(fit::closure callback) { on_queue_requests_ = std::move(callback); }
   void SetOnCancelAll(fit::closure callback) { on_cancel_all_ = std::move(callback); }
+  void set_register_vmo_limit(std::optional<size_t> limit) { register_vmo_limit_ = limit; }
   bool cancel_all_called() const { return cancel_all_called_; }
 
  private:
   fit::closure on_queue_requests_;
   fit::closure on_cancel_all_;
+  std::optional<size_t> register_vmo_limit_;
   bool cancel_all_called_ = false;
 };
 
@@ -736,6 +745,99 @@ TEST_F(UsbFastbootFunctionTest, ReceiveFailsOnIoRefusedMidDownload) {
 
   t.join();
   EXPECT_EQ(rx_status.load(), ZX_ERR_IO_REFUSED);
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
+
+TEST_F(UsbFastbootFunctionTest, VmosRegisteredOnlyWhileConfigured) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+  });
+
+  EnableUsb();
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), kMaxRequestCount);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), kMaxRequestCount);
+  });
+
+  // Duplicate SetConfigured(true) must not register additional VMOs.
+  fidl::Result dup_cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(dup_cfg.is_ok()) << dup_cfg.error_value().FormatDescription();
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), kMaxRequestCount);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), kMaxRequestCount);
+  });
+
+  fidl::Result uncfg = function_client_->SetConfigured({{
+      .configured = false,
+      .speed = fdescriptor::UsbSpeed::kUndefined,
+  }});
+  ASSERT_TRUE(uncfg.is_ok()) << uncfg.error_value().FormatDescription();
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+  });
+
+  // Re-configuring registers fresh VMOs and allows transfers.
+  EnableUsb();
+  const std::string_view test_data = "getvar:all";
+  std::thread t([&] {
+    auto res = client()->Receive(0);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok()) << zx_status_get_string(res->error_value());
+    ValidateVmo(res.value()->data, test_data);
+  });
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkOutEp).RequestComplete(ZX_OK, test_data.size());
+  });
+  t.join();
+
+  // Direct StopDriver() while configured must unpin all registered VMOs.
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+  });
+}
+
+TEST_F(UsbFastbootFunctionTest, ConfigureRollbackOnRegisterVmosFailure) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkInEp).set_register_vmo_limit(2);
+  });
+
+  fidl::Result cfg = function_client_->SetConfigured({{
+      .configured = true,
+      .speed = fdescriptor::UsbSpeed::kHigh,
+  }});
+  ASSERT_TRUE(cfg.is_error());
+  ASSERT_TRUE(cfg.error_value().is_domain_error());
+  EXPECT_EQ(cfg.error_value().domain_error(), ZX_ERR_NO_MEMORY);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), 0u);
+    EXPECT_EQ(env.fake_dev_.disabled_endpoints().size(), 2u);
+    env.fake_dev_.fake_endpoint(kBulkInEp).set_register_vmo_limit(std::nullopt);
+  });
+
+  auto recv_res = client()->Receive(0);
+  ASSERT_TRUE(recv_res.ok());
+  EXPECT_TRUE(recv_res->is_error());
+  if (recv_res->is_error()) {
+    EXPECT_EQ(recv_res->error_value(), ZX_ERR_UNAVAILABLE);
+  }
+
+  // Subsequent configuration must recover cleanly and register the full request pools.
+  EnableUsb();
+  driver_test_.RunInEnvironmentTypeContext([](UsbFastbootEnvironment& env) {
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkOutEp).registered_vmo_count(), kMaxRequestCount);
+    EXPECT_EQ(env.fake_dev_.fake_endpoint(kBulkInEp).registered_vmo_count(), kMaxRequestCount);
+  });
+
   ASSERT_TRUE(driver_test_.StopDriver().is_ok());
 }
 
