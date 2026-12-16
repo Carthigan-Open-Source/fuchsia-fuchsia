@@ -8,8 +8,9 @@ use core::cell::RefCell;
 use core::task::Poll;
 use sapphire_async::broadcast::BroadcastCfg;
 use sapphire_async::condition::Condition;
-use sapphire_async::pool::{GuardedPool, PoolCfg, RcPool, RcPoolCfg};
+use sapphire_async::pool::{PoolCfg, RcPoolCfg};
 use sapphire_async::rpc::RpcCfg;
+use sapphire_buffer::{Buffer, BufferPool, RcBufferPool};
 use sapphire_collections::deque::Deque;
 use sapphire_collections::storage::{ArrayStorage, Global};
 use sapphire_collections::vec::StackVec;
@@ -22,7 +23,7 @@ use std::vec::Vec as StdVec;
 use crate::command::{MAX_COMMAND_SIZE, OutgoingCommandPacket};
 use crate::events::MAX_EVENT_SIZE;
 use crate::hci::HciCfg;
-use crate::transport::{HciRx, HciRxCfg, HciTx, IncomingHciPacket, TransportError};
+use crate::transport::{HciRx, HciTx, IncomingHciPacket, TransportError};
 
 /// Number of events the broadcast channel can buffer.
 pub const EVENT_QUEUE_DEPTH: usize = 4;
@@ -68,20 +69,6 @@ impl RpcCfg for TestRpcCfg {
     type Chan = ArrayStorage<RPC_QUEUE_DEPTH>;
 }
 
-/// Receive buffer configuration of [`MockRx`]. Only events are ever received.
-pub struct TestRxCfg;
-
-impl<'buf> HciRxCfg<'buf> for TestRxCfg {
-    type EventStorage = ArrayStorage<MAX_EVENT_SIZE>;
-    type EventPool = TestPoolCfg;
-    type AclStorage = ArrayStorage<1>;
-    type AclPool = TestPoolCfg;
-    type IsoStorage = ArrayStorage<1>;
-    type IsoPool = TestPoolCfg;
-    type ScoStorage = ArrayStorage<1>;
-    type ScoPool = TestPoolCfg;
-}
-
 /// [`HciCfg`] that connects an HCI layer to a [`MockController`].
 pub struct TestHciCfg;
 
@@ -89,17 +76,16 @@ impl<'buf> HciCfg<'buf> for TestHciCfg {
     type EventBroadcastCfg = TestBroadcastCfg;
     type HciTx = MockTx<'buf>;
     type HciRx = MockRx<'buf>;
-    type CommandPoolCfg = TestPoolCfg;
     type CommandRpcCfg = TestRpcCfg;
 }
 
 /// Pool that command buffers are claimed from.
-pub type CommandPool = GuardedPool<StackVec<u8, MAX_COMMAND_SIZE>, TestPoolCfg>;
+pub type CommandPool = BufferPool<MAX_COMMAND_SIZE, TestPoolCfg>;
 
-type EventPool = RcPool<StackVec<u8, MAX_EVENT_SIZE>, TestPoolCfg>;
+type EventPool = RcBufferPool<MAX_EVENT_SIZE, TestPoolCfg>;
 
-/// A simulated controller: records the packets the host sends and delivers the events the
-/// test queues.
+/// A simulated controller that records the packets the host sends and delivers the events the test
+/// queues.
 pub struct MockController {
     event_pool: EventPool,
     pending_events: Condition<SingleThreadMutex, Deque<StackVec<u8, MAX_EVENT_SIZE>, Global>>,
@@ -154,17 +140,18 @@ pub struct MockRx<'a> {
 }
 
 impl<'a> HciRx<'a> for MockRx<'a> {
-    type Cfg = TestRxCfg;
-
-    async fn next_packet(&mut self) -> Result<IncomingHciPacket<'a, TestRxCfg>, TransportError> {
+    async fn next_packet(&mut self) -> Result<IncomingHciPacket<'a>, TransportError> {
         // Claim the buffer first so that cancelling this future never loses a queued event.
         let mut slot = self.controller.event_pool.claim().await;
-        *slot = self
+        let bytes = self
             .controller
             .pending_events
             .when(|events| events.pop_front().map_or(Poll::Pending, Poll::Ready))
             .await;
-        Ok(IncomingHciPacket::Event(slot))
+        slot[..bytes.len()].copy_from_slice(&bytes);
+        let mut buf = Buffer::new(slot.share());
+        buf.truncate_to(bytes.len()).expect("packet fits in MAX_EVENT_SIZE");
+        Ok(IncomingHciPacket::Event(buf))
     }
 }
 
@@ -187,10 +174,11 @@ pub fn make_command<'p>(
     pool: &'p CommandPool,
     opcode: u16,
     params: &[u8],
-) -> OutgoingCommandPacket<'p, TestPoolCfg> {
+) -> OutgoingCommandPacket<'p> {
+    let bytes = command_bytes(opcode, params);
     let mut buffer = pool.try_claim().expect("command pool has a free buffer");
-    buffer.clear();
-    buffer.try_extend(&command_bytes(opcode, params)).expect("command fits in MAX_COMMAND_SIZE");
+    buffer[..bytes.len()].copy_from_slice(&bytes);
+    buffer.truncate_to(bytes.len()).expect("command fits in MAX_COMMAND_SIZE");
     CommandPacket::new(buffer).check_ok().unwrap_or_else(|_| panic!("command is valid"))
 }
 

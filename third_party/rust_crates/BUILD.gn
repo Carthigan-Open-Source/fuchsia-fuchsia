@@ -19954,6 +19954,7 @@ rustc_library("sapphire-hci-v0_1_0") {
 
   deps = []
   deps += [ ":sapphire-async-v0_1_0" ]
+  deps += [ ":sapphire-buffer-v0_1_0" ]
   deps += [ ":sapphire-collections-v0_1_0" ]
   deps += [ ":sapphire-emboss-v0_1_0" ]
   deps += [ ":sapphire-rpc-macro-v0_1_0($host_toolchain)" ]
@@ -19985,6 +19986,7 @@ rustc_test("sapphire-hci-v0_1_0.test") {
 
   deps = []
   deps += [ ":sapphire-async-v0_1_0" ]
+  deps += [ ":sapphire-buffer-v0_1_0" ]
   deps += [ ":sapphire-collections-v0_1_0" ]
   deps += [ ":sapphire-emboss-v0_1_0" ]
   deps += [ ":sapphire-rpc-macro-v0_1_0($host_toolchain)" ]

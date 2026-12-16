@@ -2,10 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+//! Top-level HCI storage, runner loop, and client handles.
+//!
+//! [`HciResources`] owns the shared channels for one controller session and splits into an
+//! [`HciRunner`] that drives [`HciTx`] and [`HciRx`] alongside an [`HciHandle`] bundling
+//! [`CommandClient`] and [`EventClient`].
+
 use core::convert::Infallible;
 
 use sapphire_async::broadcast::{BroadcastCfg, Interest};
-use sapphire_async::pool::PoolCfg;
 use sapphire_async::rpc::{CallError, RpcCfg, RpcChannel, Server};
 
 use crate::command::{
@@ -14,7 +19,10 @@ use crate::command::{
 use crate::events::{EventRouter, EventSubscriber, PublishedEventPacket};
 use crate::transport::{HciRx, HciTx, IncomingHciPacket, TransportError};
 
-/// Selects the transport, synchronization primitives and buffer configuration of the HCI layer.
+/// Selects the transport, synchronization types, and channel configuration of the HCI layer.
+///
+/// Packet buffers carried by the HCI layer use [`sapphire_buffer::Buffer`] and
+/// [`sapphire_buffer::BufferMut`], which are `!Send` and `!Sync` for single-threaded execution.
 pub trait HciCfg<'buf> {
     /// Configuration of the broadcast channel that fans events out to subscribers.
     type EventBroadcastCfg: BroadcastCfg;
@@ -22,24 +30,19 @@ pub trait HciCfg<'buf> {
     type HciTx: HciTx + Clone;
     /// Transport half that receives packets from the controller.
     type HciRx: HciRx<'buf>;
-    /// Configuration of the pool that command buffers are allocated from.
-    type CommandPoolCfg: PoolCfg + 'buf;
     /// Configuration of the channel that carries command requests to the [`HciRunner`].
     type CommandRpcCfg: RpcCfg;
 }
 
-/// The received-packet buffer configuration of an [`HciCfg`].
-type HciRxCfgOf<'buf, Cfg> = <<Cfg as HciCfg<'buf>>::HciRx as HciRx<'buf>>::Cfg;
-
-/// An event received by the HCI layer with configuration `Cfg`.
-pub type HciEvent<'buf, Cfg> = PublishedEventPacket<'buf, HciRxCfgOf<'buf, Cfg>>;
+/// An event received by the HCI layer.
+pub type HciEvent<'buf> = PublishedEventPacket<'buf>;
 
 /// A subscriber to the events of the HCI layer with configuration `Cfg`.
 pub type HciSubscriber<'r, 'buf, Cfg> =
-    EventSubscriber<'r, 'buf, HciRxCfgOf<'buf, Cfg>, <Cfg as HciCfg<'buf>>::EventBroadcastCfg>;
+    EventSubscriber<'r, 'buf, <Cfg as HciCfg<'buf>>::EventBroadcastCfg>;
 
 pub(crate) type HciEventRouter<'buf, Cfg> =
-    EventRouter<'buf, HciRxCfgOf<'buf, Cfg>, <Cfg as HciCfg<'buf>>::EventBroadcastCfg>;
+    EventRouter<'buf, <Cfg as HciCfg<'buf>>::EventBroadcastCfg>;
 
 pub(crate) type CommandRpcChannel<'buf, Cfg> =
     RpcChannel<CommandChannelRpc<'buf, Cfg>, <Cfg as HciCfg<'buf>>::CommandRpcCfg>;
@@ -50,10 +53,10 @@ pub enum HciError {
     /// Reading from or writing to the transport failed.
     #[error("transport error: {0}")]
     Transport(#[from] TransportError),
-    /// A Command_Complete / Command_Status event did not answer the in-flight command.
+    /// A Command_Complete or Command_Status event did not answer the in-flight command.
     #[error("command response does not match the in-flight command")]
     UnexpectedCommandResponse,
-    /// A Command_Complete / Command_Status event is too short to hold its fixed fields.
+    /// A Command_Complete or Command_Status event is too short to hold its fixed fields.
     #[error("malformed command response")]
     MalformedCommandResponse,
     /// The controller sent an event whose length doesn't match its header.
@@ -61,7 +64,7 @@ pub enum HciError {
     ControllerError,
 }
 
-/// Storage for the HCI layer of a single controller: the event router and the command channel.
+/// Storage for the HCI layer of a single controller, holding the event router and command channel.
 ///
 /// [`HciResources::split`] divides it into an [`HciRunner`], which drives the controller, and an
 /// [`HciHandle`], which holds the clients that send commands and subscribe to events.
@@ -72,6 +75,8 @@ pub struct HciResources<'buf, Cfg: HciCfg<'buf>> {
 
 impl<'buf, Cfg: HciCfg<'buf>> HciResources<'buf, Cfg> {
     /// Creates resources with no event subscribers and no queued commands.
+    ///
+    /// See the [crate-level documentation](crate) for a complete example.
     pub fn new() -> Self
     where
         HciEventRouter<'buf, Cfg>: Default,
@@ -81,6 +86,8 @@ impl<'buf, Cfg: HciCfg<'buf>> HciResources<'buf, Cfg> {
     }
 
     /// Returns the runner that drives the controller and the handle holding its clients.
+    ///
+    /// See the [crate-level documentation](crate) for a complete example.
     pub fn split(&mut self) -> (HciRunner<'_, 'buf, Cfg>, HciHandle<'_, 'buf, Cfg>) {
         let (client, server) = self.commands.split();
         let runner = HciRunner { router: &self.router, server };
@@ -92,7 +99,7 @@ impl<'buf, Cfg: HciCfg<'buf>> HciResources<'buf, Cfg> {
     }
 }
 
-/// Drives the controller: sends the commands of every [`CommandClient`] and broadcasts the
+/// Drives the controller by sending the commands of every [`CommandClient`] and broadcasting the
 /// events the controller sends back.
 pub struct HciRunner<'r, 'buf, Cfg: HciCfg<'buf>> {
     router: &'r HciEventRouter<'buf, Cfg>,
@@ -100,21 +107,21 @@ pub struct HciRunner<'r, 'buf, Cfg: HciCfg<'buf>> {
 }
 
 impl<'r, 'buf, Cfg: HciCfg<'buf>> HciRunner<'r, 'buf, Cfg> {
-    /// Drives the controller until a fatal error: serves command requests by writing them to
-    /// `tx`, and reads packets from `rx`, broadcasting every event.
+    /// Drives the controller until a fatal error, serving command requests by writing them to `tx`
+    /// and reading packets from `rx` while broadcasting every event.
     ///
-    /// The controller must be freshly reset: it is assumed to accept one command.
+    /// The controller must be freshly reset and ready to accept one command.
     ///
     /// # Errors
     ///
-    /// Returns an [`HciError`] when the controller's state can no longer be trusted. The
-    /// controller should be reset before it is driven by a new HCI layer.
+    /// Returns an [`HciError`] when the controller's state can no longer be trusted. Reset the
+    /// controller before driving it with a new HCI layer.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future ends it like an error does: the command in flight fails with
-    /// [`CallError::ServerCancel`]. A packet may be partially written, so the controller must be
-    /// reset before it is used again.
+    /// Dropping the returned future ends it like an error, failing the in-flight command with
+    /// [`CallError::ServerCancel`]. Because a packet may be partially written, reset the
+    /// controller before using it again.
     pub async fn run(self, tx: Cfg::HciTx, rx: Cfg::HciRx) -> Result<Infallible, HciError> {
         let mut commands = CommandChannel::new(tx, self.router);
         futures::try_join!(commands.run(&self.server), Self::receive_packets(self.router, rx),)
@@ -168,8 +175,8 @@ impl<'r, 'buf, Cfg: HciCfg<'buf>> CommandClient<'r, 'buf, Cfg> {
     /// before serving it. Otherwise returns the [`CommandError`] if the command failed.
     pub async fn send_command(
         &self,
-        command: OutgoingCommandPacket<'buf, Cfg::CommandPoolCfg>,
-    ) -> Result<Result<HciEvent<'buf, Cfg>, CommandError>, CallError> {
+        command: OutgoingCommandPacket<'buf>,
+    ) -> Result<Result<HciEvent<'buf>, CommandError>, CallError> {
         self.commands.send_command(command).await
     }
 
@@ -185,13 +192,13 @@ impl<'r, 'buf, Cfg: HciCfg<'buf>> CommandClient<'r, 'buf, Cfg> {
     /// before serving it. Otherwise returns the [`CommandError`] if the command failed.
     pub async fn start_command(
         &self,
-        command: OutgoingCommandPacket<'buf, Cfg::CommandPoolCfg>,
+        command: OutgoingCommandPacket<'buf>,
     ) -> Result<Result<(), CommandError>, CallError> {
         self.commands.start_command(command).await
     }
 }
 
-// Implemented manually: deriving would require `Cfg` to be `Clone`.
+// Implemented manually because deriving would require `Cfg` to implement `Clone`.
 impl<'r, 'buf, Cfg: HciCfg<'buf>> Clone for CommandClient<'r, 'buf, Cfg> {
     fn clone(&self) -> Self {
         Self { commands: self.commands.clone() }
@@ -206,19 +213,19 @@ pub struct EventClient<'r, 'buf, Cfg: HciCfg<'buf>> {
 impl<'r, 'buf, Cfg: HciCfg<'buf>> EventClient<'r, 'buf, Cfg> {
     /// Subscribes to the events accepted by `filter`.
     ///
-    /// A subscriber must keep reading its events: once the event channel is full, reading from
-    /// the transport is delayed until space is available.
+    /// A subscriber must keep reading its events because once the event channel is full, reading
+    /// from the transport pauses until space becomes available.
     ///
     /// Returns `None` if the router has no room for another subscriber.
     pub fn subscribe(
         &self,
-        filter: fn(&HciEvent<'buf, Cfg>) -> Interest,
+        filter: fn(&HciEvent<'buf>) -> Interest,
     ) -> Option<HciSubscriber<'r, 'buf, Cfg>> {
         self.router.subscribe(filter)
     }
 }
 
-// Implemented manually: deriving would require `Cfg` to be `Clone` and `Copy`.
+// Implemented manually because deriving would require `Cfg` to implement `Clone` and `Copy`.
 impl<'r, 'buf, Cfg: HciCfg<'buf>> Clone for EventClient<'r, 'buf, Cfg> {
     fn clone(&self) -> Self {
         *self
