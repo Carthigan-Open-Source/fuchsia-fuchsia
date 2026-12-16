@@ -265,6 +265,27 @@ fuchsia_unittest_component("dictionary-util-test") {
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
+cc_test_executable("memory_attribution_test") {
+  testonly = true
+  sources = [ "memory_attribution_test.cc" ]
+
+  deps = [
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//src/devices/bin/driver_manager:driver_runner",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/loop_fixture",
+  ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
+fuchsia_unittest_component("memory-attribution-test") {
+  deps = [ ":memory_attribution_test" ]
+}
+
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 cc_test_executable("node_removal_tracker_test") {
   testonly = true
   sources = [ "node_removal_tracker_test.cc" ]
@@ -341,6 +362,7 @@ fuchsia_test_package("driver-runner-tests") {
     ":composite-node-spec-impl-test",
     ":dictionary-util-test",
     ":driver-runner-test",
+    ":memory-attribution-test",
     ":node-removal-tracker-test",
     ":node-shutdown-test",
     ":shutdown-manager-test",
