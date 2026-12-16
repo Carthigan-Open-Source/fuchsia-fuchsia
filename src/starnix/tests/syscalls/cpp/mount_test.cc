@@ -3812,4 +3812,105 @@ TEST_F(MountTest, ProcMountsSnapshotOnOpen) {
   cleanup_chroot.cancel();
 }
 
+TEST_F(MountTest, ProcMountsEscapesWhitespaceAndBackslash) {
+  constexpr char kRawSuffix[] = "space tab\tnl\nend\\slash#hash";
+  constexpr char kEscapedSuffix[] = "space\\040tab\\011nl\\012end\\134slash#hash";
+  constexpr char kRawSource[] = "#src space\ttab\nnl\\slash";
+  constexpr char kEscapedSource[] = "\\043src\\040space\\011tab\\012nl\\134slash";
+
+  ASSERT_SUCCESS(MakeDir("escape_tmpfs"));
+  ASSERT_SUCCESS(MakeDir("escape_src"));
+  std::string src_subdir = std::string("escape_src/root_") + kRawSuffix;
+  std::string dst_dir = std::string("escape_dst_") + kRawSuffix;
+  ASSERT_SUCCESS(MakeDir(src_subdir.c_str()));
+  ASSERT_SUCCESS(MakeDir(dst_dir.c_str()));
+
+  std::string tmpfs_target = TestPath("escape_tmpfs");
+  std::string bind_source = TestPath(src_subdir.c_str());
+  std::string bind_target = TestPath(dst_dir.c_str());
+  ASSERT_THAT(mount(kRawSource, tmpfs_target.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_tmpfs = fit::defer([&] { umount2(tmpfs_target.c_str(), MNT_DETACH); });
+  ASSERT_THAT(mount(bind_source.c_str(), bind_target.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup_bind = fit::defer([&] { umount2(bind_target.c_str(), MNT_DETACH); });
+
+  std::string escaped_dst_dir = std::string("escape_dst_") + kEscapedSuffix;
+  std::string escaped_bind_target = TestPath(escaped_dst_dir.c_str());
+  std::string escaped_bind_root = std::string("/escape_src/root_") + kEscapedSuffix;
+
+  auto tmpfs_info = test_helper::ReadMountInfoLine(tmpfs_target);
+  ASSERT_TRUE(tmpfs_info.has_value());
+  EXPECT_EQ(tmpfs_info->mount_source, kEscapedSource);
+  EXPECT_EQ(tmpfs_info->fs_type, "tmpfs");
+
+  auto bind_info = test_helper::ReadMountInfoLine(escaped_bind_target);
+  ASSERT_TRUE(bind_info.has_value());
+  EXPECT_EQ(bind_info->mount_point, escaped_bind_target);
+  EXPECT_EQ(bind_info->root, escaped_bind_root);
+
+  std::string mounts_contents;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/mounts", &mounts_contents)) << strerror(errno);
+  EXPECT_THAT(mounts_contents,
+              testing::HasSubstr(std::string(kEscapedSource) + " " + tmpfs_target));
+  EXPECT_THAT(mounts_contents, testing::HasSubstr(" " + escaped_bind_target + " "));
+
+  FILE *mounts = setmntent("/proc/self/mounts", "r");
+  ASSERT_NE(mounts, nullptr);
+  auto close_mounts = fit::defer([&] { endmntent(mounts); });
+  bool found_tmpfs = false;
+  bool found_bind = false;
+  for (struct mntent *entry = nullptr; (entry = getmntent(mounts)) != nullptr;) {
+    if (entry->mnt_dir == tmpfs_target) {
+      // `getmntent(3)` decodes `\040`, `\011`, `\012`, and `\134`, leaving `\043` raw so a
+      // `#`-prefixed mount source is not treated as an `fstab(5)` comment.
+      EXPECT_STREQ(entry->mnt_fsname, "\\043src space\ttab\nnl\\slash");
+      found_tmpfs = true;
+    } else if (entry->mnt_dir == bind_target) {
+      found_bind = true;
+    }
+  }
+  EXPECT_TRUE(found_tmpfs);
+  EXPECT_TRUE(found_bind);
+}
+
+TEST_F(MountTest, ProcMountsEscapesOverlayOptions) {
+  constexpr char kRawDirSuffix[] = "space tab\tnl\n#hash";
+  constexpr char kEscapedDirSuffix[] = "space\\040tab\\011nl\\012#hash";
+
+  std::string lower_dir = TestPath((std::string("ovl_lower_") + kRawDirSuffix).c_str());
+  std::string upper_root = TestPath("ovl_upper_root");
+  std::string upper_dir = upper_root + "/upper_" + kRawDirSuffix;
+  std::string work_dir = upper_root + "/work_" + kRawDirSuffix;
+  std::string merged_dir = TestPath("ovl_merged");
+  ASSERT_SUCCESS(mkdir(lower_dir.c_str(), 0755));
+  ASSERT_SUCCESS(mkdir(upper_root.c_str(), 0755));
+  ASSERT_SUCCESS(mount("tmpfs", upper_root.c_str(), "tmpfs", 0, nullptr));
+  auto cleanup_upper = fit::defer([&] { umount2(upper_root.c_str(), MNT_DETACH); });
+  ASSERT_SUCCESS(mkdir(upper_dir.c_str(), 0755));
+  ASSERT_SUCCESS(mkdir(work_dir.c_str(), 0755));
+  ASSERT_SUCCESS(mkdir(merged_dir.c_str(), 0755));
+
+  std::string options = "lowerdir=" + lower_dir + ",upperdir=" + upper_dir + ",workdir=" + work_dir;
+  ASSERT_THAT(mount("overlay", merged_dir.c_str(), "overlay", 0, options.c_str()),
+              SyscallSucceeds());
+  auto cleanup_merged = fit::defer([&] { umount2(merged_dir.c_str(), MNT_DETACH); });
+
+  std::string expected_lower = TestPath((std::string("ovl_lower_") + kEscapedDirSuffix).c_str());
+  std::string expected_upper = upper_root + "/upper_" + kEscapedDirSuffix;
+  std::string expected_work = upper_root + "/work_" + kEscapedDirSuffix;
+
+  auto info = test_helper::ReadMountInfoLine(merged_dir);
+  ASSERT_TRUE(info.has_value());
+  EXPECT_EQ(info->fs_type, "overlay");
+  EXPECT_THAT(info->super_options, testing::HasSubstr("lowerdir=" + expected_lower));
+  EXPECT_THAT(info->super_options, testing::HasSubstr("upperdir=" + expected_upper));
+  EXPECT_THAT(info->super_options, testing::HasSubstr("workdir=" + expected_work));
+
+  std::string mounts_contents;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/mounts", &mounts_contents)) << strerror(errno);
+  EXPECT_THAT(mounts_contents, testing::HasSubstr("lowerdir=" + expected_lower));
+  EXPECT_THAT(mounts_contents, testing::HasSubstr("upperdir=" + expected_upper));
+  EXPECT_THAT(mounts_contents, testing::HasSubstr("workdir=" + expected_work));
+}
+
 }  // namespace
