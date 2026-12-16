@@ -17,7 +17,7 @@ group("tests") {
 ###############################################################################
 # SOURCES
 ###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/crash_reports:crash_register, //src/developer/forensics/crash_reports:crash_reporter, //src/developer/forensics/crash_reports:crash_server, //src/developer/forensics/crash_reports:snapshot_collector migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/crash_reports:crash_reporter, //src/developer/forensics/crash_reports:crash_server, //src/developer/forensics/crash_reports:snapshot_collector, //src/developer/forensics/feedback/previous_boot_logs:previous_boot_logs migrate
 source_set("main") {
   sources = [
     "main.cc",
@@ -44,7 +44,7 @@ source_set("main") {
   ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/crash_reports:crash_register, //src/developer/forensics/crash_reports:crash_reporter, //src/developer/forensics/crash_reports:crash_server, //src/developer/forensics/crash_reports:snapshot_collector migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/crash_reports:crash_reporter, //src/developer/forensics/crash_reports:crash_server, //src/developer/forensics/crash_reports:snapshot_collector, //src/developer/forensics/feedback/previous_boot_logs:previous_boot_logs migrate
 source_set("main_service") {
   sources = [
     "annotation_providers.cc",
@@ -115,29 +115,6 @@ source_set("main_service") {
   deps = [
     "previous_boot_logs",
     "//sdk/lib/syslog/cpp",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data/system_log_recorder/encoding:production, //src/developer/forensics/feedback_data/system_log_recorder:reader migrate
-source_set("namespace_init") {
-  sources = [
-    "namespace_init.cc",
-    "namespace_init.h",
-  ]
-
-  public_deps = [
-    ":constants",
-    "//src/developer/forensics/utils:storage_size",
-    "//src/developer/forensics/utils/cobalt",
-  ]
-
-  deps = [
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback_data/system_log_recorder:reader",
-    "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
-    "//src/developer/forensics/feedback_data/system_log_recorder/encoding:version",
-    "//src/lib/files",
-    "//src/lib/fxl",
   ]
 }
 
@@ -227,6 +204,29 @@ if (is_fuchsia) {
     public_deps = [
       "//src/developer/forensics/utils:storage_size",
       "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("namespace_init") {
+    sources = [ "namespace_init.cc" ]
+    public = [ "namespace_init.h" ]
+    deps = [
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:version",
+      "//src/lib/files",
+      "//src/lib/fxl",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      ":constants",
+      "//src/developer/forensics/utils:storage_size",
+      "//src/developer/forensics/utils/cobalt",
     ]
   }
 }

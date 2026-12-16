@@ -74,6 +74,29 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "namespace_init",
+    srcs = ["namespace_init.cc"],
+    hdrs = ["namespace_init.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:version",
+        "//src/lib/files",
+        "//src/lib/fxl",
+    ],
+    # namespace_init.h unguardedly includes <lib/zx/time.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":constants",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/developer/forensics/utils/cobalt",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "network_watcher",
     srcs = ["network_watcher.cc"],
     hdrs = ["network_watcher.h"],
