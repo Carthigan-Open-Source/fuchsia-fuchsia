@@ -270,9 +270,9 @@ pub async fn create_image() -> Result<(), Error> {
     for _i in 0..num_iters {
         ops::put(&fs, &default_vol, &Path::new("some/repeat.txt"), EXPECTED_FILE_CONTENT.to_vec())
             .await?;
-        fs.sync(SyncOptions { flush_device: true, precondition: None }).await?;
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await?;
         ops::unlink(&fs, &default_vol, &Path::new("some/repeat.txt")).await?;
-        fs.sync(SyncOptions { flush_device: true, precondition: None }).await?;
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await?;
     }
 
     // Ensure that we have reclaimed the journal at least once.

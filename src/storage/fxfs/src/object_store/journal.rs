@@ -63,6 +63,7 @@ use anyhow::{Context, Error, anyhow, bail, ensure};
 use core::iter::Iterator;
 use event_listener::Event;
 use fprint::TypeFingerprint;
+use fuchsia_async as fasync;
 use fuchsia_inspect::NumericProperty;
 use fuchsia_sync::Mutex;
 use futures::FutureExt as _;
@@ -78,11 +79,24 @@ use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 use storage_device::Device;
 use storage_units::BlockSize;
 
 // The journal file is written to in blocks of this size.
 pub const BLOCK_SIZE: BlockSize = BlockSize::SIZE_4KIB;
+
+// Coalesces flush-emulated `PRE_BARRIER` writes and deferred sync padding into fewer journal
+// overwrites. Set to 3 ms to stay below the storage driver's link idle timeout (4 ms by default in
+// the UFS drivers), because a pad write that lands right at that timeout wakes the link just after
+// it went idle. Keeping the cooldown short also bounds how long a completed non-flushing `sync()`
+// stays buffered only in memory before reaching the journal.
+const FLUSH_COOLDOWN: Duration = Duration::from_millis(3);
+
+// Caps buffered complete journal blocks during `FLUSH_COOLDOWN`. A higher cap merges larger
+// metadata bursts behind one `PRE_BARRIER`, while a lower cap limits uncommitted memory and
+// avoids stalling a large burst once write size already amortizes the barrier cost.
+const MAX_COALESCED_BYTES: usize = 64 * 1024;
 
 // The journal file is extended by this amount when necessary.
 const CHUNK_SIZE: u64 = 131_072;
@@ -483,9 +497,44 @@ struct Inner {
     // If true, indicates that data write requests have been made to the device since the last
     // journal write.
     needs_barrier: bool,
+
+    // Block-aligned end offset of a partial journal block waiting for deferred sync padding.
+    // Tracking the target offset rather than a bool ensures commits that fill the block naturally
+    // clear the pending pad instead of padding the next partial block.
+    pad_block_end: Option<u64>,
 }
 
 impl Inner {
+    // Returns whether a deferred sync pad is still pending for the current partial block,
+    // clearing `pad_block_end` if subsequent writes have already crossed it.
+    fn has_pending_pad(&mut self) -> bool {
+        let Some(end) = self.pad_block_end else {
+            return false;
+        };
+        if self.writer.journal_file_checkpoint().file_offset >= end {
+            self.pad_block_end = None;
+            return false;
+        }
+        true
+    }
+
+    // Pads any incomplete journal block to the next block boundary and clears `pad_block_end`.
+    // Returns the pre-padding checkpoint and whether padding was written.
+    fn pad_to_block(&mut self) -> (JournalCheckpoint, bool) {
+        let checkpoint = self.writer.journal_file_checkpoint();
+        let padded = if !BLOCK_SIZE.is_aligned(checkpoint.file_offset) {
+            JournalRecord::EndBlock
+                .serialize_into(&mut self.writer)
+                .expect("serialize EndBlock into Vec cannot fail");
+            self.writer.pad_to_block().expect("pad_to_block into Vec cannot fail");
+            true
+        } else {
+            false
+        };
+        self.pad_block_end = None;
+        (checkpoint, padded)
+    }
+
     fn terminate(&mut self, reason: Option<Error>) {
         self.terminate = true;
 
@@ -658,6 +707,7 @@ impl Journal {
                 image_builder_mode: None,
                 barriers_enabled: options.barriers_enabled,
                 needs_barrier: false,
+                pad_block_end: None,
             }),
             writer_mutex: Mutex::new(()),
             sync_mutex: futures::lock::Mutex::new(()),
@@ -1871,7 +1921,7 @@ impl Journal {
             let _sync_guard = debug_assert_not_too_long!(self.sync_mutex.lock());
             {
                 let _write_guard = self.writer_mutex.lock();
-                checkpoint = self.pad_to_block()?;
+                checkpoint = self.pad_to_block();
                 reserved_metadata_space =
                     self.objects.reconcile_metadata_reservation(checkpoint.file_offset);
                 (journal_file_offsets, min_checkpoint) = self.objects.journal_file_offsets();
@@ -1928,7 +1978,29 @@ impl Journal {
             // transaction.
             let _guard = self.writer_mutex.lock();
 
-            self.pad_to_block()?
+            if !options.flush_device && options.defer_padding {
+                let mut inner = self.inner.lock();
+                let checkpoint = inner.writer.journal_file_checkpoint();
+                let waker = if !BLOCK_SIZE.is_aligned(checkpoint.file_offset) {
+                    let block_end = BLOCK_SIZE.align_up(checkpoint.file_offset).unwrap();
+                    if inner.pad_block_end != Some(block_end) {
+                        inner.pad_block_end = Some(block_end);
+                        inner.flush_waker.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    inner.pad_block_end = None;
+                    None
+                };
+                drop(inner);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                return Ok(Some(checkpoint));
+            }
+
+            self.pad_to_block()
         };
 
         if options.flush_device {
@@ -1941,17 +2013,15 @@ impl Journal {
     // Returns the checkpoint as it was prior to padding.  This is done because the super block
     // needs to record where the last transaction ends and it's the next transaction that pays the
     // price of the padding.
-    fn pad_to_block(&self) -> Result<JournalCheckpoint, Error> {
+    fn pad_to_block(&self) -> JournalCheckpoint {
         let mut inner = self.inner.lock();
-        let checkpoint = inner.writer.journal_file_checkpoint();
-        if checkpoint.file_offset % BLOCK_SIZE != 0 {
-            JournalRecord::EndBlock.serialize_into(&mut inner.writer)?;
-            inner.writer.pad_to_block()?;
-            if let Some(waker) = inner.flush_waker.take() {
-                waker.wake();
-            }
+        let (checkpoint, padded) = inner.pad_to_block();
+        let waker = if padded { inner.flush_waker.take() } else { None };
+        drop(inner);
+        if let Some(waker) = waker {
+            waker.wake();
         }
-        Ok(checkpoint)
+        checkpoint
     }
 
     async fn flush_device(&self, checkpoint_offset: u64) -> Result<(), Error> {
@@ -1972,6 +2042,13 @@ impl Journal {
                 Poll::Ready(Err(anyhow!(FxfsError::JournalFlushError).context(context)))
             } else {
                 inner.sync_waker = Some(ctx.waker().clone());
+                // `pad_to_block` skips waking `flush_task` when the journal is already block-
+                // aligned, so wake it here to bypass any active barrier-coalescing timer.
+                let waker = inner.flush_waker.take();
+                drop(inner);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
                 Poll::Pending
             }
         }))?;
@@ -2169,19 +2246,21 @@ impl Journal {
         let mut flush_fut = None;
         let mut compact_fut = None;
         let mut flush_error = false;
+        let mut cooldown_timer = std::pin::pin!(None::<fasync::Timer>);
         poll_fn(|ctx| {
+            let mut cooldown_expired = false;
             loop {
+                if let Some(timer) = cooldown_timer.as_mut().as_pin_mut()
+                    && timer.poll(ctx).is_ready()
+                {
+                    cooldown_timer.set(None);
+                    cooldown_expired = true;
+                }
+
+                let mut want_timer = false;
+                let mut pad_and_flush = false;
                 {
                     let mut inner = self.inner.lock();
-                    if flush_fut.is_none() && !flush_error && self.handle.get().is_some() {
-                        let flushable = inner.writer.flushable_bytes();
-                        if flushable > 0 {
-                            flush_fut = Some(Box::pin(self.flush(flushable)));
-                        }
-                    }
-                    if inner.terminate && flush_fut.is_none() && compact_fut.is_none() {
-                        return Poll::Ready(());
-                    }
                     // `journal_bytes` refers to bytes in the journal that haven't yet been flushed
                     // to the layer files. It increases with each transaction and decreases when
                     // compactions complete. The flush task is woken whenever a transaction is
@@ -2189,22 +2268,94 @@ impl Journal {
                     let journal_bytes = self.objects.last_end_offset()
                         - inner.super_block_header.journal_checkpoint.file_offset;
                     fxfs_trace::counter!("journal-bytes", 0, "total" => journal_bytes);
-                    // After compacting, we cannot reclaim the space until the _next_ time we flush
-                    // the device since the super-block is not guaranteed to persist until then.
-                    if compact_fut.is_none()
-                        && !inner.compaction_state.is_running()
+                    if flush_fut.is_none()
+                        && !flush_error
                         && !inner.terminate
-                        && !inner.disable_compactions
-                        && !inner.compactions_paused
-                        && inner.image_builder_mode.is_none()
-                        && journal_bytes > self.objects.journal_reclaim_size()
+                        && let Some(handle) = self.handle.get()
                     {
-                        compact_fut = Some(Box::pin(self.compact()));
-                        inner.compaction_state = CompactionState::Running;
+                        let flushable = inner.writer.flushable_bytes();
+                        let has_pending_pad = inner.has_pending_pad();
+                        // Coalesce complete blocks behind `FLUSH_COOLDOWN` only when `PRE_BARRIER`
+                        // is emulated with a device flush; native barriers avoid that overhead.
+                        let coalesce_barriers = inner.barriers_enabled
+                            && !handle.store().device().supports_barriers()
+                            && inner.needs_barrier;
+                        let urgent = inner.sync_waker.is_some()
+                            || inner.compaction_state.is_running()
+                            || journal_bytes > self.objects.journal_reclaim_size();
+
+                        if cooldown_expired && has_pending_pad {
+                            pad_and_flush = true;
+                        } else if flushable > 0
+                            && (urgent
+                                || !coalesce_barriers
+                                || flushable >= MAX_COALESCED_BYTES
+                                || cooldown_expired)
+                        {
+                            flush_fut = Some(Box::pin(self.flush(flushable)));
+                        } else if flushable > 0 || has_pending_pad {
+                            want_timer = true;
+                        }
                     }
-                    inner.flush_waker = Some(ctx.waker().clone());
+
+                    if !pad_and_flush {
+                        if inner.terminate && flush_fut.is_none() && compact_fut.is_none() {
+                            return Poll::Ready(());
+                        }
+                        // After compacting, we cannot reclaim the space until the _next_ time we
+                        // flush the device since the super-block is not guaranteed to persist
+                        // until then.
+                        if compact_fut.is_none()
+                            && !inner.compaction_state.is_running()
+                            && !inner.terminate
+                            && !inner.disable_compactions
+                            && !inner.compactions_paused
+                            && inner.image_builder_mode.is_none()
+                            && journal_bytes > self.objects.journal_reclaim_size()
+                        {
+                            compact_fut = Some(Box::pin(self.compact()));
+                            inner.compaction_state = CompactionState::Running;
+                        }
+                        inner.flush_waker = Some(ctx.waker().clone());
+                    }
                 }
+                cooldown_expired = false;
+
+                if pad_and_flush {
+                    // Lock order is strictly `writer_mutex -> inner`.
+                    let _writer_guard = self.writer_mutex.lock();
+                    let mut inner = self.inner.lock();
+                    if !inner.terminate && !flush_error && self.handle.get().is_some() {
+                        if inner.has_pending_pad() {
+                            inner.pad_to_block();
+                        }
+                        let flushable = inner.writer.flushable_bytes();
+                        if flushable > 0 {
+                            flush_fut = Some(Box::pin(self.flush(flushable)));
+                        }
+                    }
+                    continue;
+                }
+
                 let mut pending = true;
+                if want_timer {
+                    if cooldown_timer.is_none() {
+                        // Start the cooldown only when no journal flush is in flight so two
+                        // non-urgent barrier flushes are separated by at least `FLUSH_COOLDOWN`.
+                        cooldown_timer.set(Some(fasync::Timer::new(FLUSH_COOLDOWN)));
+                        // Poll once now to register `ctx.waker()` with the executor's timer queue.
+                        if let Some(timer) = cooldown_timer.as_mut().as_pin_mut()
+                            && timer.poll(ctx).is_ready()
+                        {
+                            cooldown_timer.set(None);
+                            cooldown_expired = true;
+                            pending = false;
+                        }
+                    }
+                } else {
+                    cooldown_timer.set(None);
+                }
+
                 if let Some(fut) = flush_fut.as_mut() {
                     if let Poll::Ready(result) = fut.poll_unpin(ctx) {
                         if let Err(e) = result {
@@ -2269,12 +2420,15 @@ impl Journal {
             )
             .await?;
 
-        let mut inner = self.inner.lock();
-        if let Some(waker) = inner.sync_waker.take() {
+        let waker = {
+            let mut inner = self.inner.lock();
+            inner.flushed_offset = offset + len;
+            inner.valid_to = inner.flushed_offset;
+            inner.sync_waker.take()
+        };
+        if let Some(waker) = waker {
             waker.wake();
         }
-        inner.flushed_offset = offset + len;
-        inner.valid_to = inner.flushed_offset;
         Ok(())
     }
 
@@ -2524,11 +2678,11 @@ pub use yielder::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{JournalRecord, JournalRecordV59, SuperBlockInstance};
+    use super::{JournalOptions, JournalRecord, JournalRecordV59, SuperBlockInstance};
     use crate::checksum::Checksums;
     use crate::errors::FxfsError;
     use crate::filesystem::{
-        FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, SyncOptions,
+        FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions,
     };
     use crate::fsck::fsck;
     use crate::object_handle::{
@@ -2539,17 +2693,100 @@ mod tests {
     use crate::object_store::transaction::{Mutation, Options, ReservationOptions};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        HandleOptions, LockKey, NewChildStoreOptions, ObjectStore, StoreOptions, lock_keys,
+        DataObjectHandle, HandleOptions, LockKey, NewChildStoreOptions, ObjectStore, StoreOptions,
+        lock_keys,
     };
     use crate::serialized_types::Version;
+    use anyhow::anyhow;
     #[cfg(target_os = "fuchsia")]
     use fuchsia_async::TestExecutor;
     use fuchsia_async::{self as fasync, MonotonicDuration};
+    use fuchsia_sync::Mutex;
+    use futures::channel::oneshot;
     use fxfs_insecure_crypto::new_insecure_crypt;
     use rustc_hash::FxHashMap as HashMap;
+    use std::ops::Range;
     use std::sync::Arc;
-    use storage_device::DeviceHolder;
-    use storage_device::fake_device::FakeDevice;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
+    use storage_device::fake_device::{FakeDevice, Op};
+    use storage_device::{Device, DeviceHolder, ReadOptions, WriteFlags, WriteOptions};
+
+    /// Counts `PRE_BARRIER` writes and optionally pauses the next barrier write in flight.
+    struct BarrierGateDevice {
+        inner: FakeDevice,
+        barriers: Arc<AtomicU32>,
+        next_barrier_gate: Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Device for BarrierGateDevice {
+        fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+            self.inner.allocate_buffer(size)
+        }
+
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+
+        async fn read_with_opts(
+            &self,
+            offset: u64,
+            buffer: MutableBufferRef<'_>,
+            read_opts: ReadOptions,
+        ) -> Result<(), anyhow::Error> {
+            self.inner.read_with_opts(offset, buffer, read_opts).await
+        }
+
+        async fn write_with_opts(
+            &self,
+            offset: u64,
+            buffer: BufferRef<'_>,
+            write_opts: WriteOptions,
+        ) -> Result<(), anyhow::Error> {
+            if write_opts.flags.contains(WriteFlags::PRE_BARRIER) {
+                self.barriers.fetch_add(1, Ordering::SeqCst);
+                let gate = self.next_barrier_gate.lock().take();
+                if let Some((started_tx, release_rx)) = gate {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                }
+            }
+            self.inner.write_with_opts(offset, buffer, write_opts).await
+        }
+
+        async fn trim(&self, range: Range<u64>) -> Result<(), anyhow::Error> {
+            self.inner.trim(range).await
+        }
+
+        async fn close(&self) -> Result<(), anyhow::Error> {
+            self.inner.close().await
+        }
+
+        async fn flush(&self) -> Result<(), anyhow::Error> {
+            self.inner.flush().await
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+
+        fn supports_trim(&self) -> bool {
+            self.inner.supports_trim()
+        }
+
+        fn supports_barriers(&self) -> bool {
+            self.inner.supports_barriers()
+        }
+
+        fn snapshot(&self) -> Result<DeviceHolder, anyhow::Error> {
+            self.inner.snapshot()
+        }
+    }
 
     const TEST_DEVICE_BLOCK_SIZE: u32 = 512;
 
@@ -5343,6 +5580,7 @@ mod tests {
                         }
                         true
                     })),
+                    ..Default::default()
                 })
                 .await
                 .expect("sync failed");
@@ -5766,6 +6004,494 @@ mod tests {
         fs.journal().resume_compactions();
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
+    }
+
+    struct CooldownHarness {
+        fs: OpenFxFilesystem,
+        handle: DataObjectHandle<ObjectStore>,
+        barriers: Arc<AtomicU32>,
+        next_barrier_gate: Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
+    }
+
+    impl CooldownHarness {
+        async fn open(
+            reclaim_size: Option<u64>,
+            fail_next_write: Option<Arc<AtomicBool>>,
+            supports_barriers: bool,
+        ) -> Self {
+            let barriers = Arc::new(AtomicU32::new(0));
+            let next_barrier_gate = Arc::new(Mutex::new(None));
+            let mut inner = FakeDevice::new(16384, 4096);
+            inner.set_supports_barriers(supports_barriers);
+            if let Some(fail_flag) = fail_next_write {
+                inner.set_op_callback(move |op| {
+                    if matches!(op, Op::Write) && fail_flag.swap(false, Ordering::SeqCst) {
+                        Err(anyhow!("injected write failure"))
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            let device = BarrierGateDevice {
+                inner,
+                barriers: barriers.clone(),
+                next_barrier_gate: next_barrier_gate.clone(),
+            };
+            let mut builder = FxFilesystemBuilder::new();
+            if let Some(size) = reclaim_size {
+                builder = builder
+                    .journal_options(JournalOptions { reclaim_size: size, ..Default::default() });
+            }
+            let fs = builder
+                .barriers_enabled(true)
+                .format(DeviceHolder::new(device))
+                .await
+                .expect("format failed");
+            let root_store = fs.root_store();
+            let root_dir = Directory::open(&root_store, root_store.root_directory_object_id())
+                .await
+                .expect("open root_dir failed");
+            let mut txn = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let handle =
+                root_dir.create_child_file(&mut txn, "f").await.expect("create_child_file failed");
+            txn.commit().await.expect("commit failed");
+            let h = Self { fs, handle, barriers, next_barrier_gate };
+            h.settle().await;
+            h
+        }
+
+        async fn write_data(&self, block_idx: u64, fill: u8) {
+            let mut buf = self.handle.allocate_buffer(4096).await;
+            buf.fill(fill);
+            let mut txn = self.handle.new_transaction().await.expect("new_transaction failed");
+            self.handle
+                .txn_write(&mut txn, block_idx * 4096, buf.as_ref())
+                .await
+                .expect("txn_write failed");
+            txn.commit().await.expect("commit failed");
+        }
+
+        /// Commits > 1 journal block of xattrs, optionally paired with a 4 KiB file data write
+        /// (`PRE_BARRIER`).
+        async fn write_block(&self, tag: &str, data: Option<(u64, u8)>) {
+            let store_id = self.fs.root_store().store_object_id();
+            let oid = self.handle.object_id();
+            let mut txn = self.handle.new_transaction().await.expect("new_transaction failed");
+            let fill = if let Some((block_idx, byte)) = data {
+                let mut buf = self.handle.allocate_buffer(4096).await;
+                buf.fill(byte);
+                self.handle
+                    .txn_write(&mut txn, block_idx * 4096, buf.as_ref())
+                    .await
+                    .expect("txn_write failed");
+                byte
+            } else {
+                0x41
+            };
+            for j in 0..4 {
+                txn.add(
+                    store_id,
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::extended_attribute(oid, format!("{tag}_{j}").into()),
+                        ObjectValue::inline_extended_attribute(vec![fill; 1024]),
+                    ),
+                );
+            }
+            txn.commit().await.expect("commit failed");
+        }
+
+        fn arm_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.next_barrier_gate.lock() = Some((started_tx, release_rx));
+            (started_rx, release_tx)
+        }
+
+        fn barriers(&self) -> u32 {
+            self.barriers.load(Ordering::SeqCst)
+        }
+
+        fn writer_offset(&self) -> u64 {
+            self.fs.journal().inner.lock().writer.journal_file_checkpoint().file_offset
+        }
+
+        async fn settle(&self) {
+            self.fs
+                .sync(SyncOptions { flush_device: true, ..Default::default() })
+                .await
+                .expect("settle sync failed");
+            self.barriers.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_defer_padding_target_offset_and_pad_to_block() {
+        let h = CooldownHarness::open(None, None, false).await;
+        {
+            let mut inner = h.fs.journal().inner.lock();
+            let (cp, padded) = inner.pad_to_block();
+            assert!(!padded && super::BLOCK_SIZE.is_aligned(cp.file_offset));
+            assert_eq!(inner.pad_block_end, None);
+        }
+
+        let (started_rx, release_tx) = h.arm_gate();
+        h.write_data(0, 0x11).await;
+        h.fs.sync(SyncOptions::default()).await.expect("trigger sync failed");
+        started_rx.await.expect("barrier flush did not start");
+
+        let block_start = h.writer_offset();
+        let expected_end = block_start + super::BLOCK_SIZE.get();
+        for i in 0..8u64 {
+            h.write_data(i + 1, u8::try_from(0x20 + i).unwrap()).await;
+            h.fs.sync(SyncOptions { defer_padding: true, ..Default::default() }).await.unwrap();
+        }
+        {
+            let mut inner = h.fs.journal().inner.lock();
+            let offset = inner.writer.journal_file_checkpoint().file_offset;
+            assert!(offset > block_start && offset < expected_end);
+            assert_eq!(inner.pad_block_end, Some(expected_end));
+            assert!(inner.has_pending_pad());
+        }
+
+        h.write_block("fill", None).await;
+        {
+            let mut inner = h.fs.journal().inner.lock();
+            let offset = inner.writer.journal_file_checkpoint().file_offset;
+            assert!(offset > expected_end && !super::BLOCK_SIZE.is_aligned(offset));
+            assert!(!inner.has_pending_pad() && inner.pad_block_end.is_none());
+            let (cp, padded) = inner.pad_to_block();
+            assert!(padded && cp.file_offset == offset);
+        }
+
+        let _ = release_tx.send(());
+        h.fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+        assert_eq!(h.barriers(), 2);
+        h.fs.close().await.expect("close failed");
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    mod cooldown_tests {
+        use super::super::{BLOCK_SIZE, CompactionState, FLUSH_COOLDOWN, MAX_COALESCED_BYTES};
+        use super::CooldownHarness;
+        use crate::errors::FxfsError;
+        use crate::filesystem::{FxFilesystemBuilder, SyncOptions};
+        use crate::fsck::{FsckOptions, fsck_with_options};
+        use crate::object_handle::ObjectHandle;
+        use crate::object_store::{HandleOptions, ObjectStore};
+        use fuchsia_async::{self as fasync, MonotonicDuration, TestExecutor};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        impl CooldownHarness {
+            async fn open_fake_time(
+                reclaim_size: Option<u64>,
+                fail_next_write: Option<Arc<AtomicBool>>,
+            ) -> (Self, Option<fasync::MonotonicInstant>) {
+                TestExecutor::advance_to(fasync::MonotonicInstant::ZERO).await;
+                let h = Self::open(reclaim_size, fail_next_write, false).await;
+                Self::poll_stalled().await;
+                let idle = TestExecutor::next_timer();
+                assert!(
+                    idle.is_none_or(|t| t > fasync::MonotonicInstant::after(FLUSH_COOLDOWN.into())),
+                    "idle flush_task must not arm a cooldown timer: {idle:?}"
+                );
+                (h, idle)
+            }
+
+            fn flushed_offset(&self) -> u64 {
+                self.fs.journal().inner.lock().flushed_offset
+            }
+
+            async fn poll_stalled() {
+                let _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+            }
+
+            async fn advance(dur: MonotonicDuration) {
+                TestExecutor::advance_to(fasync::MonotonicInstant::after(dur)).await;
+                Self::poll_stalled().await;
+            }
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_barrier_coalescing_window() {
+            let (h, idle) = CooldownHarness::open_fake_time(None, None).await;
+            for step in 0..3u64 {
+                h.write_block(&format!("b_{step}"), Some((step, u8::try_from(step + 1).unwrap())))
+                    .await;
+                CooldownHarness::poll_stalled().await;
+                if step == 0 {
+                    assert_eq!(
+                        TestExecutor::next_timer(),
+                        Some(fasync::MonotonicInstant::after(FLUSH_COOLDOWN.into()))
+                    );
+                }
+                if step < 2 {
+                    CooldownHarness::advance(MonotonicDuration::from_millis(1)).await;
+                }
+            }
+            CooldownHarness::advance(
+                MonotonicDuration::from(FLUSH_COOLDOWN)
+                    - MonotonicDuration::from_millis(2)
+                    - MonotonicDuration::from_micros(500),
+            )
+            .await;
+            assert_eq!(h.barriers(), 0);
+            CooldownHarness::advance(MonotonicDuration::from_micros(500)).await;
+            assert_eq!(h.barriers(), 1);
+            assert_eq!(TestExecutor::next_timer(), idle);
+            h.fs.close().await.expect("close failed");
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_post_flush_cooldown_waits_after_flush() {
+            let (h, idle) = CooldownHarness::open_fake_time(None, None).await;
+            let (started_rx, release_tx) = h.arm_gate();
+            h.write_block("post_a", Some((0, 0x51))).await;
+            CooldownHarness::advance(FLUSH_COOLDOWN.into()).await;
+            started_rx.await.expect("flush 1 did not start");
+            assert_eq!(h.barriers(), 1);
+
+            CooldownHarness::advance(MonotonicDuration::from_millis(1)).await;
+            h.write_block("post_b", Some((1, 0x52))).await;
+            CooldownHarness::advance(MonotonicDuration::from_millis(2)).await;
+            let _ = release_tx.send(());
+            CooldownHarness::poll_stalled().await;
+            assert_eq!(h.barriers(), 1);
+
+            CooldownHarness::advance(
+                MonotonicDuration::from(FLUSH_COOLDOWN) - MonotonicDuration::from_micros(500),
+            )
+            .await;
+            assert_eq!(h.barriers(), 1);
+            CooldownHarness::advance(MonotonicDuration::from_micros(500)).await;
+            assert_eq!(h.barriers(), 2);
+            assert_eq!(TestExecutor::next_timer(), idle);
+            h.fs.close().await.expect("close failed");
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_defer_padding_packs_and_recovers_snapshot() {
+            let (h, idle) = CooldownHarness::open_fake_time(None, None).await;
+            let journal_start = h.flushed_offset();
+            const SYNC_COUNT: u64 = 8;
+            const STEP_US: i64 = 300;
+            let mut last_target = journal_start;
+            for i in 0..SYNC_COUNT {
+                h.write_data(i + 4, u8::try_from(0x20 + i).unwrap()).await;
+                last_target = h.writer_offset();
+                h.fs.sync(SyncOptions { defer_padding: true, ..Default::default() }).await.unwrap();
+                CooldownHarness::advance(MonotonicDuration::from_micros(STEP_US)).await;
+            }
+            assert!(h.flushed_offset() < last_target && h.barriers() == 0);
+
+            CooldownHarness::advance(
+                MonotonicDuration::from(FLUSH_COOLDOWN)
+                    - MonotonicDuration::from_micros(STEP_US * i64::try_from(SYNC_COUNT).unwrap()),
+            )
+            .await;
+            assert!(h.flushed_offset() >= last_target);
+            assert_eq!(h.flushed_offset() - journal_start, BLOCK_SIZE.get());
+            assert_eq!(h.barriers(), 1);
+            assert_eq!(TestExecutor::next_timer(), idle);
+
+            let snapshot = h.fs.device().snapshot().expect("snapshot failed");
+            let recovered =
+                FxFilesystemBuilder::new().barriers_enabled(true).open(snapshot).await.unwrap();
+            let fsck_opts = FsckOptions { fail_on_warning: true, ..Default::default() };
+            fsck_with_options(recovered.clone(), &fsck_opts).await.expect("snapshot fsck failed");
+            let obj = ObjectStore::open_object(
+                &recovered.root_store(),
+                h.handle.object_id(),
+                HandleOptions::default(),
+            )
+            .await
+            .unwrap();
+            let mut buf = obj.allocate_buffer(4096).await;
+            for i in 0..SYNC_COUNT {
+                obj.read_aligned((i + 4) * 4096, buf.as_mut()).await.unwrap();
+                assert_eq!(buf.to_vec(), vec![u8::try_from(0x20 + i).unwrap(); 4096]);
+            }
+            recovered.close().await.unwrap();
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_natural_fill_clears_pending_pad() {
+            let (h, idle) = CooldownHarness::open_fake_time(None, None).await;
+            let b1_end = h.flushed_offset() + BLOCK_SIZE.get();
+            h.write_data(0, 0x61).await;
+            h.fs.sync(SyncOptions { defer_padding: true, ..Default::default() }).await.unwrap();
+            CooldownHarness::advance(MonotonicDuration::from_millis(1)).await;
+            h.write_block("natfill", None).await;
+            let tail_offset = h.writer_offset();
+            assert!(tail_offset > b1_end && !BLOCK_SIZE.is_aligned(tail_offset));
+
+            CooldownHarness::advance(
+                MonotonicDuration::from(FLUSH_COOLDOWN) - MonotonicDuration::from_millis(1),
+            )
+            .await;
+            assert_eq!(h.barriers(), 1);
+            assert_eq!(h.flushed_offset(), b1_end);
+            assert_eq!(h.writer_offset(), tail_offset);
+            assert_eq!(TestExecutor::next_timer(), idle);
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_complete_blocks_and_pending_pad_flush_together() {
+            let (h, idle) = CooldownHarness::open_fake_time(None, None).await;
+            h.write_block("combo", Some((0, 0x71))).await;
+            let tail = h.writer_offset();
+            h.fs.sync(SyncOptions { defer_padding: true, ..Default::default() }).await.unwrap();
+            CooldownHarness::poll_stalled().await;
+            assert_eq!(h.barriers(), 0);
+            CooldownHarness::advance(FLUSH_COOLDOWN.into()).await;
+            assert!(h.flushed_offset() >= tail);
+            assert_eq!(h.barriers(), 1);
+            assert_eq!(TestExecutor::next_timer(), idle);
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_flush_device_bypasses_cooldown() {
+            let (h, idle) = CooldownHarness::open_fake_time(None, None).await;
+            h.write_data(0, 0x33).await;
+            h.fs.sync(SyncOptions::default()).await.unwrap();
+            CooldownHarness::poll_stalled().await;
+            let padded_offset = h.writer_offset();
+            assert!(h.flushed_offset() < padded_offset);
+            h.fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+            assert!(h.flushed_offset() >= padded_offset);
+            assert_eq!(TestExecutor::next_timer(), idle);
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_no_barrier_blocks_bypass_cooldown() {
+            let (h, _) = CooldownHarness::open_fake_time(None, None).await;
+            let before = h.flushed_offset();
+            h.write_block("nobarrier", None).await;
+            CooldownHarness::poll_stalled().await;
+            assert!(h.flushed_offset() >= before + BLOCK_SIZE.get() && h.barriers() == 0);
+
+            let tail = h.writer_offset();
+            h.fs.sync(SyncOptions { defer_padding: true, ..Default::default() }).await.unwrap();
+            CooldownHarness::poll_stalled().await;
+            assert!(h.flushed_offset() < tail);
+            CooldownHarness::advance(FLUSH_COOLDOWN.into()).await;
+            assert!(h.flushed_offset() >= tail && h.barriers() == 0);
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_byte_cap_bypasses_cooldown() {
+            let (h, _) = CooldownHarness::open_fake_time(None, None).await;
+            for step in 0usize.. {
+                let fill = u8::try_from((step % 250) + 1).unwrap();
+                h.write_block(&format!("cap_{step}"), Some((0, fill))).await;
+                let flushable = h.fs.journal().inner.lock().writer.flushable_bytes();
+                CooldownHarness::poll_stalled().await;
+                if flushable >= MAX_COALESCED_BYTES {
+                    let journal_bytes = h.fs.object_manager().last_end_offset()
+                        - h.fs
+                            .journal()
+                            .inner
+                            .lock()
+                            .super_block_header
+                            .journal_checkpoint
+                            .file_offset;
+                    assert!(journal_bytes <= h.fs.object_manager().journal_reclaim_size());
+                    assert_eq!(h.barriers(), 1);
+                    break;
+                }
+                assert_eq!(h.barriers(), 0);
+            }
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_running_compaction_bypasses_cooldown() {
+            let (h, _) = CooldownHarness::open_fake_time(None, None).await;
+            h.fs.journal().inner.lock().compaction_state = CompactionState::Running;
+            h.write_block("compact", Some((0, 0x66))).await;
+            CooldownHarness::poll_stalled().await;
+            h.fs.journal().inner.lock().compaction_state = CompactionState::Idle;
+            assert_eq!(h.barriers(), 1);
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_reclaim_pressure_bypasses_cooldown() {
+            let (h, _) = CooldownHarness::open_fake_time(Some(16384), None).await;
+            h.fs.journal().pause_compactions().await;
+            for i in 0..5 {
+                h.write_block(&format!("r_{i}"), None).await;
+            }
+            h.settle().await;
+            h.write_block("press", Some((0, 0x77))).await;
+            CooldownHarness::poll_stalled().await;
+            assert_eq!(h.barriers(), 1);
+            h.fs.journal().resume_compactions();
+            h.fs.close().await.unwrap();
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_compaction_error_with_pending_pad_propagates_on_close() {
+            let fail_next_write = Arc::new(AtomicBool::new(false));
+            let (h, _) =
+                CooldownHarness::open_fake_time(Some(16384), Some(fail_next_write.clone())).await;
+            h.fs.journal().pause_compactions().await;
+            for i in 0..5 {
+                h.write_block(&format!("k_{i}"), None).await;
+            }
+            h.settle().await;
+            h.write_data(0, 0x7a).await;
+            h.fs.sync(SyncOptions { defer_padding: true, ..Default::default() }).await.unwrap();
+            assert_eq!(h.fs.journal().inner.lock().writer.flushable_bytes(), 0);
+
+            let listener = h.fs.journal().reclaim_event.listen();
+            fail_next_write.store(true, Ordering::SeqCst);
+            h.fs.journal().resume_compactions();
+            listener.await;
+
+            CooldownHarness::advance(
+                MonotonicDuration::from(FLUSH_COOLDOWN) + MonotonicDuration::from_millis(1),
+            )
+            .await;
+            let err = h.fs.close().await.expect_err("close must propagate compaction error");
+            assert!(FxfsError::JournalFlushError.matches(&err), "unexpected error: {err:?}");
+            assert!(
+                format!("{err:?}").contains("Compaction error"),
+                "expected compaction error: {err:?}"
+            );
+        }
+
+        #[fuchsia::test(allow_stalls = false)]
+        async fn test_native_barriers_skip_barrier_cooldown() {
+            TestExecutor::advance_to(fasync::MonotonicInstant::ZERO).await;
+            let h = CooldownHarness::open(None, None, true).await;
+            let before = h.flushed_offset();
+            h.write_block("native", Some((0, 0x42))).await;
+            CooldownHarness::poll_stalled().await;
+            assert!(h.flushed_offset() >= before + BLOCK_SIZE.get());
+            assert_eq!(h.barriers(), 1);
+
+            // Deferred sync padding remains active even when the device has native barriers.
+            h.write_data(1, 0x43).await;
+            let tail = h.writer_offset();
+            h.fs.sync(SyncOptions { defer_padding: true, ..Default::default() }).await.unwrap();
+            CooldownHarness::poll_stalled().await;
+            assert!(h.flushed_offset() < tail && h.barriers() == 1);
+            CooldownHarness::advance(FLUSH_COOLDOWN.into()).await;
+            assert!(h.flushed_offset() >= tail && h.barriers() == 2);
+            h.fs.close().await.unwrap();
+        }
     }
 }
 

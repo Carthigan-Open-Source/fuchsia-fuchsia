@@ -857,7 +857,7 @@ impl File for FxFile {
             self.handle
                 .store()
                 .filesystem()
-                .sync(SyncOptions::default())
+                .sync(SyncOptions { defer_padding: true, ..Default::default() })
                 .await
                 .map_err(map_to_status)?;
         }
@@ -992,8 +992,8 @@ mod tests {
     use crate::fuchsia::pager::{PageInRange, PagerBacked};
     use crate::fuchsia::symlink::FxSymlink;
     use crate::fuchsia::testing::{
-        TestFixture, TestFixtureOptions, close_dir_checked, close_file_checked, open_dir_checked,
-        open_file, open_file_checked,
+        TestFixture, TestFixtureOptions, WriteGate, close_dir_checked, close_file_checked,
+        open_dir_checked, open_file, open_file_checked,
     };
     use crate::fuchsia::volume::READ_AHEAD_SIZE;
     use anyhow::format_err;
@@ -6595,6 +6595,57 @@ mod tests {
 
         close_file_checked(file).await;
         close_dir_checked(encrypted_dir).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_file_sync_coalesces_journal_padding() {
+        const SYNC_COUNT: u64 = 8;
+        let page = page_size().get();
+        let page_len = usize::try_from(page).unwrap();
+        let gate = WriteGate::barriers_only();
+        let mut fake_device = FakeDevice::new(16384, 4096);
+        fake_device.set_observer(gate.observer());
+
+        let fixture = TestFixture::open(
+            DeviceHolder::new(fake_device),
+            TestFixtureOptions { encrypted: false, barriers_enabled: true, ..Default::default() },
+        )
+        .await;
+        let file = open_file_checked(
+            fixture.root(),
+            "coalesced_sync_file",
+            fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_FILE | fio::PERM_WRITABLE,
+            &fio::Options::default(),
+        )
+        .await;
+
+        let warmup = vec![0xaa; usize::try_from(SYNC_COUNT).unwrap() * page_len];
+        file::write(&file, &warmup).await.expect("initial write failed");
+        file.sync().await.unwrap().expect("sync failed");
+        fixture.fs().sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+
+        let journal_before =
+            journal::BLOCK_SIZE.align_up(fixture.fs().object_manager().last_end_offset()).unwrap();
+        {
+            let _hold = gate.hold();
+            for i in 0..SYNC_COUNT {
+                let payload = vec![u8::try_from(i + 1).unwrap(); page_len];
+                assert_eq!(file.write_at(&payload, i * page).await.unwrap().unwrap(), page);
+                file.sync().await.unwrap().expect("sync failed");
+            }
+        }
+        fixture.fs().sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+
+        let journal_after =
+            journal::BLOCK_SIZE.align_up(fixture.fs().object_manager().last_end_offset()).unwrap();
+        let journal_delta = journal_after - journal_before;
+        assert!(
+            journal_delta <= 2 * journal::BLOCK_SIZE.get(),
+            "expected defer_padding to pack {SYNC_COUNT} syncs into <= 2 blocks, got \
+             {journal_delta}B"
+        );
+        close_file_checked(file).await;
         fixture.close().await;
     }
 }

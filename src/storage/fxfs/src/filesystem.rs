@@ -292,6 +292,12 @@ pub struct SyncOptions<'a> {
     /// mutations may still be buffered in memory after this call returns.
     pub flush_device: bool,
 
+    /// When `flush_device` is false, allows deferring partial-block journal padding until the
+    /// flush task's cooldown expires so nearby commits pack into the same 4 KiB block instead of
+    /// padding immediately on each sync. When false, any incomplete journal block is padded
+    /// synchronously before `sync` returns.
+    pub defer_padding: bool,
+
     /// A precondition that is evaluated whilst a lock is held that determines whether or not the
     /// sync needs to proceed.
     pub precondition: Option<Box<dyn FnOnce() -> bool + 'a + Send>>,

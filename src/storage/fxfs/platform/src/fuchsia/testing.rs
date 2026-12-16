@@ -58,6 +58,7 @@ pub struct TestFixtureOptions {
     pub format: bool,
     pub hooks: Option<Arc<HooksHandle>>,
     pub allow_type3_blobs: bool,
+    pub barriers_enabled: bool,
 }
 
 impl Default for TestFixtureOptions {
@@ -68,6 +69,7 @@ impl Default for TestFixtureOptions {
             format: true,
             hooks: None,
             allow_type3_blobs: false,
+            barriers_enabled: false,
         }
     }
 }
@@ -128,7 +130,8 @@ impl TestFixture {
         let (filesystem, volume, volumes_directory) = if options.format {
             let mut builder = FxFilesystemBuilder::new()
                 .allow_type3_blobs(options.allow_type3_blobs)
-                .driver_pager(Some(driver_pager));
+                .driver_pager(Some(driver_pager))
+                .barriers_enabled(options.barriers_enabled);
             if let Some(hooks) = options.hooks {
                 builder = builder.hooks(hooks);
             }
@@ -186,6 +189,7 @@ impl TestFixture {
             let filesystem = FxFilesystemBuilder::new()
                 .allow_type3_blobs(options.allow_type3_blobs)
                 .driver_pager(Some(driver_pager))
+                .barriers_enabled(options.barriers_enabled)
                 .open(device)
                 .await
                 .unwrap();
@@ -501,3 +505,63 @@ pub async fn write_at(file: &FxFile, offset: u64, content: &[u8]) -> Result<usiz
     })
     .await
 }
+
+#[cfg(test)]
+mod write_gate {
+    use fuchsia_sync::{Condvar, Mutex};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use storage_device::fake_device;
+
+    thread_local! {
+        static IN_BARRIER_WRITE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Holds `FakeDevice` barrier writes in flight while a `WriteGateGuard` is alive so
+    /// sync-coalescing tests do not race with multi-millisecond CI thread preemption.
+    pub struct WriteGate {
+        release: (Mutex<bool>, Condvar),
+    }
+
+    pub struct WriteGateGuard(Arc<WriteGate>);
+
+    impl Drop for WriteGateGuard {
+        fn drop(&mut self) {
+            *self.0.release.0.lock() = true;
+            self.0.release.1.notify_all();
+        }
+    }
+
+    struct WriteGateObserver(Arc<WriteGate>);
+
+    impl fake_device::Observer for WriteGateObserver {
+        fn barrier(&self) {
+            IN_BARRIER_WRITE.set(true);
+        }
+
+        fn write(&self, _offset: u64, _len: usize) {
+            // `FakeDevice` calls `barrier()` then `write()` synchronously on the same OS thread.
+            if IN_BARRIER_WRITE.replace(false) {
+                self.0.release.1.wait_while(&mut self.0.release.0.lock(), |released| !*released);
+            }
+        }
+    }
+
+    impl WriteGate {
+        pub fn barriers_only() -> Arc<Self> {
+            Arc::new(Self { release: (Mutex::new(true), Condvar::new()) })
+        }
+
+        pub fn observer(self: &Arc<Self>) -> Box<dyn fake_device::Observer> {
+            Box::new(WriteGateObserver(self.clone()))
+        }
+
+        pub fn hold(self: &Arc<Self>) -> WriteGateGuard {
+            *self.release.0.lock() = false;
+            WriteGateGuard(self.clone())
+        }
+    }
+}
+
+#[cfg(test)]
+pub use write_gate::{WriteGate, WriteGateGuard};
